@@ -38,3 +38,27 @@ public_listen_addr = "0.0.0.0:443"
 [signaling]
 turn_udp_addr = "0.0.0.0:3478"
 turn_tcp_addr = "0.0.0.0:3478"
+
+# Central push (rfc-push-1), disabled by default. Uncomment on a node that uses the central service.
+# Federation requires [node_report]; other consumers need only this section.
+# [push_central]
+# enabled = true
+# state_file = "/etc/ramflux/config/node-identity/central-push/state.json"
+# The state file is mode 0600: federation, gateway, notify and router must run as the same uid.
+# handoff_socket = "/etc/ramflux/config/node-identity/central-push/handoff.sock"
+
+# demo-node.sh renders these from DEMO_CENTRE_PIN_BUNDLE; no centre is built in.
+# [node_report]
+# key_gen = 1
+# [node_report.centre]
+# id = "<bundle centre_id>"
+# addr = "<resolved edge IP:port>"
+# server_name = "<bundle edge.host>"
+# ca_cert = "/etc/ramflux/centre-edge-ca.pem"
+# [node_report.region]
+# country = "<optional country>"
+# [node_directory]
+# sanction = "refuse"
+# [[node_directory.verify]]
+# key_id = "<bundle directory_verify key_id>"
+# public_key = "<bundle directory_verify public_key>"

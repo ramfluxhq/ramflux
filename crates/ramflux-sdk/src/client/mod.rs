@@ -8,9 +8,9 @@ mod app_lock;
 pub(crate) mod attachment_diagnostics;
 pub(crate) mod attachment_roster;
 mod backup_activation;
-mod backup_contacts;
 pub(crate) mod call;
 pub mod contact;
+mod contact_readd;
 pub(crate) mod contact_requests;
 pub(crate) mod contact_resolution;
 pub(crate) mod contact_roots;
@@ -19,10 +19,13 @@ pub(crate) mod contact_verification_cas;
 pub mod conversation;
 pub(crate) mod conversation_projection;
 mod deferred_attachment;
+pub(crate) mod device_label;
 pub(crate) mod device_unlock;
 pub(crate) mod foreign_manifest;
 pub(crate) mod manifest_demand;
+pub(crate) mod manifest_reuse;
 pub(crate) mod recipient_home;
+pub(crate) mod trust_pins;
 pub(crate) use deferred_attachment::job::{FetchBinding, FetchFence, FetchPreparation};
 pub(crate) mod agent_activity;
 pub(crate) mod agent_custody;
@@ -34,6 +37,7 @@ mod authored_delete;
 mod authored_send;
 #[cfg(test)]
 mod authored_send_owner_tests;
+pub(crate) mod block_sync;
 pub(crate) mod delivery_receipts;
 pub mod dm;
 pub mod dm_session;
@@ -45,23 +49,13 @@ pub(crate) mod generated_control;
 mod generated_delete_fence;
 mod generated_edit_retirement;
 mod generated_fields;
-pub(crate) mod generated_group;
 mod generated_history;
+pub(crate) use generated_history::is_history_not_ready as generated_history_not_ready;
 mod generated_identity;
 mod generated_pending_edit;
 mod generated_receipts;
 mod generated_restore;
 pub(crate) mod generated_surface;
-pub mod group;
-mod group_control_roots;
-pub mod group_delivery;
-mod group_distribution_auth;
-mod group_identity;
-mod group_key_safety;
-#[cfg(test)]
-#[cfg(test)]
-pub(crate) mod group_quarantine;
-pub mod group_session;
 pub mod home_migration;
 pub mod identity;
 pub mod identity_authority;
@@ -75,13 +69,17 @@ mod native_branch;
 mod native_safety;
 #[cfg(test)]
 pub(crate) mod native_test_support;
+// `testing_calls` is `feature = "test-support"` and is linked into dependents
+// without `cfg(test)`. This file is the same MLS fixture those callers use.
+// `test-support` is rejected on production builds, so it never ships there.
+#[cfg(any(test, feature = "test-support"))]
+#[path = "native_test_support/mls.rs"]
+pub(crate) mod mls_test_fixture;
 pub mod object;
+mod open_conversations;
 mod own_contact;
 pub(crate) mod own_device_copy;
-mod own_device_group_pins;
-mod own_device_group_state;
 pub mod own_device_sync;
-mod own_group_lazy_authority;
 mod own_sent_delivery;
 pub(crate) mod own_sent_message;
 mod private_prekeys;
@@ -94,7 +92,6 @@ mod generated_updates;
 pub(crate) mod reply_outbox;
 pub(crate) mod routed;
 pub mod self_sync;
-pub(crate) mod shared_group;
 pub mod storage;
 pub(crate) mod surface;
 pub(crate) mod target_selection;
@@ -112,13 +109,21 @@ use crate::prelude::*;
 type HeldManifests = std::cell::RefCell<BTreeMap<String, crate::SdkDeviceManifestResponse>>;
 
 pub struct RamfluxClient {
+    pub(crate) ephemeral_seals: std::cell::RefCell<typing::EphemeralSeals>,
+    pub(crate) inbox_drain: std::cell::Cell<crate::ephemeral::receiver::InboxDrainGate>,
     pub(crate) typing_receiver: std::cell::RefCell<typing::TypingReceiver>,
+    /// Bounded receive preparations; plaintext and guarded MLS writes belong to one envelope.
+    pub(crate) pending_routed_opens:
+        std::cell::RefCell<std::collections::BTreeMap<[u8; 32], routed::PendingOpen>>,
+    /// Sealed DM messages kept for retries (seal once, spec §3.3 S-6).
+    pub(crate) seal_cache: std::cell::RefCell<crate::mls::channel::SealCache>,
     pub(crate) typing_sender: std::cell::RefCell<typing::sender::TypingSender>,
     pub(crate) self_sync_live_generation: std::cell::Cell<Option<u64>>,
     pub(crate) self_sync_restore_clock:
         std::cell::RefCell<Option<self_sync::restore::RefreshClock>>,
     pub(crate) native_head_freshness: std::cell::RefCell<identity_authority::NativeHeadFreshness>,
     pub(crate) manifest_demand: manifest_demand::ManifestDemand,
+    pub(crate) manifest_reuse: std::cell::RefCell<manifest_reuse::ManifestReuse>,
     /// Test scaffolding only, true by default in tests: fixtures that build a peer's input by
     /// sealing do not run the sender's per-send authority fetch. Tests of send authorization set
     /// it false first. Compiled only for tests and the `test-support` feature, which production
@@ -140,6 +145,8 @@ pub struct RamfluxClient {
     /// The one in-process media session for this account writer. Boxed so an empty
     /// account does not carry the session in every moved client future.
     pub(crate) in_process_media: Option<Box<call::media_owner::OwnedMedia>>,
+    /// This account's voice peer connections. Not shared with other accounts.
+    pub(crate) voice: std::sync::Arc<call::voice_link::VoiceHub>,
     pub(crate) media_connection_generation: std::cell::RefCell<Option<String>>,
     pub(crate) media_reservation: call::media_owner::AudioReservation,
     // One account-owned plan crosses the synchronous receive transaction's commit boundary.
@@ -155,6 +162,8 @@ pub struct RamfluxClient {
     pub(crate) reader_account_root: Option<PathBuf>,
     pub(crate) device_branch: Option<DeviceBranch>,
     pub(crate) account_index: Option<AccountIndex>,
+    /// Statement cache of the account writer this client opens; wake fetch uses `Compact`.
+    pub(crate) account_statement_cache: ramflux_storage::StatementCache,
     pub(crate) vault_secret_source: Option<Box<dyn VaultSecretSource>>,
     pub(crate) vault_secret_source_is_custom: bool,
     pub(crate) active_account_db: Option<AccountDb>,
@@ -163,6 +172,8 @@ pub struct RamfluxClient {
     pub(crate) attachment_plane: Option<std::sync::Arc<dyn crate::attachment_send::Plane>>,
     /// Set only while one attachment message is being authored; binds its grants to the id.
     pub(crate) attachment_binding: Option<crate::attachment_send::Binding>,
+    pub(crate) conversation_send: Option<crate::attachment_send::send_reconcile::Context>,
+    pub(crate) username_connection: crate::username_directory::UsernameConnection,
     pub(crate) mcp_registry: McpRegistry,
     #[cfg(test)]
     pub(crate) native_bus_fixture: Option<Box<native_test_support::bus::Material>>,
@@ -173,12 +184,17 @@ impl Default for RamfluxClient {
         Self {
             #[cfg(test)]
             native_bus_fixture: None,
+            ephemeral_seals: std::cell::RefCell::default(),
+            inbox_drain: std::cell::Cell::default(),
             typing_receiver: std::cell::RefCell::default(),
+            pending_routed_opens: std::cell::RefCell::default(),
+            seal_cache: std::cell::RefCell::default(),
             typing_sender: std::cell::RefCell::default(),
             self_sync_live_generation: std::cell::Cell::new(None),
             self_sync_restore_clock: std::cell::RefCell::default(),
             native_head_freshness: std::cell::RefCell::default(),
             manifest_demand: manifest_demand::ManifestDemand::default(),
+            manifest_reuse: std::cell::RefCell::default(),
             #[cfg(any(test, feature = "test-support"))]
             scaffold_seal_without_fetch: std::cell::Cell::new(true),
             verified_authority_cache: std::cell::RefCell::default(),
@@ -190,6 +206,7 @@ impl Default for RamfluxClient {
             media_ownership: crate::bus::protocol::MediaOwnership::External,
             media_ownership_bound: false,
             in_process_media: None,
+            voice: call::voice_link::VoiceHub::new(),
             media_reservation: std::cell::RefCell::default(),
             media_connection_generation: std::cell::RefCell::default(),
             voice_transition: std::cell::RefCell::new(None),
@@ -201,12 +218,15 @@ impl Default for RamfluxClient {
             reader_account_root: None,
             device_branch: None,
             account_index: None,
+            account_statement_cache: ramflux_storage::StatementCache::default(),
             vault_secret_source: None,
             vault_secret_source_is_custom: false,
             active_account_db: None,
             object_store: ObjectStore::new(),
             attachment_plane: None,
             attachment_binding: None,
+            conversation_send: None,
+            username_connection: crate::username_directory::UsernameConnection::default(),
             mcp_registry: McpRegistry::new(),
         }
     }

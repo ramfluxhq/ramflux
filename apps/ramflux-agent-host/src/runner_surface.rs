@@ -172,6 +172,13 @@ impl<E: EngineProvider> AgentHost<E> {
             return Err(Error::Unauthorized);
         }
         let actionable = row["actionable"] == true;
+        let prx_surface = crate::bridge::bridge_surface_id(&content, action.surface_id());
+        self.engine.forward_surface_action(
+            &action,
+            self.state.principal_id.as_str(),
+            self.state.device_id.as_str(),
+            &prx_surface,
+        )?;
         let intents = self.engine.action(&ActionInput {
             action: &action,
             snapshot: &content,

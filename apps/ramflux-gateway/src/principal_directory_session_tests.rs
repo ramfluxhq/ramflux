@@ -113,6 +113,8 @@ async fn authenticated_principal_lookup_uses_router_json_ingress_and_returns_a_m
         devices: Vec::new(),
         agent_lifecycle: None,
         hosted_agents: Vec::new(),
+        send_cost: None,
+        reach: None,
     };
     let (done, finished) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(serve_lookup_router(server, expected.clone(), finished));

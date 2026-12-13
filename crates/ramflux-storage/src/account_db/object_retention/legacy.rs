@@ -190,7 +190,11 @@ fn discover_reference(
 }
 
 fn reclaim_one(db: &Connection, now: i64, discovery_complete: bool) -> Result<(), StorageError> {
-    db.execute("DELETE FROM object_erasure_work", [])?;
+    // An unconditional `DELETE FROM t` rewrites t's root page even when t is empty, so an
+    // idle pass with nothing to reclaim must not touch the work tables at all.
+    if pending_erasure_work(db)? {
+        db.execute("DELETE FROM object_erasure_work", [])?;
+    }
     // Keep revocation fences until the private reference is explicitly retired. These
     // probes use the wire/selector and actor-key indexes; no reference JSON is decoded.
     db.execute(r"
@@ -213,10 +217,22 @@ fn reclaim_one(db: &Connection, now: i64, discovery_complete: bool) -> Result<()
             WHERE r.commitment=p.commitment)
         AND COALESCE(length(o.ciphertext),0)<=?2 AND COALESCE(length(o.object_body),0)<=?2
         ORDER BY p.commitment LIMIT 1", params![now,MAX_PAYLOAD,discovery_complete])?;
+    // Every statement of the erasure body is keyed on these work tables.
+    if !pending_erasure_work(db)? {
+        return Ok(());
+    }
     let inconsistent:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM object_erasure_work w JOIN object_retention_payload p USING(commitment) WHERE p.retention_class<>'transport' AND EXISTS(SELECT 1 FROM object_retention_reference r JOIN object_message_reference m USING(reference_hash) WHERE r.commitment=w.commitment))",[],|r|r.get(0))?;
     if inconsistent {
         return Err(StorageError::ObjectOwnershipUnverified { schema_version: 12 });
     }
     db.execute_batch(&schema::payload_erasure_body(db)?)?;
     Ok(())
+}
+
+fn pending_erasure_work(db: &Connection) -> Result<bool, StorageError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM object_erasure_work) OR EXISTS(SELECT 1 FROM object_reference_erasure_work) OR EXISTS(SELECT 1 FROM object_projection_erasure_work)",
+        [],
+        |r| r.get(0),
+    )?)
 }

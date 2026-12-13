@@ -159,11 +159,11 @@ impl Fixture {
         let root = directory.path().to_path_buf();
         std::fs::create_dir_all(root.join("state"))?;
         setup(&root, service)?;
+        configure_signaling_secret(&root, service)?;
         let key = root.join("service.key");
         let cert = root.join("service.pem");
         let mesh_addr = free_tcp_addr()?;
         let gateway_addr = free_tcp_addr()?;
-        let signaling_addr = free_udp_addr()?;
         let notify_addr = free_udp_addr()?;
         let voice_udp = free_udp_addr()?;
         let voice_control = free_tcp_addr()?;
@@ -171,7 +171,6 @@ impl Fixture {
             "ramflux-gateway" => (gateway_addr.clone(), false),
             "ramflux-notify" => (notify_addr.clone(), true),
             "ramflux-relay" => (voice_udp.clone(), true),
-            "ramflux-signaling" => (signaling_addr.clone(), true),
             _ => (mesh_addr.clone(), false),
         };
         let database = root.join("state").join(format!("{service}.redb"));
@@ -208,9 +207,6 @@ root_budget = 16
 per_root_share = 32768
 storage_budget_bytes = 536870912
 
-[signaling]
-turn_udp_addr = "{signaling_addr}"
-turn_tcp_addr = "127.0.0.1:0"
 "#,
                 database.display(),
                 root.join("ca.pem").display(),
@@ -487,7 +483,7 @@ fn wait_for_ready_mode(
         "ramflux-notify" => "notify mesh QUIC surface listening",
         "ramflux-federation" => "federation production admin HTTP surface listening",
         "ramflux-relay" => "relay voice surfaces listening",
-        "ramflux-signaling" => "signaling itest STUN/TURN UDP surface listening",
+        "ramflux-signaling" => "authenticated TURN credential control initialized",
         "ramflux-retention" => "retention mesh mTLS surface listening",
         _ => return Err(format!("unknown shutdown-test service {service}").into()),
     };
@@ -800,6 +796,23 @@ fn openssl(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     run_tls_command(command, Duration::from_secs(5))
 }
 
+fn configure_signaling_secret(
+    root: &Path,
+    service: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if service != "ramflux-signaling" {
+        return Ok(());
+    }
+    let secret = root.join("turn-secret.key");
+    openssl(&["rand", "-hex", "-out", secret.to_str().ok_or("non-UTF-8 TURN secret path")?, "32"])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(secret, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run_tls_command(
     mut command: Command,
     bound: Duration,
@@ -1084,6 +1097,14 @@ pub(crate) fn configured_command(
             .env("RAMFLUX_NOTIFY_COMPIO_SHARDS", "2")
             .env("RAMFLUX_NOTIFY_COMPIO_FANOUT_WORKERS", "2")
             .env("RAMFLUX_NOTIFY_COMPIO_PROVIDER_WORKERS", "2");
+    }
+    if service == "ramflux-signaling" {
+        child
+            .env("RAMFLUX_TURN_SECRET_FILE", fixture.root.join("turn-secret.key"))
+            .env(
+                "RAMFLUX_TURN_URLS",
+                "turn:turn.example.invalid:3478?transport=udp,turn:turn.example.invalid:3478?transport=tcp,turns:turn.example.invalid:5349?transport=tcp",
+            );
     }
     if matches!(service, "ramflux-gateway" | "ramflux-relay") {
         child.env(

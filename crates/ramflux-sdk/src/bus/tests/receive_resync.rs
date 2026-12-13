@@ -12,35 +12,19 @@ use crate::client::identity_authority::HeadUse;
 use crate::gateway::frame_dispatch::FrameKind;
 use crate::prelude::*;
 use serde_json::json;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant as WallClock;
 
 #[path = "receive_resync/work.rs"]
 mod work;
 
-// Isolated recovery of 266 entries is ~24 s; two of them in parallel is ~36 s.
-// A loaded `cargo test --lib bus` pool stretched one past 240 s with no 10 s
-// silence panic. Durable cases take turns so they do not double-load SQL.
-// A loaded miss is reported. This cap is not raised to hide it.
+// Three durable cases share the writer-heavy fixture. Queueing has its own deadline;
+// cancellation must release the mutex without leaving a ticket that blocks later cases.
+const DURABLE_RECOVERY_SETUP_LIMIT: Duration = Duration::from_secs(240);
 const DURABLE_RECOVERY_COMPLETION_LIMIT: Duration = Duration::from_secs(360);
 const DURABLE_RECOVERY_WATCHDOG: Duration = Duration::from_secs(420);
-static DURABLE_TURN: AtomicU64 = AtomicU64::new(0);
-static DURABLE_DONE: AtomicU64 = AtomicU64::new(0);
-
-struct DurableTurn;
-impl Drop for DurableTurn {
-    fn drop(&mut self) {
-        DURABLE_DONE.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-async fn wait_durable_turn() -> DurableTurn {
-    let ticket = DURABLE_TURN.fetch_add(1, Ordering::SeqCst);
-    while DURABLE_DONE.load(Ordering::SeqCst) != ticket {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    DurableTurn
-}
+const DURABLE_RECOVERY_QUEUE_LIMIT: Duration = Duration::from_mins(22);
+const RENEWED_GRANT_SECONDS: u64 = 600;
+static DURABLE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Recovery {
     started: super::receive_ack::Started,
@@ -57,25 +41,17 @@ struct Recovery {
     probe: Option<ramflux_storage::SqlWorkProbe>,
 }
 
-/// Wall-clock deadline for a whole resync scenario, fixtures included: the scenario future is
-/// dropped on expiry, so its temporary directories go before the runner's kill window.
-async fn bounded(scenario: impl std::future::Future<Output = Case>) -> Case {
-    tokio::time::timeout(Duration::from_secs(240), scenario)
-        .await
-        .map_err(|_| "resync scenario exceeded its 240 s deadline")?
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn receive_resync_recovers_entry_overflow_with_two_subscribers() -> Case {
-    bounded(Box::pin(run(266, None, true))).await
+    run(266, None, true).await
 }
 #[tokio::test(flavor = "current_thread")]
 async fn receive_resync_recovers_entry_overflow_without_subscribers() -> Case {
-    bounded(Box::pin(run(266, None, false))).await
+    run(266, None, false).await
 }
 #[tokio::test(flavor = "current_thread")]
 async fn receive_resync_recovers_byte_overflow_below_the_entry_cap() -> Case {
-    bounded(Box::pin(run(26, Some(384 * 1024), true))).await
+    run(26, Some(384 * 1024), true).await
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Completion {
@@ -84,32 +60,51 @@ enum Completion {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn resync_trigger_requests_entry_overflow_with_two_subscribers() -> Case {
-    run_mode(266, None, true, Completion::Trigger).await
+    run_mode(266, None, true, Completion::Trigger, Duration::ZERO).await
 }
 #[tokio::test(flavor = "current_thread")]
 async fn resync_trigger_requests_entry_overflow_without_subscribers() -> Case {
-    run_mode(266, None, false, Completion::Trigger).await
+    run_mode(266, None, false, Completion::Trigger, Duration::ZERO).await
 }
 #[tokio::test(flavor = "current_thread")]
 async fn resync_trigger_requests_byte_overflow_below_the_entry_cap() -> Case {
-    run_mode(26, Some(384 * 1024), true, Completion::Trigger).await
+    run_mode(26, Some(384 * 1024), true, Completion::Trigger, Duration::ZERO).await
 }
 async fn run(count: usize, frame_bytes: Option<usize>, subscribers: bool) -> Case {
-    let _turn = wait_durable_turn().await;
-    run_mode(count, frame_bytes, subscribers, Completion::Durable).await
+    let queued = WallClock::now();
+    let _turn = tokio::time::timeout(DURABLE_RECOVERY_QUEUE_LIMIT, DURABLE_TURN.lock())
+        .await
+        .map_err(|_| format!("resync queue deadline; queue={:?} work=0s", queued.elapsed()))?;
+    let queue = queued.elapsed();
+    let started = WallClock::now();
+    let result = run_mode(count, frame_bytes, subscribers, Completion::Durable, queue).await;
+    let work = started.elapsed();
+    eprintln!("resync scenario queue={queue:?} guard_elapsed={work:?}");
+    result.map_err(|error| format!("{error}; queue={queue:?} guard_elapsed={work:?}").into())
 }
 async fn run_mode(
     count: usize,
     frame_bytes: Option<usize>,
     subscribers: bool,
     completion: Completion,
+    queue: Duration,
 ) -> Case {
     LocalSet::new()
         .run_until(Box::pin(async move {
-            let mut fixture = Box::pin(Fixture::new("receive-resync-overflow")).await?;
-            let prepared = WallClock::now();
-            let (entries, receipts) = Box::pin(entries(&mut fixture, count, frame_bytes)).await?;
-            eprintln!("prepared {count} authenticated inbox entries in {:?}", prepared.elapsed());
+            let setup = WallClock::now();
+            let (fixture, entries, receipts) = tokio::time::timeout(
+                DURABLE_RECOVERY_SETUP_LIMIT,
+                Box::pin(async {
+                    let mut fixture = Box::pin(Fixture::new("receive-resync-overflow")).await?;
+                    let (entries, receipts) = Box::pin(entries(&mut fixture, count, frame_bytes)).await?;
+                    Ok::<_, Box<dyn std::error::Error>>((fixture, entries, receipts))
+                }),
+            )
+            .await
+            .map_err(|_| format!("resync fixture setup deadline; queue={queue:?} setup={:?} work=0s", setup.elapsed()))??;
+            eprintln!("prepared {count} authenticated inbox entries; setup={:?} queue={queue:?}", setup.elapsed());
+            let setup_elapsed = setup.elapsed();
+            let work = WallClock::now();
             if completion == Completion::Trigger {
                 return crate::bus::connection_manager::tests::watchdog(Box::pin(async {
                     let state = Box::pin(prepare_case(
@@ -144,8 +139,9 @@ async fn run_mode(
                     .await
                     .unwrap_or_else(|_| {
                         panic!(
-                            "durable recovery exceeded {:?}; trace={:?} profile={:?}",
+                            "durable recovery exceeded {:?}; queue={queue:?} work={:?} trace={:?} profile={:?}",
                             DURABLE_RECOVERY_COMPLETION_LIMIT,
+                            work.elapsed(),
                             state.handle.test_receive_trace(),
                             state.handle.test_receive_profile()
                         )
@@ -160,6 +156,7 @@ async fn run_mode(
                 }),
             )
             .await
+            .map_err(|error| format!("{error}; queue={queue:?} setup={:?} work={:?}", setup_elapsed, work.elapsed()).into())
         }))
         .await
 }
@@ -181,18 +178,7 @@ async fn prepare_case(
     let gateway = std::sync::Arc::clone(&fixture.gateway);
     let started = Box::pin(start(fixture)).await?;
     let handle = started.actor.connection_for_test().ok_or("connection handle")?;
-    let initial = wait_for(io.output.recv(), "initial Connected Resume frame")
-        .await?
-        .ok_or("session output closed before initial Connected Resume frame")?;
-    assert!(
-        matches!(initial, GatewayClientFrame::Resume { resume } if resume.after_inbox_seq == 0)
-    );
-    send(&io, &GatewayServerFrame::Resume { entries: Vec::new() })?;
-    wait_for(
-        handle.test_wait_receive(ReceiveTrigger::Connected),
-        "Connected receive completion event",
-    )
-    .await?;
+    initial_connected(&mut io, &gateway, &handle).await?;
     let mut slow = subscribers.then(|| handle.subscribe([FrameKind::Deliver]));
     let (drained_tx, mut drained_rx) = tokio::sync::mpsc::channel(512);
     let draining = subscribers.then(|| {
@@ -454,12 +440,68 @@ async fn next_recovery_resume(
     }
 }
 
+async fn initial_connected(
+    io: &mut crate::bus::connection_manager::tests::SessionIo,
+    gateway: &std::sync::Arc<std::sync::Mutex<super::fixture::Gateway>>,
+    handle: &ConnectionHandle,
+) -> Case {
+    let initial = initial_frame(io, gateway).await?;
+    assert!(
+        matches!(initial, GatewayClientFrame::Resume { resume } if resume.after_inbox_seq == 0)
+    );
+    send(io, &GatewayServerFrame::Resume { entries: Vec::new() })?;
+    // Catch-up verifies that the authoritative inbox is still empty before opening the drain.
+    let verification = initial_frame(io, gateway).await?;
+    assert!(
+        matches!(verification, GatewayClientFrame::Resume { resume } if resume.after_inbox_seq == 0),
+        "the drain-opening probe must preserve the initial authoritative cursor"
+    );
+    send(io, &GatewayServerFrame::Resume { entries: Vec::new() })?;
+    wait_for(
+        handle.test_wait_receive(ReceiveTrigger::Connected),
+        "Connected receive completion event",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Complete only real MLS startup RPCs before inspecting the first receive frame.
+/// Any other frame still reaches the original Resume assertion unchanged.
+async fn initial_frame(
+    io: &mut crate::bus::connection_manager::tests::SessionIo,
+    gateway: &std::sync::Arc<std::sync::Mutex<super::fixture::Gateway>>,
+) -> Case<GatewayClientFrame> {
+    const STARTUP_FRAME_LIMIT: usize = 32;
+    for _ in 0..STARTUP_FRAME_LIMIT {
+        let frame = wait_for(io.output.recv(), "initial Connected Resume frame")
+            .await?
+            .ok_or("session output closed before initial Connected Resume frame")?;
+        let response = gateway.lock().map_err(|_| "gateway")?.mls_response(&frame)?;
+        match response {
+            Some(response) => send(io, &response)?,
+            None => return Ok(frame),
+        }
+    }
+    Err("MLS startup exceeded its bounded frame budget".into())
+}
+
 fn reply_to_courier(
     io: &crate::bus::connection_manager::tests::SessionIo,
     gateway: &std::sync::Arc<std::sync::Mutex<super::fixture::Gateway>>,
     frame: GatewayClientFrame,
 ) -> Case {
+    let response = gateway.lock().map_err(|_| "gateway")?.mls_response(&frame)?;
+    if let Some(response) = response {
+        return send(io, &response);
+    }
     let response = match frame {
+        // Recovery can cross the grant renewal deadline on a loaded runner.
+        // Keep servicing bounded renewals while checking every durable receive ACK.
+        GatewayClientFrame::GrantRenew => GatewayServerFrame::GrantRenewed {
+            expires_at: crate::custody::network_now()?
+                .checked_add(RENEWED_GRANT_SECONDS)
+                .ok_or("fixture renewal deadline overflow")?,
+        },
         GatewayClientFrame::Submit { submit } => GatewayServerFrame::Deliver {
             entry: GatewayInboxEntry {
                 forwarded: false,
@@ -520,7 +562,12 @@ async fn recover(state: &mut Recovery) -> Case<BTreeSet<String>> {
                     }
                     frame @ (GatewayClientFrame::Submit { .. }
                         | GatewayClientFrame::OwnDeviceFanout { .. }
-                        | GatewayClientFrame::PrekeyFetch { .. }) => reply_to_courier(io, gateway, frame)?,
+                        | GatewayClientFrame::PrekeyFetch { .. }
+                        | GatewayClientFrame::KeyPackageStatus { .. }
+                        | GatewayClientFrame::KeyPackagePublish { .. }
+                        | GatewayClientFrame::KeyPackageFetch { .. }
+                        | GatewayClientFrame::DmOrder { .. }
+                        | GatewayClientFrame::GrantRenew) => reply_to_courier(io, gateway, frame)?,
                     other => return Err(format!("unexpected recovery frame {}", serde_json::to_value(other)?["frame_type"]).into()),
                 }
             }

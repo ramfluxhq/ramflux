@@ -3,7 +3,7 @@
 
 //! SDK-owned mutation intents, durable event identity and exact retry payloads.
 use crate::bindings::{AdapterError, GeneratedErrorCode as Code};
-use crate::client::message_mutations::{ConversationKind, MutationActor, StoredTarget};
+use crate::client::message_mutations::{ConversationKind, StoredTarget};
 use crate::prelude::*;
 use ramflux_protocol::message as g;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,20 @@ pub(super) async fn dispatch(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let erase = everyone_conversation(request);
     let account = local_bus_account_mut(state, request_account_id(request)?)?;
+    if request.method == "conversation.delete"
+        && let Some(id) = request.body["conversation_id"].as_str()
+        && let Some(row) = account.client.open_conversation(id)?
+        && crate::reach_grants::permission(
+            account.client.account_db()?,
+            &account.principal_commitment,
+            &row.peer_root,
+        )?
+        .is_some()
+    {
+        // Validate the mutation before changing the owner's reach row.
+        prepare(&account.client, request)?;
+        super::contact_requests::grant_change(account, &row.peer_root, None, id).await?;
+    }
     let result = Box::pin(execute(request, account))
         .await
         .map_err(|error| SdkError::from(AdapterError::from_sdk(&error)))?;
@@ -71,7 +85,8 @@ pub(super) async fn dispatch(
         // The local delete is already committed. A PRX miss does not undo it.
         // This session id is the conversation id, not the host's server-assigned id.
         crate::prx_owner::erase_if_configured(
-            state.config.prx.as_deref(),
+            state.config.prx_client().as_deref(),
+            &local_bus_account(state, request_account_id(request)?)?.client,
             &state.config.data_root,
             &conversation_id,
         )
@@ -105,6 +120,7 @@ pub(crate) async fn execute(
         .as_deref()
         .filter(|v| !v.is_empty() && v.len() <= 256)
         .ok_or_else(|| refused(Code::InvalidArgument, "operation_id required"))?;
+    super::conversation_security::gate_mutation(account, request, operation)?;
     let journal_key = super::conversation_journal::key(operation);
     let canonical =
         Zeroizing::new(ramflux_protocol::canonical_json_bytes(&(&request.method, &request.body))?);
@@ -266,26 +282,21 @@ fn encode_intent(
     intent: &Intent,
     owner: &str,
 ) -> Result<(g::EventIdentity, Vec<u8>, Vec<u8>), SdkError> {
-    let Target { reference: target, stored, group } = target(client, intent)?;
+    let Target { reference: target, stored } = target(client, intent)?;
     // Reserve before allocating an event id, inside prepare's write transaction
     // and before `submit_envelope`. A second local edit of this base fails here.
     if request.method == "conversation.edit" {
         claim_edit_revision(client, intent, edit_revision(&stored)?, owner)?;
     }
-    let mut content = content(client, &request.method, intent, &target, &stored, group.as_deref())?;
+    let mut content = content(client, &request.method, intent, &target, &stored)?;
     RamfluxClient::prepare_generated_revision(&mut content)?;
     g::validation::validate_content(&content)
         .map_err(|_| refused(Code::InvalidArgument, "invalid generated mutation content"))?;
-    let mut identity = client.allocate_generated_identity(
+    let identity = client.allocate_generated_identity(
         &intent.conversation_id,
         u64::try_from(now_unix_timestamp()).unwrap_or(0).saturating_mul(1000),
         false,
     )?;
-    if let Some(group) = group {
-        let state = client.group_state(&group)?;
-        identity.group_id = Some(group);
-        identity.group_epoch = Some(state.group_epoch);
-    }
     match content.value.as_mut() {
         Some(g::content::Value::Reaction(reaction)) => {
             reaction.operation_id.clone_from(&identity.id);
@@ -300,11 +311,7 @@ fn encode_intent(
     g::validation::validate_content(&content)
         .map_err(|_| refused(Code::InvalidArgument, "invalid finalized mutation content"))?;
     let exact = RamfluxClient::encode_generated_inner(identity.clone(), &content)?;
-    let wire = if identity.group_id.is_some() && request.method == "conversation.reply" {
-        client.wrap_conversation_group_reply(&identity, &exact)?
-    } else {
-        exact.clone()
-    };
+    let wire = exact.clone();
     Ok((identity, exact, wire))
 }
 
@@ -349,7 +356,6 @@ fn validate_intent(method: &str, intent: &Intent) -> Result<(), SdkError> {
 struct Target {
     reference: g::MessageRef,
     stored: Zeroizing<Vec<u8>>,
-    group: Option<String>,
 }
 
 fn target(client: &RamfluxClient, intent: &Intent) -> Result<Target, SdkError> {
@@ -391,7 +397,6 @@ fn target(client: &RamfluxClient, intent: &Intent) -> Result<Target, SdkError> {
             author_anchor: author.account_anchor.clone(),
         },
         stored: Zeroizing::new(stored),
-        group: original.group_id,
     })
 }
 
@@ -401,7 +406,6 @@ fn content(
     intent: &Intent,
     target: &g::MessageRef,
     stored: &[u8],
-    group: Option<&str>,
 ) -> Result<g::Content, SdkError> {
     let own = client.owned_device_identity()?;
     let revision = edit_revision(stored)?;
@@ -409,20 +413,8 @@ fn content(
         author_root: target.author_anchor.clone(),
         revision,
         tombstoned: false,
-        conversation: if group.is_some() {
-            ConversationKind::Group
-        } else {
-            ConversationKind::Direct
-        },
+        conversation: ConversationKind::Direct,
     };
-    if let Some(group) = group {
-        client.require_generated_group_epoch(
-            group,
-            &own,
-            client.group_state(group)?.group_epoch,
-            false,
-        )?;
-    }
     let text =
         || g::Message { text: intent.text.clone().unwrap_or_default(), ..Default::default() };
     let value = match method {
@@ -433,15 +425,7 @@ fn content(
             let revision = revision
                 .checked_add(1)
                 .ok_or_else(|| refused(Code::InvalidArgument, "edit revision exhausted"))?;
-            let nested = client.account_db()?.load_actor_state::<Vec<u8>>(&format!(
-                "routed/group-content/{}",
-                intent.message_id
-            ))?;
-            let digest = if let Some(nested) = nested {
-                crate::client::message_mutations::digest_exact_content(target, &nested)?
-            } else {
-                crate::client::message_mutations::previous_content_digest(target, stored)?
-            };
+            let digest = crate::client::message_mutations::previous_content_digest(target, stored)?;
             g::content::Value::Edit(g::Edit {
                 target: Some(target.clone()),
                 revision,
@@ -467,25 +451,12 @@ fn content(
             } else {
                 g::DeleteScope::Everyone
             };
-            let moderator = group.is_some_and(|group| {
-                client
-                    .require_generated_group_epoch(
-                        group,
-                        &own,
-                        client.group_state(group).map_or(0, |state| state.group_epoch),
-                        true,
-                    )
-                    .is_ok()
-            });
-            let actor =
-                if moderator { MutationActor::GroupModerator } else { MutationActor::Recipient };
-            RamfluxClient::authorize_generated_delete(own.root_commitment(), actor, &state, scope)
+            RamfluxClient::authorize_generated_delete(own.root_commitment(), &state, scope)
                 .map_err(|_| refused(Code::NotAuthorized, "delete scope is not authorized"))?;
             g::content::Value::Delete(g::Delete {
                 targets: vec![target.clone()],
                 scope: scope as i32,
                 tombstone_id: vec![1; 32],
-                native_group_authorization: Vec::new(),
             })
         }
         _ => return Err(refused(Code::InvalidArgument, "unsupported conversation operation")),

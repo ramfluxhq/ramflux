@@ -31,8 +31,10 @@ def variant_enums(schema):
             variant = node.get("variant")
             if isinstance(variant, dict) and isinstance(variant.get("enum"), list):
                 found.append(variant["enum"])
-            for value in node.values():
-                walk(value)
+            # Option-level hints (ChoicePicker options[].variant) are not component rows.
+            for key, value in node.items():
+                if key != "items":
+                    walk(value)
         elif isinstance(node, list):
             for value in node:
                 walk(value)

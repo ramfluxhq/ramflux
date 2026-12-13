@@ -199,6 +199,7 @@ fn fixture(name: &str) -> Result<Fixture> {
         previous_agent_head_hash: None,
         previous_master_certificate_hash: None,
         next_range: 1,
+        parent: None,
     };
     Ok(Fixture { store, router, service, agent, profile, plan })
 }

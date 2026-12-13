@@ -226,86 +226,6 @@ impl Spec {
         }
         Ok(())
     }
-    /// Enrols `self` as a second native device of `primary`'s account and returns the merged
-    /// two-device manifest. The sibling lives under `self.root` with the receipt passphrase and
-    /// its own vault, so `erasure_audit::open` reads it exactly like any other receipt account.
-    pub fn enroll_sibling_of(
-        &self,
-        primary: &Spec,
-        source: &RamfluxClient,
-    ) -> Result<crate::SdkDeviceManifestResponse, Box<dyn std::error::Error>> {
-        let mut native =
-            *primary.manifest(source)?.custody.ok_or("test: native primary manifest")?;
-        let record = native.publication.record.clone();
-        let key = primary
-            .vault
-            .primary_for_public_key(&record.body.master_certificate.body.self_signing_public_key)?;
-        let now = crate::custody::network_now()?.max(record.body.issued_at);
-        let current = ramflux_crypto::custody::verify_record(&record, now, None, None)?;
-        let mut seeds = zeroize::Zeroizing::new([0_u8; 64]);
-        getrandom::fill(&mut *seeds).map_err(|_| SdkError::CustodyRandomUnavailable)?;
-        let signing: [u8; 32] = seeds[..32].try_into()?;
-        let agreement: [u8; 32] = seeds[32..].try_into()?;
-        let branch =
-            ramflux_crypto::create_device_branch(&primary.principal, &self.device, 1, signing);
-        let agreement = ramflux_crypto::X25519KeyPair::from_seed(agreement);
-        let mut certificate = record.body.devices[0]
-            .branch_certificate
-            .as_ref()
-            .ok_or("test: primary branch certificate")?
-            .body
-            .clone();
-        certificate.device_id.clone_from(&self.device);
-        certificate.branch_signing_public_key =
-            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
-        certificate.agreement_identity_public_key =
-            ramflux_protocol::encode_base64url(&agreement.public);
-        certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
-        let message_layer = ramflux_crypto::custody::sign_enrollment_layer(&branch, &certificate)?;
-        native.publication.record =
-            key.enroll_device(&current, key.certify_branch(certificate)?, message_layer, now)?;
-        crate::custody::accept_publication(
-            &primary.root,
-            &primary.principal,
-            &ramflux_protocol::custody::CustodyAuthority {
-                publication: native.publication.clone(),
-                custodian_publication: None,
-            },
-            now,
-        )?;
-        std::fs::create_dir_all(&self.root)?;
-        crate::custody::install_sibling_fixture(crate::custody::SiblingSetup {
-            root: &self.root,
-            id: &self.principal,
-            device: &self.device,
-            record: native.publication.record.clone(),
-            branch: &seeds,
-            vault: self.vault.as_ref(),
-            passphrase: b"receipt-test",
-            now,
-        })?;
-        let sibling = self.client(None)?;
-        native.devices.extend(
-            self.manifest(&sibling)?.custody.ok_or("test: native sibling manifest")?.devices,
-        );
-        // The manifest projection must equal the roster's endorsed declarations (#620).
-        for row in &mut native.devices {
-            row.message_layer = crate::custody::layer_declaration::endorsed_for(
-                &native.publication.record,
-                &row.device_ref,
-            );
-        }
-        let full = crate::SdkDeviceManifestResponse::from_native(native)?;
-        source.persist_observed_identity_directory_now(&full)?;
-        sibling.persist_observed_identity_directory_now(&full)?;
-        for spec in [primary, self] {
-            spec.directory
-                .lock()
-                .map_err(|_| SdkError::LocalBus("test: directory poisoned".into()))?
-                .insert(full.principal_commitment.clone(), full.clone());
-        }
-        Ok(full)
-    }
     pub fn identity(&self) -> Result<ramflux_crypto::RootQualifiedDeviceRef, SdkError> {
         let account = crate::custody::load_account(
             &self.root,
@@ -324,102 +244,6 @@ impl Spec {
         )
         .map_err(|error| SdkError::InboundRejected(error.to_string()))
     }
-    pub fn prepare_group(
-        &self,
-        client: &RamfluxClient,
-        group: &str,
-        conversation: &str,
-        peers: &[(&Spec, &RamfluxClient)],
-    ) -> Result<(), SdkError> {
-        assert!(peers.len() <= 8, "bounded native receipt group");
-        let own = self.identity()?;
-        let primary = client
-            .born_v3_account
-            .as_ref()
-            .ok_or(SdkError::CustodySetupInvalid)?
-            .group_primary(self.vault.as_ref())?;
-        let mut state = client.shared_group_create_with_primary(
-            group,
-            conversation,
-            None,
-            own.storage_key(),
-            Some(&primary),
-        )?;
-        for (peer, receiver) in peers {
-            self.trust(client, peer)?;
-            peer.trust(receiver, self)?;
-            state = client.shared_group_change_with_primary(
-                group,
-                own.storage_key(),
-                ramflux_protocol::group_state::GroupStateChange::Add {
-                    member: receiver.owned_group_actor(peer.identity()?.storage_key())?.identity,
-                    role: ramflux_protocol::SharedGroupRole::Member,
-                },
-                Some(&primary),
-            )?;
-        }
-        for (peer, receiver) in peers {
-            receiver.accept_shared_group_state(&state, peer.identity()?.storage_key())?;
-        }
-        Ok(())
-    }
-
-    pub async fn send_group_text(
-        &self,
-        account: &mut LocalBusAccountState,
-        group: &str,
-        operation: &str,
-        text: &str,
-    ) -> Result<String, SdkError> {
-        let conversation = account
-            .client
-            .account_db()?
-            .shared_group_state(group)?
-            .ok_or(SdkError::CustodySetupInvalid)?
-            .view()
-            .conversation_id
-            .clone();
-        let content = ramflux_protocol::message::Content {
-            value: Some(ramflux_protocol::message::content::Value::Message(
-                ramflux_protocol::message::Message { text: text.into(), ..Default::default() },
-            )),
-        };
-        let mut manifests = self
-            .directory
-            .lock()
-            .map_err(|_| SdkError::LocalBus("test: directory poisoned".into()))?
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        manifests.push(self.manifest(&account.client)?);
-        let directory = crate::client::native_test_support::directory::Directory::new(manifests)
-            .await
-            .map_err(|error| SdkError::LocalBus(format!("test: group directory: {error}")))?;
-        directory.configure_session(&mut account.gateway_config);
-        if let Some(engine) = account.engine.as_mut() {
-            directory.configure_session(&mut engine.config);
-        }
-        let request = LocalBusFrame::request(
-            "group-receipt-fixture",
-            Some(self.principal.clone()),
-            "group",
-            "group.send",
-            json!({"group_id":group,"conversation_id":conversation,"message_id":operation,"sender_id":self.device,"content":content,"encrypted_body_base64":""}),
-        );
-        let sent =
-            Box::pin(crate::bus::dispatch::group::dispatch_group_send_request(&request, account))
-                .await?;
-        let id = sent.response_body["message_id"]
-            .as_str()
-            .ok_or_else(|| SdkError::LocalBus("test: group event id missing".into()))?
-            .to_owned();
-        self.events
-            .lock()
-            .map_err(|_| SdkError::LocalBus("test: event map poisoned".into()))?
-            .insert(operation.into(), id.clone());
-        Ok(id)
-    }
-
     pub async fn send_text(
         &self,
         client: &RamfluxClient,
@@ -494,6 +318,7 @@ pub(super) fn seed_pair(a: &Spec, b: &Spec) -> TestResult {
     .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
     one.persist_pair(&a.identity()?, &b.identity()?, &[4; 32], &sender)?;
     two.persist_pair(&b.identity()?, &a.identity()?, &[4; 32], &receiver)?;
+    crate::client::native_test_support::mls::install_dm(&one, &two)?;
     for client in [&one, &two] {
         client.account_db()?.persist_client_record(
             "conversation",

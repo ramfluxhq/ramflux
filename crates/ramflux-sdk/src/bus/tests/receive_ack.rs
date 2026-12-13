@@ -17,14 +17,8 @@ use tokio::sync::{oneshot, watch};
 pub(super) struct Started {
     pub actor: AccountActor,
     pub router: tokio::task::JoinHandle<()>,
-    peer: LocalBusAccountState,
     pub root: ramflux_test_support::TestPath,
     pub conversation: String,
-}
-impl Started {
-    pub(super) fn peer(&mut self) -> &mut LocalBusAccountState {
-        &mut self.peer
-    }
 }
 #[tokio::test(flavor = "current_thread")]
 async fn held_inbox_ack_does_not_occupy_the_actor_or_its_readers() -> Case {
@@ -120,7 +114,7 @@ pub(super) async fn controls(actor: &AccountActor) -> Case {
 }
 
 pub(super) async fn start(fixture: Fixture) -> Case<Started> {
-    let Fixture { root, mut source, peer, .. } = fixture;
+    let Fixture { root, mut source, .. } = fixture;
     let conversation = super::fixture::direct_conversation(&source.client)?;
     let mut engine = source.engine.take().ok_or("fixture engine")?;
     engine.frame_timeout = Duration::from_secs(600);
@@ -130,7 +124,7 @@ pub(super) async fn start(fixture: Fixture) -> Case<Started> {
     drop(source);
     let resume = ResumeConfig { config, commitment, relay_options };
     let (actor, router) = launch(&root, &resume, Some(engine)).await?;
-    Ok(Started { actor, router, peer, root, conversation })
+    Ok(Started { actor, router, root, conversation })
 }
 #[derive(Clone)]
 struct ResumeConfig {
@@ -285,12 +279,14 @@ fn ack_runtime(mut account: LocalBusAccountState) -> (super::super::AccountRunti
             let _ = batch.accepted.send(());
         }
     });
-    let (connection_sender, connection_work) = mpsc::channel(8);
-    let (head_completion_sender, head_rx) = mpsc::channel(1);
+    let (connection_sender, connection_work) =
+        crate::bus::connection_manager::WorkSender::channel(8);
+    let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     let (_lifecycle_sender, lifecycle) = mpsc::channel(4);
     let (_preempt_sender, preempt) = watch::channel(0_u64);
     let runtime = super::super::AccountRuntime {
         attachment_sends: crate::bus::account_runtime::attachment_sends::AttachmentSends::default(),
+        send_flights: crate::bus::account_runtime::send_flights::Flights::default(),
         timeouts: limits(),
         lifecycle,
         preempt,
@@ -304,9 +300,11 @@ fn ack_runtime(mut account: LocalBusAccountState) -> (super::super::AccountRunti
         publications: std::collections::VecDeque::new(),
         ready_commands: crate::bus::account_runtime::ready_commands::Queue::default(),
         resume_receive_until: None,
+        groups: None,
         transient: crate::bus::account_runtime::TransientHost::default(),
         pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
         username: crate::bus::account_runtime::username_calls::Calls::default(),
+        open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
         transfers: super::super::uploads::Transfers::start(),
         id: "sender".into(),
         state: crate::bus::state::LocalBusDaemonState {
@@ -466,7 +464,7 @@ async fn ack_step(
         Box::default(),
         Duration::from_secs(5),
     );
-    Ok(drive(runtime, step).await?.map(|(acked, _)| acked))
+    Ok(Box::pin(drive(runtime, step)).await?.map(|(acked, _)| acked))
 }
 
 /// Cursor failure keeps C; Recorded honours `state.accepted`.

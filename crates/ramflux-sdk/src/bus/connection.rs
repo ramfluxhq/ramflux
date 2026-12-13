@@ -9,6 +9,51 @@ use crate::prelude::*;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
+// Teardown after the stop reply; each phase is bounded and named in the stop log.
+/// Backstop only: the wait starts after the shutdown finished and ends when the reply is written.
+const STOP_RESPONSE_MS: u64 = 2000;
+const CONNECTIONS_MS: u64 = 250;
+const BACKGROUND_TASKS_MS: u64 = 250;
+/// Pause after a transient accept failure. The backlog still holds the failed peer, so an
+/// immediate retry would spin; stop, shutdown and the lease poll stay live during the pause.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// At most one warning per kind of listener warning in this window.
+const LISTENER_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Accept failures that leave the listener usable: descriptor, buffer or memory exhaustion, and
+/// a peer that went away before the accept completed. Windows named pipes keep ending the loop on
+/// any accept error.
+fn transient_accept_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+        ) || error.raw_os_error().is_some_and(|code| {
+            [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM]
+                .iter()
+                .any(|errno| errno.raw_os_error() == code)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// True when the previous warning is older than [`LISTENER_WARNING_INTERVAL`]; records `now`.
+fn warning_due(last: &mut Option<std::time::Instant>) -> bool {
+    let now = std::time::Instant::now();
+    if last.is_none_or(|previous| now.duration_since(previous) >= LISTENER_WARNING_INTERVAL) {
+        *last = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) async fn serve(
     config: LocalBusConfig,
     shutdown: watch::Receiver<bool>,
@@ -46,9 +91,13 @@ pub(super) async fn serve(
     let mut background = JoinSet::new();
     supervisor.hydrate(&mut background)?;
     tracing::info!(socket = %supervisor.config.socket_path.display(), "local bus daemon ready");
-    let result = accept(listener, owner, supervisor, shutdown).await;
-    background.abort_all();
-    while background.join_next().await.is_some() {}
+    let result = accept(listener, owner, Rc::clone(&supervisor), shutdown).await;
+    supervisor
+        .bounded_phase("background_tasks", BACKGROUND_TASKS_MS, async {
+            background.abort_all();
+            while background.join_next().await.is_some() {}
+        })
+        .await;
     result
 }
 
@@ -63,6 +112,8 @@ pub(super) async fn accept<L: BusListener>(
     let mut connections = JoinSet::new();
     let mut next = 1_u64;
     let mut last_peer_warning = None;
+    let mut last_accept_warning = None;
+    let mut accept_resume: Option<tokio::time::Instant> = None;
     let mut lease_error = None;
     let mut lease_poll = tokio::time::interval(super::session_lease::POLL);
     lease_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -84,15 +135,30 @@ pub(super) async fn accept<L: BusListener>(
             () = supervisor.reap_lifecycle_tasks() => {},
             _ = stopping.changed() => break,
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() { break; }
+                if changed.is_err() || *shutdown.borrow() {
+                    // An external stop (process signal) takes the `daemon.stop` path below.
+                    supervisor.request_stop();
+                    break;
+                }
             }
-            accepted = listener.accept() => {
-                let stream = accepted?;
+            () = tokio::time::sleep_until(accept_resume.unwrap_or_else(tokio::time::Instant::now)), if accept_resume.is_some() => {
+                accept_resume = None;
+            }
+            accepted = listener.accept(), if accept_resume.is_none() => {
+                let stream = match accepted {
+                    Ok(stream) => stream,
+                    Err(error) if transient_accept_error(&error) => {
+                        if warning_due(&mut last_accept_warning) {
+                            tracing::warn!(%error, backoff_ms = ACCEPT_BACKOFF.as_millis(), "local bus accept failed; retrying after a pause");
+                        }
+                        accept_resume = Some(tokio::time::Instant::now() + ACCEPT_BACKOFF);
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if let Err(error) = stream.matches_peer(owner) {
-                    let now = std::time::Instant::now();
-                    if last_peer_warning.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(60)) {
+                    if warning_due(&mut last_peer_warning) {
                         tracing::warn!(%error, "local bus peer verification failed; connection rejected");
-                        last_peer_warning = Some(now);
                     }
                     continue;
                 }
@@ -107,21 +173,39 @@ pub(super) async fn accept<L: BusListener>(
         }
     }
     let explicit_stop = *stopping.borrow();
+    supervisor.begin_connections_closing();
+    // Let every open connection record `shutdown` before sockets close and peer_eof can win.
+    tokio::task::yield_now().await;
     supervisor.close_lifecycle_admission();
     drop(listener);
     if let Some(socket) = &socket {
         socket.remove()?;
     }
     if explicit_stop {
-        let mut response = supervisor.stop_response();
-        while !*response.borrow() {
-            if response.changed().await.is_err() {
-                break;
-            }
+        // The reply carries the shutdown outcome, so the shutdown (its own detached task, started
+        // once by whichever caller came first) must finish before the reply wait begins; the
+        // connections are torn down only after the reply was written and flushed.
+        let _ = supervisor.shutdown().await;
+        // A stop that came from a signal has no requester, hence no reply to wait for.
+        if supervisor.has_stop_requester() {
+            let mut response = supervisor.stop_response();
+            supervisor
+                .bounded_phase("stop_response", STOP_RESPONSE_MS, async {
+                    while !*response.borrow() {
+                        if response.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
         }
     }
-    connections.abort_all();
-    while connections.join_next().await.is_some() {}
+    supervisor
+        .bounded_phase("connections", CONNECTIONS_MS, async {
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
     supervisor.shutdown().await?;
     lease_error.map_or(Ok(()), Err)
 }
@@ -135,6 +219,8 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
     let generations = stream.subscription_generations();
     let (reader, writer) = stream.into_halves();
     let (outbound, receiver) = super::outbound::LocalBusOutbound::channel(64, generations);
+    let close = Rc::new(CloseState::default());
+    let _close_log = CloseLog { id, state: Rc::clone(&close) };
     let outbound = outbound.with_fences(Arc::clone(&supervisor.app_fences));
     supervisor.controls.borrow_mut().insert(id, outbound.clone());
     let credential_input =
@@ -150,6 +236,7 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
         secret_receiver,
         Rc::clone(&supervisor),
         id,
+        Rc::clone(&close),
     ));
     let _cleanup =
         ConnectionTasks { reader: reader_task.abort_handle(), writer: writer_task.abort_handle() };
@@ -157,11 +244,25 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
         .with_credentials(credential_input.channel(), credential_prompts);
     let mut requests = JoinSet::new();
     let mut inflight = BTreeSet::new();
+    let mut closing = supervisor.connections_closing();
+    let mut closing_noted = false;
     let mut ceremony: Option<crate::custody::CreationCeremony> = None;
     let mut recovery: Option<crate::custody::RecoveryCeremony> = None;
     let result = loop {
         tokio::select! {
+            // Daemon-initiated close wins over a later peer_eof; the connection keeps serving
+            // (the stop reply must still be written) until the daemon tears it down.
+            _ = closing.changed(), if !closing_noted => {
+                closing_noted = true;
+                close.note("shutdown", outbound.queued());
+            }
             _ = disconnected.changed() => break Ok(()),
+            // The writer exited (write timeout, socket error): its half of the socket is gone, so
+            // the peer already reads EOF. End the whole connection and release its subscriptions.
+            () = outbound.closed() => {
+                close.note("outbound_closed", 0);
+                break Ok(());
+            }
             () = tokio::time::sleep_until(ceremony_deadline(ceremony.as_ref())), if ceremony_pending(ceremony.as_ref()) => {
                 if let Some(pending) = ceremony.as_mut() {
                     pending.expire();
@@ -195,8 +296,83 @@ pub(super) async fn handle<S: crate::platform::listener::BusStream>(
             }
         }
     };
+    match &result {
+        Ok(()) => close.note("peer_eof", outbound.queued()),
+        Err(_) => close.note("connection_error", outbound.queued()),
+    }
     finish_connection(credential_input, requests, &supervisor, id, reader_task, writer_task).await;
     result
+}
+
+/// Per-frame socket write deadline for a peer that stops reading.
+const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+/// Deadline once a subscription on the connection was lagged: the peer is known to be slow, so
+/// the queued `stream.lagged` notice gets longer to drain. A fully blocked socket still closes
+/// without a notice.
+const LAGGED_WRITE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// First recorded reason a connection ended, and the frames still queued at that moment.
+#[derive(Default)]
+struct CloseState {
+    first: std::cell::Cell<Option<(&'static str, usize)>>,
+}
+
+impl CloseState {
+    fn note(&self, reason: &'static str, queued: usize) {
+        if self.first.get().is_none() {
+            self.first.set(Some((reason, queued)));
+        }
+    }
+}
+
+/// Logs exactly one structured line when a local-bus connection ends, including when the
+/// connection task is aborted by daemon shutdown.
+struct CloseLog {
+    id: u64,
+    state: Rc<CloseState>,
+}
+
+impl Drop for CloseLog {
+    fn drop(&mut self) {
+        let (reason, queued) = self.state.first.get().unwrap_or(("shutdown", 0));
+        if matches!(reason, "peer_eof" | "shutdown") {
+            tracing::info!(target: "ramflux_sdk::bus", connection_id = self.id, reason, queued, "local bus connection closed");
+        } else {
+            tracing::warn!(target: "ramflux_sdk::bus", connection_id = self.id, reason, queued, "local bus connection closed");
+        }
+    }
+}
+
+/// Socket write with a deadline that grows once the peer was lagged; records why it failed.
+async fn bounded_write<F>(
+    write: F,
+    receiver: &super::outbound::Receiver,
+    close: &CloseState,
+) -> Result<(), SdkError>
+where
+    F: Future<Output = Result<(), SdkError>>,
+{
+    tokio::pin!(write);
+    let outcome = match tokio::time::timeout(WRITE_DEADLINE, &mut write).await {
+        Ok(done) => Some(done),
+        Err(_) if receiver.lag_signaled() => {
+            tokio::time::timeout(LAGGED_WRITE_DEADLINE.saturating_sub(WRITE_DEADLINE), &mut write)
+                .await
+                .ok()
+        }
+        Err(_) => None,
+    };
+    match outcome {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => {
+            close.note("write_error", receiver.queued());
+            Err(error)
+        }
+        None => {
+            close.note("write_timeout", receiver.queued());
+            Err(closed())
+        }
+    }
 }
 
 async fn finish_connection(
@@ -282,12 +458,19 @@ async fn admit_frame(
         Some(Err(error)) => return Ok(Admit::Done(Err(error))),
     };
     let source = incoming.frame()?;
-    let access = if super::app_lock_fence::control(&source.method) {
+    let access = if state
+        .supervisor
+        .app_fences
+        .open_for(&source.method, source.account_id.as_deref())?
+    {
         None
     } else {
         Some(state.supervisor.app_fences.for_method(&source.method, source.account_id.as_deref())?)
     };
-    let refusal = super::io::local_bus_error(source, &super::app_lock_fence::locked());
+    let refusal = super::io::local_bus_error_unlogged(source, &super::app_lock_fence::locked());
+    // The recovering connection receives `account.app_lock.changed` when recovery reopens the fence.
+    let recovering =
+        (source.method == "account.recover.begin").then(|| source.account_id.clone()).flatten();
     if let Some(bytes) = local_method(
         &mut incoming,
         state.supervisor,
@@ -298,6 +481,9 @@ async fn admit_frame(
     )
     .await?
     {
+        if let Some(id) = &recovering {
+            state.supervisor.attach_app_control(state.connection.connection_id, id);
+        }
         tokio::time::timeout(
             Duration::from_secs(10),
             state.secrets.send(SecretResponse { bytes, access, refusal }),
@@ -361,7 +547,9 @@ async fn local_method(
     }
     let method = incoming.frame()?.method.clone();
     if method == "agent.host.manage" {
-        return Ok(Some(super::host_manage::respond(incoming, Arc::clone(channel)).await?));
+        return Ok(Some(
+            super::host_manage::respond(incoming, Arc::clone(channel), supervisor).await?,
+        ));
     }
     if super::custody_setup::handles(&method) || super::agent_methods::handles(&method) {
         return Ok(Some(
@@ -442,7 +630,34 @@ fn subscription_method(method: &str) -> bool {
         || (cfg!(feature = "c-abi") && method == "subscription.close")
 }
 
+/// A refused open must not leave the attended mark behind: the mark is set before the
+/// account is validated, and a stale mark makes other accounts' app-lock calls unauthorized.
 pub(super) async fn configure_subscription(
+    supervisor: &Supervisor,
+    connection: &mut LocalBusConnectionState,
+    request: &LocalBusFrame,
+) -> Result<(), SdkError> {
+    let previous = connection.attended_account_id.clone();
+    let previous_outbound = connection.outbound.clone();
+    let was_daemon_attended =
+        supervisor.daemon_attended.borrow().contains(&connection.connection_id);
+    let result = open_subscription(supervisor, connection, request).await;
+    if result.is_err() && request.method != "subscription.close" {
+        if previous.is_none() {
+            supervisor.forget_attended(connection.connection_id);
+        }
+        connection.attended_account_id = previous;
+        connection.outbound = previous_outbound;
+        if was_daemon_attended {
+            supervisor.daemon_attended.borrow_mut().insert(connection.connection_id);
+        } else {
+            supervisor.daemon_attended.borrow_mut().remove(&connection.connection_id);
+        }
+    }
+    result
+}
+
+async fn open_subscription(
     supervisor: &Supervisor,
     connection: &mut LocalBusConnectionState,
     request: &LocalBusFrame,
@@ -468,8 +683,16 @@ pub(super) async fn configure_subscription(
         .borrow_mut()
         .insert(connection.connection_id, request.account_id.clone());
     connection.outbound = connection.outbound.subscribe(request.account_id.clone())?;
+    supervisor.controls.borrow_mut().insert(connection.connection_id, connection.outbound.clone());
     if request.body.get("attended_frontend").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         connection.attended_account_id.clone_from(&request.account_id);
+    } else {
+        connection.attended_account_id = None;
+    }
+    // A previous daemon subscription cannot authorize an account/agent subscription.
+    supervisor.daemon_attended.borrow_mut().remove(&connection.connection_id);
+    if request.account_id.is_some() {
+        supervisor.backup_subscription_access(request, connection)?;
     }
     if super::pairing::events::requested(request) {
         return supervisor.subscribe_pairing_stream(request.clone(), connection).await;
@@ -481,13 +704,17 @@ pub(super) async fn configure_subscription(
         return supervisor.subscribe_stream(request.clone(), connection).await;
     }
     let body: LocalBusSubscriptionOpenRequest = serde_json::from_value(request.body.clone())?;
-    // Phones follow the journal with bus.subscribe. Live topics stay on this
-    // ephemeral router so account start-up can publish. A journal topic is refused.
+    // Every account stream follows group events in journal order. Transient topics
+    // keep their separate live router so account start-up can publish.
     let journal = open_named_journal(supervisor, connection, request, &body.topics).await?;
     if matches!(journal, super::supervisor::OpenJournal::Resync) {
         supervisor.clear_stream(connection.connection_id);
         return Ok(());
     }
+    connection.outbound = connection
+        .outbound
+        .clone()
+        .with_group_journal(matches!(journal, super::supervisor::OpenJournal::Ready(_)));
     connection.topics.extend(body.topics);
     if let Some(account) = request.account_id.clone() {
         supervisor.subscribe(connection, account);
@@ -501,6 +728,7 @@ pub(super) async fn configure_subscription(
         supervisor
             .install_stream(connection.connection_id, super::subscription::spawn_tail(*follow));
     }
+    supervisor.controls.borrow_mut().insert(connection.connection_id, connection.outbound.clone());
     Ok(())
 }
 
@@ -511,10 +739,15 @@ async fn open_named_journal(
     request: &LocalBusFrame,
     topics: &[String],
 ) -> Result<super::supervisor::OpenJournal, SdkError> {
-    if !asks_for_journal(topics) {
+    if request.account_id.is_none() && !asks_for_journal(topics) {
         return Ok(super::supervisor::OpenJournal::Unavailable);
     }
     let opened = supervisor.prepare_open_journal(request, connection).await?;
+    if matches!(opened, super::supervisor::OpenJournal::Unavailable)
+        && topics.iter().any(|topic| topic == crate::backup::BACKUP_JOB_TOPIC)
+    {
+        return Err(super::backup_jobs::refusal("account_locked"));
+    }
     // A wildcard before the account reader exists would otherwise acknowledge and deliver nothing.
     if matches!(opened, super::supervisor::OpenJournal::Unavailable)
         && topics.iter().any(|topic| topic == "*")
@@ -535,6 +768,7 @@ fn ephemeral_subscription_topic(topic: &str) -> bool {
         "state.changed"
             | "account.restore.finished"
             | "mcp.approval.request"
+            | "device.notifications.cleared"
             | ramflux_protocol::message::TRANSIENT_TOPIC
     )
 }
@@ -576,6 +810,7 @@ async fn write_responses<W: AsyncWrite + Unpin>(
     mut secret_receiver: mpsc::Receiver<SecretResponse>,
     supervisor: Rc<Supervisor>,
     id: u64,
+    close: Rc<CloseState>,
 ) -> Result<(), SdkError> {
     let _lifetime = WriterStopped { supervisor: Rc::clone(&supervisor), connection: id };
     loop {
@@ -584,14 +819,20 @@ async fn write_responses<W: AsyncWrite + Unpin>(
                 let Some(mut response) = bytes else { break; };
                 let _delivery = Arc::clone(&supervisor.app_fences.delivery).read_owned().await;
                 if response.access.as_ref().is_some_and(|access| access.check().is_err()) {
+                    crate::diag::events::bus_failure(
+                        &response.refusal.method,
+                        response.refusal.trace_id.as_deref(),
+                        &super::app_lock_fence::locked(),
+                    );
                     response.bytes = zeroize::Zeroizing::new(super::io::encode_local_bus_frame(&response.refusal)?);
                 }
-                tokio::time::timeout(Duration::from_secs(10),super::io::write_encoded_local_bus_frame(&mut writer,&response.bytes)).await.map_err(|_|closed())??;
+                bounded_write(super::io::write_encoded_local_bus_frame(&mut writer, &response.bytes), &receiver, &close).await?;
                 continue;
             }
             frame = receiver.recv() => frame,
         };
         let Some(mut frame) = frame else {
+            close.note("outbound_closed", 0);
             break;
         };
         let _delivery = Arc::clone(&supervisor.app_fences.delivery).read_owned().await;
@@ -599,11 +840,12 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             && access.check().is_err()
         {
             super::secrets::wipe(&mut frame.frame.body);
-            if frame.frame.kind == LocalBusFrameKind::Event {
-                continue;
-            }
-            frame.frame =
-                super::io::local_bus_error(&frame.frame, &super::app_lock_fence::locked());
+            frame.frame = if frame.frame.kind == LocalBusFrameKind::Event {
+                super::subscription::access_revoked(&frame.frame)
+            } else {
+                super::io::local_bus_error(&frame.frame, &super::app_lock_fence::locked())
+            };
+            frame.access = None;
         }
         if frame.frame.method == "search.query" && frame.frame.ok == Some(true) {
             let encoded = (|| -> Result<zeroize::Zeroizing<Vec<u8>>, SdkError> {
@@ -617,16 +859,21 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             })();
             match encoded {
                 Ok(bytes) => {
-                    tokio::time::timeout(
-                        Duration::from_secs(10),
+                    bounded_write(
                         super::io::write_encoded_local_bus_frame(&mut writer, &bytes),
+                        &receiver,
+                        &close,
                     )
-                    .await
-                    .map_err(|_| closed())??;
+                    .await?;
                 }
                 Err(error) => {
                     frame.frame = super::io::local_bus_error(&frame.frame, &error);
-                    write_local_bus_frame(&mut writer, &frame.frame).await?;
+                    bounded_write(
+                        write_local_bus_frame(&mut writer, &frame.frame),
+                        &receiver,
+                        &close,
+                    )
+                    .await?;
                 }
             }
             continue;
@@ -635,17 +882,15 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             let encoded = super::io::encode_local_bus_frame(&frame.frame);
             super::secrets::wipe(&mut frame.frame.body);
             let encoded = zeroize::Zeroizing::new(encoded?);
-            tokio::time::timeout(
-                Duration::from_secs(10),
+            bounded_write(
                 super::io::write_encoded_local_bus_frame(&mut writer, &encoded),
+                &receiver,
+                &close,
             )
-            .await
-            .map_err(|_| closed())??;
+            .await?;
             continue;
         }
-        tokio::time::timeout(Duration::from_secs(10), super::outbound::write(&mut writer, &frame))
-            .await
-            .map_err(|_| closed())??;
+        bounded_write(super::outbound::write(&mut writer, &frame), &receiver, &close).await?;
         if frame.frame.method == "daemon.stop" {
             supervisor.finish_stop_response(id, &frame.frame.request_id);
         }
@@ -676,5 +921,65 @@ mod non_unix_seam {
         }
         let _ = core_accept::<StubListener>;
         let _ = core_socket::<StubListener>;
+    }
+
+    /// Fails every accept with `EMFILE`; the third failure also asks the daemon to stop.
+    #[cfg(unix)]
+    struct ExhaustedListener {
+        supervisor: Rc<crate::bus::supervisor::Supervisor>,
+        calls: Rc<std::cell::Cell<u32>>,
+    }
+
+    #[cfg(unix)]
+    impl BusListener for ExhaustedListener {
+        type Stream = crate::platform::listener::StubStream;
+
+        fn bind(_path: &std::path::Path) -> Result<Self, SdkError> {
+            Err(SdkError::LocalBus("test: ExhaustedListener is constructed directly".to_owned()))
+        }
+
+        fn owner(&self) -> Result<crate::platform::listener::PeerCred, SdkError> {
+            StubListener.owner()
+        }
+
+        /// Counts polled accepts only: `select!` also builds the future of a disabled branch.
+        /// The yield stands in for the socket wait of a real accept.
+        async fn accept(&self) -> std::io::Result<Self::Stream> {
+            let calls = self.calls.get() + 1;
+            self.calls.set(calls);
+            if calls == 3 {
+                self.supervisor.request_stop();
+            }
+            tokio::task::yield_now().await;
+            Err(std::io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error()))
+        }
+
+        fn endpoint(&self) -> Result<Option<crate::platform::listener::EndpointId>, SdkError> {
+            Ok(None)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn accept_loop_survives_descriptor_exhaustion_and_still_stops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::custody::tests::Root::new()?;
+        let supervisor = crate::bus::supervisor::Supervisor::new(LocalBusConfig::new(
+            root.0.join("bus.sock"),
+            &root.0,
+        ))?;
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let listener =
+            ExhaustedListener { supervisor: Rc::clone(&supervisor), calls: Rc::clone(&calls) };
+        let owner = listener.owner()?;
+        let (_shutdown, receiver) = watch::channel(false);
+        let local = tokio::task::LocalSet::new();
+        let looped = local.run_until(accept(listener, owner, supervisor, receiver));
+        let result = tokio::time::timeout(Duration::from_secs(10), Box::pin(looped))
+            .await
+            .map_err(|_| "accept loop did not honour the stop request")?;
+        assert!(result.is_ok(), "EMFILE must not end the accept loop with an error: {result:?}");
+        assert_eq!(calls.get(), 3, "the loop retried accept until the stop request");
+        Ok(())
     }
 }

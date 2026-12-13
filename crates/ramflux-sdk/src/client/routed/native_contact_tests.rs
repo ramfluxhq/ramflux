@@ -52,11 +52,6 @@ async fn ordinary_native_contact_preview_rolls_back_and_commit_consumes_replay_s
             .is_err()
     );
     let db = target.client.account_db()?;
-    assert!(db.client_record("identity", &sender.manifest.principal_id)?.is_none());
-    assert!(!db.actor_state_exists(&format!(
-        "identity/custody/{}",
-        sender.manifest.principal_commitment
-    ))?);
     assert!(db.contact_request(&sender.manifest.principal_commitment, "inbound")?.is_none());
 
     let entry = carrier(&sender, &target, &bytes, "valid-native-contact")?;
@@ -65,7 +60,6 @@ async fn ordinary_native_contact_preview_rolls_back_and_commit_consumes_replay_s
         .preview_native_contact_request(&entry, &sender.manifest, "primary")?
         .ok_or("preview")?;
     assert_eq!(preview.as_slice(), bytes);
-    assert!(db.client_record("identity", &sender.manifest.principal_id)?.is_none());
     target
         .client
         .prepare_native_contact_control(

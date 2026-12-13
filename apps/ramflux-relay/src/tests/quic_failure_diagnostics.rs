@@ -65,6 +65,9 @@ fn exercise_relay(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
         state: v3_state_with(&store, v3_stored_chunk(v3_pk(V3_OWNER_SEED), false))?,
         store,
         config: Arc::new(config),
+        dispatch_permits: Arc::new(tokio::sync::Semaphore::new(
+            crate::config::RELAY_CLIENT_QUIC_DISPATCH_MAX_DEFAULT,
+        )),
     };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {

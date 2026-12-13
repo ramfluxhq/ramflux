@@ -45,12 +45,23 @@ const SERVICES: &[&str] = &[
 ];
 fn policy(method: &str, path: &str) -> RoutePolicy {
     match (method, path) {
-        ("POST", ENVELOPE_PATH) => RoutePolicy::AnonymousSigned,
-        ("GET", "/healthz" | "/mvp9/federation/trust-snapshot") => RoutePolicy::LocalPeer(SERVICES),
-        ("POST", ramflux_node_core::MIGRATION_PEER_PATH | crate::attachment_renewal::PEER_PATH) => {
-            RoutePolicy::RemoteFederation
+        // The node signature authenticates the call; a first-use caller has no pinned CA yet.
+        ("POST", ENVELOPE_PATH | ramflux_node_core::DM_ORDER_PEER_PATH) => {
+            RoutePolicy::AnonymousSigned
         }
-        ("POST", ramflux_node_core::HOME_SUBMIT_FORWARD_PATH) => RoutePolicy::SameNodeRouter,
+        ("GET", "/healthz" | "/mvp9/federation/trust-snapshot") => RoutePolicy::LocalPeer(SERVICES),
+        (
+            "POST",
+            ramflux_node_core::MIGRATION_PEER_PATH
+            | crate::attachment_renewal::PEER_PATH
+            | ramflux_node_core::ATTACHMENT_READER_PEER_PATH,
+        ) => RoutePolicy::RemoteFederation,
+        (
+            "POST",
+            ramflux_node_core::HOME_SUBMIT_FORWARD_PATH
+            | ramflux_node_core::DM_ORDER_FORWARD_PATH
+            | ramflux_node_core::ATTACHMENT_READER_FORWARD_PATH,
+        ) => RoutePolicy::SameNodeRouter,
         ("POST", "/internal/retention/gc_sweep") => RoutePolicy::LocalPeer(&["ramflux-retention"]),
         _ => RoutePolicy::LocalPeer(&[]),
     }

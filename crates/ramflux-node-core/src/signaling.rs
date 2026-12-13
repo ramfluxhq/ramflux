@@ -19,6 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<sha2::Sha256>;
 
+mod turn_rest;
+pub use turn_rest::*;
+
 pub const DEFAULT_TURN_CREDENTIAL_TTL_SECS: u64 = 600;
 pub const MAX_TURN_ALLOCATIONS_PER_USERNAME: usize = 2;
 pub const MAX_TURN_ALLOCATIONS_PER_CALL_SESSION: usize = 8;

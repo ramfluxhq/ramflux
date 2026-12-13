@@ -149,7 +149,7 @@ fn empty(request: &LocalBusFrame) -> Result<(), SdkError> {
     }
     Ok(())
 }
-pub(super) fn primary_provider(
+pub(crate) fn primary_provider(
     config: &LocalBusConfig,
 ) -> std::sync::Arc<dyn crate::custody::PrimaryVault> {
     #[cfg(any(test, feature = "itest-memory-vault", feature = "c-abi"))]
@@ -376,7 +376,7 @@ pub(super) fn guard_account(
     if !crate::custody::account_exists(root, id)? {
         return Ok(None);
     }
-    if matches!(request.method.as_str(), "account.create" | "account.backup.import") {
+    if request.method == "account.create" {
         return Err(SdkError::CustodyModeDowngrade);
     }
     Ok(None)

@@ -18,34 +18,20 @@ pub(super) fn attach_conversation(
     row: &mut Value,
 ) -> Result<(), SdkError> {
     row["peer_kind"] = json!(peer_kind(client, row)?);
+    row[crate::VerifiedClassification::FIELD] = json!(peer_flag(client, row)?);
     row["preview"] = preview(client, conversation_id)?;
     Ok(())
 }
 
-pub(super) fn attach_group(client: &RamfluxClient, group: &mut Value) -> Result<(), SdkError> {
-    let members = group.get("members").and_then(Value::as_array).map_or(0, Vec::len);
-    group["member_count"] = json!(u64::try_from(members).unwrap_or(u64::MAX));
-    let title = group.get("name").filter(|name| name.is_string()).cloned().unwrap_or(Value::Null);
-    let conversation = group.get("conversation_id").and_then(Value::as_str);
-    let (last_activity, row_preview) = match conversation {
-        Some(conversation) => group_activity(client, conversation)?,
-        None => (Value::Null, Value::Null),
+fn peer_flag(client: &RamfluxClient, row: &Value) -> Result<Option<bool>, SdkError> {
+    if is_group(row) {
+        return Ok(None);
+    }
+    let Some(peer) = other_principal(row) else {
+        return Ok(None);
     };
-    group["summary"] = json!({
-        "title": title,
-        "last_activity": last_activity,
-        "preview": row_preview,
-    });
-    Ok(())
+    Ok(client.verified_classification(&peer)?.as_flag())
 }
-
-fn group_activity(client: &RamfluxClient, conversation: &str) -> Result<(Value, Value), SdkError> {
-    let viewer = client.read_device_identity()?;
-    let meta = client.account_db()?.client_conversation_metadata(conversation, viewer.as_ref())?;
-    let activity = meta.get("last_activity").cloned().unwrap_or(Value::Null);
-    Ok((activity, preview(client, conversation)?))
-}
-
 /// Avatar kind. Closed values are `person`, `group` and `agent`.
 /// The stored `kind` field stays `direct` or `group`.
 fn peer_kind(client: &RamfluxClient, row: &Value) -> Result<String, SdkError> {
@@ -109,16 +95,15 @@ fn preview(client: &RamfluxClient, conversation: &str) -> Result<Value, SdkError
         return Ok(preview_value("unsupported", None, at));
     }
     let class = classify_body(client, &message_id)?;
-    Ok(preview_value(class.kind(), class.text(), at))
+    let mut value = preview_value(class.kind(), class.text(), at);
+    if !matches!(class, PreviewClass::Unsupported) {
+        value["author"] = serde_json::to_value(client.original_message_author(&message_id)?)?;
+    }
+    Ok(value)
 }
 
 fn classify_body(client: &RamfluxClient, message_id: &str) -> Result<PreviewClass, SdkError> {
     let db = client.account_db()?;
-    if let Some(projected) =
-        db.load_actor_state::<g::Message>(&format!("routed/group-projection/{message_id}"))?
-    {
-        return Ok(classify_message(&projected));
-    }
     let Some(bytes) = db.message_content_within(
         message_id,
         ramflux_protocol::message::validation::MAX_INNER_BYTES,
@@ -160,9 +145,6 @@ fn classify_content(content: &g::Content) -> PreviewClass {
 }
 
 fn classify_message(message: &g::Message) -> PreviewClass {
-    if message.sealed_group.is_some() {
-        return PreviewClass::Unsupported;
-    }
     if !message.media.is_empty() {
         return PreviewClass::Attachment;
     }
@@ -201,6 +183,7 @@ fn preview_value(kind: &str, text: Option<&str>, at: i64) -> Value {
         value.insert("text".to_owned(), json!(text));
     }
     value.insert("at".to_owned(), json!(at));
+    value.insert("author".to_owned(), Value::Null);
     Value::Object(value)
 }
 

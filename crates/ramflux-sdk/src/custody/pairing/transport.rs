@@ -509,7 +509,14 @@ impl PreparedCreate {
     }
 }
 
+/// Idle time after which the pairing client drops its kept-alive origin connection.
+const POOL_IDLE: Duration = Duration::from_secs(30);
+
 /// Temporary pairing HTTPS client. One job; no resident account session.
+///
+/// Every claim, send, poll and close of one pairing session shares this client and its one
+/// kept-alive TLS connection to the origin, so a poll or chunk does not pay a new TCP and
+/// TLS handshake. The connection is dropped with the client or after [`POOL_IDLE`].
 #[derive(Clone)]
 pub struct HttpRelay {
     client: reqwest::Client,
@@ -520,12 +527,15 @@ impl HttpRelay {
     /// # Errors
     /// Rejects a malformed extra root CA or a client that cannot be built.
     pub fn from_config(config: &PairingConfig) -> Result<Self, SdkError> {
+        // reqwest reads the process-default rustls provider when the client is built.
+        ramflux_transport::ensure_tls_crypto_provider_installed();
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_DEADLINE)
-            .pool_max_idle_per_host(0);
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(POOL_IDLE);
         if let Some(pem) = &config.extra_root_ca_pem {
             let cert = reqwest::Certificate::from_pem(pem.as_bytes())
                 .map_err(|error| SdkError::LocalBus(error.to_string()))?;
@@ -712,8 +722,23 @@ fn failure_error(failure: &Failure) -> SdkError {
     }
 }
 
-fn status_error(status: reqwest::StatusCode, _body: &[u8]) -> SdkError {
-    SdkError::LocalBus(format!("pairing HTTPS status {status}"))
+fn status_error(status: reqwest::StatusCode, body: &[u8]) -> SdkError {
+    if let Ok(failure) = Failure::from_wire_bytes(body) {
+        return failure_error(&failure);
+    }
+    // The public node surface also has fixed plaintext rejections. Compare exact
+    // bytes and return static codes; never echo untrusted error bodies or HTML.
+    let code = match body {
+        b"tls required" => "pairing_tls_required",
+        b"forwarded client invalid" => "pairing_forwarded_client_invalid",
+        b"request rejected" => "pairing_request_rejected",
+        b"method not allowed" => "pairing_method_not_allowed",
+        b"not found" => "pairing_endpoint_not_found",
+        b"internal server error" => "pairing_node_unavailable",
+        b"too many requests" => "Busy",
+        _ => return SdkError::LocalBus(format!("pairing HTTPS status {status}")),
+    };
+    SdkError::PairingCode(code)
 }
 
 pub(super) fn require_https_origin(origin: &str) -> Result<(), SdkError> {
@@ -749,7 +774,6 @@ async fn post(
         let mut response = client
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::CONNECTION, "close")
             .body(bytes::Bytes::from_owner(ErasingBody(body)))
             .send()
             .await

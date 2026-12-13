@@ -24,7 +24,7 @@ fn r5_fabricated_decisions_cannot_fill_the_executors_inbox_or_block_another_requ
         .remove(0)
         .1
         .packet;
-    let attacker = client(&f.root.join("attacker"), "attacker", 81)?;
+    let attacker = client(f.root.child("attacker"), "attacker", 81)?;
     let template = attacker_request(&f, &attacker, &original)?;
     for n in 0..64 {
         let mut fake = template.clone();
@@ -51,7 +51,7 @@ fn attacker_request(
     attacker: &RamfluxClient,
     original: &Packet,
 ) -> Result<Request, Box<dyn std::error::Error>> {
-    f.agent.persist_identity_directory(&super::super::own::manifest(attacker)?)?;
+    f.agent.persist_observed_identity_directory_now(&super::super::own::manifest(attacker)?)?;
     f.agent.account_db()?.persist_client_record(
         "conversation",
         "attack-thread",

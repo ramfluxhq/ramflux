@@ -41,6 +41,61 @@ pub(crate) struct AgentModelArgs {
     /// Admission limit: daily cost in cents (`1..=1000000000`).
     #[arg(long)]
     pub(crate) max_cost_per_day_cents: Option<u64>,
+    /// `full`, `supervised` or `readonly`. PRX's default is `full`.
+    #[arg(long)]
+    pub(crate) autonomy: Option<String>,
+    /// The agent's system prompt (at most 32768 bytes). PRX composes one when omitted.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) prompt: Option<String>,
+    /// Tool names, comma separated. `*` or no flag means all of Main's tools.
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) tools: Option<Vec<String>>,
+}
+
+/// Parent link on `rf agent update`. Omit both flags to leave the parent unchanged.
+#[derive(Args)]
+pub(crate) struct AgentParentArgs {
+    /// Rf agent id of a top-level agent of this owner. Makes this agent its child.
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "clear_parent")]
+    pub(crate) parent: Option<String>,
+    /// Make this agent top-level.
+    #[arg(long, conflicts_with = "parent")]
+    pub(crate) clear_parent: bool,
+}
+
+/// What `rf agent update` may change. Every field is optional; a field left out stays as it is.
+#[derive(Args)]
+pub(crate) struct AgentUpdateArgs {
+    #[arg(long)]
+    pub(crate) provider: Option<String>,
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// `full`, `supervised` or `readonly`.
+    #[arg(long)]
+    pub(crate) autonomy: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) prompt: Option<String>,
+    /// Reset the prompt to the one PRX composes (sends `prompt: null`).
+    #[arg(long, conflicts_with = "prompt")]
+    pub(crate) reset_prompt: bool,
+    #[command(flatten)]
+    pub(crate) parent: AgentParentArgs,
+    /// Tool names, comma separated; `*` is all of Main's tools.
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) tools: Option<Vec<String>>,
+    /// `true` or `false`.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub(crate) enabled: Option<bool>,
+    #[arg(long)]
+    pub(crate) max_concurrent_turns: Option<u32>,
+    #[arg(long)]
+    pub(crate) max_cost_per_day_cents: Option<u64>,
+    /// Remove both admission limits.
+    #[arg(long, conflicts_with_all = ["max_concurrent_turns", "max_cost_per_day_cents"])]
+    pub(crate) clear_limits: bool,
+    /// Confirm a change PRX marks high risk.
+    #[arg(long)]
+    pub(crate) confirm_high_risk: bool,
 }
 
 /// The access policy of an agent (contract 1 `AgentAccessPolicy`).
@@ -69,6 +124,9 @@ pub(crate) enum AgentAction {
         access: AgentAccessArgs,
         #[arg(long, default_value = "named")]
         role: String,
+        /// Rf agent id of an existing top-level agent. Omit for a top-level agent.
+        #[arg(long, allow_hyphen_values = true)]
+        parent: Option<String>,
         /// Confirm after the owner has reviewed the persona and access on this desktop.
         #[arg(long)]
         confirm: bool,
@@ -133,6 +191,32 @@ pub(crate) enum AgentAction {
         #[arg(long)]
         confirm: bool,
     },
+    /// Change the PRX config of an agent (agent management). `--revision` is the `revision` of the
+    /// record shown last; PRX refuses a stale view with `revision_conflict`.
+    Update {
+        #[arg(long, allow_hyphen_values = true)]
+        agent: String,
+        #[arg(long, allow_hyphen_values = true)]
+        revision: Option<String>,
+        #[command(flatten)]
+        update: AgentUpdateArgs,
+    },
+    /// Turn an agent off in PRX. PRX refuses its turns until `resume`.
+    Pause {
+        #[arg(long, allow_hyphen_values = true)]
+        agent: String,
+        #[arg(long, allow_hyphen_values = true)]
+        revision: Option<String>,
+    },
+    /// Turn a paused agent on again.
+    Resume {
+        #[arg(long, allow_hyphen_values = true)]
+        agent: String,
+        #[arg(long, allow_hyphen_values = true)]
+        revision: Option<String>,
+    },
+    /// The models (with credential readiness), tools and defaults PRX offers.
+    Catalog,
     /// Show the state of one creation operation.
     Status {
         #[arg(long, allow_hyphen_values = true)]

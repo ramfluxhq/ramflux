@@ -15,7 +15,7 @@ parse_deps = false
 include = ["ramflux-sdk"]
 
 [export]
-include = ["RamfluxErrorCode", "RamfluxV2Status", "RamfluxV2CustodyOperation"]
+include = ["RamfluxErrorCode", "RamfluxV2Status", "RamfluxV2CustodyOperation", "RamfluxV2VideoResult"]
 item_types = ["enums", "structs", "functions", "opaque", "typedefs"]
 exclude = [
   "CAbiClientInner",

@@ -130,22 +130,16 @@ async fn receive_edited_history(
         .ok_or("verified original header missing")?;
     let exact = super::authored_edit::encoded_edit(peer, &target, &original_item.exact_inner)?;
     let envelope = peer.seal_inner_to(source, &exact)?;
-    let entry = crate::GatewayInboxEntry {
-        forwarded: false,
-        inbox_seq: 4,
-        target_delivery_id: source.config.target_delivery_id.clone(),
-        envelope: envelope.clone(),
-    };
-    let edit_origin = {
-        let opened = source.client.open_routed(&entry, &source.config.device_id)?;
-        source
-            .client
-            .capture_retained_origin(&opened, &entry)?
-            .ok_or("verified Edit origin missing")?
-    };
+    // Receive exactly once, then inspect the retained verified proof instead of opening twice.
+    source.receive(envelope, 4).await?;
+    let edit_origin = source
+        .client
+        .export_generated_history_item(&target.id)?
+        .source_evidence
+        .ok_or("verified Edit origin missing")?;
     let item = g::HistoryItem {
         exact_inner: exact,
-        source_evidence: Some(edit_origin.evidence.clone()),
+        source_evidence: Some(edit_origin),
         exact_original_identity: original.exact_identity,
         original_metadata_evidence: Some(original.evidence),
         tombstone: None,
@@ -154,6 +148,5 @@ async fn receive_edited_history(
         .client
         .verify_generated_edited_history_item(&item)
         .map_err(|error| format!("verify independent Edit evidence: {error}"))?;
-    source.receive(envelope, 4).await?;
     Ok((target, item))
 }

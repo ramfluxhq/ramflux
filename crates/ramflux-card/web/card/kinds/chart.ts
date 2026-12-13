@@ -6,6 +6,7 @@ import { icon } from './icon';
 export const render: KindRenderer = (n, c) => {
     const a = n.attrs, series = a.series as {
         label: string;
+        tone?: number;
         points: {
             label: string;
             value: number;
@@ -20,10 +21,16 @@ export const render: KindRenderer = (n, c) => {
         showTable();
     else
         draw(); toggle.textContent = mode ? 'Chart' : 'Table'; }, 'borderless');
-    const expand = button('Expand', () => { const full = el('div', 'rf-chart__expanded'); full.append(body.cloneNode(true), table([{ label: 'Period' }, ...series.map(s => ({ label: s.label }))], rows(), c, 16)); c.overlay('Response time', full, expand); }, 'borderless');
+    const expand = button('Expand', () => { const full = el('div', 'rf-chart__expanded'); full.append(body.cloneNode(true), table([{ label: 'Period' }, ...series.map(s => ({ label: s.label }))], rows(), c, 32)); c.overlay('Response time', full, expand); }, 'borderless');
     head.append(title, toggle, expand);
     e.append(head, legend, body);
-    series.forEach((s, i) => { const item = el('span', 'rf-chart__legend-item'); const dot = el('i', 'rf-chart__dot rf-chart__series-' + i); item.append(dot, el('span', '', s.label), el('strong', '', number((s.points.at(-1)?.value ?? 0) / scale, c) + ' ' + String(a.unit ?? ''))); legend.append(item); });
+    const pie = a.kind === 'pie' || a.kind === 'donut';
+    // Host palette slot: the author's 1..6 tone, else the series position.
+    const tone = (t: unknown, i: number) => 'rf-chart__series-' + ((typeof t === 'number' && t >= 1 && t <= 6 ? t - 1 : i % 6));
+    if (pie)
+        (series[0]?.points ?? []).forEach((p, i) => { const item = el('span', 'rf-chart__legend-item'); item.append(el('i', 'rf-chart__dot ' + tone(undefined, i)), el('span', '', p.label), el('strong', '', number(p.value / scale, c) + ' ' + String(a.unit ?? ''))); legend.append(item); });
+    else
+    series.forEach((s, i) => { const item = el('span', 'rf-chart__legend-item'); const dot = el('i', 'rf-chart__dot ' + tone(s.tone, i)); item.append(dot, el('span', '', s.label), el('strong', '', number((s.points.at(-1)?.value ?? 0) / scale, c) + ' ' + String(a.unit ?? ''))); legend.append(item); });
     const draw = () => {
         body.replaceChildren();
         if (c.options.state === 'loading') {
@@ -52,6 +59,33 @@ export const render: KindRenderer = (n, c) => {
         const make = (tag: string, attrs: Record<string, string | number>, text?: string) => { const item = document.createElementNS(svg.namespaceURI, tag); for (const [k, v] of Object.entries(attrs))
             item.setAttribute(k, String(v)); if (text)
             item.textContent = text; svg.append(item); return item; };
+        if (pie) {
+            const points = series[0]?.points ?? [], total = points.reduce((sum, p) => sum + Math.max(0, p.value), 0), cx = 200, cy = 87, r = 75, inner = a.kind === 'donut' ? 45 : 0;
+            const at = (angle: number, radius: number) => (cx + radius * Math.sin(angle)).toFixed(2) + ' ' + (cy - radius * Math.cos(angle)).toFixed(2);
+            let start = 0;
+            points.forEach((p, i) => {
+                const share = total > 0 ? Math.max(0, p.value) / total : 0;
+                if (!share)
+                    return;
+                const cls = 'rf-chart__slice ' + tone(undefined, i);
+                if (share >= 1) {
+                    make('circle', { cx, cy, r, class: cls });
+                    if (inner)
+                        make('circle', { cx, cy, r: inner, class: 'rf-chart__hole' }).setAttribute('fill', 'var(--rf-surface_white)');
+                }
+                else {
+                    const end = start + share * 2 * Math.PI, large = share > .5 ? 1 : 0;
+                    const d = inner ? 'M ' + at(start, r) + ' A ' + r + ' ' + r + ' 0 ' + large + ' 1 ' + at(end, r) + ' L ' + at(end, inner) + ' A ' + inner + ' ' + inner + ' 0 ' + large + ' 0 ' + at(start, inner) + ' Z' : 'M ' + cx + ' ' + cy + ' L ' + at(start, r) + ' A ' + r + ' ' + r + ' 0 ' + large + ' 1 ' + at(end, r) + ' Z';
+                    make('path', { d, class: cls });
+                    start = end;
+                }
+            });
+            body.append(svg);
+            const accessible = table([{ label: 'Period' }, ...series.map(s => ({ label: s.label }))], rows(), c, 32);
+            accessible.classList.add('rf-sr-only');
+            body.append(accessible);
+            return;
+        }
         const values = series.flatMap(s => s.points.map(p => p.value)), min = Math.min(0, ...values), max = Math.max(1, ...values), range = max - min;
         const y = (v: number) => 145 - (v - min) / range * 130;
         const count = Math.max(...series.map(s => s.points.length));
@@ -64,11 +98,11 @@ export const render: KindRenderer = (n, c) => {
         if (min < 0)
             make('line', { x1: 40, x2: 390, y1: y(0), y2: y(0), class: 'rf-chart__zero' });
         series.forEach((s, si) => { if (a.kind === 'bar')
-            s.points.forEach((p, i) => { const pitch = 340 / count, xx = 40 + (i + .5) * pitch + (si - (series.length - 1) / 2) * 13; make('rect', { x: xx - 5.5, y: Math.min(y(p.value), y(0)), width: 11, height: Math.max(1, Math.abs(y(p.value) - y(0))), rx: 2, class: 'rf-chart__bar rf-chart__series-' + si }); });
+            s.points.forEach((p, i) => { const pitch = 340 / count, xx = 40 + (i + .5) * pitch + (si - (series.length - 1) / 2) * 13; make('rect', { x: xx - 5.5, y: Math.min(y(p.value), y(0)), width: 11, height: Math.max(1, Math.abs(y(p.value) - y(0))), rx: 2, class: 'rf-chart__bar ' + tone(s.tone, si) }); });
         else {
-            make('polyline', { points: s.points.map((p, i) => x(i) + ',' + y(p.value)).join(' '), class: 'rf-chart__line rf-chart__series-' + si });
+            make('polyline', { points: s.points.map((p, i) => x(i) + ',' + y(p.value)).join(' '), class: 'rf-chart__line ' + tone(s.tone, si) });
             s.points.forEach((p, i) => { if (i === s.points.length - 1)
-                make(si === 0 ? 'circle' : 'rect', si === 0 ? { cx: x(i), cy: y(p.value), r: 3, class: 'rf-chart__marker rf-chart__series-' + si } : { x: x(i) - 3, y: y(p.value) - 3, width: 6, height: 6, class: 'rf-chart__marker rf-chart__series-' + si }); });
+                make(si === 0 ? 'circle' : 'rect', si === 0 ? { cx: x(i), cy: y(p.value), r: 3, class: 'rf-chart__marker ' + tone(s.tone, si) } : { x: x(i) - 3, y: y(p.value) - 3, width: 6, height: 6, class: 'rf-chart__marker ' + tone(s.tone, si) }); });
         } });
         let maxLines=1;
         for (const i of [...new Set([0, Math.round((count - 1) / 3), Math.round(2 * (count - 1) / 3), count - 1])]) {
@@ -100,7 +134,7 @@ export const render: KindRenderer = (n, c) => {
         focus.onpointermove = ev => { const rect = focus.getBoundingClientRect(); inspect(Math.round((ev.clientX - rect.x) / rect.width * (count - 1))); };
         focus.onclick = () => inspect(point);
         body.append(focus);
-        const accessible = table([{ label: 'Period' }, ...series.map(s => ({ label: s.label }))], rows(), c, 16);
+        const accessible = table([{ label: 'Period' }, ...series.map(s => ({ label: s.label }))], rows(), c, 32);
         accessible.classList.add('rf-sr-only');
         body.append(accessible);
     };

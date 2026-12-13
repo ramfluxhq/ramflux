@@ -65,6 +65,25 @@ pub(crate) struct GatewayQuicContext {
     pub(crate) store: Arc<ramflux_node_core::GatewayRedbStore>,
     pub(crate) hub: Arc<GatewaySessionHub>,
     pub(crate) remote_addr: SocketAddr,
+    /// Public frame reads of this connection are charged here under its source key.
+    pub(crate) frame_budget: Arc<ramflux_transport::InboundFrameBudget>,
+}
+
+/// The default inbound frame budget, for tests that build a context by hand.
+#[cfg(test)]
+pub(crate) fn test_frame_budget() -> Arc<ramflux_transport::InboundFrameBudget> {
+    ramflux_transport::InboundFrameBudget::new(32 * 1024 * 1024, 5 * 1024 * 1024, || {})
+        .expect("test: default inbound frame budget")
+}
+
+impl GatewayQuicContext {
+    /// The charge for this connection's public frame reads.
+    pub(crate) fn ingress_charge(&self) -> ramflux_transport::IngressCharge {
+        ramflux_transport::IngressCharge::new(
+            Arc::clone(&self.frame_budget),
+            &crate::pre_auth::source_key(self.remote_addr.ip()),
+        )
+    }
 }
 
 #[derive(Clone)]

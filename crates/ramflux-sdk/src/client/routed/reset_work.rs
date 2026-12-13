@@ -215,9 +215,6 @@ pub(super) mod capacity_pause {
     thread_local! {
         static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
     }
-    pub(in crate::client) fn set(hook: Hook) {
-        HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
-    }
     pub(super) fn run() {
         let hook = HOOK.with(|slot| slot.borrow_mut().take());
         if let Some(hook) = hook {

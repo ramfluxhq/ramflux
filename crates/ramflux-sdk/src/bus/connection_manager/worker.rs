@@ -12,12 +12,16 @@ use super::{
 use crate::custody::retry::AdmissionRetry;
 use crate::gateway::host_frames::HostFrames;
 use crate::{GatewaySessionConfig, GatewaySessionEngine, GatewaySessionState, SdkError};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
+
+// A stable connection gets one immediate replacement after transport loss. Failed
+// dials and sessions that repeatedly close during admission retain their cooldown.
+const STABLE_SESSION: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Children {
@@ -53,6 +57,8 @@ impl Children {
             generation: handle.generation(),
             cancel,
             connection: handle.clone(),
+            #[cfg(test)]
+            test_account_work: None,
         };
         self.running.insert(name, tokio::spawn(factory(context)));
     }
@@ -240,6 +246,7 @@ async fn run_account(
         let generation = handle.generation();
         let session = announce_live(handle, &mut resident, config.previous_session_id.is_some());
         children.start(handle, &session);
+        let live_started = Instant::now();
         let (exit, network_changed) = session_or_network(
             handle,
             &mut resident,
@@ -248,31 +255,55 @@ async fn run_account(
             &mut networks,
         )
         .await;
+        let was_stable = live_started.elapsed() >= STABLE_SESSION;
         children.stop().await;
         *config = resident.config.clone();
         publish_metadata(handle, &resident);
-        let reason = match exit {
-            super::session_host::HostExit::Stop => handle
-                .shared
-                .stop_reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unwrap_or(DisconnectReason::Stop),
-            super::session_host::HostExit::Retired(reason) => reason,
-        };
+        let reason = retirement_reason(handle, &exit);
         retire_resident(handle, &resident, reason, generation);
         let why = resident.terminal_why.clone();
         resident.shutdown_transport().await;
         if matches!(reason, DisconnectReason::Stop | DisconnectReason::Lock) {
             break;
         }
-        if network_changed {
-            // A new path should dial immediately; server-directed admission cooldowns are
-            // still enforced inside connect_attempt by the existing retry owner.
+        if reconnect_immediately(network_changed, was_stable, reason, why.as_deref()) {
             continue;
         }
         reconnect_after_retirement(handle, retry, reason, why.as_deref(), generation);
     }
+}
+
+fn retirement_reason(
+    handle: &ConnectionHandle,
+    exit: &super::session_host::HostExit,
+) -> DisconnectReason {
+    match exit {
+        super::session_host::HostExit::Stop => handle
+            .shared
+            .stop_reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or(DisconnectReason::Stop),
+        super::session_host::HostExit::Retired(reason) => *reason,
+    }
+}
+
+fn reconnect_immediately(
+    network_changed: bool,
+    was_stable: bool,
+    reason: DisconnectReason,
+    why: Option<&str>,
+) -> bool {
+    let immediate = network_changed
+        || (was_stable
+            && matches!(reason, DisconnectReason::Transport)
+            && why.is_none_or(str::is_empty));
+    if immediate {
+        // The next admission still passes through the retry owner, including
+        // server-directed cooldowns. A failed reconnect schedules normal backoff.
+        tracing::debug!(network_changed, "resident transport lost; reconnecting immediately");
+    }
+    immediate
 }
 
 fn stop_marked_host(config: &GatewaySessionConfig, handle: &ConnectionHandle) -> bool {
@@ -400,6 +431,7 @@ fn disconnected(
         snapshot.retry_after_ms = None;
         snapshot.next_retry_at_ms = None;
     });
+    crate::diag::events::conn_disconnect(&format!("{reason:?}"), generation);
     let _ = handle.shared.events.send(ConnectionEvent::Disconnected { reason, generation });
 }
 
@@ -438,6 +470,7 @@ fn backoff(handle: &ConnectionHandle, retry: &AdmissionRetry, error: &SdkError) 
         u64::try_from(until.saturating_duration_since(Instant::now()).as_millis())
             .unwrap_or(u64::MAX)
     });
+    crate::diag::events::conn_backoff(error, delay.unwrap_or(0));
     update(handle, |snapshot| {
         snapshot.phase = ConnectionPhase::Backoff;
         snapshot.gateway_writer_busy = error.gateway_writer_busy();
@@ -591,6 +624,7 @@ fn announce_live(
         snapshot.session_id = Some(resident.session().session_id.clone());
     });
     let session = resident.session().clone();
+    crate::diag::events::conn_connect(resumed, generation);
     let _ = handle.shared.events.send(ConnectionEvent::Connected {
         session_id: session.session_id.clone(),
         resumed,

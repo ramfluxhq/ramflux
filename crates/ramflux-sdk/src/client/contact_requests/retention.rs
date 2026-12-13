@@ -33,8 +33,7 @@ impl RamfluxClient {
         let root = &manifest.principal_commitment;
         let key = format!("{CACHE_PREFIX}{root}");
         if !db.actor_state_exists(&key)?
-            && (self.observed_device_set(root)?.is_some()
-                || db.actor_state_exists(&format!("identity/manifest-root/{root}"))?)
+            && db.actor_state_exists(&format!("identity/manifest-root/{root}"))?
         {
             return Ok(());
         }
@@ -130,15 +129,6 @@ impl RamfluxClient {
             self.current_custody_authority(root, crate::custody::network_now()?)?
         {
             let record = native.envelope();
-            for entry in &record.body.devices {
-                if db
-                    .pinned_group_root_metadata(&record.body.principal_id, &entry.device_id)?
-                    .iter()
-                    .any(|known| known == root)
-                {
-                    return self.promote_contact_request_cache(root);
-                }
-            }
             self.retain_native_request_floor(record)?;
             for entry in &record.body.devices {
                 let device = ramflux_crypto::RootQualifiedDeviceRef::from_custody_record(
@@ -156,33 +146,18 @@ impl RamfluxClient {
             db.remove_actor_state(&key)?;
             return Ok(());
         }
-        let Some(set) = self.observed_device_set(root)? else {
-            db.remove_actor_state(&key)?;
-            return Ok(());
-        };
-        for entry in &set.devices {
-            if db
-                .pinned_group_root_metadata(&set.principal_id, &entry.device_id)?
-                .iter()
-                .any(|known| known == root)
-            {
-                return self.promote_contact_request_cache(root);
-            }
-        }
-        self.retain_request_floor(&set)?;
-        for entry in &set.devices {
-            if entry.status == ramflux_protocol::DeviceSetStatus::Active {
-                let device = self.device_identity_for_root(root, &entry.device_id)?;
-                self.remove_device_pair(&device, "contact_request_closed")?;
-            }
-        }
-        db.purge_contact_request_identity_metadata(root, &set.principal_id, &row.link_id)?;
         db.remove_actor_state(&key)?;
         Ok(())
     }
+
     pub(crate) fn maintain_contact_requests(&self) -> Result<(), SdkError> {
         // Maintenance is best effort; a damaged retired row must not stop consent ingress.
         let db = self.account_db()?;
+        // Read-only account readers (list/status snapshots) cannot write; the writer's receive
+        // and delivery passes own this maintenance.
+        if db.is_query_only()? {
+            return Ok(());
+        }
         if let Err(error) = self.maintain_contact_request_batch(db) {
             tracing::warn!(%error, "contact request maintenance deferred");
         }

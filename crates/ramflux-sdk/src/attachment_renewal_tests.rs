@@ -29,7 +29,7 @@ fn sdk_renewal_uses_current_account_branch_and_pinned_home() -> Result {
         object_id: [3; 32],
         manifest_hash: [4; 32],
         owner: QualifiedOwner { signing_public_key: owner.verifying_key().to_bytes(), ..q.clone() },
-        grantee: q.clone(),
+        audience: q.clone().into(),
         epoch: 1,
         rights: 15,
         issued_at: now,

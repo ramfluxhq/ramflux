@@ -1,0 +1,41 @@
+[package]
+name = "ramflux-mls"
+description = "MLS (RFC 9420) foundation for ramflux: openmls with RustCrypto, account-DB storage surface, credential gate."
+version.workspace = true
+edition = "2024"
+rust-version = "1.99.0"
+license.workspace = true
+repository = "https://github.com/ramflux/ramflux-mls"
+
+[dependencies]
+# openmls is pinned to one immutable commit of the ramfluxhq fork (upstream #2354, draft-08 PQ
+# code points); deny.toml allows exactly that git source. The only enabled feature is
+# `draft-ietf-mls-pq-ciphersuites` (suite 0x0011, X-Wing through RustCrypto), set on
+# `openmls_traits` and `openmls_rust_crypto` only: on `openmls` it merely forwards to them and its
+# weak `openmls_sqlite_storage?/...` entry drags rusqlite 0.41 into the lock (cargo #10801),
+# which conflicts with our rusqlite on `links = "sqlite3"`. `crypto-debug`,
+# `content-debug`, `test-utils`, `unchecked-conversions`, `fork-resolution`, `async` and every other
+# draft feature stay forbidden.
+openmls = { version = "=0.10.0-rc.1", git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false }
+openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "=0.7.0-rc.1", git = "https://github.com/ramfluxhq/openmls", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"] }
+tls_codec = { version = "0.5", features = ["mls"] }
+ramflux-crypto = { workspace = true }
+ramflux-protocol = { workspace = true }
+ed25519-dalek = { workspace = true }
+getrandom = "0.4"
+zeroize = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+postcard = { workspace = true }
+thiserror = { workspace = true }
+blake3 = { workspace = true }
+hex = "0.4"
+
+[features]
+# Debug-only paths: in-memory scratch store, synthetic members, tamper builders, pinned roster.
+# Forbidden in the production dependency graph (scripts/check-production-features.py, part 0c).
+itest-mls-debug = []
+
+[lints]
+workspace = true

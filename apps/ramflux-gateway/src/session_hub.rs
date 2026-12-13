@@ -37,6 +37,8 @@ pub(crate) struct GatewayHubEntry {
 
 #[derive(Default)]
 pub(crate) struct GatewaySessionHub {
+    pub(crate) group_watches: crate::group_watch::Registry,
+    pub(crate) group_grants: crate::group_grants::Registry,
     #[cfg(test)]
     pub(crate) pre_auth_changed: tokio::sync::Notify,
     #[cfg(test)]
@@ -428,7 +430,17 @@ impl GatewaySessionHub {
             entry.queue.try_push(wire, seq)
         };
         match admission {
-            crate::push_queue::Admission::Queued => Outcome::Queued,
+            crate::push_queue::Admission::Queued => {
+                if let ramflux_node_core::GatewayServerFrame::Deliver { entry } = frame {
+                    ramflux_node_core::call_signal_trace::delivery(
+                        "node_delivery_queued",
+                        Some(&entry.envelope.envelope_id),
+                        &entry.target_delivery_id,
+                        entry.inbox_seq,
+                    );
+                }
+                Outcome::Queued
+            }
             crate::push_queue::Admission::Overflowed => Outcome::Overflowed,
             crate::push_queue::Admission::Closed => Outcome::NoSession,
         }

@@ -5,12 +5,11 @@
 use crate::SdkError;
 
 pub(crate) fn failed(object_id: &str, check: &'static str, error: &SdkError) {
-    tracing::warn!(
-        object_id,
-        check,
-        error_code = crate::bus::io::local_bus_error_code(error),
-        "attachment fetch check failed"
-    );
+    let error_code = match error {
+        SdkError::LocalBusRefused { code, .. } => crate::attachment_send::refusal_for(code).code,
+        _ => crate::bus::io::local_bus_error_code(error),
+    };
+    tracing::warn!(object_id, check, error_code, "attachment fetch check failed");
 }
 
 pub(super) fn checked<T>(

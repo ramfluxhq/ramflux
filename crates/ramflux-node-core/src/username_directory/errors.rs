@@ -42,7 +42,8 @@ pub const fn http_status(code: Code) -> u16 {
         | Code::ProfileEquivocation
         | Code::ProfileDowngrade
         | Code::MigrationRequired
-        | Code::AccountDeleted => 409,
+        | Code::AccountDeleted
+        | Code::ReachGrantFull => 409,
     }
 }
 

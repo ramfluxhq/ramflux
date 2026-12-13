@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Existing test timing sites; review renewals individually.
+site = [
+  { path = "crates/ramflux-webrtc/src/connection.rs", call = "tokio::time::sleep", duration = "std::time::Duration::from_millis ( 300 )", count = 2, owner = "crates/ramflux-webrtc", reason = "Lets real ICE gathering on loopback deliver trickled candidates before they are counted; no elapsed-time assertion", expires = "2026-12-26" },
+  { path = "crates/ramflux-webrtc/src/connection.rs", call = "tokio::time::timeout", duration = "(std::time::Duration::from_secs ( 10 ))", count = 1, owner = "crates/ramflux-webrtc", reason = "Bounds real peer-connection negotiation on loopback; no elapsed-time assertion", expires = "2026-12-26" },
+]

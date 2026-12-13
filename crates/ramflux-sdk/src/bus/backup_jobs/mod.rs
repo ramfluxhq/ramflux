@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Daemon-owned background backup jobs with account-ordered snapshot capture.
+pub(in crate::bus) mod account_events;
 mod app_lock;
 mod attachments;
+pub(super) mod failure;
 mod format;
 pub(crate) mod full_generation;
 pub(crate) mod generation_lock;

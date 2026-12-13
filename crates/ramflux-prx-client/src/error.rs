@@ -21,6 +21,8 @@ pub enum PrxError {
         revision: Option<ConfigRevision>,
         /// Set on `409 incarnation_mismatch`.
         current_incarnation: Option<String>,
+        /// Bounded, untrusted display text from the coded response; never used for decisions.
+        detail: Option<Box<ApiDetail>>,
     },
     /// The answer does not match the documented contract. Fail closed.
     #[error("PRX response violates the contract: {reason}")]
@@ -63,6 +65,33 @@ pub enum PrxError {
     /// The PRX build does not advertise the route's capability token.
     #[error("PRX does not advertise {token}")]
     Unsupported { token: String, available_but_off: bool },
+    /// `409 agent_referenced`: configured agents still name this agent as `parent`.
+    /// `referrers` are PRX names, sorted as PRX sent them.
+    #[error("PRX refused the purge because other agents still name this parent")]
+    AgentReferenced { referrers: Vec<String> },
+}
+
+/// Untrusted display text from an engine refusal. Never use it for retries or authorization.
+/// Each string is at most 256 UTF-8 bytes and contains no control characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiDetail {
+    /// The engine's explanation, without the request body or response extensions.
+    pub message: String,
+    /// Only the field explicitly named by the engine, never inferred from the message.
+    pub field: Option<String>,
+}
+
+const DISPLAY_TEXT_MAX_BYTES: usize = 256;
+
+fn display_text(text: &str) -> String {
+    let mut display = String::new();
+    for character in text.chars().filter(|character| !character.is_control()) {
+        if display.len() + character.len_utf8() > DISPLAY_TEXT_MAX_BYTES {
+            break;
+        }
+        display.push(character);
+    }
+    display
 }
 
 /// Why the PRX turn runtime is not ready. `Unknown` keeps a reason this client does not know yet.
@@ -142,6 +171,8 @@ pub enum ApiCode {
     /// `400 model_capabilities_unknown`: the model is outside the catalog and is
     /// not declared. Nothing was written.
     ModelCapabilitiesUnknown,
+    /// `400 agent_parent_invalid`: the parent is not a top-level configured agent.
+    AgentParentInvalid,
     Unknown(String),
 }
 
@@ -187,6 +218,7 @@ impl ApiCode {
             "xin_task_unknown" => Self::XinTaskUnknown,
             "xin_goal_unknown" => Self::XinGoalUnknown,
             "model_capabilities_unknown" => Self::ModelCapabilitiesUnknown,
+            "agent_parent_invalid" => Self::AgentParentInvalid,
             other => Self::Unknown(other.to_owned()),
         }
     }
@@ -210,18 +242,19 @@ pub(crate) fn local_refusal(code: ApiCode) -> PrxError {
         current_revision: None,
         revision: None,
         current_incarnation: None,
+        detail: None,
     }
 }
 
 /// Decodes a 2xx body through the strict I-JSON decoder (duplicate names, unsafe integers,
-/// invalid UTF-8 and trailing input are refused). A wrong type or an unknown field also fails closed.
+/// invalid UTF-8 and trailing input are refused). A wrong type fails closed; unknown response
+/// fields are ignored.
 pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, PrxError> {
     ramflux_protocol::parse_i_json::<T>(body)
         .map_err(|_| protocol("body does not match the documented shape"))
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CodedTop {
     error: CodedBody,
 }
@@ -239,9 +272,10 @@ where
 #[derive(Deserialize)]
 struct CodedBody {
     code: String,
-    // Present by contract; never parsed for meaning.
-    #[serde(rename = "message")]
-    _message: String,
+    // Present by contract; display text only, never parsed for meaning.
+    message: String,
+    #[serde(default)]
+    field: Value,
     #[serde(default, deserialize_with = "present")]
     current_revision: Option<ConfigRevision>,
     #[serde(default, deserialize_with = "present")]
@@ -252,6 +286,9 @@ struct CodedBody {
     /// Present on `incarnation_mismatch`.
     #[serde(default, deserialize_with = "present")]
     current_incarnation: Option<String>,
+    /// Present on `agent_referenced`. Names, not secrets.
+    #[serde(default)]
+    referrers: Vec<String>,
 }
 
 /// Builds the rate-limit error for an HTTP 429. The body's `error.retry_after_ms` wins; the
@@ -284,6 +321,9 @@ pub fn limit_or_rate(header_seconds: Option<u64>, body: &[u8]) -> PrxError {
 /// Decodes a non-2xx body. A body that is not the coded shape is a contract violation.
 pub(crate) fn decode_api_error(status: u16, body: &[u8]) -> PrxError {
     match decode_ok::<CodedTop>(body) {
+        Ok(top) if top.error.code == "agent_referenced" => {
+            PrxError::AgentReferenced { referrers: top.error.referrers }
+        }
         Ok(top) if top.error.code == "provider_not_ready" => match top.error.reason {
             Some(reason) => {
                 PrxError::ProviderNotReady { status, reason: NotReadyReason::from_wire(&reason) }
@@ -296,6 +336,10 @@ pub(crate) fn decode_api_error(status: u16, body: &[u8]) -> PrxError {
             current_revision: top.error.current_revision,
             revision: top.error.revision,
             current_incarnation: top.error.current_incarnation,
+            detail: Some(Box::new(ApiDetail {
+                message: display_text(&top.error.message),
+                field: top.error.field.as_str().map(display_text),
+            })),
         },
         Err(error) => error,
     }
@@ -407,6 +451,7 @@ mod tests {
                 ),
                 revision: None,
                 current_incarnation: None,
+                detail: Some(Box::new(ApiDetail { message: "stale".to_owned(), field: None })),
             }
         );
     }
@@ -484,8 +529,9 @@ mod tests {
     }
 
     #[test]
-    fn extra_fields_inside_error_are_tolerated() {
-        let body = br#"{"error":{"code":"field_invalid","message":"m","field":"prompt"}}"#;
+    fn extra_fields_in_error_and_its_envelope_are_tolerated() {
+        let body =
+            br#"{"error":{"code":"field_invalid","message":"m","field":"prompt"},"extra":1}"#;
         assert!(matches!(
             decode_api_error(400, body),
             PrxError::Api { code: ApiCode::FieldInvalid, .. }
@@ -494,11 +540,10 @@ mod tests {
 
     #[test]
     fn non_coded_bodies_fail_closed() {
-        let cases: [&[u8]; 6] = [
+        let cases: [&[u8]; 5] = [
             b"Too many requests",
             br#"{"error":"Too many pairing requests","retry_after":60}"#,
             br#"{"error":{"code":"auth_failed"}}"#,
-            br#"{"error":{"code":"auth_failed","message":"m"},"extra":1}"#,
             br#"{"error":{"code":"revision_conflict","message":"m","current_revision":"NOT-HEX"}}"#,
             &[0xff, 0xfe, 0x00],
         ];
@@ -521,26 +566,30 @@ mod tests {
                 current_revision: None,
                 revision: None,
                 current_incarnation: None,
+                detail: Some(Box::new(ApiDetail {
+                    message: "code: auth_failed, revision_conflict".to_owned(),
+                    field: None,
+                })),
             }
         );
     }
 
     #[derive(serde::Deserialize, Debug)]
-    #[serde(deny_unknown_fields)]
-    struct Strict {
-        #[allow(dead_code)]
+    struct KnownFields {
         ok: bool,
     }
 
     #[test]
-    fn decode_ok_refuses_unknown_top_level_field() {
+    fn decode_ok_ignores_unknown_fields_and_refuses_wrong_types() {
         let parsed: Result<serde_json::Value, _> = decode_ok(br#"{"ok":true}"#);
         assert!(parsed.is_ok(), "control: a plain object decodes");
-        assert!(matches!(
-            decode_ok::<Strict>(br#"{"ok":true,"x":1}"#),
-            Err(PrxError::Protocol { .. })
-        ));
-        assert!(matches!(decode_ok::<Strict>(br#"{"ok":"true"}"#), Err(PrxError::Protocol { .. })));
+        let extended = decode_ok::<KnownFields>(br#"{"ok":true,"x":1}"#)
+            .expect("test: unknown response fields ignored");
+        assert!(extended.ok, "unknown fields preserve known values");
+        assert!(
+            matches!(decode_ok::<KnownFields>(br#"{"ok":"true"}"#), Err(PrxError::Protocol { .. })),
+            "known fields with wrong types are still refused"
+        );
     }
 
     #[test]

@@ -20,11 +20,16 @@ mod username;
 pub(crate) use username::*;
 mod conversation_ops;
 mod daemon;
+#[cfg(feature = "itest-mls-debug")]
+mod debug;
+#[cfg(feature = "itest-mls-debug")]
+pub(crate) use debug::*;
 mod device;
 mod diag;
 mod dm;
-mod grant;
 mod group;
+pub(crate) use group::*;
+mod grant;
 mod keychain;
 mod prx;
 mod root;
@@ -57,7 +62,6 @@ mod pairing;
 mod transfer;
 pub(crate) use dm::*;
 pub(crate) use grant::*;
-pub(crate) use group::*;
 pub(crate) use keychain::*;
 pub(crate) use mcp::*;
 pub(crate) use object::*;
@@ -102,6 +106,7 @@ pub(crate) enum Command {
     Transfer(TransferCommand),
     Dm(DmCommand),
     Conversation(ConversationCommand),
+    /// Large groups: `group.*` methods over the local bus.
     Group(GroupCommand),
     Object(ObjectCommand),
     Call(CallCommand),
@@ -120,6 +125,10 @@ pub(crate) enum Command {
     /// Shared-root snapshot and one fenced direct-message commit.
     Root(RootCommand),
     Attachment(AttachmentCommand),
+    /// Integration debug drivers (MLS foundation); built only with `itest-mls-debug`.
+    #[cfg(feature = "itest-mls-debug")]
+    #[command(hide = true)]
+    Debug(DebugCommand),
 }
 
 #[cfg(test)]

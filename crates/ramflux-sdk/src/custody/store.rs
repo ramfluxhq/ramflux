@@ -14,10 +14,11 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 mod genesis;
-mod group_participant;
+mod hosted_admission;
 mod networking;
 pub(crate) mod pairing;
 mod publication;
+pub(crate) mod record_trace;
 mod revoked_reserve;
 pub(crate) use revoked_reserve::with_anchor_ceremony;
 mod verification_cache;
@@ -27,9 +28,12 @@ mod race_hooks;
 mod recovery;
 #[cfg(test)]
 pub(crate) mod sibling_fixture;
-pub(crate) use publication::{accept_publication, pending_head_fence_blocks};
+pub(crate) use publication::{
+    accept_publication, pending_head_fence_blocks, remember_issued_layers,
+    remember_pending_conflict, remember_refresh_conflict, remember_refresh_observation,
+};
 pub use recovery::RecoveryCeremony;
-pub(crate) use recovery::{finish_recovery, pending_restore};
+pub(crate) use recovery::{finish_recovery, pending_restore, previous_vault_refs};
 const MAX_STORED_AUTHORITY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +50,8 @@ pub(super) struct StoredAuthority {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     local_device_id: String,
     state: CreationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_registration_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     networking_reason: Option<crate::AccountNetworkingReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +217,13 @@ fn escape_into(out: &mut Vec<u8>, text: &str, fail_after: Option<usize>) -> Resu
     }
     Ok(())
 }
+#[derive(Clone, Copy)]
+struct LayerPublication {
+    max_layer: u32,
+    validity: super::DeclarationValidity,
+    reserved: Option<u64>,
+}
+
 /// An authenticated local account, with no legacy root signer or active session.
 #[derive(Clone, Debug)]
 pub struct BornAccount {
@@ -237,6 +250,36 @@ pub(super) fn require_current_authority(
     })
 }
 impl BornAccount {
+    pub(crate) fn refresh_pin_floor(&self) -> AuthorityPins {
+        self.stored.pins.clone()
+    }
+    pub(crate) fn maintenance_pins(&self) -> Result<AuthorityPins, SdkError> {
+        let anchor = &self.record().body.account_anchor;
+        let range = ramflux_protocol::custody::decode_epoch(self.record().body.device_set_epoch)?.0;
+        if self.branch_pending()
+            || self.stored.pins.maximum_observed_range(anchor).is_some_and(|r| r != range)
+            || self.stored.pins.conflict_evidence(anchor, range).is_some()
+        {
+            return Err(SdkError::CustodyForkFenced);
+        }
+        Ok(self.stored.pins.clone())
+    }
+    pub(crate) fn validate_refresh_target(
+        &self,
+        authority: &ramflux_protocol::custody::CustodyAuthority,
+        now: u64,
+    ) -> Result<(), SdkError> {
+        if self.branch_pending() {
+            return Err(SdkError::PairingCode("PublicationPending"));
+        }
+        let verified = ramflux_crypto::custody::verify_publication(authority, now)?;
+        let mut pins = self.stored.pins.clone();
+        match pins.observe_with_previous(&verified, Some(self.record()))? {
+            ramflux_crypto::custody::PinOutcome::Advanced
+            | ramflux_crypto::custody::PinOutcome::Unchanged => Ok(()),
+            ramflux_crypto::custody::PinOutcome::Fenced(_) => Err(SdkError::CustodyForkFenced),
+        }
+    }
     pub(crate) fn pairing_adoption_required(&self) -> bool {
         self.stored.pairing_adoption_required
     }
@@ -248,7 +291,9 @@ impl BornAccount {
         if ramflux_protocol::custody::object_hash(current.record())?
             != ramflux_protocol::custody::object_hash(self.record())?
         {
-            return Err(SdkError::PairingCode("HeadChanged"));
+            return Err(super::pairing::publication::head_changed(
+                "prepare_primary_snapshot_record",
+            ));
         }
         Ok(())
     }
@@ -278,6 +323,7 @@ impl BornAccount {
         lease: &super::PrimarySigningLease,
         branch: &super::BranchCredentials,
         validity: super::DeclarationValidity,
+        revision: u64,
     ) -> Result<ramflux_protocol::custody::Publication, SdkError> {
         self.require_current_snapshot()?;
         if self.branch_pending() || self.authority_blocked {
@@ -287,8 +333,11 @@ impl BornAccount {
             root,
             branch,
             lease,
-            ramflux_protocol::custody::MAX_MESSAGE_LAYER,
-            validity,
+            LayerPublication {
+                max_layer: ramflux_protocol::custody::MAX_MESSAGE_LAYER,
+                validity,
+                reserved: Some(revision),
+            },
         )
     }
 
@@ -305,7 +354,12 @@ impl BornAccount {
         validity: super::DeclarationValidity,
     ) -> Result<ramflux_protocol::custody::Publication, SdkError> {
         let _signing = self.require_unfenced_primary_snapshot()?;
-        self.candidate_message_layer_publication_with(root, branch, primary, max_layer, validity)
+        self.candidate_message_layer_publication_with(
+            root,
+            branch,
+            primary,
+            LayerPublication { max_layer, validity, reserved: None },
+        )
     }
 
     fn candidate_message_layer_publication_with(
@@ -313,10 +367,10 @@ impl BornAccount {
         root: &Path,
         branch: &super::BranchCredentials,
         primary: &ramflux_crypto::custody::SelfSigningKey,
-        max_layer: u32,
-        validity: super::DeclarationValidity,
+        input: LayerPublication,
     ) -> Result<ramflux_protocol::custody::Publication, SdkError> {
         use ramflux_protocol::custody::{decode_epoch, encode_epoch};
+        let LayerPublication { max_layer, validity, reserved } = input;
         let now = validity.issued_at;
         let expires_at = validity.expires_at;
         require_current_authority(&self.stored.pins, &self.verified)?;
@@ -378,7 +432,11 @@ impl BornAccount {
         let mut next = body.clone();
         let old_head = ramflux_protocol::custody::object_hash(current)?;
         let (range, revision) = decode_epoch(body.device_set_epoch)?;
-        next.device_set_epoch = encode_epoch(range, revision.checked_add(1).ok_or_else(invalid)?)?;
+        let reserved = reserved.unwrap_or(revision.checked_add(1).ok_or_else(invalid)?);
+        if reserved <= revision {
+            return Err(invalid());
+        }
+        next.device_set_epoch = encode_epoch(range, reserved)?;
         next.previous_record_hash = Some(old_head);
         next.issued_at = now;
         let updated = next
@@ -388,20 +446,7 @@ impl BornAccount {
             .ok_or_else(invalid)?;
         updated.message_layer = Some(signed);
         let record = primary.sign_record(next)?;
-        let custodian = match self.stored.custodian_publication.as_ref() {
-            Some(publication) => Some(ramflux_crypto::custody::verify_record(
-                &publication.record,
-                now,
-                publication.compacted_ids.as_deref(),
-                None,
-            )?),
-            None => self
-                .stored
-                .custodian_account_id
-                .as_deref()
-                .map(|id| load_human(root, id, now))
-                .transpose()?,
-        };
+        let custodian = self.verified_layer_custodian(root, now)?;
         let verified =
             verify_record(&record, now, self.stored.compacted_ids.as_deref(), custodian.as_ref())?;
         let mut pins = self.stored.pins.clone();
@@ -417,35 +462,35 @@ impl BornAccount {
     }
 
     /// Human-primary lease for custody: pairing, recovery, transfer, device revoke and
-    /// home declaration. Group operations use [`Self::group_operation_signer`].
+    /// home declaration.
     pub(crate) fn group_primary(
         &self,
         vault: &dyn PrimaryVault,
     ) -> Result<super::PrimarySigningLease, SdkError> {
         self.primary_lease(vault, false)
     }
-    /// Signer for group create, invite, membership and settings changes. A human signs
-    /// on the device named by the master certificate. A hosted agent signs with its own
-    /// self-signing key on the device that hosts it. A retired agent, or one whose
-    /// approving primary or host desktop is no longer active, is refused.
-    ///
-    /// `host` is the custodian's current directory record. A hosted agent with `None`
-    /// is refused before a lease exists. A human passes `None`.
-    ///
-    /// # Errors
-    /// `PairingCode("PrimaryRequired")` when a human is not on its primary device.
-    /// `AgentCreationRefused("agent_retired")` when the hosted agent or its host is no
-    /// longer operable. Other failures match the custody lease.
-    pub(crate) fn group_operation_signer(
+    fn verified_layer_custodian(
         &self,
-        vault: &dyn PrimaryVault,
-        host: Option<&VerifiedRecord>,
-    ) -> Result<super::PrimarySigningLease, SdkError> {
-        self.refuse_hosted_agent(host)?;
-        self.primary_lease(vault, self.hosts_agent_locally()?)
+        root: &Path,
+        now: u64,
+    ) -> Result<Option<VerifiedRecord>, SdkError> {
+        let custodian = match self.stored.custodian_publication.as_ref() {
+            Some(publication) => Some(ramflux_crypto::custody::verify_record(
+                &publication.record,
+                now,
+                publication.compacted_ids.as_deref(),
+                None,
+            )?),
+            None => self
+                .stored
+                .custodian_account_id
+                .as_deref()
+                .map(|id| load_human(root, id, now))
+                .transpose()?,
+        };
+        Ok(custodian)
     }
-    /// Same hosted-agent admission as [`Self::group_operation_signer`], without a
-    /// signing lease. Call invites use it so a retired agent, or a host desktop the
+    /// Hosted-agent admission without a signing lease. Call invites use it so a retired agent, or a host desktop the
     /// directory no longer lists as active, is refused before a call row exists.
     ///
     /// # Errors
@@ -454,15 +499,15 @@ impl BornAccount {
         &self,
         host: Option<&ramflux_crypto::custody::VerifiedRecord>,
     ) -> Result<(), SdkError> {
-        group_participant::admit(self, host)
+        hosted_admission::admit(self, host)
     }
     /// Account anchor of the custodian when this device hosts the agent.
     pub(crate) fn hosted_human_anchor(&self) -> Result<Option<String>, SdkError> {
-        group_participant::hosted_human_anchor(self)
+        hosted_admission::hosted_human_anchor(self)
     }
     /// Data root that holds this account's custody directory.
     pub(crate) fn data_root(&self) -> Result<&Path, SdkError> {
-        group_participant::data_root(self)
+        hosted_admission::data_root(self)
     }
     /// The signer of this account's contact card and contact consent. A human signs on its
     /// primary device. An agent's record names its custodian's primary phone as primary, and that
@@ -485,6 +530,84 @@ impl BornAccount {
         }
         let local = self.local_device_id()?;
         Ok(body.devices.iter().any(|entry| entry.device_id == local))
+    }
+    pub(crate) fn renewal_base(
+        &self,
+        source: &super::pairing::refresh_owner::ValidatedRefreshHandover,
+        current: &ramflux_protocol::custody::CustodyAuthority,
+        vault: &dyn PrimaryVault,
+        now: u64,
+    ) -> Result<VerifiedRecord, SdkError> {
+        source.require_account(self)?;
+        source.require_native(current, now)?;
+        self.validate_refresh_target(current, now)?;
+        let verified = ramflux_crypto::custody::verify_publication(current, now)?;
+        if current.publication.record.body.master_certificate
+            != self.record().body.master_certificate
+        {
+            return Err(SdkError::PairingCode("HeadChanged"));
+        }
+        let reference = &verified.envelope().body.master_certificate.body.primary_device_ref;
+        if reference.device_id != self.local_device_id()? {
+            return Err(SdkError::PairingCode("PrimaryRequired"));
+        }
+        let device = verified
+            .envelope()
+            .body
+            .devices
+            .iter()
+            .find(|d| {
+                d.device_id == reference.device_id
+                    && d.device_epoch == reference.device_epoch
+                    && d.status == ramflux_protocol::DeviceSetStatus::Active
+                    && d.migration_state == ramflux_protocol::custody::MigrationState::Native
+            })
+            .ok_or(SdkError::PairingCode("HeadChanged"))?;
+        let certificate =
+            device.branch_certificate.as_ref().ok_or(SdkError::PairingCode("HeadChanged"))?;
+        let credentials = vault.load_branch(
+            self.branch_vault_ref(),
+            &self.record().body.principal_id,
+            reference,
+        )?;
+        if ramflux_protocol::encode_base64url(
+            credentials.signing.signing_key.verifying_key().to_bytes(),
+        ) != certificate.body.branch_signing_public_key
+            || ramflux_protocol::encode_base64url(credentials.agreement.public)
+                != certificate.body.agreement_identity_public_key
+        {
+            return Err(SdkError::CustodyVaultUnavailable);
+        }
+        Ok(verified)
+    }
+    pub(crate) fn renewal_primary_lease(
+        &self,
+        vault: &dyn PrimaryVault,
+        source: &super::pairing::refresh_owner::ValidatedRefreshHandover,
+    ) -> Result<super::PrimarySigningLease, SdkError> {
+        if self.record().body.master_certificate.body.custody_kind
+            != ramflux_protocol::custody::CustodyKind::LocalHuman
+            || self.record().body.master_certificate.body.primary_device_ref.device_id
+                != self.local_device_id()?
+            || self.stored.primary_vault_ref.is_empty()
+            || self.branch_pending()
+        {
+            return Err(SdkError::PairingCode("PrimaryRequired"));
+        }
+        source.require_account(self)?;
+        let lock = super::primary_signing::lock(&self.networking_path)?;
+        super::primary_signing::require_available(
+            &self.networking_path,
+            self.local_account_id(),
+            self.record(),
+        )?;
+        let primary = vault.load_primary(&self.stored.primary_vault_ref)?;
+        if primary.public_key()
+            != self.record().body.master_certificate.body.self_signing_public_key
+        {
+            return Err(SdkError::CustodyVaultUnavailable);
+        }
+        Ok(super::PrimarySigningLease::new(primary, lock))
     }
     fn primary_lease(
         &self,
@@ -518,6 +641,20 @@ impl BornAccount {
         }
         Ok(super::PrimarySigningLease::new(primary, lock))
     }
+    /// Sign a personal avatar author body with the current primary lease.
+    ///
+    /// # Errors
+    /// Returns `PrimaryRequired` when this device is not the current primary, and the
+    /// transfer fence errors when publication is stopped.
+    pub(crate) fn sign_avatar_author(
+        &self,
+        vault: &dyn PrimaryVault,
+        canonical_body: &[u8],
+    ) -> Result<String, SdkError> {
+        let lease = self.primary_lease(vault, self.hosts_agent_locally()?)?;
+        Ok(lease.sign_avatar_author(canonical_body))
+    }
+
     pub(crate) fn sign_contact_card(
         &self,
         vault: &dyn PrimaryVault,
@@ -663,6 +800,17 @@ impl BornAccount {
     #[must_use]
     pub(crate) fn branch_vault_ref(&self) -> &str {
         &self.stored.branch_vault_ref
+    }
+    /// Whether this device is the one that signs the account's contact consent: the primary
+    /// device, or the device that hosts a headless agent (the same rule as `contact_signer`).
+    /// A paired sibling is not, so it must never queue a consent control it cannot sign.
+    ///
+    /// # Errors
+    /// Returns an error when the local device id cannot be read.
+    pub(crate) fn signs_contact_consent_locally(&self) -> Result<bool, SdkError> {
+        Ok(self.hosts_agent_locally()?
+            || self.record().body.master_certificate.body.primary_device_ref.device_id
+                == self.local_device_id()?)
     }
     #[must_use]
     pub(crate) fn primary_vault_ref(&self) -> &str {
@@ -1117,7 +1265,10 @@ pub(crate) fn replace_rebound_authority(
     stored.record = record.clone();
     stored.compacted_ids = None;
     stored.custodian_publication = custodian_publication;
-    genesis::replace_public(&path, &ramflux_protocol::canonical_json_bytes(&stored)?)
+    let bytes = ramflux_protocol::canonical_json_bytes(&stored)?;
+    record_trace::write("agent_authority_rebind", root, account_id, &stored.record, || {
+        genesis::replace_public(&path, &bytes)
+    })
 }
 
 fn current_custodian_publication(
@@ -1180,7 +1331,10 @@ pub(crate) fn retarget_agent_custodian(
     }
     stored.custodian_account_id = Some(to_human.to_owned());
     let path = directory(root, agent_account_id)?.join("authority.json");
-    genesis::replace_public(&path, &ramflux_protocol::canonical_json_bytes(&stored)?)
+    let bytes = ramflux_protocol::canonical_json_bytes(&stored)?;
+    record_trace::write("retarget_agent_custodian", root, agent_account_id, &stored.record, || {
+        genesis::replace_public(&path, &bytes)
+    })
 }
 
 /// Human id named by an agent account's stored authority.
@@ -1411,6 +1565,7 @@ fn networking_pending(
         local_account_id: input.local_account_id.clone(),
         local_device_id: input.device_id.clone(),
         state: CreationState::NetworkingPending,
+        last_registration_hash: None,
         networking_reason: None,
         networking_node: None,
         capacity_retry_at: None,
@@ -1594,6 +1749,13 @@ impl BornAccount {
         }
         Ok((reference, credentials))
     }
+    /// Evidence of a successful session, never a reusable authentication grant.
+    pub(super) fn last_registration_hash(&self) -> Option<&str> {
+        self.stored.last_registration_hash.as_deref()
+    }
+    pub(super) fn confirm_registration(&mut self, fingerprint: String) {
+        self.stored.last_registration_hash = Some(fingerprint);
+    }
     pub(super) fn mark_live(&mut self, root: &Path) -> Result<(), SdkError> {
         if self.branch_pending() {
             return Err(SdkError::NetworkingPending);
@@ -1609,6 +1771,7 @@ impl BornAccount {
         if current.record() != self.record() {
             return Err(invalid());
         }
+        current.stored.last_registration_hash.clone_from(&self.stored.last_registration_hash);
         current.stored.state = CreationState::Live;
         current.stored.networking_reason = None;
         current.stored.capacity_retry_at = None;
@@ -1621,7 +1784,13 @@ impl BornAccount {
             ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)
         ));
         create_private_temp(&temp, &bytes)?;
-        fs::rename(temp, dir.join("authority.json"))?;
+        record_trace::write(
+            "registration_mark_live",
+            root,
+            self.local_account_id(),
+            &current.stored.record,
+            || fs::rename(temp, dir.join("authority.json")),
+        )?;
         crate::platform::fs::sync_path(&dir)?;
         self.stored.state = CreationState::Live;
         self.stored.networking_reason = None;

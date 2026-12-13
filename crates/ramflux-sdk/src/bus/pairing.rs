@@ -6,7 +6,7 @@ use super::state::LocalBusDaemonState;
 use crate::custody::pairing::{
     FreshPairingNative, HttpRelay, LocalPairingParticipant, NativePairingPublication,
     NativePairingQuery, PairingActor, PairingIdentity, install_actor_with_writer,
-    private_credential::provider_for_account, work_signal,
+    private_credential::provider_for_account, rebase_idle_actor, work_signal,
 };
 use crate::{
     GatewayCustodyConfig, GatewayQuicEndpointConfig, GatewaySessionConfig, LocalBusFrame, SdkError,
@@ -85,6 +85,16 @@ pub(super) async fn ensure_actor(
     request: &LocalBusFrame,
 ) -> Result<(), SdkError> {
     if work_signal(&state.config.data_root, account_id).is_some() {
+        // The installed actor kept the head of its last ceremony; a removal or another
+        // authority change since then must not leak into the next invitation's base.
+        if matches!(request.method.as_str(), "device.pair.begin" | "device.transfer.begin") {
+            let root = &state.config.data_root;
+            let now = crate::custody::network_now()?;
+            let current = crate::custody::load_account_after_install(root, account_id, now).await?;
+            let record = current.record();
+            let hash = object_hash(record)?;
+            rebase_idle_actor(root, account_id, hash, record.body.device_set_epoch).await?;
+        }
         return Ok(());
     }
     match request.method.as_str() {
@@ -138,7 +148,7 @@ async fn install_source(
         .get(account_id)
         .ok_or_else(|| SdkError::AccountNotOpen(account_id.into()))?;
     let root = &state.config.data_root;
-    let native = actor_authority(root, account_id, resume.is_some())?;
+    let native = source_authority(root, account_id, recipient, resume)?;
     let record = native.record();
     let device_id = native.local_device_id()?;
     let device = record
@@ -225,6 +235,19 @@ async fn install_source(
     actor.set_participant(participant);
     let writer = actor.bind_frontend_writer(account.client.account_db()?)?;
     install_actor_with_writer(root, account_id.into(), actor, Some(writer))
+}
+
+fn source_authority(
+    root: &std::path::Path,
+    account: &str,
+    recipient: Option<&Join>,
+    resume: Option<&StatusRequest>,
+) -> Result<crate::custody::BornAccount, SdkError> {
+    let native = actor_authority(root, account, resume.is_some())?;
+    if recipient.is_none() && resume.is_none() && native.branch_pending() {
+        return Err(SdkError::NetworkingPending);
+    }
+    Ok(native)
 }
 
 fn actor_authority(
@@ -506,14 +529,15 @@ pub(super) fn adopt_installed(
         server_name: String::new(),
         ca_cert: std::path::PathBuf::new(),
         principal_id: native.record().body.principal_id.clone(),
-        device_id,
+        device_id: device_id.clone(),
         target_delivery_id: client.owned_device_identity()?.storage_key().into(),
         prekey_http_url: None,
     };
     let gateway = GatewaySessionConfig::auto(endpoint)
         .with_host_network(&state.config)
         .with_born_v3_account(native);
-    let mut account = super::state::LocalBusAccountState::disconnected(client, gateway, anchor);
+    let mut account =
+        super::state::LocalBusAccountState::disconnected(client, gateway, anchor.clone());
     account.activation_pending = true;
     account.native_setup = Some(state.config.clone());
     let index = account.client.account_index()?;
@@ -522,6 +546,8 @@ pub(super) fn adopt_installed(
     account.client.bind_process_media_ownership(state.config.media_ownership())?;
     state.accounts.insert(account_id.into(), account);
     state.active_account_id = Some(account_id.into());
+    let account = state.accounts.get(account_id).ok_or(SdkError::CustodySetupInvalid)?;
+    account.client.accept_pairing_declaration(&state.config.data_root, account_id, None)?;
     Ok(true)
 }
 
@@ -542,7 +568,35 @@ pub(super) fn refresh_source_role(
     {
         // Refresh public authority without resetting the installed transport credentials.
         account.gateway_config.principal_id.clone_from(&current.record().body.principal_id);
+        let verified = current.verified().clone();
+        if let Some(previous) = account.client.born_v3_account.as_ref() {
+            for device in &verified.envelope().body.devices {
+                if device.status == ramflux_protocol::DeviceSetStatus::Active
+                    && !verified.revoked_ids().contains(&device.device_id)
+                    && device.branch_certificate.as_ref().is_some_and(|certificate| {
+                        certificate.body.capabilities.iter().any(|scope| scope == "message")
+                    })
+                    && !previous
+                        .record()
+                        .body
+                        .devices
+                        .iter()
+                        .any(|old| old.device_id == device.device_id)
+                {
+                    crate::mls::group::schedule_own_device_add(
+                        &account.client,
+                        &id,
+                        &device.device_id,
+                    )?;
+                }
+            }
+        }
         account.client.born_v3_account = Some(Box::new(current));
+        crate::bus::dispatch::conversation_security::schedule_observed_devices(
+            &account.client,
+            &verified,
+            true,
+        )?;
     }
     // A pairing generation restart stores a config with no branch and no source.
     // Put back the same fields `sealing_config` reads, so the stored copy is not

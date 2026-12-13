@@ -410,6 +410,12 @@ impl OpaqueDeviceInbox {
     }
 
     /// Reads only deliveries still inside their retention deadline, without mutating the shard.
+    ///
+    /// The page holds at most `limit` entries and stops before the encoded entries would pass
+    /// [`crate::PAGE_BYTE_CAP`], so the complete frame that carries them stays below the frame
+    /// limit. The first entry is always included: admission already bounds a single entry's
+    /// frame below the limit. A short page is therefore not the end of the backlog; callers
+    /// continue from the last returned sequence until a read returns no entry.
     #[must_use]
     pub fn pull_live_after(
         &self,
@@ -418,22 +424,34 @@ impl OpaqueDeviceInbox {
         limit: usize,
         now: i64,
     ) -> Vec<InboxEntry> {
-        self.pending
-            .get(target_delivery_id)
-            .map(|entries| {
-                entries
-                    .range((
-                        std::ops::Bound::Excluded(crate::inbox_page::SequenceKey(after_inbox_seq)),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .map(|(_, entry)| entry)
-                    .take_while(|entry| entry.inbox_seq <= self.published_limit(target_delivery_id))
-                    .filter(|entry| self.retain_until(entry) > now)
-                    .take(limit)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(entries) = self.pending.get(target_delivery_id) else {
+            return Vec::new();
+        };
+        let published = self.published_limit(target_delivery_id);
+        let live = entries
+            .range((
+                std::ops::Bound::Excluded(crate::inbox_page::SequenceKey(after_inbox_seq)),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(_, entry)| entry)
+            .take_while(|entry| entry.inbox_seq <= published)
+            .filter(|entry| self.retain_until(entry) > now)
+            .take(limit);
+        let mut page = Vec::new();
+        let mut bytes = 0_usize;
+        for entry in live {
+            // Entries are separated by one comma inside the JSON array.
+            let added = crate::entry_bound::serialized_size(entry)
+                .unwrap_or(usize::MAX)
+                .saturating_add(usize::from(!page.is_empty()));
+            let total = bytes.saturating_add(added);
+            if !page.is_empty() && total > crate::PAGE_BYTE_CAP {
+                break;
+            }
+            bytes = total;
+            page.push(entry.clone());
+        }
+        page
     }
 
     /// # Errors

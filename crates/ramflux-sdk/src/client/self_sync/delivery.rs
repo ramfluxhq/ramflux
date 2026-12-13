@@ -329,8 +329,13 @@ impl RamfluxClient {
                 Route::control(),
                 material,
             )?;
-            let envelope =
-                crate::dm::gateway_envelope_from_sealed(config, &mut plan.message, sealed, None)?;
+            let envelope = crate::dm::gateway_envelope_from_sealed(
+                self,
+                config,
+                &mut plan.message,
+                sealed,
+                None,
+            )?;
             let repair: Repair =
                 db.load_actor_state(&plan.key)?.ok_or_else(|| refused("repair disappeared"))?;
             let pending = Pending {

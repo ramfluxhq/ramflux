@@ -3,6 +3,7 @@
 
 //! Trigger isolation, actual directory fetches and fair bounded continuation.
 use super::*;
+use tokio::sync::mpsc;
 
 async fn next_work(receiver: &mut mpsc::Receiver<AccountWork>) -> TestResult<Work> {
     let outcome = tokio::time::timeout(Duration::from_secs(1), receiver.recv()).await;
@@ -71,7 +72,7 @@ async fn refresh_runs_at_connect_and_half_bound() -> TestResult {
     account.gateway_config.server_name = "test-gateway".into();
     account.gateway_config.ca_cert = native.root.0.join("ca.pem");
     let handle = account.connection.as_ref().ok_or("connection")?.clone();
-    let (writer, mut receiver) = mpsc::channel(2);
+    let (writer, mut receiver) = crate::bus::connection_manager::WorkSender::channel(2);
     let child =
         tokio::spawn(run_with_triggers(handle.test_context(), writer.clone(), writer, true, false));
     assert_eq!(drain(&mut account, &mut receiver, expected.len()).await?, expected);
@@ -86,7 +87,7 @@ async fn refresh_runs_at_connect_and_half_bound() -> TestResult {
     *account.client.native_head_freshness.borrow_mut() =
         crate::client::identity_authority::NativeHeadFreshness::default();
     account.client.persist_fetched_identity_directory_at(&native.manifest, old)?;
-    let (writer, mut receiver) = mpsc::channel(2);
+    let (writer, mut receiver) = crate::bus::connection_manager::WorkSender::channel(2);
     // Separate child: connect disabled, no demand. Only its timer may run.
     let child =
         tokio::spawn(run_with_triggers(handle.test_context(), writer.clone(), writer, false, true));

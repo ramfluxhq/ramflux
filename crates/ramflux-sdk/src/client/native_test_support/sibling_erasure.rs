@@ -3,7 +3,7 @@
 
 #![cfg(test)]
 
-//! Sibling copy/tombstone ordering through generated Control and native certified branches.
+//! Current history import and post-Add author Delete preserve every sibling erasure footprint.
 use super::{Fixture, TestResult};
 use crate::GatewayDirectMessage;
 use prost::Message as _;
@@ -19,42 +19,55 @@ pub(crate) async fn exercise(deletion_first: bool, copies: usize) -> TestResult 
         &source.client.own_account_anchor()?,
         &peer.client.own_account_anchor()?,
     )?;
-    let (original, mut message) =
-        authored(&source, &mut peer, &conversation, "sibling-erasure-original").await?;
+    let (original, _, captured) =
+        authored_capture(&source, &mut peer, &conversation, "sibling-erasure-original").await?;
     let mut target = source.enroll_sibling("sibling-erasure-target", "target").await?;
     let mut forwarder = source.enroll_sibling("sibling-erasure-forwarder", "forwarder").await?;
     for fixture in [&mut target, &mut forwarder] {
         fixture.manifest = source.manifest.clone();
         fixture.client.persist_observed_identity_directory_now(&source.manifest)?;
+        fixture.client.persist_observed_identity_directory_now(&peer.manifest)?;
     }
-    super::authored_edit::deliver_contact(&source, &peer, &mut target, &conversation).await?;
+    peer.client.persist_observed_identity_directory_now(&source.manifest)?;
+    super::mls::add_dm_cohort(
+        &source.client,
+        &[&peer.client],
+        &[&target.client, &forwarder.client],
+    )?;
+    target
+        .client
+        .receive_generated_own_contact(&super::authored::authored_contact(&source, &peer)?)?;
+    captured.assert_refused(&target, &peer.client.own_account_anchor()?)?;
+    captured.assert_refused(&forwarder, &peer.client.own_account_anchor()?)?;
     let owner = original.message_id.clone();
     if !deletion_first {
-        Box::pin(deliver_copies(&source, &forwarder, &mut target, &original, copies)).await?;
+        deliver_copies(&source, &forwarder, &target, &captured, copies)?;
         assert_eq!(
             target.client.generated_message_view_page(&conversation, None, 10)?.messages.len(),
             1,
-            "copies from two genuine siblings share one logical event",
+            "history from two genuine siblings shares one logical event"
         );
     }
-    message.envelope_id = "sibling-erasure-delete".into();
-    let draft = source.client.authored_delete_draft(&conversation, &owner, None)?;
-    message.message_id = draft.operation;
-    let prepared = source.client.prepare_authored_content(&mut message, None, &draft.content)?;
-    source.client.project_authored_message(&message, &prepared.exact, &[])?;
-    let erase = queued_delete(&source)?;
-    Box::pin(super::authored_edit_erasure::deliver_sent(&source, &mut target, erase)).await?;
+    Box::pin(super::late_history::delete_from_author(
+        &source,
+        &peer,
+        &mut target,
+        &conversation,
+        &owner,
+    ))
+    .await?;
     assert_erased(&target, &conversation, &owner)?;
-    Box::pin(deliver_copies(&source, &forwarder, &mut target, &original, copies)).await?;
+    deliver_copies(&source, &forwarder, &target, &captured, copies)?;
     assert_erased(&target, &conversation, &owner)?;
-
     let id = target.client.account_db()?.local_account_id.clone();
     target.client.active_account_db = None;
     target.client.unlock_account(&id, b"native sibling data passphrase")?;
     target.client.initialize_born_v3_branch(&target.config.device_id, target.vault.clone()).await?;
     assert_erased(&target, &conversation, &owner)?;
-    // A new genuine enclosing Control after reopen cannot bypass the retained target fence.
-    Box::pin(super::authored_edit_erasure::deliver_sent(&source, &mut target, original)).await?;
+    assert!(
+        !captured.import(&source, &target)?,
+        "reopened history import must retain the author Delete fence"
+    );
     assert_erased(&target, &conversation, &owner)?;
     Ok(())
 }
@@ -65,6 +78,29 @@ pub(crate) async fn authored(
     conversation: &str,
     operation: &str,
 ) -> TestResult<(g::OwnSentMessage, GatewayDirectMessage)> {
+    let (sent, message, _) = authored_full(source, peer, conversation, operation).await?;
+    Ok((sent, message))
+}
+
+pub(crate) async fn authored_capture(
+    source: &Fixture,
+    peer: &mut Fixture,
+    conversation: &str,
+    operation: &str,
+) -> TestResult<(g::OwnSentMessage, GatewayDirectMessage, super::late_history::Captured)> {
+    let (sent, message, envelope) = authored_full(source, peer, conversation, operation).await?;
+    let item = peer
+        .client
+        .export_generated_history_item(&ramflux_protocol::decode_base64url(&sent.message_id)?)?;
+    Ok((sent, message, super::late_history::Captured { envelope, item }))
+}
+
+async fn authored_full(
+    source: &Fixture,
+    peer: &mut Fixture,
+    conversation: &str,
+    operation: &str,
+) -> TestResult<(g::OwnSentMessage, GatewayDirectMessage, ramflux_protocol::Envelope)> {
     let mut message = GatewayDirectMessage {
         conversation_id: conversation.into(),
         message_id: operation.into(),
@@ -80,62 +116,53 @@ pub(crate) async fn authored(
     };
     let prepared = source.client.prepare_authored_message(
         &mut message,
-        None,
         &g::Message { text: "SIBLING_DELETION_BODY_CANARY".into(), ..Default::default() },
     )?;
     let envelope = source.seal_inner_to_with_id(peer, &prepared.wire, &message.envelope_id)?;
     source.client.project_authored_message(&message, &prepared.exact, &[])?;
-    peer.receive(envelope, 1).await?;
-    let capture: serde_json::Value = source
-        .client
-        .account_db()?
-        .load_actor_state(&format!("own-history/capture/{}", message.message_id))?
-        .ok_or("test: original authored capture missing")?;
-    Ok((serde_json::from_value(capture["sent"].clone())?, message))
+    peer.receive(envelope.clone(), 1).await?;
+    // The retired authored courier kept an `own-history/capture` row; the retained original
+    // evidence now lives under `routed/origin-evidence` and is exported as a history item.
+    let owner = ramflux_protocol::decode_base64url(&message.message_id)?;
+    let item = source.client.export_generated_history_item(&owner)?;
+    let sent = g::OwnSentMessage {
+        envelope_id: message.envelope_id.clone(),
+        message_id: message.message_id.clone(),
+        sender_id: message.sender_id.clone(),
+        exact_inner: item.exact_inner,
+        ..Default::default()
+    };
+    Ok((sent, message, envelope))
 }
 
-async fn deliver_copies(
+fn deliver_copies(
     source: &Fixture,
     forwarder: &Fixture,
-    target: &mut Fixture,
-    original: &g::OwnSentMessage,
+    target: &Fixture,
+    captured: &super::late_history::Captured,
     copies: usize,
 ) -> TestResult {
+    let owner = g::Inner::decode(captured.item.exact_inner.as_slice())?
+        .identity
+        .ok_or("original identity")?
+        .id;
+    let owner = ramflux_protocol::encode_base64url(&owner);
     for sender in [source, forwarder].into_iter().take(copies) {
-        Box::pin(super::authored_edit_erasure::deliver_sent(sender, target, original.clone()))
-            .await?;
-        if target.client.direct_message_by_id(&original.message_id)?.is_some_and(|row| !row.deleted)
-        {
+        captured.import(sender, target)?;
+        if target.client.direct_message_by_id(&owner)?.is_some_and(|row| !row.deleted) {
             target.client.account_db()?.persist_message_actor_state(
-                &original.message_id,
+                &owner,
                 &format!("owncopy-test/erase-canary/{}", sender.config.device_id),
                 &serde_json::json!({"body":"SIBLING_DELETION_BODY_CANARY"}),
             )?;
+        } else {
+            assert!(
+                !captured.import(sender, target)?,
+                "every sibling's valid history must respect erasure"
+            );
         }
     }
     Ok(())
-}
-
-fn queued_delete(source: &Fixture) -> TestResult<g::OwnSentMessage> {
-    let db = source.client.account_db()?;
-    let keys = db.actor_state_key_page("own-device/send/", 32)?;
-    assert!(keys.len() < 32, "test: own-copy queue must remain bounded");
-    for key in keys {
-        let row: serde_json::Value = db.load_actor_state(&key)?.ok_or("test: queued copy")?;
-        if row["intent"]["payload_kind"]
-            != serde_json::to_value(crate::client::own_device_copy::OwnPayloadKind::Sent)?
-        {
-            continue;
-        }
-        let exact = ramflux_protocol::decode_base64url(
-            row["intent"]["body"].as_str().ok_or("test: queued copy bytes")?,
-        )?;
-        let sent = g::OwnSentMessage::decode(exact.as_slice())?;
-        if g::Inner::decode(sent.exact_inner.as_slice())?.kind == 4 {
-            return Ok(sent);
-        }
-    }
-    Err("test: production Delete did not stage a sibling copy".into())
 }
 
 fn assert_erased(target: &Fixture, conversation: &str, owner: &str) -> TestResult {
@@ -163,14 +190,6 @@ pub(crate) async fn contact(
     conversation: &str,
 ) -> TestResult {
     super::authored_edit::deliver_contact(source, peer, target, conversation).await
-}
-
-pub(crate) async fn deliver(
-    source: &Fixture,
-    target: &mut Fixture,
-    sent: g::OwnSentMessage,
-) -> TestResult<ramflux_protocol::Envelope> {
-    Box::pin(super::authored_edit_erasure::deliver_sent(source, target, sent)).await
 }
 
 #[tokio::test(flavor = "current_thread")]

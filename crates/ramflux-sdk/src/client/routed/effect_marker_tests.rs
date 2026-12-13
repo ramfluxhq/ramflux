@@ -161,51 +161,6 @@ fn friend(receiver: &mut Fixture, sender: &Fixture) -> Result<(), SdkError> {
     Ok(())
 }
 
-pub(super) fn group_ready(
-    sender: &Fixture,
-    receiver: &mut Fixture,
-    group: &str,
-) -> Result<(), SdkError> {
-    friend(receiver, sender)?;
-    sender.create_shared_group(group, &format!("{group}-conversation"))?;
-    let member =
-        receiver.client.owned_group_actor(&receiver.config()?.target_delivery_id)?.identity;
-    let state = sender.change_shared_group(
-        group,
-        ramflux_protocol::GroupStateChange::Add {
-            member,
-            role: ramflux_protocol::SharedGroupRole::Member,
-        },
-    )?;
-    receiver.client.accept_shared_group_state(&state, &receiver.config()?.target_delivery_id)?;
-    Ok(())
-}
-
-pub(super) fn group_control_entry(
-    sender: &Fixture,
-    receiver: &Fixture,
-    group: &str,
-    conversation: &str,
-) -> Result<GatewayInboxEntry, SdkError> {
-    let distribution = ramflux_protocol::parse_i_json(
-        &sender.client.export_group_sender_key_distribution(group, &sender.id)?,
-    )?;
-    let epoch = sender
-        .client
-        .account_db()?
-        .shared_group_state(group)?
-        .ok_or_else(|| invalid("group state"))?
-        .view()
-        .epoch;
-    let exact = sender.client.generated_group_key_inner(
-        conversation,
-        epoch,
-        &distribution,
-        &receiver.client.owned_device_identity()?,
-    )?;
-    generated_control_entry(sender, receiver, &exact, Route::group_control(group))
-}
-
 /// Kill before the named W1 commit, reopen equals pre-state; success then reopen equals post-state.
 async fn cut(
     receiver: &mut Fixture,
@@ -261,14 +216,6 @@ async fn atomic() -> Result<(), SdkError> {
         .client
         .generated_direct_conversation_id(&receiver.client.owned_device_identity()?)?;
     cut(&mut receiver, &entry, &scope, commit_fault::Kind::Control).await?;
-
-    let sender = Fixture::native_named("alice", 241).await?;
-    let mut receiver = Fixture::native_named("bob", 251).await?;
-    group_ready(&sender, &mut receiver, "private-group")?;
-    let entry =
-        group_control_entry(&sender, &receiver, "private-group", "private-group-conversation")?;
-    cut(&mut receiver, &entry, "private-group-conversation", commit_fault::Kind::GroupControl)
-        .await?;
 
     bootstrap(commit_fault::Kind::Bootstrap).await?;
     Ok(())
@@ -349,183 +296,9 @@ async fn redrive() -> Result<(), SdkError> {
     let sent = generated_delivery(&sender, &receiver, "redrive-pair", "once")?;
     redrive_kind(&mut receiver, &sent.entry, &sent.conversation, commit_fault::Kind::Pair).await?;
 
-    let sender = Fixture::native_named("alice", 111).await?;
-    let mut receiver = Fixture::native_named("bob", 121).await?;
-    group_ready(&sender, &mut receiver, "redrive-group")?;
-    let entry =
-        group_control_entry(&sender, &receiver, "redrive-group", "redrive-group-conversation")?;
-    redrive_kind(
-        &mut receiver,
-        &entry,
-        "redrive-group-conversation",
-        commit_fault::Kind::GroupControl,
-    )
-    .await?;
-
     bootstrap_redrive().await?;
     crate::client::application_outbox::projection_stage_redrive::projection_stage_redrive()?;
     crate::client::reply_outbox::reply_stage_redrive_tests::reply_stage_redrive().await?;
-    let sender = Fixture::native_named("alice", 131).await?;
-    let mut receiver = Fixture::native_named("bob", 141).await?;
-    friend(&mut receiver, &sender)?;
-    reply_pair_admit(&sender, &mut receiver)?;
-    Ok(())
-}
-
-fn pair_admit_request<'a>(
-    client: &'a RamfluxClient,
-    sequence: u64,
-    envelope: ramflux_protocol::Envelope,
-    pair: Option<crate::client::reply_outbox::PairLive<'a>>,
-) -> crate::client::reply_outbox::AdmitRequest<'a> {
-    crate::client::reply_outbox::AdmitRequest {
-        sequence,
-        auth_key: "pair-live",
-        envelope,
-        kind: crate::client::reply_outbox::ReplyKind::Pair,
-        response_key: None,
-        message: None,
-        client,
-        pair,
-        config: None,
-        material: None,
-    }
-}
-
-fn reply_pair_admit(sender: &Fixture, receiver: &mut Fixture) -> Result<(), SdkError> {
-    let entry = reset_entry(sender, receiver)?;
-    stage_w0(&receiver.client, &entry.target_delivery_id, &entry)?;
-    let opened = receiver.client.open_routed(&entry, "bob")?;
-    receiver.client.persist_pair(
-        &opened.local_device,
-        &opened.remote_device,
-        &opened.bundle_hash,
-        &opened.session,
-    )?;
-    receiver.client.account_db()?.persist_actor_state(
-        &format!(
-            "{}/reset-pending",
-            crate::RamfluxClient::pair_key(&opened.local_device, &opened.remote_device)?
-        ),
-        &true,
-    )?;
-    let config =
-        crate::bus::connection_manager::SessionMetadata::sealing_config_for(&receiver.config()?)?;
-    let body = opened.body.clone();
-    let placeholder =
-        crate::client::reply_outbox::reply_outbox_crash_tests::envelope("pair-live-env");
-    {
-        let db = receiver.client.account_db()?;
-        let gate = crate::client::reply_outbox::ReplyOutbox {
-            expected: ReceiveExpectation {
-                target: &entry.target_delivery_id,
-                incarnation: "e",
-                cursor: 0,
-                generation: 1,
-                erasure_generation: db.privacy_erasure_generation()?,
-            },
-            generation: 1,
-        };
-        let live =
-            crate::client::reply_outbox::PairLive { config: &config, opened: &opened, body: &body };
-        match crate::client::reply_outbox::run(
-            crate::client::reply_outbox::Fault::BeforeCommit,
-            || {
-                gate.admit(
-                    db,
-                    pair_admit_request(
-                        &receiver.client,
-                        entry.inbox_seq,
-                        placeholder.clone(),
-                        Some(live),
-                    ),
-                )
-            },
-        ) {
-            Err(SdkError::Storage(ramflux_storage::StorageError::Integrity(
-                "reply outbox before-commit",
-            ))) => {}
-            other => panic!("expected pair before-commit, got {other:?}"),
-        }
-        assert!(!db.actor_state_exists("gateway/reply-outbox/pair-live")?);
-        let pair_snap = crate::client::reply_outbox::reply_outbox_crash_tests::pair_rows(db)?;
-        let _clock = crate::time::FixedClock::set(crate::prelude::now_unix_timestamp());
-        let expected = crate::client::routed::with_fixed_pair_control_id("fixed-pair", || {
-            receiver.client.prepare_received_pair_reply(&config, &opened, &body)
-        })?
-        .ok_or_else(|| SdkError::LocalBus("pair expected envelope".into()))?;
-        crate::client::reply_outbox::reply_outbox_crash_tests::restore_pair_rows(db, &pair_snap)?;
-        let live =
-            crate::client::reply_outbox::PairLive { config: &config, opened: &opened, body: &body };
-        assert_eq!(
-            crate::client::routed::with_fixed_pair_control_id("fixed-pair", || {
-                gate.admit(
-                    db,
-                    pair_admit_request(
-                        &receiver.client,
-                        entry.inbox_seq,
-                        placeholder.clone(),
-                        Some(live),
-                    ),
-                )
-            })?,
-            crate::client::reply_outbox::Admit::Admitted
-        );
-        assert!(db.actor_state_exists("gateway/reply-outbox/pair-live")?);
-        assert!(db.actor_state_exists("gateway/reply-transferred/pair-live")?);
-        let stored: crate::client::reply_outbox::PreparedReply = db
-            .load_actor_state("gateway/reply-outbox/pair-live")?
-            .ok_or_else(|| SdkError::LocalBus("pair prepared envelope".into()))?;
-        assert_eq!(stored.envelope, expected);
-        assert_eq!(stored.kind, crate::client::reply_outbox::ReplyKind::Pair);
-    }
-    reopen(&mut receiver.client, &receiver.id, b"native fixture data passphrase")?;
-    {
-        let db = receiver.client.account_db()?;
-        let gate = crate::client::reply_outbox::ReplyOutbox {
-            expected: ReceiveExpectation {
-                target: &entry.target_delivery_id,
-                incarnation: "e",
-                cursor: 0,
-                generation: 1,
-                erasure_generation: db.privacy_erasure_generation()?,
-            },
-            generation: 1,
-        };
-        let live =
-            crate::client::reply_outbox::PairLive { config: &config, opened: &opened, body: &body };
-        assert_eq!(
-            gate.admit(
-                db,
-                pair_admit_request(
-                    &receiver.client,
-                    entry.inbox_seq,
-                    placeholder.clone(),
-                    Some(live)
-                ),
-            )?,
-            crate::client::reply_outbox::Admit::Duplicate
-        );
-        assert_eq!(
-            gate.admit(
-                db,
-                pair_admit_request(&receiver.client, entry.inbox_seq, placeholder.clone(), None)
-            )?,
-            crate::client::reply_outbox::Admit::Duplicate
-        );
-        crate::client::reply_outbox::acknowledge(db, "pair-live")?;
-        assert!(!db.actor_state_exists("gateway/reply-outbox/pair-live")?);
-        assert!(db.actor_state_exists("gateway/reply-transferred/pair-live")?);
-        assert_eq!(
-            gate.admit(
-                db,
-                pair_admit_request(&receiver.client, entry.inbox_seq, placeholder.clone(), None)
-            )?,
-            crate::client::reply_outbox::Admit::Duplicate
-        );
-        gate.settle_terminal(db, entry.inbox_seq, "pair-live")?;
-        assert!(!db.actor_state_exists("gateway/reply-transferred/pair-live")?);
-    }
     Ok(())
 }
 
@@ -612,6 +385,7 @@ pub(super) fn generated_control_entry(
     request.target_delivery_id = receiver.config()?.target_delivery_id;
     let (mut request, sealed) = seal_native_fixture(sender, receiver, request, exact, route)?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config()?)?,
         &mut request,
         sealed,

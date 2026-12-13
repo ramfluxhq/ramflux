@@ -24,11 +24,18 @@ pub(super) async fn prepare(
     let owned_entry = entry.clone();
     let source = manifest.clone();
     let local = config.device_id.clone();
-    let preview = writer
+    let future_epoch = writer
         .apply(move |account| {
             account.client.prepare_inbound_device_manifest(&owned_entry, source.as_ref())?;
-            Ok(account.client.preview_inbound_route(&owned_entry, &local))
+            Ok(account.client.future_routed_mls_epoch(&owned_entry)?.is_some())
         })
+        .await?;
+    if future_epoch {
+        writer.prepare_mls_receive(entry.clone()).await?;
+    }
+    let owned_entry = entry.clone();
+    let preview = writer
+        .apply(move |account| Ok(account.client.preview_inbound_route(&owned_entry, &local)))
         .await?;
     let preview = match preview {
         Ok(Some((route, body))) => {
@@ -40,13 +47,10 @@ pub(super) async fn prepare(
             return Err(error);
         }
     };
-    let group_directory = if let Some(preview) = preview {
-        resolve(writer, config, entry, preview.clone(), None).await?;
-        super::group::prepare(writer, config, entry, preview.route, preview.body).await?
-    } else {
-        None
-    };
-    Ok(PreparedInbound { manifest, native_prepared: true, group_directory, candidate: None })
+    if let Some(preview) = preview {
+        resolve(writer, config, entry, preview, None).await?;
+    }
+    Ok(PreparedInbound { manifest, native_prepared: true, candidate: None })
 }
 
 async fn resolve(
@@ -135,10 +139,5 @@ pub(super) async fn contact(
     if let Some(preview) = preview {
         resolve(writer, config, &entry, preview, Some(manifest.clone())).await?;
     }
-    Ok(PreparedInbound {
-        manifest: None,
-        candidate: Some(manifest),
-        native_prepared: true,
-        group_directory: None,
-    })
+    Ok(PreparedInbound { manifest: None, candidate: Some(manifest), native_prepared: true })
 }

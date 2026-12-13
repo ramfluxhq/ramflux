@@ -11,7 +11,7 @@ const ROUTER: &str = "spiffe://node-a/ramflux-router";
 
 fn wire(e: &Env) -> ChallengeMintRequest {
     let g = e.g();
-    let r = &g.grantee;
+    let r = g.audience.device().expect("test: device grant audience");
     ChallengeMintRequest {
         capability: e.cap.clone(),
         target_operation: e.target().canonical_bytes().unwrap(),
@@ -281,9 +281,19 @@ fn a_held_ledger_writer_makes_mint_and_renew_busy_when_the_deadline_event_fires(
                 &ChallengeMint {
                     capability: &e.cap,
                     target_operation: &op,
-                    requester: &e.g().grantee,
-                    home_node: &e.g().grantee.home_node_id,
-                    peer_node: &e.g().grantee.home_node_id,
+                    requester: e.g().audience.device().expect("test: device grant audience"),
+                    home_node: &e
+                        .g()
+                        .audience
+                        .device()
+                        .expect("test: device grant audience")
+                        .home_node_id,
+                    peer_node: &e
+                        .g()
+                        .audience
+                        .device()
+                        .expect("test: device grant audience")
+                        .home_node_id,
                     verdict: &verdict,
                 },
                 e.now,

@@ -189,14 +189,34 @@ async fn cf02_registration_rate_limit_keeps_its_typed_bus_reason_and_retry_hint(
     let directory = Directory::new(&a, &b).await?;
     let mut s = state(&mut a, &mut b, &directory)?;
     let account = s.accounts.get_mut("alice").ok_or_else(|| invalid("alice"))?;
-    let request = account.client.mvp1_identity_registration_request(
-        "alice",
-        "alice",
-        "test",
-        &account.principal_commitment,
-    )?;
-    crate::bus::runtime_tests::graft_explicit_native_root(&mut account.client, "alice")?;
-    let mut engine = account.session_client().await?;
+    // Born-v3 accounts refuse the legacy registration builder. The live gateway call is
+    // `register_identity`; the directory fixture answers it with the rate-limit rejection.
+    let request = crate::prekey::SdkIdentityRegisterRequest {
+        device_set: None,
+        root_public_key: account.principal_commitment.clone(),
+        principal_commitment: account.principal_commitment.clone(),
+        branch_public_key: "branch".into(),
+        proof: ramflux_crypto::BranchProofDocument {
+            proof_id: "rate-limit".into(),
+            principal_id: "alice".into(),
+            device_id: "alice".into(),
+            device_epoch: 1,
+            audience: "ramflux-node".into(),
+            capability_scope: vec!["device.delivery.bind".into()],
+            issued_at: now_unix_timestamp(),
+            expires_at: now_unix_timestamp().saturating_add(60),
+            signature: "sig".into(),
+            key_binding: None,
+        },
+        target_delivery_id: account.target_delivery_id.clone(),
+        gateway_id: "ramflux-gateway".into(),
+        session_id: "test".into(),
+        push_alias_hash: None,
+        now: now_unix_timestamp(),
+        registration_pow: None,
+        source_ip_hash: None,
+    };
+    let mut engine = account.engine.take().ok_or_else(|| invalid("registration engine"))?;
     let error = engine
         .register_identity(request)
         .await

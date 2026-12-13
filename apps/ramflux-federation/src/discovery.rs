@@ -55,6 +55,7 @@ pub(crate) fn federation_discovery_surface(
     );
     if surface.attachment_authority.is_some() {
         surface.node_capabilities.push(ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY.into());
+        surface.node_capabilities.push(ramflux_node_core::ATTACHMENT_READER_CAPABILITY.into());
     }
     if ramflux_node_core::home_migration_enabled().unwrap_or(false) {
         surface.node_capabilities.push(ramflux_node_core::HOME_MIGRATION_CAPABILITY.into());
@@ -71,7 +72,7 @@ pub(crate) fn federation_discovery_surface(
 fn base_client_capabilities(served_gateway: &[String]) -> Vec<String> {
     let mut capabilities = vec![
         "opaque_delivery".to_owned(),
-        "prekey".to_owned(),
+        "key_package".to_owned(),
         "object_relay".to_owned(),
         ramflux_protocol::AGENT_CUSTODY_AUTHORIZATION_CAPABILITY.to_owned(),
     ];
@@ -126,7 +127,7 @@ impl FederationDiscoverySurface {
                 "RAMFLUX_CLIENT_RELAY_SERVER_NAME",
                 "ramflux-relay".to_owned(),
             ),
-            prekey_http_url: value(
+            key_package_http_url: value(
                 "RAMFLUX_CLIENT_PREKEY_HTTP_URL",
                 format!("https://{}", self.node_id),
             ),
@@ -187,7 +188,11 @@ impl FederationDiscoverySurface {
                         && (ramflux_node_core::HOME_MIGRATION_RELEASE_GATE
                             || cap.as_str() != ramflux_node_core::HOME_MIGRATION_CAPABILITY)
                         && (self.attachment_authority.is_some()
-                            || cap.as_str() != ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY)
+                            || !matches!(
+                                cap.as_str(),
+                                ramflux_node_core::ATTACHMENT_RENEWAL_CAPABILITY
+                                    | ramflux_node_core::ATTACHMENT_READER_CAPABILITY
+                            ))
                 })
                 .cloned()
                 .collect(),
@@ -207,6 +212,43 @@ impl FederationDiscoverySurface {
         )?;
         Ok(record)
     }
+}
+
+/// Raw rotation statement from `RAMFLUX_BUILTIN_NODE_KEY_ROTATION_FILE`.
+///
+/// Unset, empty, unreadable, empty, or oversized input is not served.
+pub(crate) fn builtin_key_rotation_document() -> Option<Vec<u8>> {
+    let Ok(path) =
+        ramflux_node_core::environment::var(ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_FILE_ENV)
+    else {
+        return None;
+    };
+    if path.is_empty() {
+        return None;
+    }
+    match read_rotation_file(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            tracing::warn!(%error, "built-in key rotation file was not served");
+            None
+        }
+    }
+}
+
+fn read_rotation_file(path: &str) -> Result<Vec<u8>, std::io::Error> {
+    let file = std::fs::File::open(path)?;
+    let limit = u64::try_from(ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_MAX_BYTES)
+        .map_err(|_| std::io::Error::other("built-in key rotation limit is not a u64"))?;
+    let mut limited = std::io::Read::take(file, limit.saturating_add(1));
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut limited, &mut bytes)?;
+    if bytes.is_empty() {
+        return Err(std::io::Error::other("built-in key rotation document is empty"));
+    }
+    if bytes.len() > ramflux_protocol::BUILTIN_NODE_KEY_ROTATION_MAX_BYTES {
+        return Err(std::io::Error::other("built-in key rotation document exceeds size limit"));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -434,7 +476,7 @@ mod gateway_capability_tests {
         let ephemeral = ramflux_protocol::ephemeral::GATEWAY_EPHEMERAL_CAPABILITY;
         let absent = client_capabilities(&serde_json::json!({}), None)?;
         assert!(has(&absent, "opaque_delivery"), "base opaque_delivery stays");
-        assert!(has(&absent, "prekey"), "base prekey stays");
+        assert!(has(&absent, "key_package"), "base key_package stays");
         assert!(has(&absent, "object_relay"), "base object_relay stays");
         assert!(
             lacks_gateway_features(&absent, push, ephemeral),
@@ -476,7 +518,7 @@ mod gateway_capability_tests {
             Some(&serde_json::json!([ephemeral, push, push, "not-a-capability"])),
         )?;
         assert!(has(&served, "opaque_delivery"), "base opaque_delivery stays when features are on");
-        assert!(has(&served, "prekey"), "base prekey stays when features are on");
+        assert!(has(&served, "key_package"), "base key_package stays when features are on");
         assert!(has(&served, "object_relay"), "base object_relay stays when features are on");
         assert!(has(&served, push), "session push is published once");
         assert!(has(&served, ephemeral), "ephemeral is published once with session push");

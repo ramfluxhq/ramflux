@@ -15,6 +15,16 @@ impl RamfluxClient {
         body: &[u8],
         metadata: Option<&MessageMetadata>,
     ) -> Result<Option<Vec<u8>>, SdkError> {
+        if self.contact_entry_group_revoked(entry)? && Self::native_contact_root(body)?.is_none() {
+            self.account_db()?.reject_inbox_message(
+                &opened.routing.conversation_id,
+                &opened.routing.message_id,
+                &entry.envelope.source_principal_id,
+                "friend.capability_revoked",
+                now_unix_timestamp(),
+            )?;
+            return Ok(None);
+        }
         let super::generated_receive::GeneratedProjection::Handled(projected) =
             self.project_generated_entry(opened, entry, body, metadata)?;
         Ok(projected)
@@ -30,7 +40,12 @@ impl RamfluxClient {
     ) -> Result<Option<Vec<u8>>, SdkError> {
         use ramflux_protocol::message as g;
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
-        if let Some(reason) = self.friend_rejection_reason(source.root_commitment())? {
+        let reason = if self.contact_entry_group_revoked(entry)? {
+            Some("friend.capability_revoked".to_owned())
+        } else {
+            self.friend_rejection_reason(source.root_commitment())?
+        };
+        if let Some(reason) = reason {
             self.account_db()?.reject_inbox_message(
                 &route.conversation_id,
                 &route.message_id,
@@ -54,7 +69,6 @@ impl RamfluxClient {
             || ramflux_protocol::encode_base64url(&identity.id) != route.message_id
             || author.account_anchor != source.root_commitment()
             || author.device_id != source.device_id()
-            || identity.group_id.is_some()
         {
             return Err(invalid("held generated message provenance mismatch"));
         }
@@ -77,7 +91,7 @@ impl RamfluxClient {
             }))?;
         }
         let projected = match content.value.ok_or_else(|| invalid("held content missing"))? {
-            g::content::Value::Message(message) if message.sealed_group.is_none() => {
+            g::content::Value::Message(message) => {
                 self.append_plaintext_projection_once(
                     &route.conversation_id,
                     &route.message_id,

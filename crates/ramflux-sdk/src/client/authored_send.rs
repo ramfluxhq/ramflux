@@ -3,6 +3,7 @@
 
 //! One durable identity and private revision per local send operation, before recipient fan-out.
 use super::identity_authority::HeadUse;
+use crate::attachment_send::send_reconcile;
 use crate::{GatewayDirectMessage, RamfluxClient, SdkError};
 use prost::Message as _;
 use ramflux_protocol::message as g;
@@ -29,11 +30,10 @@ impl RamfluxClient {
         content: &g::Content,
         conversation: &str,
     ) -> Result<(), SdkError> {
-        let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let local = self.owned_device_identity()?;
+        let principal = self.direct_local_principal()?;
         match content.value.as_ref() {
-            Some(g::content::Value::Message(value))
-                if value.erasure_nonce.is_empty() && value.sealed_group.is_none() =>
-            {
+            Some(g::content::Value::Message(value)) if value.erasure_nonce.is_empty() => {
                 Self::attachment_message_content(&value.text, &value.media)?;
                 Ok(())
             }
@@ -57,7 +57,7 @@ impl RamfluxClient {
                 if carrier.conversation_id != conversation {
                     return Err(refused("Surface conversation mismatch"));
                 }
-                self.verify_surface_carrier(&carrier, &local.principal_id, &local.device_id)?;
+                self.verify_surface_carrier(&carrier, &principal, local.device_id())?;
                 Ok(())
             }
             Some(g::content::Value::Task(task)) => {
@@ -66,12 +66,12 @@ impl RamfluxClient {
                 };
                 let carrier = super::task::carrier::Carrier::from_generated(value)?;
                 if carrier.conversation_id != conversation
-                    || carrier.principal_id != local.principal_id
-                    || carrier.device_id != local.device_id
+                    || carrier.principal_id != principal
+                    || carrier.device_id != local.device_id()
                 {
                     return Err(refused("Task source or conversation mismatch"));
                 }
-                carrier.verify(&self.task_signer_key(&local.principal_id, &local.device_id)?)?;
+                carrier.verify(&self.task_signer_key(&principal, local.device_id())?)?;
                 Ok(())
             }
             _ => Err(refused(
@@ -86,12 +86,10 @@ impl RamfluxClient {
     pub(crate) fn prepare_authored_message(
         &self,
         message: &mut GatewayDirectMessage,
-        group: Option<&str>,
         content: &g::Message,
     ) -> Result<PreparedMessage, SdkError> {
         self.prepare_authored_content(
             message,
-            group,
             &g::Content { value: Some(g::content::Value::Message(content.clone())) },
         )
     }
@@ -99,15 +97,14 @@ impl RamfluxClient {
     fn validate_authored_source(
         &self,
         message: &GatewayDirectMessage,
-        group: Option<&str>,
         content: &g::Content,
-    ) -> Result<(ramflux_crypto::RootQualifiedDeviceRef, bool, u32), SdkError> {
+    ) -> Result<(ramflux_crypto::RootQualifiedDeviceRef, bool), SdkError> {
         if message.message_id.is_empty() || message.message_id.len() > 256 {
             return Err(refused("operation token must be 1..256 bytes"));
         }
-        if matches!(content.value.as_ref(), Some(g::content::Value::Message(value)) if !value.erasure_nonce.is_empty() || value.sealed_group.is_some())
+        if matches!(content.value.as_ref(), Some(g::content::Value::Message(value)) if !value.erasure_nonce.is_empty())
         {
-            return Err(refused("caller cannot choose private revision entropy or a sealed group"));
+            return Err(refused("caller cannot choose private revision entropy"));
         }
         if let Some(g::content::Value::Message(value)) = content.value.as_ref() {
             Self::attachment_message_content(&value.text, &value.media)?;
@@ -119,22 +116,19 @@ impl RamfluxClient {
         if let Some(g::content::Value::Delete(delete)) = content.value.as_ref() {
             self.validate_authored_delete(delete, &message.conversation_id)?;
             for target in &delete.targets {
-                let original = self.delete_target_identity(
+                self.delete_target_identity(
                     &message.conversation_id,
                     &ramflux_protocol::encode_base64url(&target.id),
                 )?;
-                if original.group_id.as_deref() != group {
-                    return Err(refused("Delete route differs from original group scope"));
-                }
             }
         }
         self.require_backup_outbound_ready()?;
         self.current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
             .ok_or(SdkError::NetworkingPending)?;
-        let own_only = group.is_none()
-            && message.recipient_principal_commitment.as_deref() == Some(own.root_commitment())
+        let own_only = message.recipient_principal_commitment.as_deref()
+            == Some(own.root_commitment())
             && !matches!(content.value, Some(g::content::Value::Message(_)));
-        if group.is_none() && !own_only {
+        if !own_only {
             let peer = self.device_identity(&Self::qualified_recipient(message)?)?;
             let expected = self.generated_direct_conversation_id(&peer)?;
             if message.conversation_id != expected {
@@ -143,45 +137,21 @@ impl RamfluxClient {
         }
         let required_layer = Self::required_content_layer(content)?;
         if required_layer > g::registry::PROFILE_FLOOR {
-            if let Some(group) = group {
-                let plan = Self::candidate_target_plan(|| {
-                    self.group_selection_request(
-                        group,
-                        &message.sender_id,
-                        &message.message_id,
-                        g::KindId::KindMessage,
-                    )
-                })?;
-                super::target_selection::require_layer(plan, required_layer)?;
-            } else {
-                let plan = Self::candidate_target_plan(|| {
-                    self.dm_selection_request(message, g::KindId::KindMessage)
-                })?;
-                self.require_dm_layer(message, plan, required_layer)?;
-            }
+            let plan = Self::candidate_target_plan(|| {
+                self.dm_selection_request(message, g::KindId::KindMessage)
+            })?;
+            self.require_dm_layer(message, plan, required_layer)?;
         }
-        Ok((own, own_only, required_layer))
+        Ok((own, own_only))
     }
 
     fn authored_operation_keys(
         &self,
         message: &GatewayDirectMessage,
-        group: Option<&str>,
         own: &ramflux_crypto::RootQualifiedDeviceRef,
     ) -> Result<(String, String), SdkError> {
-        let operation = format!(
-            "message-send/operation/{}",
-            ramflux_crypto::blake3_256_base64url(
-                "ramflux.sdk.message-send.operation.v1",
-                &ramflux_protocol::canonical_json_bytes(&(
-                    own.storage_key(),
-                    self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.device_epoch,
-                    &message.conversation_id,
-                    group,
-                    &message.message_id,
-                ))?,
-            )
-        );
+        let operation =
+            self.authored_operation_key(&message.conversation_id, &message.message_id, own)?;
         let transport = ramflux_protocol::hash_base64url(
             "ramflux.message.send-target.v1",
             &ramflux_protocol::canonical_json_bytes(&(
@@ -191,6 +161,41 @@ impl RamfluxClient {
             ))?,
         );
         Ok((operation, transport))
+    }
+
+    fn authored_operation_key(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        own: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<String, SdkError> {
+        Ok(format!(
+            "message-send/operation/{}",
+            ramflux_crypto::blake3_256_base64url(
+                "ramflux.sdk.message-send.operation.v1",
+                &ramflux_protocol::canonical_json_bytes(&(
+                    own.storage_key(),
+                    self.device_epoch_of(own)?,
+                    conversation_id,
+                    message_id,
+                ))?,
+            )
+        ))
+    }
+
+    /// The generated message id stored for this send, if `prepare_authored_content` has
+    /// allocated one. `client_message_id` is the id the send used before allocation.
+    ///
+    /// # Errors
+    /// Returns identity or storage errors. A missing alias is `Ok(None)`.
+    pub(crate) fn allocated_message_id(
+        &self,
+        conversation_id: &str,
+        client_message_id: &str,
+    ) -> Result<Option<String>, SdkError> {
+        let own = self.owned_device_identity()?;
+        let operation = self.authored_operation_key(conversation_id, client_message_id, &own)?;
+        Ok(self.account_db()?.load_actor_state(&operation)?)
     }
 
     pub(crate) fn ensure_authored_direct_context(
@@ -219,11 +224,11 @@ impl RamfluxClient {
         }
         let peer = self.device_identity(&Self::qualified_recipient(message)?)?;
         let record = self.trusted_device(HeadUse::NewAuthorization, &peer)?;
-        let principal = record
+        let peer_principal = record
             .get("principal_id")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| refused("recipient principal missing"))?;
-        let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let principal = self.direct_local_principal()?;
         // Bind local UI context from the verified recipient before own-history capture.
         // This grants no contact consent or peer authority.
         db.persist_client_record(
@@ -231,7 +236,7 @@ impl RamfluxClient {
             &canonical,
             &serde_json::json!({
                 "id": canonical, "kind":"direct", "group_id":null,
-                "participants":[local.principal_id, principal],
+                "participants":[principal, peer_principal],
                 "participant_roots":[own_anchor, peer_root],
             }),
         )?;
@@ -246,14 +251,10 @@ impl RamfluxClient {
         target_id: &str,
     ) -> Result<Option<i64>, SdkError> {
         let db = self.account_db()?;
-        let target = db
-            .load_actor_state::<g::EventIdentity>(&format!(
-                "routed/generated-identity/{target_id}"
-            ))?
+        db.load_actor_state::<g::EventIdentity>(&format!("routed/generated-identity/{target_id}"))?
             .ok_or_else(|| refused("receipt target has no authenticated identity"))?;
         let own = self.owned_device_identity()?;
-        let (operation, _) =
-            self.authored_operation_keys(message, target.group_id.as_deref(), &own)?;
+        let (operation, _) = self.authored_operation_keys(message, &own)?;
         let Some(id) = db.load_actor_state::<String>(&operation)? else { return Ok(None) };
         let prepared = db
             .load_actor_state::<PreparedMessage>(&format!("message-send/prepared/{id}"))?
@@ -271,39 +272,29 @@ impl RamfluxClient {
     pub(crate) fn prepare_authored_content(
         &self,
         message: &mut GatewayDirectMessage,
-        group: Option<&str>,
         content: &g::Content,
     ) -> Result<PreparedMessage, SdkError> {
-        let (own, own_only, required_layer) =
-            self.validate_authored_source(message, group, content)?;
-        let (operation, transport) = self.authored_operation_keys(message, group, &own)?;
+        let (own, own_only) = self.validate_authored_source(message, content)?;
+        let (operation, transport) = self.authored_operation_keys(message, &own)?;
+        let send_token = message.message_id.clone();
         let db = self.account_db()?;
         db.write_transaction(|| {
-            if group.is_none() {
-                self.ensure_authored_direct_context(message, &own)?;
-            }
+            self.ensure_authored_direct_context(message, &own)?;
             if let Some(id) = db.load_actor_state::<String>(&operation)? {
                 let mut prepared = db
                     .load_actor_state::<PreparedMessage>(&format!("message-send/prepared/{id}"))?
                     .ok_or_else(|| refused("operation content was retired"))?;
-                let (identity, mut retained) = Self::decode_generated_inner(&prepared.exact)?;
+                let (_, mut retained) = Self::decode_generated_inner(&prepared.exact)?;
                 if let Some(g::content::Value::Message(value)) = retained.value.as_mut() {
                     value.erasure_nonce.clear();
                 }
                 if let Some(g::content::Value::Delete(delete)) = retained.value.as_mut() {
                     delete.tombstone_id.clear();
                 }
-                if let Some(group) = group {
-                    let state = db
-                        .shared_group_state(group)?
-                        .ok_or_else(|| refused("group state missing"))?;
-                    if identity.group_epoch != Some(state.view().epoch) {
-                        return Err(refused("group epoch changed; use a fresh operation token"));
-                    }
-                }
                 if &retained != content {
                     return Err(SdkError::ReplayMismatch);
                 }
+                send_reconcile::bind_identity(self, &send_token, &id, &message.conversation_id)?;
                 message.message_id.clone_from(&id);
                 self.refresh_expired_receipt_transport(message, &mut prepared, content, &id)?;
                 message.created_at = prepared.created_at;
@@ -311,20 +302,11 @@ impl RamfluxClient {
                 message.ttl = prepared.ttl;
                 return Ok(prepared);
             }
-            let mut identity = self.allocate_generated_identity(
+            let identity = self.allocate_generated_identity(
                 &message.conversation_id,
                 super::generated_identity::now_ms(),
                 own_only,
             )?;
-            if let Some(group) = group {
-                let state =
-                    db.shared_group_state(group)?.ok_or_else(|| refused("group state missing"))?;
-                if state.view().conversation_id != message.conversation_id {
-                    return Err(refused("group conversation differs from its verified state"));
-                }
-                identity.group_id = Some(group.into());
-                identity.group_epoch = Some(state.view().epoch);
-            }
             let id = ramflux_protocol::encode_base64url(&identity.id);
             let mut allocated = content.clone();
             if let Some(g::content::Value::Delete(delete)) = allocated.value.as_mut() {
@@ -332,26 +314,9 @@ impl RamfluxClient {
                     .map_err(|_| refused("Delete identity invalid"))?
                     .to_vec();
             }
-            let exact = Self::encode_generated_inner(identity.clone(), &allocated)?;
+            let exact = Self::encode_generated_inner(identity, &allocated)?;
             message.message_id.clone_from(&id);
-            let wire = if let Some(group) = group
-                && matches!(content.value, Some(g::content::Value::Message(_)))
-            {
-                self.capture_own_authored_group(group, &message.sender_id, &exact)?;
-                let (_, content) = Self::decode_generated_inner(&exact)?;
-                let Some(g::content::Value::Message(content)) = content.value else {
-                    return Err(refused("prepared group content is not a Message"));
-                };
-                let sealed =
-                    self.encrypt_generated_group_message(group, &message.sender_id, &content)?;
-                Self::encode_generated_inner_at_layer(
-                    identity,
-                    &g::Content { value: Some(g::content::Value::Message(sealed)) },
-                    required_layer,
-                )?
-            } else {
-                exact.clone()
-            };
+            let wire = exact.clone();
             let prepared = PreparedMessage {
                 exact,
                 wire,
@@ -359,17 +324,56 @@ impl RamfluxClient {
                 ttl: message.ttl,
                 envelope_ids: [(transport.clone(), message.envelope_id.clone())].into(),
             };
-            // The alias contains no payload fingerprint. The exact bytes are erased with
-            // their message, while the alias prevents resurrection by operation-token reuse.
-            let owner = Self::prepared_message_owner(content, &id);
-            db.persist_message_actor_state(
-                &owner,
-                &format!("message-send/prepared/{id}"),
-                &prepared,
-            )?;
-            db.persist_actor_state(&operation, &id)?;
+            self.persist_authored_prepared(&operation, &id, content, &prepared)?;
+            send_reconcile::bind_identity(self, &send_token, &id, &message.conversation_id)?;
             Ok(prepared)
         })
+    }
+
+    /// The operation the peer send already prepared, for a transport-only handoff to another
+    /// member device of the same DM group. Never allocates: a missing operation is refused.
+    pub(crate) fn prepared_for_group_sibling(
+        &self,
+        message: &mut GatewayDirectMessage,
+    ) -> Result<PreparedMessage, SdkError> {
+        let own = self.owned_device_identity()?;
+        if message.sender_id != own.device_id() {
+            return Err(refused("sender differs from the local device"));
+        }
+        let (operation, transport) = self.authored_operation_keys(message, &own)?;
+        let db = self.account_db()?;
+        let id = db
+            .load_actor_state::<String>(&operation)?
+            .ok_or_else(|| refused("sibling handoff needs the prepared operation"))?;
+        let mut prepared = db
+            .load_actor_state::<PreparedMessage>(&format!("message-send/prepared/{id}"))?
+            .ok_or_else(|| refused("operation content was retired"))?;
+        let (identity, content) = Self::decode_generated_inner(&prepared.exact)?;
+        if identity.conversation_id != message.conversation_id {
+            return Err(refused("sibling handoff conversation differs"));
+        }
+        message.message_id.clone_from(&id);
+        message.created_at = prepared.created_at;
+        message.ttl = prepared.ttl;
+        db.write_transaction(|| {
+            self.reuse_authored_transport(message, &mut prepared, &transport, &content)
+        })?;
+        Ok(prepared)
+    }
+
+    fn persist_authored_prepared(
+        &self,
+        operation: &str,
+        id: &str,
+        content: &g::Content,
+        prepared: &PreparedMessage,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        // The alias prevents resurrection after private revision bytes have been erased.
+        let owner = Self::prepared_message_owner(content, id);
+        db.persist_message_actor_state(&owner, &format!("message-send/prepared/{id}"), prepared)?;
+        db.persist_actor_state(operation, &id)?;
+        Ok(())
     }
 
     /// A receipt keeps its logical identity (content, id, envelope id) across retries. Only its
@@ -485,9 +489,7 @@ impl RamfluxClient {
                 })?;
             }
             let own = self.owned_device_identity()?;
-            if identity.group_id.is_none() {
-                self.ensure_authored_direct_context(message, &own)?;
-            }
+            self.ensure_authored_direct_context(message, &own)?;
             db.store_message_content(&message.conversation_id, &message.message_id, exact)?;
             for (prefix, value) in [
                 ("routed/generated-order/", identity.hlc),

@@ -19,6 +19,8 @@ impl Mirror {
                 channel,
                 created_at,
                 child,
+                status,
+                run_id,
                 deleted,
                 job_id,
                 job_version,
@@ -29,6 +31,8 @@ impl Mirror {
                     channel: channel.clone(),
                     created_at: created_at.clone(),
                     child: *child,
+                    status: status.clone(),
+                    run_id: run_id.clone(),
                     job_id: job_id.clone(),
                     job_version: *job_version,
                 };
@@ -40,14 +44,23 @@ impl Mirror {
                 Ok(None)
             }
             MirrorOp::Turn(copy) => {
+                if skips_rf_dialogue(&copy.session) {
+                    return Ok(None);
+                }
                 self.apply_turn(copy)?;
                 Ok(None)
             }
             MirrorOp::Started { run_id, session, agent } => {
+                if skips_rf_dialogue(session) {
+                    return Ok(None);
+                }
                 self.note_run(run_id, session, agent, RunUpdate::started())?;
                 Ok(None)
             }
             MirrorOp::Failed { run_id, session, agent, reason, retryable } => {
+                if skips_rf_dialogue(session) {
+                    return Ok(None);
+                }
                 let update = RunUpdate::failed(reason.clone(), *retryable);
                 let stored =
                     self.note_run(run_id.as_deref().unwrap_or(""), session, agent, update)?;
@@ -58,6 +71,9 @@ impl Mirror {
                 }
             }
             MirrorOp::Cancelled { run_id, session, agent } => {
+                if skips_rf_dialogue(session) {
+                    return Ok(None);
+                }
                 self.note_run(
                     run_id.as_deref().unwrap_or(""),
                     session,
@@ -66,8 +82,11 @@ impl Mirror {
                 )?;
                 Ok(None)
             }
-            MirrorOp::DeleteMessage { message_id } => {
+            MirrorOp::DeleteMessage { message_id, run_id } => {
                 self.turns.remove(message_id);
+                if let Some(run_id) = run_id {
+                    self.drop_run(run_id);
+                }
                 Ok(None)
             }
             MirrorOp::Erase(erase) => {
@@ -80,6 +99,26 @@ impl Mirror {
             }
             MirrorOp::Skip => Ok(None),
         }
+    }
+
+    /// Drops every mirror row that carries `run_id`: turns, session rows and those
+    /// sessions' turns, run rows, and approvals. A `child-segment:` id is a run id.
+    fn drop_run(&mut self, run_id: &str) {
+        let sessions: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, row)| row.run_id.as_deref() == Some(run_id))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &sessions {
+            self.sessions.remove(key);
+        }
+        self.turns.retain(|_, turn| {
+            turn.run_id.as_deref() != Some(run_id) && !sessions.contains(&turn.session)
+        });
+        self.runs.remove(run_id);
+        self.run_order.retain(|key| key != run_id);
+        self.approvals.retain(|_, row| row.run_id.as_deref() != Some(run_id));
     }
 
     fn apply_session(
@@ -209,12 +248,22 @@ impl RunUpdate {
     }
 }
 
+/// HTTP dialogue sessions the host itself created (`rf-` plus 32 hex digits).
+/// Bridge progress is published from bridge frames, so these rows are not mirrored again.
+pub(super) fn skips_rf_dialogue(session: &str) -> bool {
+    let Some(hex) = session.strip_prefix("rf-") else {
+        return false;
+    };
+    hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn turn_row(copy: &TurnCopy) -> TurnRow {
     let mut row = TurnRow {
         session: copy.session.clone(),
         agent: copy.agent.clone(),
         incarnation: copy.incarnation.clone(),
         role: copy.role.clone(),
+        origin: copy.origin.clone(),
         run_id: copy.run_id.clone(),
         client_message_id: copy.client_message_id.clone(),
         content: None,

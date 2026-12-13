@@ -106,7 +106,7 @@ pub(super) fn assert_default_capacity_worst_case_principals_on_disk() {
     let (path, ledger) = open_committed_ledger("worst-capacity");
     let (native, grant) = fixtures();
     let registry = ledger.scoped_grants(authority()).unwrap();
-    let requester = grant.grant().grantee.clone();
+    let requester = grant.grant().audience.device().expect("test: device grant audience").clone();
     let (admitted, refusal) = fill_worst_case(&ledger, &requester, Limits::default());
     assert_eq!(admitted, DEFAULT_ENTRIES);
     assert!(matches!(refusal, Some(AttachmentReplayError::ReplayProtectionCapacity)));
@@ -124,7 +124,8 @@ pub(super) fn assert_default_capacity_worst_case_principals_on_disk() {
     let signer = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
     let mut probe = grant.grant().clone();
     probe.grant_id = [0xee; 32];
-    probe.grantee.account_anchor = "public-probe".into();
+    probe.audience.device_mut().expect("test: device grant audience").account_anchor =
+        "public-probe".into();
     let probe = signed(&probe);
     registry
         .register(&UPLOAD, &native, &probe, &auth(&native, &probe, NOW).context(), &signer)
@@ -145,7 +146,7 @@ pub(super) fn assert_default_capacity_worst_case_principals_on_disk() {
 pub(super) fn assert_byte_cap_binding_worst_case_principals_on_disk() {
     let (path, ledger) = open_committed_ledger("worst-byte-cap");
     let (_native, grant) = fixtures();
-    let requester = grant.grant().grantee.clone();
+    let requester = grant.grant().audience.device().expect("test: device grant audience").clone();
     let limits =
         Limits { entries: u64::MAX, bytes: LIVE_BUDGET, principal: 1024, charge: ROW_CHARGE };
     let (admitted, refusal) = fill_worst_case(&ledger, &requester, limits);

@@ -69,7 +69,6 @@ pub struct PurgeReceipt {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireReceipt {
     name: String,
     incarnations: Vec<String>,

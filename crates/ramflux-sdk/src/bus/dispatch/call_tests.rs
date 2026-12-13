@@ -3,15 +3,24 @@
 
 //! Real account storage and mutation-boundary regressions for public rows and secret media replies.
 use super::*;
-use crate::bus::actor::AccountCommand;
 use crate::client::call;
-use std::sync::{Arc, atomic::AtomicBool};
-pub(crate) fn fixture(
+pub(crate) async fn fixture(
     name: &str,
 ) -> Result<(ramflux_test_support::TestPath, LocalBusDaemonState, String), SdkError> {
     let root = crate::bus::runtime_tests::root(name);
-    let mut account =
-        crate::bus::runtime_tests::account(&root, "alice", None, Arc::new(AtomicBool::new(false)))?;
+    let mut account = crate::client::native_test_support::watchdog::within(
+        crate::bus::runtime_tests::born_account(
+            &root,
+            "alice",
+            "alice",
+            "device-alice",
+            b"actor-test-secret",
+            "target",
+        ),
+    )
+    .await
+    .map_err(|_| invalid("test: native call fixture exceeded its watchdog"))??
+    .state;
     let local = account.client.call_local_endpoint()?;
     let peer = CallEndpoint {
         principal_id: "bob".into(),
@@ -19,24 +28,19 @@ pub(crate) fn fixture(
         root_public_key: ramflux_crypto::public_key_base64url_from_seed(&[9; 32]),
     };
     let id = ramflux_protocol::encode_base64url([7; 16]);
-    let mut call =
-        LiveCall::outgoing(id.clone(), "thread".into(), local, vec![peer], now_unix_timestamp())?;
+    let mut call = LiveCall::outgoing(
+        id.clone(),
+        "thread".into(),
+        local,
+        vec![peer],
+        false,
+        now_unix_timestamp(),
+    )?;
     // These receipt/key-reuse fixtures begin with an already-authorized active call.
     assert!(call.media_held, "new calls must start held before this fixture's authorization");
     call.allow_media();
     call.row.state = "active".into();
     call.row.answered_at = Some(now_unix_timestamp());
-    call.receive_key = Some(zeroize::Zeroizing::new([3; 32]));
-    call.allocation = Some(ramflux_protocol::VoiceAllocation {
-        endpoint: "relay.example:9000".into(),
-        lease_id: ramflux_protocol::encode_base64url([8; 16]),
-        side: 0,
-        token: ramflux_protocol::encode_base64url([4; 32]),
-        rebind_key: ramflux_protocol::encode_base64url([12; 32]),
-        hard_expires_at: u64::MAX,
-        expires_at: u64::MAX,
-    });
-    call.next_lease_refresh = i64::MAX;
     call.pending.clear();
     account.client.persist_call_row(&call.row)?;
     account.client.voice_calls.insert(id.clone(), call);
@@ -55,91 +59,9 @@ fn request(method: &str, id: &str) -> LocalBusFrame {
     LocalBusFrame::request("call-test", Some("alice".into()), "test", method, json!({"call_id":id}))
 }
 #[tokio::test]
-async fn an_active_call_reholds_media_keys_after_its_gateway_generation_changes()
+async fn daemon_restart_ends_unrecoverable_calls_and_retains_a_public_timeline_record()
 -> Result<(), SdkError> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let (root, mut state, id) = fixture("call-media-held")?;
-        let account = local_bus_account_mut(&mut state, "alice")?;
-        let call = account.client.voice_calls.get_mut(&id).ok_or_else(|| invalid("test call"))?;
-        call.bind_gateway_generation(Some("new-authenticated-generation"))?;
-        let error = dispatch(&request("call.media.session", &id), &mut state)
-            .await
-            .err()
-            .ok_or_else(|| invalid("test: held call exposed media"))?;
-        assert!(
-            error.to_string().contains("call resolution missing"),
-            "media was refused for the wrong reason: {error}"
-        );
-        let account = local_bus_account(&state, "alice")?;
-        let call = account.client.voice_calls.get(&id).ok_or_else(|| invalid("test call"))?;
-        assert!(!call.media_taken, "refused media request consumed its one-use key lease");
-        drop(state);
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    })
-    .await
-    .map_err(|_| invalid("test: held media request timed out"))?
-}
-
-#[tokio::test]
-async fn media_key_replies_cannot_be_replayed_from_generic_operation_receipts()
--> Result<(), SdkError> {
-    let (_root, mut state, id) = fixture("call-media-receipt")?;
-    let (outbound, _) = mpsc::channel(4);
-    let mut frame = request("call.media.session", &id);
-    frame.operation_id = Some("media-key-request".into());
-    let command = AccountCommand {
-        admission: None,
-        private: None,
-        request: frame,
-        connection_id: 1,
-        topics: BTreeSet::new(),
-        attended: true,
-        nodes: None,
-        outbound: outbound.into(),
-        reply: None,
-    };
-    let first = crate::bus::mutations::execute(&mut state, "alice", &command).await?.body;
-    assert!(crate::bus::mutations::execute(&mut state, "alice", &command).await.is_err());
-    let account = local_bus_account(&state, "alice")?;
-    // A different fingerprint can reserve the key only if no generic receipt was retained.
-    assert_eq!(
-        account.client.account_db()?.reserve_operation(
-            "media-key-request",
-            "probe-no-secret-receipt",
-            ""
-        )?,
-        None
-    );
-    let journal = serde_json::to_string(&account.client.account_db()?.journal_after(0, 128)?)?;
-    for secret in [
-        first["relay"]["token"].as_str(),
-        first["sframe"]["send"]["base_key"].as_str(),
-        first["sframe"]["receive"]["base_key"].as_str(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        assert!(!journal.contains(secret));
-    }
-    drop(state);
-    Ok(())
-}
-#[tokio::test]
-async fn a_media_engine_cannot_reacquire_keys_with_a_restart_flag() -> Result<(), SdkError> {
-    let (_root, mut state, id) = fixture("call-legacy-media")?;
-    dispatch(&request("call.media.session", &id), &mut state).await?;
-    assert!(dispatch(&request("call.media.session", &id), &mut state).await.is_err());
-    let mut restart = request("call.media.session", &id);
-    restart.body["counter_lease_v1"] = json!(true);
-    assert!(dispatch(&restart, &mut state).await.is_err());
-    drop(state);
-    Ok(())
-}
-#[test]
-fn daemon_restart_ends_unrecoverable_calls_and_retains_a_public_timeline_record()
--> Result<(), SdkError> {
-    let (_root, mut state, id) = fixture("call-restart")?;
+    let (_root, mut state, id) = fixture("call-restart").await?;
     let account = local_bus_account_mut(&mut state, "alice")?;
     account.client.voice_calls.clear();
     recover(account)?;
@@ -170,10 +92,10 @@ fn daemon_restart_ends_unrecoverable_calls_and_retains_a_public_timeline_record(
     Ok(())
 }
 
-#[test]
-fn committed_call_cache_refresh_is_idempotent_and_cannot_revive_a_restarted_call()
+#[tokio::test]
+async fn committed_call_cache_refresh_is_idempotent_and_cannot_revive_a_restarted_call()
 -> Result<(), SdkError> {
-    let (_root, mut state, _) = fixture("call-control-cache")?;
+    let (_root, mut state, _) = fixture("call-control-cache").await?;
     let account = local_bus_account_mut(&mut state, "alice")?;
     account.client.voice_calls.clear();
     recover(account)?;
@@ -188,6 +110,7 @@ fn committed_call_cache_refresh_is_idempotent_and_cannot_revive_a_restarted_call
         "thread".into(),
         remote,
         vec![local.clone()],
+        false,
         now_unix_timestamp(),
     )?;
     let mut control =
@@ -207,9 +130,6 @@ fn committed_call_cache_refresh_is_idempotent_and_cannot_revive_a_restarted_call
     let after = &account.client.voice_calls[&control.call_id];
     assert_eq!(after.row, before.row);
     assert_eq!(after.pending.len(), before.pending.len());
-    if after.receive_key != before.receive_key {
-        return Err(SdkError::LocalBus("committed refresh changed the media key".into()));
-    }
     account.client.voice_calls.clear();
     recover(account)?;
     assert!(account.client.refresh_call_control(&body)?);

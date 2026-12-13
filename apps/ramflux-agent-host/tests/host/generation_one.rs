@@ -81,7 +81,7 @@ async fn generation_one_native_message_reaches_headless_engine_through_durable_r
 -> TestResult {
     Box::pin(tokio::time::timeout(Duration::from_secs(60), async {
         let f = Fixture::new()?;
-        let account_root = f.root.join("native");
+        let account_root = f.root.path().join("native");
         let mut human = NativeCallAccount::new(&account_root, "human").await?;
         let mut agent = NativeCallAccount::headless(&account_root, "agent", &mut human).await?;
         agent.prepare_call_peer(human.manifest.clone())?;

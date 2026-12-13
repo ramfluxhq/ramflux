@@ -21,6 +21,7 @@ pub(crate) async fn owned_pair_with_vault(
     human: &str,
     agent: &str,
 ) -> TestResult<(RamfluxClient, RamfluxClient, Arc<TestVault>)> {
+    crate::mls::init_process_crypto()?;
     std::fs::create_dir_all(root)?;
     let now = crate::custody::network_now()?;
     let vault = Arc::new(TestVault::default());
@@ -216,6 +217,17 @@ pub(crate) async fn owned_terminals_with_vault(
             &serde_json::json!({"kind":"direct","participants":["author","human"]}),
         )?;
     }
+    let [author, author_two, human, human_two] = clients.as_slice() else {
+        return Err("test: surface fixture requires four native terminals".into());
+    };
+    // These component cases begin with all four terminals already enrolled and connected.
+    // Own controls use each self group; peer controls use the complete DM cohort.
+    crate::client::native_test_support::mls::ensure_own_cohort(author, &[author_two])?;
+    crate::client::native_test_support::mls::ensure_own_cohort(human, &[human_two])?;
+    crate::client::native_test_support::mls::ensure_dm_cohort(
+        author,
+        &[author_two, human, human_two],
+    )?;
     Ok((clients, vault))
 }
 /// Open a sibling's account data through its device-bound code wrap.

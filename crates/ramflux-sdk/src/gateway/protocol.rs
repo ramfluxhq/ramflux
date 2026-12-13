@@ -137,6 +137,10 @@ pub struct GatewaySessionConfig {
     pub push_route_retries: BTreeMap<super::GatewayPushProvider, super::PushRouteRetry>,
     /// Last push route control sequence (milliseconds, strictly increasing).
     pub push_route_last_seq: u64,
+    /// This device's node-local push policy, re-sent on every (re)connect.
+    pub device_policy: Option<(GatewayDeviceClass, bool)>,
+    /// Central push key set state, shared by every copy of the account's config (one owner).
+    pub(crate) push: crate::push_keyset::PushKeysetStore,
     /// Advertise the session-push capability in the signed scope. Production sets this
     /// from the receive-activation discriminator (Activated iff advertised). Test
     /// constructors may set it directly for negotiation unit tests without a DB.
@@ -308,6 +312,8 @@ impl GatewaySessionConfig {
             push_route_retry: super::PushRouteRetry::default(),
             push_route_retries: BTreeMap::new(),
             push_route_last_seq: 0,
+            device_policy: None,
+            push: crate::push_keyset::PushKeysetStore::default(),
             session_push_advertise: false,
             connection_race: ConnectionRace::default(),
             native_grant_expires_at: None,
@@ -456,7 +462,9 @@ pub struct GatewaySubmitFrame {
     /// `answer`, `reject`, or `end` from an authenticated participant.
     pub call_terminal: Option<String>,
     /// Correlation authenticated by the complete call submission body.
-    pub call_context: Option<ramflux_protocol::CallSubmitContext>,
+    pub call_context: Option<Box<ramflux_protocol::CallSubmitContext>>,
+    /// Sender work for an unaccepted direct message. Absent on authorized traffic.
+    pub send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 
 impl From<ramflux_protocol::CallSubmitCarrier> for GatewaySubmitFrame {
@@ -469,7 +477,8 @@ impl From<ramflux_protocol::CallSubmitCarrier> for GatewaySubmitFrame {
             wake_id: value.wake_id,
             call_ref: value.call_ref,
             call_terminal: value.call_terminal,
-            call_context: value.call_context,
+            call_context: value.call_context.map(Box::new),
+            send_cost: value.send_cost,
         }
     }
 }
@@ -484,7 +493,8 @@ impl serde::Serialize for GatewaySubmitFrame {
                 wake_id: self.wake_id.as_deref(),
                 call_ref: self.call_ref.as_deref(),
                 call_terminal: self.call_terminal.as_deref(),
-                call_context: self.call_context.as_ref(),
+                call_context: self.call_context.as_deref(),
+                send_cost: self.send_cost.as_ref(),
             },
             serializer,
         )
@@ -590,8 +600,15 @@ pub enum GatewayClientFrame {
     PushRouteDeregister {
         request: Box<super::GatewayPushRouteDeregistrationFrame>,
     },
+    PushRouteTest {
+        request: Box<super::GatewayPushRouteTestFrame>,
+    },
     VoiceLease {
         request: Box<ramflux_protocol::VoiceLeaseFrame>,
+    },
+    /// Signed empty relay-credential request on the live session.
+    TurnCredential {
+        request: Box<ramflux_protocol::TurnCredentialFrame>,
     },
     Attachment {
         request: Box<ramflux_protocol::attachment_wire::AttachmentFrame>,
@@ -620,6 +637,24 @@ pub enum GatewayClientFrame {
     PrincipalManifestFetch {
         principal_id: String,
     },
+    /// Publish this device's MLS `KeyPackages` (one-time and last-resort).
+    KeyPackagePublish {
+        request: crate::mls::key_packages::KeyPackagePublishRequest,
+    },
+    /// What the node stores for this device; the answer says whether to top up.
+    KeyPackageStatus {},
+    /// One `KeyPackage` per device of `anchor` (the own home; peers use the public endpoint).
+    KeyPackageFetch {
+        anchor: String,
+    },
+    /// One `dm_order` operation (`submit`, `since`, `status`) for a DM or self group.
+    /// `orderer_node` is the home of the group's orderer anchor when that is not the own home;
+    /// absent means the own node orders.
+    DmOrder {
+        request: crate::mls::order::DmOrderOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orderer_node: Option<String>,
+    },
     RelayTokenV3Issue {
         request: Box<GatewayRelayTokenV3IssueRequest>,
     },
@@ -643,6 +678,42 @@ pub enum GatewayClientFrame {
     },
     /// Ask the gateway to re-admit the live native custody grant. A heartbeat does not.
     GrantRenew,
+    /// Node-local push policy of this device: class and mute (CENTRAL K9).
+    DevicePolicy {
+        device_class: GatewayDeviceClass,
+        muted: bool,
+    },
+    /// "User active now" (K10).
+    Activity {},
+    /// Notification state is empty on this device (K12).
+    NotificationsCleared {},
+    /// First frame of a group member session. Anonymous: no account, device, `Open` or `Auth`.
+    GroupOpen {
+        group_id: String,
+        open_token: String,
+        nonce: String,
+    },
+    /// First frame of a group ident session. `group_id` is all-zero for create.
+    GroupIdent {
+        group_id: String,
+    },
+    /// One group operation. `body` is base64url and empty when the op has none.
+    Group {
+        request_id: String,
+        op: String,
+        #[serde(default)]
+        body: String,
+    },
+}
+
+/// Device class as the node stores it (closed set, node-local; never sent to the centre).
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayDeviceClass {
+    Phone,
+    Tablet,
+    Desktop,
+    Terminal,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
@@ -663,8 +734,21 @@ pub enum GatewayServerFrame {
         request_id: String,
         removed: u64,
     },
+    /// Answer of the own-device push test. `queued` means accepted into the wake queue.
+    PushRouteTested {
+        request_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
+    },
     VoiceLease {
         response: Box<ramflux_protocol::VoiceLeaseResponse>,
+    },
+    /// TURN REST credentials, or a typed refusal that carries no secret.
+    TurnCredentials {
+        response: Box<ramflux_protocol::TurnCredentialResponse>,
     },
     Attachment {
         response: Box<ramflux_protocol::attachment_wire::AttachmentReplyFrame>,
@@ -690,6 +774,18 @@ pub enum GatewayServerFrame {
     IdentityRegistrationRejected {
         reason_code: ramflux_protocol::IdentityDirectoryReason,
     },
+    KeyPackagePublished {
+        response: crate::mls::key_packages::KeyPackagePublishOutcome,
+    },
+    KeyPackageStatus {
+        response: crate::mls::key_packages::KeyPackageStatusResponse,
+    },
+    KeyPackages {
+        response: crate::mls::key_packages::KeyPackageFetchResponse,
+    },
+    DmOrder {
+        reply: crate::mls::order::DmOrderReply,
+    },
     PrekeyPublished {
         response: SdkPrekeyResponse,
     },
@@ -714,6 +810,8 @@ pub enum GatewayServerFrame {
     Heartbeat {
         now: u64,
     },
+    /// Another device of this account read its notifications (K12 in-band clear).
+    NotificationsCleared {},
     Drain {
         session_id: String,
         reason: String,
@@ -721,6 +819,12 @@ pub enum GatewayServerFrame {
     InBandWake {
         target_delivery_id: String,
         delivery_class: ramflux_protocol::DeliveryClass,
+    },
+    /// Key set the node relays mid-session (central mode); the SDK verifies it before use.
+    PushKeyset {
+        key_id: String,
+        body: String,
+        sig: String,
     },
     Ephemeral {
         envelope: ramflux_protocol::Envelope,
@@ -746,6 +850,39 @@ pub enum GatewayServerFrame {
     GrantRenewed {
         expires_at: u64,
     },
+    /// Answer to `GroupOpen` or `GroupIdent`.
+    GroupOpened {
+        status: String,
+    },
+    /// Answer to one `Group` operation.
+    GroupReply {
+        request_id: String,
+        reply: GroupHostReply,
+    },
+    /// A subscribed member session: the log grew; the client reads it.
+    GroupLogGrew {
+        log_seq: u64,
+    },
+}
+
+/// Router reply carried by [`GatewayServerFrame::GroupReply`]. Duplicated here so the SDK does not
+/// depend on node-core. Field names match `group_wire::GroupHostReply`.
+#[derive(Clone, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+pub struct GroupHostReply {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    /// Current token epoch on a stale-token refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub te: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_pk: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]

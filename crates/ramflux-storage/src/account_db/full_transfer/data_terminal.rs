@@ -35,6 +35,10 @@ impl AccountDb {
             "INSERT INTO data_terminal VALUES(1,?1) ON CONFLICT(singleton) DO NOTHING",
             rusqlite::params![reason],
         )?;
+        // A terminal data opportunity keeps no AuthPSK secret; an all-zero PSK is refused on restore.
+        stage
+            .connection
+            .execute("UPDATE resume SET transfer_psk=zeroblob(32) WHERE singleton=1", [])?;
         super::stage::sync_stage(&stage.directory)
     }
     /// Reclaim only an unprepared terminal DATA stage after its async owners are drained.

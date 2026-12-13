@@ -95,6 +95,8 @@ pub(crate) fn manifest(client: &RamfluxClient) -> Result<SdkDeviceManifestRespon
                 device.device_id, device.device_epoch
             ),
         }],
+        send_cost: None,
+        reach: None,
     };
     sign_manifest(root, &mut manifest, 1)?;
     Ok(manifest)

@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Closed CLI outcome categories. A failure prints one typed class line (an allow-listed code,
-//! a fixed passphrase-policy sentence, or an HTTP status). Free-form diagnostic text, tokens
-//! and identifiers never reach stderr. The passphrase sentence never includes the passphrase.
+//! a fixed local/precondition or passphrase-policy sentence, or an HTTP status). Received
+//! free-form diagnostic text, tokens and identifiers never reach stderr.
 use super::{LocalResult, Outcome, RfError};
 pub(super) fn code(value: Option<&str>) -> i32 {
     match value {
@@ -16,6 +16,11 @@ pub(super) fn code(value: Option<&str>) -> i32 {
         Some(_) => 2,
     }
 }
+pub(super) fn cancelled(result: &LocalResult) -> bool {
+    matches!(&result.outcome, Outcome::Update { value }
+        if value.phase == "cancelled" && matches!(value.result.as_deref(), None | Some("Retired")))
+}
+
 pub(super) fn outcome(result: &LocalResult) -> i32 {
     match &result.outcome {
         Outcome::Begin { .. } => 0,
@@ -77,6 +82,15 @@ const KNOWN_CODES: &[&str] = &[
     "IdempotencyConflict",
     "PayloadTooLarge",
     "FrameLimit",
+    "credential_input_refused",
+    "InvalidAccountCode",
+    "ItestNoninteractiveDisabled",
+    "pairing_tls_required",
+    "pairing_forwarded_client_invalid",
+    "pairing_request_rejected",
+    "pairing_method_not_allowed",
+    "pairing_endpoint_not_found",
+    "pairing_node_unavailable",
 ];
 /// The fixed category for a code outside the allowlist.
 const UNKNOWN: &str = "unknown";
@@ -107,14 +121,18 @@ fn is_echoable_code(code: &str) -> bool {
 }
 
 /// A short typed class for a failed pairing command, safe to print: an allow-listed code name,
-/// the fixed passphrase-policy sentence, or `HTTP <status>` for a pairing HTTPS refusal, else
+/// a fixed local/precondition or passphrase-policy sentence, or `HTTP <status>` for HTTPS, else
 /// `unknown`, or `unknown (<code>)` for an unlisted local-bus refusal code. No received text is
 /// echoed.
 pub(super) fn class(error: &RfError) -> String {
     use ramflux_sdk::SdkError;
     match error {
+        RfError::PairingMessage(message) => (*message).to_owned(),
+        RfError::Io(error) => format!("Local I/O error: {}", error.kind()),
+        RfError::Json(_) => "Invalid pairing JSON.".to_owned(),
         RfError::Sdk(SdkError::PairingCode(code)) => known(code).to_owned(),
         RfError::Sdk(SdkError::PassphrasePolicy(error)) => error.user_message(),
+        RfError::Sdk(SdkError::NetworkingPending) => "NetworkingPending".to_owned(),
         RfError::Sdk(SdkError::GatewayWriterBusy) => "GatewayWriterBusy".to_owned(),
         RfError::Sdk(SdkError::LocalBusRefused { code, message, .. }) => http_status(message)
             .map_or_else(|| refused_class(code), |status| format!("HTTP {status}")),
@@ -141,6 +159,11 @@ fn http_status(message: &str) -> Option<u16> {
     digits.parse::<u16>().ok().filter(|status| (100..=599).contains(status))
 }
 pub(super) fn failure(error: RfError) -> RfError {
+    if class(&error) == "NetworkingPending" {
+        eprintln!(
+            "Pairing guidance: Check account status. A fresh content restore must explicitly complete account recovery before issuing a pairing invitation. Recovery revokes all old active devices. An authorized device may still be publishing or connecting; wait for networking to become live."
+        );
+    }
     if !matches!(error, RfError::PairingExit { .. }) {
         eprintln!("Pairing error: {}", class(&error));
     }

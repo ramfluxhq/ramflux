@@ -157,6 +157,49 @@ impl UnverifiedStaging {
     }
 }
 
+/// One segment whose ciphertext matched the committed manifest digest and whose
+/// AEAD tag opened. Playback may copy these bytes. This is not a verified file:
+/// [`VerifiedPlaintext`] still requires every segment and the whole plaintext
+/// digest. There is no conversion from [`UnverifiedStaging`].
+#[must_use = "authenticated plaintext is wiped on drop"]
+pub struct AuthenticatedSegment {
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+impl AuthenticatedSegment {
+    /// # Errors
+    /// Returns [`SegmentError::Authentication`] when the committed digest or the
+    /// AEAD tag does not match. That error carries no plaintext. A segment the
+    /// layout cannot describe returns [`SegmentError::Format`].
+    pub fn open(
+        key: &[u8; 32],
+        object_id: &[u8; 32],
+        layout: SegmentLayout,
+        index: u64,
+        ciphertext: &[u8],
+        committed_digest: &[u8; 32],
+    ) -> Result<Self, SegmentError> {
+        let actual = segment_digest(ciphertext)?;
+        if actual != *committed_digest {
+            return Err(SegmentError::Authentication);
+        }
+        let staging = open_segment(key, object_id, layout, index, ciphertext)?;
+        let expected = layout.segment_plaintext_length(index)?;
+        let len = u64::try_from(staging.bytes.len()).map_err(|_| SegmentError::Authentication)?;
+        if staging.index != index || staging.object_id != *object_id || len != expected {
+            return Err(SegmentError::Authentication);
+        }
+        Ok(Self { bytes: staging.bytes })
+    }
+
+    /// Borrow the authenticated segment plaintext. The caller copies the requested
+    /// span and drops this value so the rest is wiped.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Proof that all ordered segments matched the authenticated inner plaintext
 /// digest. P16 must consume this token and bind its staging file to these exact
 /// identities before atomic export. There is no public constructor or clone.

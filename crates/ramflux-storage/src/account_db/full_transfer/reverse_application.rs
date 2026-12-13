@@ -253,6 +253,7 @@ mod tests {
             transfer_id: record.transfer_id.clone(),
             base_manifest_hash: record.base_manifest_hash.clone(),
             base_record_hash: record.base_record_hash.clone(),
+            transfer_psk: record.transfer_psk.clone(),
         };
         let catalog = super::super::full_transfer_catalog()
             .iter()

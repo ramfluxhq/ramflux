@@ -2,11 +2,10 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Construct device identities only at the account's authenticated authority boundary.
-use super::{invalid, record_key};
+use super::invalid;
 use crate::client::identity_authority::HeadUse;
 use crate::{GatewayInboxEntry, RamfluxClient, SdkError, prekey::SdkDeviceManifestResponse};
 use ramflux_crypto::RootQualifiedDeviceRef;
-use ramflux_protocol::SignedDeviceSetRecord;
 impl RamfluxClient {
     /// Return the current device identity authenticated by this account's owned root.
     /// # Errors
@@ -98,17 +97,7 @@ impl RamfluxClient {
             .client_record("identity", principal)?
             .and_then(|record| record["contact_identity_commitment"].as_str().map(str::to_owned))
         {
-            if let Some(authority) =
-                self.current_custody_authority(&root, crate::custody::network_now()?)?
-            {
-                if authority.envelope().body.principal_id != principal {
-                    return Err(invalid("peer custody principal mismatch"));
-                }
-                return self.device_identity_for_root(&root, name);
-            }
-            if self.observed_device_set(&root)?.is_none_or(|set| set.principal_id != principal) {
-                return Err(invalid("peer signed-set principal mismatch"));
-            }
+            self.custody_message_roster(&root, principal)?.ok_or(SdkError::NetworkingPending)?;
             return self.device_identity_for_root(&root, name);
         }
         let manifest: crate::prekey::SdkDeviceManifestResponse = self
@@ -156,51 +145,11 @@ impl RamfluxClient {
         {
             return Ok(RootQualifiedDeviceRef::for_owned_account_device(own, device)?);
         }
-        let now = u64::try_from(crate::time::now_unix_timestamp())
-            .map_err(|_| invalid("invalid authority clock"))?;
-        if let Some(authority) = self.current_custody_authority(root, now)? {
-            return Ok(RootQualifiedDeviceRef::from_custody_record(&authority, device)?);
-        }
-        let db = self.account_db()?;
-        let record: SignedDeviceSetRecord =
-            db.load_actor_state(&record_key(root))?.ok_or_else(|| {
-                SdkError::InboundPending("signed device authority unavailable".into())
-            })?;
-        let public = if let Some(own) = &self.identity_root
-            && ramflux_crypto::identity_root_commitment(&own.signing_key.verifying_key()) == root
-        {
-            own.signing_key.verifying_key()
-        } else {
-            let manifest: SdkDeviceManifestResponse = if let Some(manifest) =
-                db.load_actor_state(&format!("identity/manifest-root/{root}"))?
-            {
-                manifest
-            } else {
-                self.legacy_root_manifest(root, &record.principal_id)?.ok_or_else(|| {
-                    SdkError::InboundPending("verified root manifest unavailable".into())
-                })?
-            };
-            if manifest.principal_commitment != root {
-                return Err(invalid("manifest root mismatch"));
-            }
-            ramflux_crypto::verifying_key_from_base64url(&manifest.root_public_key)?
-        };
-        if record.principal_commitment != root {
-            return Err(invalid("signed authority root mismatch"));
-        }
-        Ok(RootQualifiedDeviceRef::from_signed_device_set(&public, &record, device)?)
-    }
-    fn legacy_root_manifest(
-        &self,
-        root: &str,
-        principal: &str,
-    ) -> Result<Option<SdkDeviceManifestResponse>, SdkError> {
-        Ok(self
-            .account_db()?
-            .load_actor_state::<SdkDeviceManifestResponse>(&format!(
-                "identity/manifest/{principal}"
-            ))?
-            .filter(|manifest| manifest.principal_commitment == root))
+        let authority =
+            self.current_custody_authority(root, crate::custody::network_now()?)?.ok_or_else(
+                || SdkError::InboundPending("custody device authority unavailable".into()),
+            )?;
+        Ok(RootQualifiedDeviceRef::from_custody_record(&authority, device)?)
     }
     pub(crate) fn device_identity_from_manifest(
         manifest: &SdkDeviceManifestResponse,
@@ -215,12 +164,7 @@ impl RamfluxClient {
             )?;
             return Ok(RootQualifiedDeviceRef::from_custody_record(&authority, name)?);
         }
-        let public = ramflux_crypto::verifying_key_from_base64url(&manifest.root_public_key)?;
-        Ok(RootQualifiedDeviceRef::from_signed_device_set(
-            &public,
-            manifest.signed_device_set.as_ref().ok_or_else(|| invalid("missing signed set"))?,
-            name,
-        )?)
+        Err(SdkError::CustodyModeDowngrade)
     }
     pub(crate) fn authenticated_device_identity(
         &self,

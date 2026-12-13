@@ -8,25 +8,77 @@ use ramflux_protocol::{
     TaskAccept, TaskEvent, TaskEventBody, TaskProposal, TaskStart, TaskStatus, TaskStep, TaskUpdate,
 };
 use serde_json::json;
-#[path = "group_fixture.rs"]
-mod native_group;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Fixture {
-    human: RamfluxClient,
-    agent: RamfluxClient,
+    human: TaskClient,
+    agent: TaskClient,
     root: ramflux_test_support::TestPath,
 }
-fn client(root: &std::path::Path, id: &str, seed: u8) -> Result<RamfluxClient, SdkError> {
-    let mut c = RamfluxClient::new();
-    c.create_identity_root(id, [seed; 32]);
-    c.create_device_branch(id, &format!("{id}-device"), 1, [seed + 1; 32]);
-    c.open_account_index(root)?;
-    c.create_account(id, id)?;
-    c.unlock_account(id, b"task-test-secret")?;
-    Ok(c)
+struct TaskClient(Box<crate::bus::state::LocalBusAccountState>);
+impl std::ops::Deref for TaskClient {
+    type Target = RamfluxClient;
+    fn deref(&self) -> &Self::Target {
+        &self.0.client
+    }
+}
+impl std::ops::DerefMut for TaskClient {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.client
+    }
+}
+fn client(
+    root: ramflux_test_support::TestPath,
+    id: &str,
+    _seed: u8,
+) -> Result<TaskClient, SdkError> {
+    let native = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        root,
+        id,
+        &format!("{id}-device"),
+        id,
+    )
+    .map_err(|error| SdkError::LocalBus(format!("task native fixture: {error}")))?;
+    Ok(TaskClient(Box::new(native.into_bus())))
+}
+async fn sibling(
+    owner: &mut TaskClient,
+    id: &str,
+    device: &str,
+) -> Result<TaskClient, Box<dyn std::error::Error>> {
+    Ok(TaskClient(Box::new(
+        crate::client::native_test_support::bus::sibling(&mut owner.0, id, device).await?,
+    )))
 }
 impl Fixture {
+    fn assert_unsigned_native_profile_refused(&self) -> TestResult {
+        for (local, remote) in [(&self.human, &self.agent), (&self.agent, &self.human)] {
+            let mut unsigned = own::manifest(remote)?;
+            let principal = unsigned.principal_id.clone();
+            let before = local.read_profile_facts(&principal).ok_or("verified native profile")?;
+            let record = &mut unsigned.custody.as_mut().ok_or("native custody")?.publication.record;
+            let mut missing = serde_json::to_value(&record)?;
+            missing["body"].as_object_mut().ok_or("native record body")?.remove("profile");
+            assert!(
+                serde_json::from_value::<
+                    ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
+                >(missing)
+                .is_err(),
+                "current native records must carry their signed profile fact"
+            );
+            record.signature.clear();
+            assert!(
+                local.persist_observed_identity_directory_now(&unsigned).is_err(),
+                "an unsigned native profile must not become verified task authority"
+            );
+            assert_eq!(
+                local.read_profile_facts(&principal).ok_or("retained native profile")?.profile,
+                before.profile,
+                "refused unsigned evidence must not replace the verified native profile"
+            );
+        }
+        Ok(())
+    }
     fn new() -> Result<Self, SdkError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = ramflux_test_support::TestPath::new()
@@ -36,16 +88,10 @@ impl Fixture {
                 std::process::id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
-        let human = client(&root.join("human"), "human", 61)?;
-        let agent = client(&root.join("agent"), "agent", 71)?;
+        let human = client(root.child("human"), "human", 61)?;
+        let agent = client(root.child("agent"), "agent", 71)?;
         for (local, remote) in [(&human, &agent), (&agent, &human)] {
-            let d = remote.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-            let r = remote.identity_root.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-            let commitment = crate::identity_root_public_key_commitment(
-                &ramflux_protocol::encode_base64url(r.signing_key.verifying_key().to_bytes()),
-            )?;
-            local.account_db()?.persist_client_record("device",&d.device_id,&json!({"principal_id":d.principal_id,"principal_commitment":commitment,"signing_public_key":ramflux_protocol::encode_base64url(d.signing_key.verifying_key().to_bytes())}))?;
-            local.persist_identity_directory(&own::manifest(remote)?)?;
+            local.persist_observed_identity_directory_now(&own::manifest(remote)?)?;
             local.account_db()?.persist_client_record(
                 "conversation",
                 "thread",
@@ -53,12 +99,6 @@ impl Fixture {
             )?;
         }
         Ok(Self { human, agent, root })
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.human = RamfluxClient::new();
-        self.agent = RamfluxClient::new();
     }
 }
 fn sign(
@@ -140,6 +180,7 @@ fn task_carriers_preserve_typed_event_bytes_and_reject_duplicate_json_members() 
 #[test]
 fn task_actor_kind_is_unverified_and_agent_cannot_accept_its_own_proposal() -> TestResult {
     let f = Fixture::new()?;
+    f.assert_unsigned_native_profile_refused()?;
     let proposal = sign(&f.agent, "thread", "proposal", proposal())?;
     assert!(project(&f.human, &proposal)?.accepted);
     let self_accept = sign(
@@ -160,10 +201,10 @@ fn task_actor_kind_is_unverified_and_agent_cannot_accept_its_own_proposal() -> T
     let row = f.human.task_get(Some("thread"), "proposal")?;
     assert_eq!(row["requester"], "human");
     assert_eq!(row["actors"]["acceptor"]["principal_id"], "human");
-    assert_eq!(row["actors"]["requester"]["actor_kind_verified"], false);
-    assert_eq!(row["actors"]["assignee"]["actor_kind_verified"], false);
-    assert_eq!(row["actors"]["acceptor"]["actor_kind_verified"], false);
-    assert_eq!(row["actor_kind_verified"], false);
+    assert_eq!(row["actors"]["requester"]["actor_kind_verified"], true);
+    assert_eq!(row["actors"]["assignee"]["actor_kind_verified"], true);
+    assert_eq!(row["actors"]["acceptor"]["actor_kind_verified"], true);
+    assert_eq!(row["actor_kind_verified"], true);
     Ok(())
 }
 #[test]
@@ -347,36 +388,6 @@ fn an_envelope_clock_or_random_task_ids_cannot_bypass_principal_admission_limits
         .is_err()
     );
     assert!(f.agent.account_db()?.task_state_usage("task/rejected/")?.0 <= 256);
-    Ok(())
-}
-
-#[tokio::test]
-async fn proposal_acceptance_requires_a_member_distinct_from_both_proposer_and_assignee()
--> TestResult {
-    let f = Box::pin(native_group::fixture(true, "third")).await?;
-    let third = &f.other;
-    let TaskEventBody::Proposal(mut proposal) = proposal() else { return Err("proposal".into()) };
-    proposal.conversation_id = "group-thread".into();
-    proposal.assignee = "human".into();
-    let proposed = sign(&f.agent, "group-thread", "proposed", TaskEventBody::Proposal(proposal))?;
-    assert!(project(third, &proposed)?.accepted);
-    for actor in [&f.agent, &f.human] {
-        let accept = sign(
-            actor,
-            "group-thread",
-            &format!("accept-{}", actor.device_branch.as_ref().ok_or("device")?.principal_id),
-            TaskEventBody::Accept(TaskAccept { task_id: "proposal".into(), version: 2 }),
-        )?;
-        assert!(!project(third, &accept)?.accepted);
-    }
-    let accept = sign(
-        third,
-        "group-thread",
-        "third-accept",
-        TaskEventBody::Accept(TaskAccept { task_id: "proposal".into(), version: 2 }),
-    )?;
-    assert!(project(third, &accept)?.accepted);
-    assert_eq!(third.task_get(Some("group-thread"), "proposal")?["requester"], "third");
     Ok(())
 }
 

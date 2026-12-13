@@ -77,5 +77,33 @@ try{
   const initial=JSON.parse(await readFile(new URL('../fixtures/'+name+'.tree.json',import.meta.url)));
   const removed=fixture.card.suspend();await tick();answer(fixture.worker,{session:1,version:version+1,value:{schema:'ramflux.card.mutations.v1',session:1,previous_version:version,version:version+1,signed_version:2,signed_hash:'shown',edit_seq:0,mutations:initial.nodes.toReversed().map(node=>({op:'remove',key:node.key})),host_slots:[]}});await removed;assert.equal(fixture.root.childElementCount,0);fixture.card.dispose();
  }
+ {
+  // Widened catalog fields render through the same adapter path.
+  const widened=view();const opening=widened.card.open('{}');await tick();
+  const six=Array.from({length:6},(_,i)=>({id:'s'+i,label:'S'+i,tone:6-i,points:Array.from({length:32},(_,p)=>({label:'p'+p,value:p*(i+1)}))}));
+  const pie=[{id:'share',label:'Share',points:[{label:'A',value:3},{label:'B',value:1},{label:'C',value:0}]}];
+  answer(widened.worker,batch(0,1,[up(n('root','Column')),
+   up(n('line','Chart',undefined,{kind:'line',unit:'ms',scale:1,series:six}),'root',0),
+   up(n('pie','Chart',undefined,{kind:'pie',unit:'%',scale:1,series:pie}),'root',1),
+   up(n('donut','Chart',undefined,{kind:'donut',unit:'%',scale:1,series:pie}),'root',2),
+   up(n('grid','Table',undefined,{columns:Array.from({length:6},(_,i)=>({key:'c'+i,label:'C'+i,align:['start','center','end'][i%3]})),rows:[{key:'r',cells:[1,'two',true,4,5,6]}]}),'root',3),
+   up(n('delete','Button',undefined,{variant:'danger',accessibility:{live:'off',label:'Delete'}}),'root',4),
+   up(n('wifi','CheckBox',true,{label:'Wi-Fi',variant:'toggle'}),'root',5),
+   up(n('speed','ChoicePicker',['fast'],{label:'Speed',variant:'mutuallyExclusive',options:[{label:'Fast',value:'fast',description:'Uses more data',variant:'danger'}]}),'root',6),
+   up(n('job','Task',undefined,{title:'Build',taskRef:'t',requester:'a',owner:'b',status:'running',progress:null,steps:[{id:'one',text:'Compile',status:'running',detail:'3 of 5 crates'}]}),'root',7)]));await opening;
+  const root=widened.root;
+  assert.equal(root.querySelectorAll('.rf-chart__line').length,6,'six line series');
+  assert(root.querySelector('.rf-chart__line.rf-chart__series-5'),'tone 6 selects the sixth host colour');
+  assert.equal(root.querySelectorAll('[data-card-key=pie] path.rf-chart__slice').length,2,'pie draws one arc per positive share');
+  assert.equal(root.querySelectorAll('[data-card-key=donut] path.rf-chart__slice').length,2,'donut draws arcs');
+  assert.equal(root.querySelectorAll('.rf-table th[data-align=center]').length,2,'column alignment reaches header cells');
+  assert.equal(root.querySelectorAll('.rf-table td[data-align=end]').length,2,'column alignment reaches body cells');
+  assert(root.querySelector('.rf-button--danger'),'danger button style');
+  assert(root.querySelector('.rf-check--toggle[role=switch]'),'toggle check box');
+  assert(root.querySelector('.rf-choice__option--danger'),'option variant hint');
+  assert(root.querySelector('.rf-choice__description')?.textContent.includes('Uses more data'),'option description');
+  assert(root.querySelector('.rf-task__step-detail')?.textContent.includes('3 of 5 crates'),'step detail');
+  widened.card.dispose();
+ }
  await window.happyDOM.close();console.log('WEB_ADAPTER_TESTS_OK');
 }finally{clearTimeout(deadline);await rm(directory,{recursive:true,force:true})}

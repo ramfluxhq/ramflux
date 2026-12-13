@@ -149,6 +149,12 @@ class RenderedComposeInputTests(unittest.TestCase):
                     inputs["RAMFLUX_FEDERATION_ADMIN_LOOPBACK_PORT"] = "59487"
                 if path.name == "docker-compose.router-admin.yml":
                     inputs["RAMFLUX_ROUTER_ADMIN_PORT"] = "59488"
+                if path.name == "docker-compose.turn.yml":
+                    inputs.update(RAMFLUX_TURN_GID="0", RAMFLUX_TURN_CONFIG_DIR="/fixture/turn",
+                                  RAMFLUX_TURN_CERT_DIR="/fixture/turn-tls",
+                                  RAMFLUX_TURN_URLS="turn:turn.example.org:3478?transport=udp,"
+                                  "turn:turn.example.org:3478?transport=tcp,"
+                                  "turns:turn.example.org:5349?transport=tcp")
                 if path.name == "docker-compose.itest.custody-quota.yml":
                     inputs["RF_COMPOSE_CUSTODY_NEW_PRINCIPALS_PER_PREFIX_PER_DAY"] = "16"
                 unset = self.render(command, files, inputs)

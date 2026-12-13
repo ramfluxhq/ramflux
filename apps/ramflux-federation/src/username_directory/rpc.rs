@@ -177,7 +177,6 @@ fn client_config(
     node: &ramflux_node_core::NodeServiceConfig,
     ca: &[u8],
 ) -> Result<rustls::ClientConfig> {
-    let _installed = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     for cert in tls::certs(ca)? {
         roots.add(cert)?;
@@ -189,7 +188,7 @@ fn client_config(
         16384,
     )?))?
     .ok_or_else(|| error("username TLS client key"))?;
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = ramflux_transport::tls_client_config_builder()?
         .with_root_certificates(roots)
         .with_client_auth_cert(certificates, key)?;
     config.alpn_protocols = vec![tls::ALPN.to_vec()];

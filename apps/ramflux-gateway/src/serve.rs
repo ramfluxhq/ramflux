@@ -31,6 +31,7 @@ pub(crate) struct GatewayListenerContext {
     pub(crate) state: Arc<Mutex<ramflux_node_core::GatewayState>>,
     pub(crate) store: Arc<ramflux_node_core::GatewayRedbStore>,
     pub(crate) hub: Arc<GatewaySessionHub>,
+    pub(crate) frame_budget: Arc<ramflux_transport::InboundFrameBudget>,
 }
 
 pub(crate) fn serve_gateway_quic(
@@ -53,6 +54,27 @@ pub(crate) fn serve_gateway_quic(
     let tcp_addr = gateway_tcp_listen_addr(config)?;
     let tcp_addr: SocketAddr = tcp_addr.parse()?;
     let tcp_server_config = ramflux_transport::tcp_gateway_server_config(&tls)?;
+    let gateway = config.gateway.as_ref();
+    let tcp_admission = crate::connection_admission::ConnectionAdmission::tcp_tls(
+        gateway.map(|gateway| gateway.tcp_tls).unwrap_or_default(),
+    )?;
+    let quic_admission = crate::connection_admission::ConnectionAdmission::quic(
+        gateway.map(|gateway| gateway.quic).unwrap_or_default(),
+    )?;
+    let (budget, per_source) = gateway.map_or(
+        (
+            ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES,
+            ramflux_node_core::DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES,
+        ),
+        |gateway| {
+            (gateway.inbound_frame_budget_bytes, gateway.inbound_frame_budget_per_source_bytes)
+        },
+    );
+    let frame_budget = ramflux_transport::InboundFrameBudget::new(
+        usize::try_from(budget)?,
+        usize::try_from(per_source)?,
+        crate::ingress_log::record_frame_budget_refusal,
+    )?;
     let gateway_id = gateway_instance_id_from_env();
     crate::state::validate_gateway_mesh_identity(config, &gateway_id)?;
     let peers = gateway_peer_directory_from_env(config, &gateway_id)?;
@@ -66,6 +88,7 @@ pub(crate) fn serve_gateway_quic(
         state,
         store,
         hub: Arc::new(GatewaySessionHub::default()),
+        frame_budget,
     };
     crate::retention::start(context.clone())?;
     if let Some(forward_listen_addr) = gateway_forward_listen_addr(config, &context.peers) {
@@ -79,12 +102,23 @@ pub(crate) fn serve_gateway_quic(
         Ok("compio") => {
             #[cfg(all(target_os = "linux", feature = "compio-gateway"))]
             {
+                // Test-only runtime: refusing would break its existing itest setup.
+                tracing::warn!(
+                    "compio gateway QUIC runtime does not enforce [gateway.quic] caps, Retry or the inbound frame budget"
+                );
                 crate::compio_gateway::serve_gateway_compio_quic(
                     addr,
                     tls.clone(),
                     context.clone(),
                 )?;
-                spawn_gateway_tcp_tls_thread(tcp_addr, tcp_server_config, context)?;
+                spawn_gateway_tcp_tls_thread(
+                    TcpTlsListener {
+                        addr: tcp_addr,
+                        server_config: tcp_server_config,
+                        admission: tcp_admission,
+                    },
+                    context,
+                )?;
                 return Ok(());
             }
             #[cfg(not(all(target_os = "linux", feature = "compio-gateway")))]
@@ -97,14 +131,34 @@ pub(crate) fn serve_gateway_quic(
         Ok("tokio" | "quinn") | Err(_) => {}
         Ok(other) => return Err(anyhow::anyhow!("unsupported gateway QUIC runtime {other}")),
     }
-    spawn_gateway_quic_and_tcp_tls_thread(addr, server_config, tcp_addr, tcp_server_config, context)
+    spawn_gateway_quic_and_tcp_tls_thread(
+        QuicListener { addr, server_config, admission: quic_admission },
+        TcpTlsListener {
+            addr: tcp_addr,
+            server_config: tcp_server_config,
+            admission: tcp_admission,
+        },
+        context,
+    )
+}
+
+/// The TCP-TLS listener's address, TLS configuration and connection caps.
+struct TcpTlsListener {
+    addr: SocketAddr,
+    server_config: rustls::ServerConfig,
+    admission: Arc<crate::connection_admission::ConnectionAdmission>,
+}
+
+/// The QUIC endpoint's address, configuration and connection caps.
+struct QuicListener {
+    addr: SocketAddr,
+    server_config: quinn::ServerConfig,
+    admission: Arc<crate::connection_admission::ConnectionAdmission>,
 }
 
 fn spawn_gateway_quic_and_tcp_tls_thread(
-    addr: SocketAddr,
-    server_config: quinn::ServerConfig,
-    tcp_addr: SocketAddr,
-    tcp_server_config: rustls::ServerConfig,
+    quic: QuicListener,
+    tcp: TcpTlsListener,
     context: GatewayListenerContext,
 ) -> anyhow::Result<()> {
     ramflux_node_core::spawn_service_worker("ramflux-gateway-quic", move |shutdown| {
@@ -120,8 +174,8 @@ fn spawn_gateway_quic_and_tcp_tls_thread(
         };
         tracing::info!(worker_threads, "gateway QUIC runtime configured");
         runtime.block_on(async move {
-            let quic_task = tokio::spawn(run_gateway_quic(addr, server_config, context.clone()));
-            let tcp_task = tokio::spawn(run_gateway_tcp_tls(tcp_addr, tcp_server_config, context));
+            let quic_task = tokio::spawn(run_gateway_quic(quic, context.clone()));
+            let tcp_task = tokio::spawn(run_gateway_tcp_tls(tcp, context));
             tokio::select! {
                 () = shutdown.cancelled() => {},
                 result = quic_task => match result {
@@ -159,8 +213,7 @@ fn gateway_quic_worker_threads_from_value(value: Option<&str>, default: usize) -
 
 #[cfg(all(target_os = "linux", feature = "compio-gateway"))]
 fn spawn_gateway_tcp_tls_thread(
-    tcp_addr: SocketAddr,
-    tcp_server_config: rustls::ServerConfig,
+    tcp: TcpTlsListener,
     context: GatewayListenerContext,
 ) -> anyhow::Result<()> {
     ramflux_node_core::spawn_service_worker("ramflux-gateway-tcp-tls", move |shutdown| {
@@ -176,7 +229,7 @@ fn spawn_gateway_tcp_tls_thread(
         runtime.block_on(async move {
             tokio::select! {
                 () = shutdown.cancelled() => {},
-                result = run_gateway_tcp_tls(tcp_addr, tcp_server_config, context) => {
+                result = run_gateway_tcp_tls(tcp, context) => {
                     if let Err(error) = result { tracing::error!(%error, "gateway TCP-TLS listener stopped"); }
                 }
             }
@@ -215,18 +268,18 @@ pub(crate) fn gateway_tcp_listen_addr(
 }
 
 async fn run_gateway_quic(
-    addr: SocketAddr,
-    server_config: quinn::ServerConfig,
+    quic: QuicListener,
     context: GatewayListenerContext,
 ) -> anyhow::Result<()> {
     context.hub.readiness.start_with_hub(&context.router, &context.hub, &context.gateway_id);
     crate::issued_probe::start(&context.hub, &context.router);
-    let endpoint = quinn::Endpoint::server(server_config, addr)?;
-    serve_gateway_quic_endpoint(endpoint, context).await
+    let endpoint = quinn::Endpoint::server(quic.server_config, quic.addr)?;
+    serve_gateway_quic_endpoint(endpoint, quic.admission, context).await
 }
 
 pub(crate) async fn serve_gateway_quic_endpoint(
     endpoint: quinn::Endpoint,
+    admission: Arc<crate::connection_admission::ConnectionAdmission>,
     context: GatewayListenerContext,
 ) -> anyhow::Result<()> {
     tracing::info!(addr = %endpoint.local_addr()?, "gateway QUIC session surface listening");
@@ -235,7 +288,7 @@ pub(crate) async fn serve_gateway_quic_endpoint(
     let auth_timeout = crate::session::GATEWAY_FIRST_FRAME_TIMEOUT;
     let shutdown = ramflux_node_core::service_shutdown_token();
     loop {
-        let connecting = tokio::select! {
+        let incoming = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
             incoming=endpoint.accept()=>match incoming {Some(incoming)=>incoming,None=>return Ok(())},
             event=failures.recv()=>{
@@ -243,10 +296,49 @@ pub(crate) async fn serve_gateway_quic_endpoint(
                 continue;
             }
         };
+        let permit = match admission
+            .admit(incoming.remote_address().ip(), incoming.remote_address_validated())
+        {
+            Ok(permit) => permit,
+            // Retry is stateless and a spoofed source never returns its token.
+            Err(crate::connection_admission::Refusal::Unvalidated) => {
+                crate::ingress_log::record(crate::ingress_log::Event::QuicRetry);
+                if let Err(error) = incoming.retry() {
+                    error.into_incoming().refuse();
+                }
+                continue;
+            }
+            // Refuse, not ignore: one close packet answers a client Initial of at least 1200
+            // bytes, so it cannot amplify, and an honest client learns at once.
+            Err(refusal) => {
+                crate::ingress_log::record(
+                    if refusal == crate::connection_admission::Refusal::Total {
+                        crate::ingress_log::Event::QuicRefusedTotal
+                    } else {
+                        crate::ingress_log::Event::QuicRefusedSource
+                    },
+                );
+                incoming.refuse();
+                continue;
+            }
+        };
+        let connecting = match incoming.accept() {
+            Ok(connecting) => connecting,
+            Err(error) => {
+                finish_gateway_quic_handshake(
+                    Some(std::io::Error::other(error.to_string())),
+                    &mut backoff,
+                )
+                .await;
+                continue;
+            }
+        };
         let events = events.clone();
         let context = context.clone();
         let started = std::time::Instant::now();
         tokio::spawn(async move {
+            // Held for the whole task: the handshake and the connection free it on every exit.
+            let _permit = permit;
             match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(started + auth_timeout),
                 connecting,
@@ -285,19 +377,19 @@ async fn finish_gateway_quic_handshake(
 }
 
 async fn run_gateway_tcp_tls(
-    addr: SocketAddr,
-    server_config: rustls::ServerConfig,
+    tcp: TcpTlsListener,
     context: GatewayListenerContext,
 ) -> anyhow::Result<()> {
     context.hub.readiness.start_with_hub(&context.router, &context.hub, &context.gateway_id);
     crate::issued_probe::start(&context.hub, &context.router);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    serve_gateway_tcp_listener(listener, server_config, context).await
+    let listener = tokio::net::TcpListener::bind(tcp.addr).await?;
+    serve_gateway_tcp_listener(listener, tcp.server_config, tcp.admission, context).await
 }
 
 pub(crate) async fn serve_gateway_tcp_listener(
     listener: tokio::net::TcpListener,
     server_config: rustls::ServerConfig,
+    admission: Arc<crate::connection_admission::ConnectionAdmission>,
     context: GatewayListenerContext,
 ) -> anyhow::Result<()> {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
@@ -322,10 +414,32 @@ pub(crate) async fn serve_gateway_tcp_listener(
                 continue;
             }
         };
+        // Over a cap the socket is dropped before the TLS handshake; admitted connections stay.
+        let permit = match admission.admit(remote_addr.ip(), true) {
+            Ok(permit) => permit,
+            Err(refusal) => {
+                crate::ingress_log::record(
+                    if refusal == crate::connection_admission::Refusal::Total {
+                        crate::ingress_log::Event::TcpRefusedTotal
+                    } else {
+                        crate::ingress_log::Event::TcpRefusedSource
+                    },
+                );
+                drop(stream);
+                continue;
+            }
+        };
         let started = std::time::Instant::now();
+        // A reply leaves as a length record and a body record; with Nagle the body waits one
+        // round trip for the acknowledgement of the length.
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "gateway TCP-TLS connection refused TCP_NODELAY");
+        }
         let acceptor = acceptor.clone();
         let context = context.clone();
         tokio::spawn(async move {
+            // Held for the whole task: every return below frees the connection's slots.
+            let _permit = permit;
             let tls_stream = match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(
                     started + crate::session::GATEWAY_FIRST_FRAME_TIMEOUT,
@@ -355,6 +469,7 @@ pub(crate) async fn serve_gateway_tcp_listener(
                 store: context.store,
                 hub: context.hub,
                 remote_addr,
+                frame_budget: context.frame_budget,
             };
             let stream = ramflux_transport::GatewayTcpTlsStream::Server(tls_stream);
             if (Box::pin(crate::session::handle_gateway_tcp_tls_stream(stream, context, started)))

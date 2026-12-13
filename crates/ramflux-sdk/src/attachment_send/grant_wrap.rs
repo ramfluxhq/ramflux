@@ -1,33 +1,32 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! One owner-signed grant per target, then one HPKE wrap. The manifest capability stays empty.
+//! One MLS-protected file key; per-target entries contain only relay access grants.
 //! Every step is durable and idempotent: the grant ids and signed bytes are written before the
 //! first registration, a retry registers the same id, and a finished wrap is never redone.
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use prost::Message as _;
-use ramflux_crypto::large_attachment::{KeySlotBinding, wrap_file_key};
 use ramflux_protocol::large_attachment::{
     MediaKeySlot, MediaManifest, MediaRef, QualifiedDevice, QualifiedOwner, SEGMENT_BYTES,
-    ScopedAttachmentGrant, SegmentLayout, digest,
+    SegmentLayout,
 };
 use ramflux_protocol::message::outer::{MAX_INNER_BYTES, MAX_UNPADDED_PLAINTEXT_BYTES};
 
-use super::codes::{
-    CODE_EXPIRED, CODE_LAYOUT_INVALID, CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, Refusal,
-};
+use super::codes::{CODE_LAYOUT_INVALID, CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, Refusal};
 use super::meta::{GrantRecord, Row};
-use super::plane::{self, Plane, RegisterCall};
+use super::plane::Plane;
 use super::preflight;
 use super::store::Store;
 use super::targets::MediaDevice;
 
 const NETWORK_CHUNK: u32 = 524_288;
-const READER_RIGHTS: u32 = 15;
 const GRANTS: &str = "grants.json";
 const MEDIA: &str = "media.bin";
 const INNER: &str = "inner.bin";
+// Match the account retirement association budget; historical grants can outnumber
+// the 64 current media entries after roster changes during an interrupted wrap.
+const MAX_GRANT_RECORDS: usize = 4096;
 
 pub(crate) struct WrapInput<'a> {
     pub store: &'a Store,
@@ -54,7 +53,10 @@ pub(crate) struct Wrapped {
 /// # Errors
 /// Returns a stable refusal when a grant, the Inner, or the group frame does not fit.
 pub(crate) fn wrap(input: &WrapInput<'_>) -> Result<Wrapped, Refusal> {
+    // A dropped async waiter must not let a second wrapper overwrite the first plan.
+    let _wrap = wrap_lock(input.store, &input.row.prepare_id)?;
     let mut grants = load(input.store, &input.row.prepare_id)?;
+    live(input)?;
     if let Ok(stored) = input.store.read_named(&input.row.prepare_id, MEDIA) {
         input.store.read_named(&input.row.prepare_id, INNER)?;
         let media = ramflux_protocol::message::MediaRef::decode(stored.as_slice())
@@ -62,30 +64,39 @@ pub(crate) fn wrap(input: &WrapInput<'_>) -> Result<Wrapped, Refusal> {
         let excluded = grants.into_iter().filter(|grant| grant.excluded).collect();
         return Ok(Wrapped { media, excluded });
     }
-    let (file_key, object_id) = input.store.open_secret(input.row)?;
-    plan(input, &mut grants, object_id)?;
-    save(input.store, &input.row.prepare_id, &grants)?;
+    let file_key = {
+        let _guard = input.store.lock_row(&input.row.prepare_id)?;
+        live(input)?;
+        let secret = input.store.open_secret(input.row)?;
+        plan(input, &mut grants, secret.1)?;
+        // Cancel sees either this entire durable plan or a fence that prevents the plan.
+        save(input.store, &input.row.prepare_id, &grants)?;
+        secret.0
+    };
     for index in 0..grants.len() {
-        if grants[index].excluded {
+        live(input)?;
+        if grants.get(index).ok_or(Refusal::new(CODE_SEAL_FAILED))?.excluded {
             continue;
         }
-        if grants[index].capability.is_none() {
-            register(input, &mut grants[index])?;
+        if grants.get(index).ok_or(Refusal::new(CODE_SEAL_FAILED))?.capability.is_none() {
+            register(input, grants.get_mut(index).ok_or(Refusal::new(CODE_SEAL_FAILED))?)?;
             save(input.store, &input.row.prepare_id, &grants)?;
         }
-        if grants[index].slot.is_none() {
+        if grants.get(index).ok_or(Refusal::new(CODE_SEAL_FAILED))?.slot.is_none() {
+            let grant = grants.get(index).ok_or(Refusal::new(CODE_SEAL_FAILED))?;
             let target = input
                 .targets
                 .iter()
-                .find(|target| same_device(&grants[index], target))
+                .find(|target| same_device(grant, target))
                 .ok_or(Refusal::new(CODE_SEAL_FAILED))?;
-            let slot = one_slot(input, target, &grants[index], &file_key, object_id)?;
-            grants[index].slot = Some(prost_slot(&slot).encode_to_vec());
+            let slot = one_grant(target, grants.get(index).ok_or(Refusal::new(CODE_SEAL_FAILED))?)?;
+            grants.get_mut(index).ok_or(Refusal::new(CODE_SEAL_FAILED))?.slot =
+                Some(prost_slot(&slot).encode_to_vec());
             save(input.store, &input.row.prepare_id, &grants)?;
         }
     }
     let slots = ordered_slots(input.targets, &grants)?;
-    let reference = media_ref(input, slots)?;
+    let reference = media_ref(input, slots, &file_key)?;
     let prost_media = preflight::to_prost(&reference);
     let inner = ramflux_protocol::message::Message {
         text: input.caption.to_owned(),
@@ -98,19 +109,45 @@ pub(crate) fn wrap(input: &WrapInput<'_>) -> Result<Wrapped, Refusal> {
     {
         return Err(Refusal::new(CODE_MANIFEST_TOO_LARGE));
     }
-    input.store.write_named(&input.row.prepare_id, MEDIA, &prost_media.encode_to_vec())?;
-    input.store.write_named(&input.row.prepare_id, INNER, &inner)?;
+    {
+        let _guard = input.store.lock_row(&input.row.prepare_id)?;
+        live(input)?;
+        input.store.write_named(&input.row.prepare_id, MEDIA, &prost_media.encode_to_vec())?;
+        input.store.write_named(&input.row.prepare_id, INNER, &inner)?;
+    }
     let excluded = grants.into_iter().filter(|grant| grant.excluded).collect();
     Ok(Wrapped { media: prost_media, excluded })
+}
+
+fn wrap_lock(store: &Store, prepare: &str) -> Result<std::fs::File, Refusal> {
+    let file =
+        crate::platform::fs::open_owner_only_no_follow(&store.dir(prepare).join("wrap.lock"))
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    crate::platform::fs::try_lock_exclusive(&file)
+        .map_err(|_| Refusal::new(super::codes::CODE_UPLOAD_REJECTED))?;
+    Ok(file)
+}
+
+fn live(input: &WrapInput<'_>) -> Result<(), Refusal> {
+    let row = input.store.load(&input.row.prepare_id)?;
+    super::retire::barrier_prepare(&row, input.row.generation)
 }
 
 /// The grants this prepare has recorded, registered or not.
 /// # Errors
 /// Returns `seal_failed` when the file is unreadable.
 pub(crate) fn load(store: &Store, prepare_id: &str) -> Result<Vec<GrantRecord>, Refusal> {
-    match store.read_named(prepare_id, GRANTS) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED)),
-        Err(_) => Ok(Vec::new()),
+    match std::fs::read(store.dir(prepare_id).join(GRANTS)) {
+        Ok(bytes) => {
+            let grants: Vec<GrantRecord> =
+                serde_json::from_slice(&bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+            if grants.len() > MAX_GRANT_RECORDS {
+                return Err(Refusal::new(CODE_LAYOUT_INVALID));
+            }
+            Ok(grants)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(Refusal::new(CODE_SEAL_FAILED)),
     }
 }
 
@@ -149,6 +186,9 @@ fn plan(
         if grants.iter().any(|grant| same_device(grant, target)) {
             continue;
         }
+        if grants.len() >= MAX_GRANT_RECORDS {
+            return Err(Refusal::new(super::codes::CODE_RECIPIENT_LIMIT));
+        }
         grants.push(new_grant(input, target, object_id)?);
     }
     Ok(())
@@ -159,38 +199,23 @@ fn new_grant(
     target: &MediaDevice,
     object_id: [u8; 32],
 ) -> Result<GrantRecord, Refusal> {
-    let expires_at = input.row.hard_deadline;
-    if expires_at <= input.now.saturating_add(60) {
-        return Err(Refusal::new(CODE_EXPIRED));
-    }
-    let grant_id = fresh_id()?;
-    let reference_id = reference(object_id, grant_id)?;
-    let grant = ScopedAttachmentGrant {
-        grant_id,
-        reference_id,
-        object_id,
-        manifest_hash: input.relay_hash,
-        owner: input.owner.clone(),
-        grantee: grantee(target),
-        epoch: 1,
-        rights: READER_RIGHTS,
-        issued_at: input.now,
-        expires_at,
-    };
-    let signature = input
-        .owner_key
-        .sign(&grant.signing_bytes().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?)
-        .to_bytes();
-    let signed_grant =
-        grant.signed_bytes(&signature).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    let planned = super::grant_register::plan(super::grant_register::GrantInput {
+        owner: input.owner,
+        key: input.owner_key,
+        object: object_id,
+        manifest: input.relay_hash,
+        audience: grantee(target).into(),
+        now: input.now,
+        expires_at: input.row.hard_deadline,
+    })?;
     Ok(GrantRecord {
         account_anchor: target.account_anchor.clone(),
         device_id: target.device_id.clone(),
         device_epoch: target.device_epoch,
-        grant_id,
-        reference_id,
-        signed_grant,
-        capability: None,
+        grant_id: planned.grant_id,
+        reference_id: planned.reference_id,
+        signed_grant: planned.signed_grant,
+        capability: planned.capability,
         slot: None,
         excluded: false,
     })
@@ -198,44 +223,22 @@ fn new_grant(
 
 fn register(input: &WrapInput<'_>, grant: &mut GrantRecord) -> Result<(), Refusal> {
     let upload = input.row.upload_id.ok_or(Refusal::new(CODE_SEAL_FAILED))?;
-    let call =
-        RegisterCall { upload_id: &upload, manifest: input.manifest, grant: &grant.signed_grant };
-    plane::register_ready(&call)?;
-    let capability = input.plane.register(&call)?;
-    if capability.is_empty() || capability.len() > 8192 {
-        return Err(Refusal::new(CODE_LAYOUT_INVALID));
-    }
+    let capability =
+        super::grant_register::register(input.plane, &upload, input.manifest, &grant.signed_grant)?;
     grant.capability = Some(capability);
     Ok(())
 }
 
-fn one_slot(
-    input: &WrapInput<'_>,
-    target: &MediaDevice,
-    grant: &GrantRecord,
-    file_key: &[u8; 32],
-    object_id: [u8; 32],
-) -> Result<MediaKeySlot, Refusal> {
+fn one_grant(target: &MediaDevice, grant: &GrantRecord) -> Result<MediaKeySlot, Refusal> {
     let capability = grant.capability.clone().ok_or(Refusal::new(CODE_SEAL_FAILED))?;
-    let binding = KeySlotBinding {
-        object_id,
-        relay_hash: input.relay_hash,
-        account_anchor: target.account_anchor.clone(),
-        device_id: target.device_id.clone(),
-        device_epoch: target.device_epoch,
-        grant_id: grant.grant_id,
-        reference_id: grant.reference_id,
-    };
-    let encrypted = wrap_file_key(file_key, &target.hpke_public, &binding)
-        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     Ok(MediaKeySlot {
         recipient: QualifiedDevice {
             account_anchor: target.account_anchor.clone(),
             device_id: target.device_id.clone(),
             device_epoch: target.device_epoch,
         },
-        encrypted_key: encrypted,
-        format: 1,
+        encrypted_key: Vec::new(),
+        format: 2,
         grant_id: grant.grant_id.to_vec(),
         read_capability: capability,
     })
@@ -296,8 +299,12 @@ fn same_device(grant: &GrantRecord, target: &MediaDevice) -> bool {
         && grant.device_epoch == target.device_epoch
 }
 
-fn media_ref(input: &WrapInput<'_>, slots: Vec<MediaKeySlot>) -> Result<MediaRef, Refusal> {
-    preflight::manifest_capability(&[])?;
+fn media_ref(
+    input: &WrapInput<'_>,
+    slots: Vec<MediaKeySlot>,
+    file_key: &[u8; 32],
+) -> Result<MediaRef, Refusal> {
+    preflight::manifest_capability(file_key)?;
     let length = input.row.plaintext_length.ok_or(Refusal::new(CODE_SEAL_FAILED))?;
     let layout = SegmentLayout { plaintext_length: length, network_chunk_bytes: NETWORK_CHUNK };
     let (_, cipher) = layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
@@ -312,7 +319,7 @@ fn media_ref(input: &WrapInput<'_>, slots: Vec<MediaKeySlot>) -> Result<MediaRef
         segment_digests: input.row.segment_digests.clone(),
         key_slots: slots.clone(),
         relay_origin: input.source.to_owned(),
-        read_capability: Vec::new(),
+        read_capability: file_key.to_vec(),
         expires_at: input.row.hard_deadline,
         retention_class: "relay_retained.v1".into(),
     };
@@ -345,18 +352,4 @@ fn grantee(target: &MediaDevice) -> QualifiedOwner {
         signing_public_key: target.signing_public,
         home_node_id: target.home_node_id.clone(),
     }
-}
-
-fn reference(object_id: [u8; 32], grant_id: [u8; 32]) -> Result<[u8; 32], Refusal> {
-    let mut material = [0_u8; 64];
-    material[..32].copy_from_slice(&object_id);
-    material[32..].copy_from_slice(&grant_id);
-    digest("ramflux.attachment.reference.v1", &material)
-        .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))
-}
-
-fn fresh_id() -> Result<[u8; 32], Refusal> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-    Ok(bytes)
 }

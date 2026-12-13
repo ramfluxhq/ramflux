@@ -73,7 +73,9 @@ impl Contributions {
             if header.0.op == RecordOp::Absent {
                 // Union/max restrictions outlive their absence at A. Content may remove
                 // only A's row and may never erase an independently retained B value.
-                if !rule.restrictive {
+                if !rule.restrictive
+                    && rule.id != crate::account_db::pairing::issued_revision::FAMILY
+                {
                     self.absent(tx, private, &header.0)?;
                 }
                 continue;
@@ -83,7 +85,9 @@ impl Contributions {
                 &header.0,
                 &mut bytes.get(body..).ok_or_else(invalid)?,
             )?;
-            if rule.id == "sql/account_erasure_generation" {
+            if rule.id == "sql/account_erasure_generation"
+                || rule.id == crate::account_db::pairing::issued_revision::FAMILY
+            {
                 tx.execute("INSERT INTO full_union_record(generation_nonce,owner,family,key,record) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(generation_nonce,owner,family,key) DO UPDATE SET record=excluded.record",params![self.nonce.as_slice(),self.owners[0],header.0.family,header.0.key,bytes.as_slice()])?;
             } else {
                 retain(tx, &self.nonce, &self.owners[0], &bytes)?;

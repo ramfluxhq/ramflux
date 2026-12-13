@@ -212,6 +212,17 @@
   background:var(--rf-surface)
 }
 
+.rf-button--danger {
+  background:var(--rf-danger);
+  border-color:var(--rf-danger);
+  color:var(--rf-on_danger)!important
+}
+
+.rf-button--danger:hover,.rf-button--danger:active,.rf-button--danger[data-preview=hover],.rf-button--danger[data-preview=pressed] {
+  background:var(--rf-danger);
+  opacity:.88
+}
+
 .rf-button:disabled {
   background:var(--rf-surface);
   color:var(--rf-control)!important;
@@ -437,6 +448,48 @@
 
 .rf-check:disabled[aria-checked=true] .rf-check__box {
   background:var(--rf-control)
+}
+
+.rf-check--toggle .rf-check__box {
+  position:relative;
+  inline-size:calc(var(--rf-toggle_size) * 2);
+  border-radius:var(--rf-radius_full);
+  justify-content:flex-start;
+  padding:2px
+}
+
+.rf-check--toggle .rf-check__knob {
+  inline-size:calc(var(--rf-toggle_size) - 6px);
+  block-size:calc(var(--rf-toggle_size) - 6px);
+  border-radius:var(--rf-radius_full);
+  background:var(--rf-control)
+}
+
+.rf-check--toggle[aria-checked=true] .rf-check__box {
+  justify-content:flex-end
+}
+
+.rf-check--toggle[aria-checked=true] .rf-check__knob {
+  background:var(--rf-on_primary)
+}
+
+.rf-choice__text {
+  display:flex;
+  flex-direction:column
+}
+
+.rf-choice__option--primary {
+  font-weight:600
+}
+
+.rf-choice__option--danger {
+  color:var(--rf-danger)
+}
+
+.rf-choice__description {
+  color:var(--rf-secondary);
+  font-size:var(--rf-type-meta);
+  line-height:18px
 }
 
 .rf-choice__rows {
@@ -697,6 +750,18 @@
   text-align:center
 }
 
+.rf-table td[data-align=start],.rf-table th[data-align=start] {
+  text-align:start
+}
+
+.rf-table td[data-align=center],.rf-table th[data-align=center] {
+  text-align:center
+}
+
+.rf-table td[data-align=end],.rf-table th[data-align=end] {
+  text-align:end
+}
+
 .rf-table td .rf-icon {
   inline-size:14px;
   block-size:14px
@@ -830,6 +895,17 @@
   block-size:14px
 }
 
+.rf-task__step-text {
+  display:flex;
+  flex-direction:column
+}
+
+.rf-task__step-detail {
+  color:var(--rf-secondary);
+  font-size:var(--rf-type-meta);
+  line-height:18px
+}
+
 .rf-task__step[data-status=completed] .rf-icon {
   color:var(--rf-success)
 }
@@ -959,6 +1035,32 @@
 .rf-chart__series-1 {
   --rf-series:var(--rf-chart_2);
   color:var(--rf-chart_2)
+}
+
+.rf-chart__series-2 {
+  --rf-series:var(--rf-chart_3);
+  color:var(--rf-chart_3)
+}
+
+.rf-chart__series-3 {
+  --rf-series:var(--rf-chart_4);
+  color:var(--rf-chart_4)
+}
+
+.rf-chart__series-4 {
+  --rf-series:var(--rf-chart_5);
+  color:var(--rf-chart_5)
+}
+
+.rf-chart__series-5 {
+  --rf-series:var(--rf-chart_6);
+  color:var(--rf-chart_6)
+}
+
+.rf-chart__slice {
+  fill:var(--rf-series);
+  stroke:var(--rf-surface_white);
+  stroke-width:1.5
 }
 
 .rf-chart__dot {

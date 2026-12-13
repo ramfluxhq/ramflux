@@ -24,7 +24,8 @@ pub const REGISTER_AUTHORIZATION_SCHEMA: &str = "ramflux.agent.register_authoriz
 pub const AGENT_REGISTER_VERSION: u32 = 1;
 /// Upper bound on a plan's or decision's validity window (the 300 second ceremony lifetime).
 pub const REGISTER_TTL_SECONDS: u64 = 300;
-/// Native branch capabilities at genesis; agent creation never widens them.
+/// Native branch capabilities at genesis, also the default for a user's own new device
+/// (`rf pairing begin`, `rf transfer begin`); agent creation never widens them.
 pub const GENESIS_BRANCH_CAPABILITIES: [&str; 5] = ["call", "group", "message", "register", "sync"];
 /// Upper bound on the display name, matching the `AgentProfile` responsibility bound.
 pub const MAX_DISPLAY_NAME_BYTES: usize = 256;
@@ -85,6 +86,9 @@ pub struct RegisterPlan {
     pub previous_agent_head_hash: Option<String>,
     pub previous_master_certificate_hash: Option<String>,
     pub next_range: u64,
+    /// Rf agent id of the parent. Absent is a top-level agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// Closed decision outcome; any other token refuses.
@@ -269,6 +273,12 @@ pub fn validate_register_plan(plan: &RegisterPlan) -> Result<(), ProtocolError> 
     id(&plan.request_id, "request_id")?;
     binary(&plan.owner_anchor, 32, "owner_anchor")?;
     binary(&plan.agent_anchor, 32, "agent_anchor")?;
+    if let Some(parent) = &plan.parent {
+        binary(parent, 32, "parent")?;
+        if parent == &plan.agent_anchor {
+            return Err(invalid("register plan parent"));
+        }
+    }
     binary(&plan.human_head_hash, 32, "human_head_hash")?;
     device(&plan.human_primary, "human_primary")?;
     device(&plan.desktop, "desktop")?;
@@ -545,6 +555,7 @@ mod tests {
             previous_agent_head_hash: None,
             previous_master_certificate_hash: None,
             next_range: 1,
+            parent: None,
         }
     }
 

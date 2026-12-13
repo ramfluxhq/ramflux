@@ -17,7 +17,12 @@ pub(crate) fn verify_manifest(
             expected,
             crate::custody::network_now()?,
         )?;
-        if crate::prekey::SdkDeviceManifestResponse::from_native((**native).clone())? != *manifest {
+        let mut projected =
+            crate::prekey::SdkDeviceManifestResponse::from_native((**native).clone())?;
+        // Node-attached signed send_cost and account reach are verified separately at use time.
+        projected.send_cost.clone_from(&manifest.send_cost);
+        projected.reach.clone_from(&manifest.reach);
+        if projected != *manifest {
             return Err(invalid("native directory projection mismatch"));
         }
         return Ok(());
@@ -112,6 +117,8 @@ pub(crate) fn ready_manifest(
                 // The native projection rebuilds the manifest; the fetch-start instant belongs
                 // to the network observation and must survive it.
                 ready.fetched_after = fetched_after;
+                ready.send_cost.clone_from(&manifest.send_cost);
+                ready.reach.clone_from(&manifest.reach);
                 return ready;
             }
         }

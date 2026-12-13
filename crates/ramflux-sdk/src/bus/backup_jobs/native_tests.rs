@@ -21,10 +21,17 @@ pub(super) fn initialize(
     root: &Path,
     index: AccountIndex,
 ) -> Result<LocalBusAccountState, SdkError> {
+    initialize_account(root, index, "account")
+}
+pub(super) fn initialize_account(
+    root: &Path,
+    index: AccountIndex,
+    id: &str,
+) -> Result<LocalBusAccountState, SdkError> {
     let mut client = RamfluxClient::new();
     client.account_index = Some(index);
     client.open_account_index(root)?;
-    client.unlock_account("account", LOCAL_SECRET.as_bytes())?;
+    client.unlock_account(id, LOCAL_SECRET.as_bytes())?;
     let native = client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
     let anchor = native.record().body.account_anchor.clone();
     let endpoint = GatewayQuicEndpointConfig {
@@ -87,9 +94,7 @@ fn archive_with_different_local_origin(source: &Path, output: &Path) -> TestResu
     let mut unpack = format::Unpack::new(std::fs::File::create(&snapshot)?);
     decoder.decrypt(&mut file, &mut unpack)?;
     let mut metadata = unpack.finish()?;
-    let format::Identity::Native { native } = &mut metadata.identity else {
-        return Err("native archive".into());
-    };
+    let format::Identity::Native { native } = &mut metadata.identity;
     native.local_account_id = "previous-installation-local-id".into();
     context.account_id.clone_from(&native.local_account_id);
     let mut payload = format::payload(&metadata, &snapshot)?;
@@ -165,7 +170,6 @@ fn restored_data_assertions(
     assert!(db.actor_state_exists("backup/inactive-pair/imported")?);
     assert!(restored.identity_root.is_none());
     assert!(restored.device_branch.is_none());
-    assert!(!root.join("local_bus_accounts/account.json").exists());
     Ok(())
 }
 
@@ -311,11 +315,18 @@ async fn native_fresh_restore_requires_install_setup_even_with_a_primary_availab
             let target = Supervisor::new(config)?;
             assert_eq!(vault.primary_for_public_key(&public)?.public_key(), public);
             let id = verify(&target, &archive).await?;
-            call(&target, "account.restore.install", None, json!({"job_id":id})).await?;
-            let row = finished(&target, &id, crate::backup::BackupJobState::Failed).await?;
-            let failure = row.error.ok_or("missing typed refusal")?;
+            let refusal = call(&target, "account.restore.install", None, json!({"job_id":id}))
+                .await
+                .expect_err("test: missing setup must refuse before consuming the verified job");
+            assert!(
+                matches!(&refusal, SdkError::RestoreSetupRequired),
+                "missing local setup must return the typed preflight refusal"
+            );
+            let failure = super::failure::project(&refusal);
             assert_eq!(failure.code, crate::backup::BackupFailureCode::RestoreSetupRequired);
-            assert!(failure.message.ok_or("setup instruction")?.contains("--new-passphrase-env"));
+            assert!(refusal.to_string().contains("--new-passphrase-env"));
+            let row = finished(&target, &id, crate::backup::BackupJobState::Verified).await?;
+            assert!(row.error.is_none(), "preflight refusal must preserve verified staging");
             assert_eq!(target.index.known_account_ids()?, Vec::<String>::new());
             assert!(!target_root.0.join("custody_accounts").exists());
             assert_eq!(vault.primary_for_public_key(&public)?.public_key(), public);

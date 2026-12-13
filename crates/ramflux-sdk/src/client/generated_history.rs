@@ -12,6 +12,7 @@ pub(crate) mod delivery;
 mod import;
 mod ordinary;
 mod page;
+pub(crate) use page::is_history_not_ready;
 mod pending;
 pub(crate) mod producer;
 #[cfg(test)]
@@ -22,6 +23,11 @@ pub(crate) struct Author {
     pub(crate) device: ramflux_crypto::RootQualifiedDeviceRef,
 }
 
+fn named(error: EvidenceError, check: &'static str) -> EvidenceError {
+    tracing::debug!(check, "history origin authority check failed");
+    error
+}
+
 pub(crate) fn authority(
     outer: &Value,
     manifest: &g::NativeCustodyManifest,
@@ -29,14 +35,15 @@ pub(crate) fn authority(
 ) -> Result<Author, SdkError> {
     let bad = EvidenceError::OriginCommitmentMismatch;
     let manifest: ramflux_protocol::custody::CustodyManifest =
-        ramflux_protocol::custody::decode(&manifest.canonical, 5 * 1024 * 1024).map_err(|_| bad)?;
+        ramflux_protocol::custody::decode(&manifest.canonical, 5 * 1024 * 1024)
+            .map_err(|_| named(bad, "authority_manifest_decode"))?;
     let issued = outer["created_at"].as_u64().ok_or(bad)?;
     let verified = crate::custody::verify_public_authority(
         &manifest.publication,
         manifest.custodian_publication.as_ref(),
         issued,
     )
-    .map_err(|_| bad)?;
+    .map_err(|_| named(bad, "authority_publication"))?;
     let root = &verified.envelope().body.account_anchor;
     let author = identity.author.as_ref().ok_or(bad)?;
     if author.account_anchor != *root
@@ -45,17 +52,16 @@ pub(crate) fn authority(
             != Some(verified.envelope().body.principal_id.as_str())
         || outer["ext"]["source_root_commitment"].as_str() != Some(root.as_str())
     {
-        return Err(bad.into());
+        return Err(named(bad, "authority_outer_binding").into());
     }
     let device = ramflux_protocol::custody::DeviceRef {
         account_anchor: root.clone(),
         device_id: author.device_id.clone(),
         device_epoch: author.device_epoch,
     };
-    let certified = verified.authorize(&device, "message", issued).map_err(|_| bad)?;
-    if identity.group_id.is_some() {
-        verified.authorize(&device, "group", issued).map_err(|_| bad)?;
-    }
+    let certified = verified
+        .authorize(&device, "message", issued)
+        .map_err(|_| named(bad, "authority_device_not_authorized"))?;
     ramflux_protocol::verify_sender_signature(
         outer,
         ramflux_protocol::SenderTranscriptMode::Evidence,
@@ -78,10 +84,7 @@ fn verify_edit_origin(
 ) -> Result<Author, SdkError> {
     let bad = EvidenceError::OriginCommitmentMismatch;
     let evidence = item.source_evidence.as_ref().ok_or(EvidenceError::OriginEvidenceMissing)?;
-    if evidence.canonical_sender_envelope.len() > g::original_header::MAX_OUTER_BYTES
-        || !evidence.group_plaintext.is_empty()
-        || !evidence.group_opening.is_empty()
-    {
+    if evidence.canonical_sender_envelope.len() > g::original_header::MAX_OUTER_BYTES {
         return Err(bad.into());
     }
     let outer: Value =
@@ -154,69 +157,10 @@ impl RamfluxClient {
             || target.conversation_id != checked.identity.conversation_id
             || checked.edit_identity.conversation_id != checked.identity.conversation_id
             || target.author_anchor != original.root
-            || checked.edit_identity.group_id != checked.identity.group_id
         {
             return Err(EvidenceError::EditTargetMismatch.into());
         }
-        self.verify_edited_history_group(
-            original_evidence,
-            &checked.identity,
-            &original,
-            &checked.edit_identity,
-            &edit_author,
-        )?;
         Ok(checked.identity)
-    }
-
-    fn verify_edited_history_group(
-        &self,
-        evidence: &g::HistoryOriginalMetadataEvidence,
-        original: &g::EventIdentity,
-        original_author: &Author,
-        edit: &g::EventIdentity,
-        edit_author: &Author,
-    ) -> Result<(), SdkError> {
-        let bad = EvidenceError::OriginCommitmentMismatch;
-        if let Some(group) = evidence.group_binding.as_ref() {
-            let snapshot = evidence.group_membership.as_ref().ok_or(bad)?;
-            let snapshot = ramflux_protocol::group_state::GroupStateSnapshot::from_wire_bytes(
-                &snapshot.canonical,
-            )
-            .map_err(|_| bad)?;
-            let verified =
-                ramflux_crypto::verify_group_state_snapshot(snapshot).map_err(|_| bad)?;
-            let state = verified.snapshot();
-            if state.group_id != group.group_id
-                || state.epoch != group.key_epoch
-                || state.genesis.conversation_id != original.conversation_id
-                || ramflux_protocol::decode_base64url(&state.state_hash).map_err(|_| bad)?
-                    != group.group_state_hash
-                || verified
-                    .view()
-                    .effective_role(&original_author.root, original_author.device.device_id())
-                    .is_none()
-            {
-                return Err(bad.into());
-            }
-            self.require_generated_group_epoch(
-                &group.group_id,
-                &original_author.device,
-                group.key_epoch,
-                false,
-            )?;
-            self.require_generated_group_epoch(
-                &group.group_id,
-                &edit_author.device,
-                edit.group_epoch.ok_or(bad)?,
-                false,
-            )?;
-        } else if evidence.group_membership.is_some()
-            || original.group_id.is_some()
-            || edit.group_id.is_some()
-        {
-            return Err(bad.into());
-        }
-        Ok(())
     }
 }
 
@@ -255,21 +199,6 @@ impl RamfluxClient {
             custodian_publication: authority.custodian_publication,
             devices: Vec::new(),
         };
-        let message = g::Message::decode(scanned.body)
-            .map_err(|_| EvidenceError::OriginCommitmentMismatch)?;
-        let group_binding = message.sealed_group.as_ref().map(g::original_header::group_binding);
-        let group_membership = group_binding
-            .as_ref()
-            .map(|group| {
-                let state = self
-                    .account_db()?
-                    .shared_group_state_at_epoch(&group.group_id, group.key_epoch)?
-                    .ok_or(EvidenceError::OriginEvidenceMissing)?;
-                Ok::<_, SdkError>(g::NativeGroupSnapshot {
-                    canonical: ramflux_protocol::canonical_json_bytes(state.snapshot())?,
-                })
-            })
-            .transpose()?;
         let canonical_sender_envelope = ramflux_protocol::sender_origin_evidence(&entry.envelope)?;
         if canonical_sender_envelope.len() > g::original_header::MAX_OUTER_BYTES {
             return Err(EvidenceError::OriginCommitmentMismatch.into());
@@ -281,8 +210,6 @@ impl RamfluxClient {
                 source_authority: Some(g::NativeCustodyManifest {
                     canonical: ramflux_protocol::canonical_json_bytes(&manifest)?,
                 }),
-                group_membership,
-                group_binding,
                 layer: scanned.layer,
             },
         };

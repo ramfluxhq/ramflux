@@ -31,6 +31,7 @@ pub(crate) fn skip_merge(table: &str) -> bool {
 /// # Errors
 /// Returns SQLite errors.
 pub(crate) fn sanitize_backup(db: &Connection) -> Result<(), StorageError> {
+    strip_refresh_owner(db)?;
     for table in STRIP {
         if table_exists(db, table)? {
             db.execute(&format!("DELETE FROM {table}"), [])?;
@@ -161,4 +162,14 @@ fn incoming_floor_exists(db: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     db.query_row("SELECT EXISTS(SELECT 1 FROM incoming.pairing_floor)", [], |row| row.get(0))
+}
+
+pub(crate) fn strip_refresh_owner(db: &Connection) -> Result<(), StorageError> {
+    if table_exists(db, "runtime_actor_state")? {
+        db.execute("DELETE FROM runtime_actor_state WHERE state_kind IN ('custody-authority-refresh-owner','branch-lease/status')",[])?;
+        if table_exists(db, "backup_archived_actor_state")? {
+            db.execute("DELETE FROM backup_archived_actor_state WHERE state_kind IN ('custody-authority-refresh-owner','branch-lease/status')",[])?;
+        }
+    }
+    Ok(())
 }

@@ -454,3 +454,93 @@ fn maximum_author_literal_context_allows_action_frame_overhead() -> TestResult {
     state.validate_action(&SurfaceAction::from_wire_bytes(&wire)?)?;
     Ok(())
 }
+fn chart(kind: &str, series: usize, points: usize) -> serde_json::Value {
+    let series: Vec<_> = (0..series)
+        .map(|index| {
+            json!({"id":format!("s{index}"),"label":format!("Series {index}"),"tone":index + 1,
+                "points":(0..points).map(|p| json!({"label":format!("p{p}"),"value":p})).collect::<Vec<_>>()})
+        })
+        .collect();
+    json!({"id":"root","component":"Chart","kind":kind,"unit":"ms","scale":1,"series":series})
+}
+fn table(columns: usize) -> serde_json::Value {
+    let columns: Vec<_> = (0..columns)
+        .map(|index| json!({"key":format!("c{index}"),"label":format!("C{index}"),"align":"end"}))
+        .collect();
+    let cells: Vec<_> = (0..columns.len()).map(|index| json!(index)).collect();
+    json!({"id":"root","component":"Table","columns":columns,"rows":[{"key":"r","cells":cells}]})
+}
+#[test]
+fn widened_catalog_admits_new_chart_table_control_and_task_fields() {
+    for value in [
+        chart("line", 6, 32),
+        chart("bar", 1, 1),
+        chart("pie", 1, 6),
+        chart("donut", 1, 3),
+        table(6),
+        json!({"id":"root","component":"Button","child":"label","variant":"danger","action":{"event":{"name":"delete"}}}),
+        json!({"id":"root","component":"CheckBox","label":"Wi-Fi","value":true,"variant":"toggle"}),
+        json!({"id":"root","component":"ChoicePicker","options":[{"label":"Fast","value":"fast","description":"Uses more data","variant":"danger"},{"label":"Slow","value":"slow","variant":"primary"}],"value":["fast"]}),
+        json!({"id":"root","component":"Task","title":"T","taskRef":"t","requester":"a","owner":"b","status":"running",
+            "steps":[{"id":"one","text":"Build","status":"running","detail":"3 of 5 crates"}]}),
+    ] {
+        assert!(schema::component(&value).is_ok(), "widened catalog admits {value}");
+    }
+}
+#[test]
+fn chart_with_seven_series_is_refused() {
+    assert!(schema::component(&chart("line", 7, 2)).is_err(), "series are bounded at six");
+}
+#[test]
+fn chart_with_thirty_three_points_is_refused() {
+    assert!(schema::component(&chart("bar", 1, 33)).is_err(), "points are bounded at 32");
+}
+#[test]
+fn pie_with_two_series_is_refused() {
+    for kind in ["pie", "donut"] {
+        assert!(
+            matches!(schema::component(&chart(kind, 2, 2)), Err(Reject::Validation(reason)) if reason.contains("Chart")),
+            "{kind} draws exactly one series"
+        );
+    }
+}
+#[test]
+fn pie_with_a_negative_value_is_refused() {
+    let mut value = chart("pie", 1, 3);
+    value["series"][0]["points"][1]["value"] = json!(-1);
+    assert!(
+        matches!(schema::component(&value), Err(Reject::Validation(reason)) if reason.contains("Chart")),
+        "pie shares are not negative"
+    );
+    let mut line = chart("line", 1, 3);
+    line["series"][0]["points"][1]["value"] = json!(-1);
+    assert!(schema::component(&line).is_ok(), "line charts keep negative values");
+}
+#[test]
+fn chart_tone_outside_one_to_six_is_refused() {
+    for tone in [0, 7] {
+        let mut value = chart("line", 1, 2);
+        value["series"][0]["tone"] = json!(tone);
+        assert!(schema::component(&value).is_err(), "tone {tone} is outside the host palette");
+    }
+    let mut value = chart("line", 1, 2);
+    value["series"][0]["color"] = json!("#FF0000");
+    assert!(schema::component(&value).is_err(), "card authors cannot choose colours");
+}
+#[test]
+fn table_with_seven_columns_is_refused() {
+    assert!(schema::component(&table(7)).is_err(), "columns are bounded at six");
+    let mut value = table(2);
+    value["columns"][0]["align"] = json!("justify");
+    assert!(schema::component(&value).is_err(), "column alignment is a closed enum");
+}
+#[test]
+fn unknown_choice_option_field_is_still_refused() {
+    let value = json!({"id":"root","component":"ChoicePicker","options":[{"label":"Fast","value":"fast","hint":"x"}],"value":["fast"]});
+    assert!(schema::component(&value).is_err(), "option items stay closed");
+    let value = json!({"id":"root","component":"ChoicePicker","options":[{"label":"Fast","value":"fast","variant":"warning"}],"value":["fast"]});
+    assert!(schema::component(&value).is_err(), "option variant is a closed enum");
+    let value =
+        json!({"id":"root","component":"CheckBox","label":"Wi-Fi","value":true,"variant":"switch"});
+    assert!(schema::component(&value).is_err(), "check box variant is a closed enum");
+}

@@ -49,18 +49,37 @@ macro_rules! methods {
 }
 
 methods! {
+    NeedsNetwork(Always) => Supervisor: ["agent.group.join", "agent.group.leave"];
+    LocalRead(Always) => Actor: ["debug.call.key_state"];
     LocalRead(Always) => Reader: ["search.query", "search.index.status"];
     LocalRead(Always) => Supervisor: ["search.cancel", "search.cursor.close", "search.index.rebuild.cancel"];
-    LocalRead(Always) => Reader: ["attachment.transfer.list"];
+    LocalRead(Always) => Reader: [
+        "attachment.limits",
+        "attachment.transfer.list",
+        "attachment.import.status",
+        "attachment.import.read",
+        "attachment.import.export",
+    ];
     LocalMutation(Always) => Supervisor: ["attachment.transfer.pause", "attachment.transfer.resume"];
     LocalMutation(Always) => Actor: ["search.index.rebuild"];
-    LocalRead(Always) => Actor: ["account.config.get", "diag.residue"];
+    LocalRead(Always) => Actor: ["account.config.get", "diag.residue", "call.media.status", "conversation.send.status"];
+    LocalMutation(Always) => Actor: ["call.media.open", "call.media.set_muted", "call.media.set_video", "call.media.audio_active", "call.media.audio_route", "call.media.close"];
+    LocalRead(Always) => Actor: ["call.transport.status", "call.settings.get"];
+    LocalMutation(Always) => Actor: ["call.settings.set"];
+    LocalMutation(Always) => Supervisor: ["call.transport.video_submit", "call.transport.video_take"];
+    LocalRead(Always) => Supervisor: ["call.transport.video_status"];
+    LocalMutation(Always) => Supervisor: ["call.transport.push_pcm", "call.transport.push_frame", "call.transport.take_pcm"];
+    LocalMutation(Always) => Actor: ["call.transport.close"];
     NeedsNetwork(RelaySelected) => Actor: ["object.put", "object.put.finish", "object.delete"];
     NeedsNetwork(AuthorityFromNode) => Actor: ["attachment.enable"];
     LocalFirst(Always) => Actor: ["object.get", "object.get.begin", "username.mutate", "profile.update", "account.reach.set"];
-    LocalRead(Always) => Actor: ["a2i.list_pending", "agent.approval.list", "agent.job.list", "agent.job.sessions", "device.pair.status", "device.transfer.status"];
+    LocalRead(Always) => Actor: ["profile.avatar.get", "contact.avatar.get"];
+    LocalMutation(Always) => Actor: ["profile.avatar.set", "profile.avatar.remove"];
+    LocalRead(Always) => Actor: ["a2i.list_pending", "agent.approval.list", "agent.catalog", "agent.job.list", "agent.job.sessions", "conversation.send.pending", "device.pair.compare", "device.pair.status", "device.transfer.status", "notification.items", "push.keyset.get"];
     LocalMutation(Always) => Actor: [
         "account.config.set",
+        "account.presence.note",
+        "device.rename",
         "a2i.acknowledge",
         "agent.approval.decide",
         "agent.approval.publish",
@@ -68,12 +87,14 @@ methods! {
         "agent.job.remove",
         "agent.job.resume",
         "agent.job.session",
+        "agent.pause",
         "agent.progress",
+        "agent.turn.stop",
+        "agent.resume",
+        "agent.update",
         "attachment.import.begin",
         "attachment.import.cancel",
         "attachment.import.finish",
-        "attachment.import.read",
-        "attachment.import.status",
         "attachment.prepare.begin",
         "attachment.prepare.cancel",
         "attachment.prepare.chunk",
@@ -84,7 +105,6 @@ methods! {
         "bot.install",
         "bot.revoke",
         "bot.trust.add",
-        "call.media.session",
         "card.session.dispose",
         "card.session.event",
         "card.session.open",
@@ -123,10 +143,35 @@ methods! {
         "grant.request",
         "grant.revoke",
         "grant.revoke_standing_approval",
-        "group.invitation.accept",
-        "group.invitation.decline",
-        "group.sender_key.export",
-        "group.sender_key.import",
+        "debug.mls.key_package",
+        "debug.mls.group.device_schedule",
+        "debug.mls.group.device_prepare",
+        "debug.mls.group.device_submit",
+        "debug.mls.create",
+        "debug.mls.add",
+        "debug.mls.bulk_add",
+        "debug.mls.join",
+        "debug.mls.send",
+        "debug.mls.receive",
+        "debug.mls.update",
+        "debug.mls.leave",
+        "debug.mls.commit_pending",
+        "debug.mls.remove",
+        "debug.mls.status",
+        "debug.mls.observe",
+        "debug.mls.export",
+        "debug.mls.trust_pinned",
+        "debug.mls.welcome",
+        "debug.mls.check_leaf",
+        "debug.mls.refresh_heads",
+        "debug.mls.self_update",
+        "debug.mls.drop_state",
+        "debug.mls.submit_at",
+        "debug.mls.create_as",
+        "debug.mls.submit_garbage",
+        "debug.mls.leaf_age",
+        "debug.mls.deliver_reordered",
+        "debug.mls.seal_count",
         "itest.migration.approve_once",
         "itest.agent.approve_once",
         "mcp.approval.denied",
@@ -152,8 +197,6 @@ methods! {
         "account.app_lock.configure",
         "account.app_lock.lifecycle",
         "account.app_lock.lock",
-        "account.backup.export",
-        "account.backup.import",
         "account.export_agent_credentials",
         "account.remove_local",
         "account.switch",
@@ -175,16 +218,13 @@ methods! {
         "contact.requests.list",
         "contact.requests.policy.get",
         "contact.verification.status",
+        "conversation.security",
         "conversation.directory",
+        "conversation.dm.id",
         "conversation.list",
         "device.list",
         "grant.list",
         "grant.list_standing_approvals",
-        "group.invitations.list",
-        "group.list",
-        "group.history",
-        "group.members",
-        "group.requests.list",
         "identity.directory",
         "mcp.approval.list",
         "mcp.audit.list",
@@ -206,6 +246,8 @@ methods! {
         "task.list",
     ];
     LocalRead(Always) => Supervisor: [
+        "diag.export",
+        "diag.snapshot",
         "account.app_lock.state",
         "account.list",
         "daemon.status",
@@ -223,24 +265,19 @@ methods! {
         "contact.card.import",
         "contact.request",
         "contact.safety_number",
+        "device.activity.report",
+        "device.notifications.cleared",
+        "device.push_policy.set",
         "device.push_route.set",
+        "device.push_route.test",
         "device.refresh",
         "device.revoke",
         "device.sync.export",
-        "group.create",
-        "group.member.add",
-        "group.member.kick",
-        "group.leave",
-        "group.member.remove",
-        "group.name.set",
-        "group.owner.transfer",
-        "group.read",
-        "group.role.set",
-        "group.send",
         "message.ack",
         "message.receive",
         "message.submit",
         "conversation.send",
+        "contact.trust.accept_change",
         "conversation.edit",
         "conversation.react",
         "conversation.reply",
@@ -267,6 +304,46 @@ methods! {
         "account.create",
         "node.add",
         "node.probe",
+    ];
+    LocalRead(Always) => Actor: [
+        "group.avatar.get",
+        "group.bans.list",
+        "group.history",
+        "group.info",
+        "group.invite.list",
+        "group.join.pending",
+        "group.list",
+        "group.members",
+    ];
+    LocalMutation(Always) => Actor: [
+        "group.mark_read",
+    ];
+    NeedsNetwork(Always) => Actor: [
+        "group.avatar.set",
+        "group.avatar.clear",
+        "group.catch_up",
+        "group.create",
+        "group.invite.create",
+        "group.invite.revoke",
+        "group.join",
+        "group.join.cancel",
+        "group.requests.decline",
+        "group.leave",
+        "group.member.ban",
+        "group.member.remove",
+        "group.member.unban",
+        "group.message.delete",
+        "group.message.edit",
+        "group.message.react",
+        "group.refresh",
+        "group.requests.approve",
+        "group.requests.list",
+        "group.role.set",
+        "group.owner.transfer",
+        "group.dissolve",
+        "group.send",
+        "group.settings.set",
+        "group.void",
     ];
 }
 
@@ -349,7 +426,7 @@ mod pairing_tests {
     use super::*;
     #[test]
     fn pairing_status_uses_coordinator_without_ordinary_network() -> Result<(), &'static str> {
-        for name in ["device.pair.status", "device.transfer.status"] {
+        for name in ["device.pair.compare", "device.pair.status", "device.transfer.status"] {
             let method = classify(name).ok_or("missing pairing status route")?;
             assert_eq!(
                 method.route,

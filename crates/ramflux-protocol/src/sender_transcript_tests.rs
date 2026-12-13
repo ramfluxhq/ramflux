@@ -192,18 +192,24 @@ fn v1_signature_not_accepted_as_v2_and_vice_versa() -> Result<(), ProtocolError>
     assert!(
         crate::verify_canonical_signature(
             &legacy_bytes,
-            value["signature"].as_str().ok_or(ProtocolError::SenderTranscriptProfile)?,
+            value["signature"]
+                .as_str()
+                .ok_or(ProtocolError::SenderTranscriptProfile("signature"))?,
             &public
         )
-        .is_err()
+        .is_err(),
+        "a v2 signature must not verify against legacy canonical bytes"
     );
     value["schema"] = json!("ramflux.envelope.v1");
     value["domain"] = json!("ramflux.envelope.v1");
     value["version"] = json!(1);
-    assert!(matches!(
-        verify_sender_signature(&value, SenderTranscriptMode::WithCiphertext, &public),
-        Err(ProtocolError::SenderTranscriptProfile)
-    ));
+    assert!(
+        matches!(
+            verify_sender_signature(&value, SenderTranscriptMode::WithCiphertext, &public),
+            Err(ProtocolError::SenderTranscriptProfile("schema"))
+        ),
+        "the legacy schema must be refused before signature verification"
+    );
     Ok(())
 }
 

@@ -141,6 +141,7 @@ fn sender_with_seed(target: &str, seed: u8) -> TestResult<crate::ForwardedEnvelo
         peer_node_id: "test-peer".into(),
         envelope,
         migration_evidence: None,
+        send_cost: None,
     })
 }
 
@@ -360,6 +361,7 @@ fn federation_request(
         required_capability: "opaque_delivery".into(),
         envelope: request.envelope,
         migration_evidence: request.migration_evidence,
+        send_cost: None,
     };
     crate::sign_federated_envelope_forward(&mut request, [81; 32])?;
     Ok(request)
@@ -376,6 +378,7 @@ fn verified_forward(
         peer_node_id: "test-peer".into(),
         envelope: request.envelope.clone(),
         migration_evidence: request.migration_evidence.clone(),
+        send_cost: request.send_cost.clone(),
     })
 }
 

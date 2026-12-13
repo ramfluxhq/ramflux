@@ -24,7 +24,6 @@ pub struct TargetedAgents {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireTargeted {
     revision: ConfigRevision,
     configured: bool,
@@ -67,7 +66,6 @@ impl ReloadStatus {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireReload {
     success: bool,
     message: String,
@@ -162,17 +160,16 @@ mod tests {
     }
 
     #[test]
-    fn extra_or_string_fields_fail_closed() {
+    fn extra_fields_are_ignored_and_string_booleans_fail_closed() {
         let extra = format!(
             r#"{{"revision":"{HEX}","configured":true,"effective":true,"restart_required":false,"x":1}}"#
         );
         let string_bool = format!(
             r#"{{"revision":"{HEX}","configured":"true","effective":true,"restart_required":false}}"#
         );
-        assert!(matches!(
-            TargetedAgents::from_body(extra.as_bytes()),
-            Err(PrxError::Protocol { .. })
-        ));
+        let parsed = TargetedAgents::from_body(extra.as_bytes())
+            .expect("test: unknown targeted-agent fields ignored");
+        assert!(parsed.configured && parsed.effective, "unknown fields preserve targeted state");
         assert!(matches!(
             TargetedAgents::from_body(string_bool.as_bytes()),
             Err(PrxError::Protocol { .. })
@@ -208,9 +205,11 @@ mod tests {
     }
 
     #[test]
-    fn reload_refuses_unknown_outer_field() {
-        let body = r#"{"success":true,"message":"{}","extra":1}"#;
-        assert!(matches!(ReloadReport::from_body(body.as_bytes()), Err(PrxError::Protocol { .. })));
+    fn reload_ignores_unknown_outer_field() {
+        let body = RELOAD_APPLIED.replace(r#""success":true"#, r#""success":true,"extra":1"#);
+        let parsed =
+            ReloadReport::from_body(body.as_bytes()).expect("test: unknown reload fields ignored");
+        assert_eq!(parsed.status, ReloadStatus::Applied, "unknown fields preserve reload status");
     }
 
     #[test]

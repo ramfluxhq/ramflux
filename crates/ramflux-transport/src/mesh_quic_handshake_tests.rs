@@ -21,7 +21,7 @@ pub(crate) struct Certificates {
 }
 impl Certificates {
     pub(crate) fn new() -> TestResult<Self> {
-        crate::tls_config::ensure_ring_crypto_provider_installed();
+        crate::tls_provider::ensure_tls_crypto_provider_installed();
         let root = ramflux_test_support::TestPath::new()
             .expect("test: allocate fixture directory")
             .child(format!(

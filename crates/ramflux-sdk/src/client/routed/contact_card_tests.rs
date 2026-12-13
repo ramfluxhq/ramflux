@@ -61,10 +61,10 @@ impl Origin {
             gateway_server_name: "directory.test".into(),
             relay_quic_addr: "127.0.0.1:17447".into(),
             relay_server_name: "relay.test".into(),
-            prekey_http_url: url.clone(),
+            key_package_http_url: url.clone(),
             signaling_turn_addr: "127.0.0.1:3478".into(),
             protocol_versions: vec!["message-schema.v1".into()],
-            client_capabilities: vec!["prekey".into()],
+            client_capabilities: vec!["key_package".into()],
             version: "0.2.0 (abcdef123456)".to_owned(),
             updated_at: now,
             expires_at: now + 3600,
@@ -173,6 +173,15 @@ fn born_card_state(
     bob: &mut crate::client::native_test_support::Fixture,
     directory: &Directory,
 ) -> Result<LocalBusDaemonState, SdkError> {
+    alice.client.stage_candidate_pins(
+        bob.manifest.custody.as_ref().ok_or_else(|| invalid("custody"))?,
+        &bob.manifest.principal_commitment,
+    )?;
+    bob.client.stage_candidate_pins(
+        alice.manifest.custody.as_ref().ok_or_else(|| invalid("custody"))?,
+        &alice.manifest.principal_commitment,
+    )?;
+    crate::client::native_test_support::mls::ensure_dm(&alice.client, &bob.client, 0)?;
     let mut accounts = BTreeMap::new();
     for fixture in [&mut *alice, &mut *bob] {
         let mut config = fixture.config.clone();

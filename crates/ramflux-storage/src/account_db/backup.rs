@@ -14,7 +14,6 @@ pub struct BackupCounts {
     pub contacts: u64,
     pub conversations: u64,
     pub messages: u64,
-    pub groups: u64,
     pub surfaces: u64,
     pub tasks: u64,
     pub attachments: u64,
@@ -250,6 +249,8 @@ impl AccountDb {
                 }
             }
             target.execute("UPDATE account_key_check SET key_fingerprint=?1 WHERE singleton_id=1", rusqlite::params![fingerprint])?;
+            // MLS group state never leaves the device (MLS-0 decision 4): strip it before every return.
+            target.execute("DELETE FROM mls_kv", [])?;
             if matches!(policy, SnapshotPolicy::NativeFullTransfer(_)) {
                 if let Err(error) = super::backup_native::full_transfer_snapshot_preflight(&target) {
                     return Ok(Err(error));
@@ -297,7 +298,6 @@ pub(super) fn read_counts(db: &rusqlite::Connection) -> rusqlite::Result<BackupC
         messages: count(
             "SELECT (SELECT count(*) FROM direct_message_projection)+(SELECT count(*) FROM message_projection m WHERE NOT EXISTS(SELECT 1 FROM direct_message_projection d WHERE d.message_id=m.message_id))",
         )?,
-        groups: count("SELECT count(*) FROM group_projection")?,
         surfaces: count(
             "SELECT count(*) FROM runtime_actor_state WHERE state_kind LIKE 'surface/state/%'",
         )?,

@@ -34,7 +34,7 @@ fn sdk_retirement_pending_is_durable_and_only_exact_source_ack_settles() -> Resu
         object_id: [4; 32],
         manifest_hash: [5; 32],
         owner: owner.clone(),
-        grantee: owner,
+        audience: owner.into(),
         epoch: 1,
         rights: 31,
         issued_at: now,

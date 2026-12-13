@@ -211,7 +211,13 @@ impl BornAccount {
                 ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)
             ));
             create_private_temp(&temp, &bytes)?;
-            fs::rename(temp, dir.join("authority.json"))?;
+            super::record_trace::write(
+                "networking_state",
+                root,
+                self.local_account_id(),
+                &current.stored.record,
+                || fs::rename(temp, dir.join("authority.json")),
+            )?;
             crate::platform::fs::sync_path(&dir)?;
             if clamped {
                 clock::persisted(&dir, &current.stored);

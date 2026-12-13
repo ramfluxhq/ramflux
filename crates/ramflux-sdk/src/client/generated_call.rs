@@ -39,6 +39,14 @@ fn validate_call_summary(summary: &g::CallSummary) -> Result<(), SdkError> {
     if answered && !completed {
         return Err(refused("only a completed call summary names the answering device"));
     }
+    if summary.outcome == g::CallSummaryOutcome::IdentityChangePending as i32
+        && (summary.answered_at.is_some()
+            || summary.duration_seconds != 0
+            || !summary.ringing_device_ids.is_empty()
+            || summary.failure != g::CallSummaryFailure::Unspecified as i32)
+    {
+        return Err(refused("identity-refused summary cannot claim ringing, answer or failure"));
+    }
     let failed = summary.outcome == g::CallSummaryOutcome::Failed as i32;
     let known_failure = g::CallSummaryFailure::try_from(summary.failure)
         .is_ok_and(|failure| failure != g::CallSummaryFailure::Unspecified);
@@ -128,58 +136,42 @@ fn validate_call_control(control: &g::CallControl) -> Result<(), SdkError> {
 }
 
 fn validate_call_action(
-    call_id: &str,
+    _call_id: &str,
     action: Option<&g::call_action::Value>,
 ) -> Result<(), SdkError> {
     match action {
-        Some(g::call_action::Value::Invite(invite)) => require_key(&invite.base_key, "invite"),
-        Some(g::call_action::Value::Answer(answer)) => require_key(&answer.base_key, "answer"),
-        Some(g::call_action::Value::Ready(ready)) => {
-            let Some(consent) = ready.consent.as_ref() else {
-                return Err(refused("call ready requires voice lease consent"));
-            };
-            validate_voice_lease(consent, call_id)
-        }
-        Some(g::call_action::Value::Ack(ack)) => {
-            let Some(allocation) = ack.allocation.as_ref() else {
-                return Err(refused("call ack requires a peer allocation"));
-            };
-            if allocation.lease_id.is_empty() || allocation.expires_at == 0 {
-                Err(refused("call ack allocation requires lease id and expiry"))
-            } else {
-                Ok(())
-            }
-        }
         Some(
-            g::call_action::Value::Ringing(_)
+            g::call_action::Value::Invite(_)
+            | g::call_action::Value::Answer(_)
+            | g::call_action::Value::VideoTrack(_)
+            | g::call_action::Value::Ringing(_)
             | g::call_action::Value::Reject(_)
             | g::call_action::Value::Busy(_)
             | g::call_action::Value::Hangup(_)
             | g::call_action::Value::Timeout(_)
             | g::call_action::Value::Failed(_)
-            | g::call_action::Value::AnsweredElsewhere(_),
+            | g::call_action::Value::AnsweredElsewhere(_)
+            | g::call_action::Value::Restart(_),
         ) => Ok(()),
-        Some(g::call_action::Value::Rekey(rekey)) => {
-            require_rekey(rekey.generation, &rekey.base_key)
+        Some(g::call_action::Value::Sdp(sdp)) => {
+            ramflux_protocol::check_media_control(&ramflux_protocol::CallAction::Sdp {
+                generation: sdp.generation,
+                sdp_type: sdp.sdp_type.clone(),
+                sdp: sdp.sdp.clone(),
+                fingerprint: sdp.fingerprint.clone(),
+            })
+            .map_err(refused)
         }
-        Some(g::call_action::Value::RekeyAck(ack)) => require_rekey(ack.generation, &ack.base_key),
-        None => Err(refused("call control requires one of 13 typed actions")),
-    }
-}
-
-fn require_key(base_key: &str, action: &str) -> Result<(), SdkError> {
-    if base_key.is_empty() {
-        Err(refused(&format!("call {action} requires a base key")))
-    } else {
-        Ok(())
-    }
-}
-
-fn require_rekey(generation: u64, base_key: &str) -> Result<(), SdkError> {
-    if generation == 0 || base_key.is_empty() {
-        Err(refused("call rekey requires generation and base key"))
-    } else {
-        Ok(())
+        Some(g::call_action::Value::Ice(ice)) => {
+            ramflux_protocol::check_media_control(&ramflux_protocol::CallAction::Ice {
+                generation: ice.generation,
+                mid: ice.mid.clone(),
+                mline_index: ice.mline_index,
+                candidate: ice.candidate.clone(),
+            })
+            .map_err(refused)
+        }
+        None => Err(refused("call control requires one typed action")),
     }
 }
 

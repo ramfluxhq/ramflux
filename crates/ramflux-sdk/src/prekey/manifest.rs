@@ -60,6 +60,10 @@ pub struct SdkDeviceManifestResponse {
     pub(crate) devices: Vec<SdkDeviceManifestEntry>,
     #[serde(skip)]
     pub(crate) fetched_after: FetchStamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) send_cost: Option<Box<ramflux_protocol::send_cost::SignedSendCostParameters>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reach: Option<Box<ramflux_protocol::account_reach::ReachRecord>>,
 }
 #[derive(Deserialize)]
 struct Wire {
@@ -114,18 +118,35 @@ impl SdkDeviceManifestResponse {
             custody: Some(Box::new(native)),
             devices,
             fetched_after: FetchStamp::default(),
+            send_cost: None,
+            reach: None,
         })
     }
 }
 impl<'de> Deserialize<'de> for SdkDeviceManifestResponse {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let raw = Value::deserialize(deserializer)?;
+        let mut raw = Value::deserialize(deserializer)?;
+        let reach = raw
+            .as_object_mut()
+            .and_then(|object| object.remove("reach"))
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(D::Error::custom)?;
+        let send_cost = raw
+            .as_object_mut()
+            .and_then(|object| object.remove("send_cost"))
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(D::Error::custom)?;
         if raw.get("publication").is_some() {
             let bytes = ramflux_protocol::canonical_json_bytes(&raw).map_err(D::Error::custom)?;
             let native = decode(&bytes, ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES)
                 .map_err(D::Error::custom)?;
-            return Self::from_native(native).map_err(D::Error::custom);
+            let mut projected = Self::from_native(native).map_err(D::Error::custom)?;
+            projected.send_cost = send_cost;
+            projected.reach = reach;
+            return Ok(projected);
         }
         let wire: Wire = serde_json::from_value(raw).map_err(D::Error::custom)?;
         if let Some(native) = wire.custody {
@@ -133,7 +154,7 @@ impl<'de> Deserialize<'de> for SdkDeviceManifestResponse {
                 ramflux_protocol::canonical_json_bytes(&native).map_err(D::Error::custom)?;
             let native = decode(&bytes, ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES)
                 .map_err(D::Error::custom)?;
-            let projected = Self::from_native(native).map_err(D::Error::custom)?;
+            let mut projected = Self::from_native(native).map_err(D::Error::custom)?;
             if wire.signed_device_set.is_some()
                 || wire.principal_id != projected.principal_id
                 || wire.principal_commitment != projected.principal_commitment
@@ -142,6 +163,8 @@ impl<'de> Deserialize<'de> for SdkDeviceManifestResponse {
             {
                 return Err(D::Error::custom("mixed or inconsistent native directory evidence"));
             }
+            projected.send_cost = send_cost;
+            projected.reach = reach;
             return Ok(projected);
         }
         Ok(Self {
@@ -152,6 +175,8 @@ impl<'de> Deserialize<'de> for SdkDeviceManifestResponse {
             root_public_key: wire.root_public_key,
             devices: wire.devices,
             fetched_after: FetchStamp::default(),
+            send_cost,
+            reach,
         })
     }
 }

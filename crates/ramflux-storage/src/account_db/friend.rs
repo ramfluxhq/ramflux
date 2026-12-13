@@ -15,15 +15,23 @@ impl AccountDb {
         requester_id: &str,
         target_id: &str,
     ) -> Result<FriendLinkRecord, StorageError> {
-        self.persist_link_consent(
-            link_id,
-            LinkConsentChange::Establish {
-                requester: requester_id.to_owned(),
-                target: target_id.to_owned(),
-                at: self.now_unix(),
-            },
-        )?;
-        self.friend_link(link_id)
+        self.write_transaction(|| {
+            if self
+                .find_friend_link(link_id)?
+                .is_some_and(|link| link.blocked || link.capability_revoked_at.is_some())
+            {
+                return Err(StorageError::AuthorizationRejected);
+            }
+            self.persist_link_consent(
+                link_id,
+                LinkConsentChange::Establish {
+                    requester: requester_id.to_owned(),
+                    target: target_id.to_owned(),
+                    at: self.now_unix(),
+                },
+            )?;
+            self.friend_link(link_id)
+        })
     }
 
     /// # Errors
@@ -108,6 +116,9 @@ impl AccountDb {
         self.friend_link(link_id)
     }
 
+    /// Selects an explicit block first, then a live relationship (accepted before pending).
+    /// Retired links remain readable by id but cannot shadow fresh peer consent.
+    ///
     /// # Errors
     /// Returns an error when validation, serialization, storage, or state checks fail.
     pub fn friend_link_for_peer(
@@ -119,7 +130,9 @@ impl AccountDb {
                 "SELECT link_id, requester_id, target_id, state, remove_scope, blocked, capability_revoked_at
                   FROM friend_link_projection
                   WHERE requester_id = ?1 OR target_id = ?1
-                  ORDER BY (blocked != 0 OR capability_revoked_at IS NOT NULL) DESC,
+                  ORDER BY (blocked != 0 OR (capability_revoked_at IS NOT NULL AND state <> 'removed')) DESC,
+                           (capability_revoked_at IS NULL AND state <> 'removed') DESC,
+                           (state = 'accepted') DESC,
                            updated_at DESC,
                            link_id DESC
                   LIMIT 1",
@@ -128,6 +141,30 @@ impl AccountDb {
             )
             .optional()
             .map_err(StorageError::from)
+    }
+
+    /// Latest accept/removal time, in the signed contact request's Unix-second units.
+    /// # Errors
+    /// Returns storage errors while reading the peer's consent history.
+    pub fn friend_link_decided_at(&self, peer: &str) -> Result<Option<i64>, StorageError> {
+        Ok(self.connection.query_row(
+            "SELECT max(updated_at) FROM friend_link_projection WHERE (requester_id=?1 OR target_id=?1) AND (state IN ('accepted','removed') OR capability_revoked_at IS NOT NULL)",
+            params![peer], |row| row.get(0),
+        )?)
+    }
+
+    /// Whether this peer has a removed relationship whose capability stays revoked.
+    ///
+    /// # Errors
+    /// Returns storage errors while reading the retained revocation ledger.
+    pub fn has_removed_friend_link_for_peer(&self, peer_id: &str) -> Result<bool, StorageError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM friend_link_projection
+             WHERE (requester_id=?1 OR target_id=?1) AND state='removed'
+             AND capability_revoked_at IS NOT NULL)",
+            params![peer_id],
+            |row| row.get(0),
+        )?)
     }
 
     /// # Errors

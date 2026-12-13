@@ -78,6 +78,9 @@ pub enum CodecRule {
     SqlMacSubkeys,
     /// Closed canonical public `DeviceRef` JSON text (at most 512 bytes), not opaque JSON.
     SqlDeviceRef,
+    /// Exact fixed signing-floor namespace and closed bounded range/revision value.
+    SqlCustodyRevisionKey,
+    SqlCustodyRevision,
     /// Raw SQL byte cell with an exact semantic width; never an opaque JSON codec.
     SqlBytes {
         length: U64,
@@ -154,16 +157,7 @@ impl FamilyRule {
         }
         Ok(())
     }
-    /// Validate the compiled declaration before hashing or using its SQL projection.
-    /// # Errors
-    /// Refuses incomplete/ambiguous cells, keys, exclusions or recursive descriptors.
-    pub fn validate(&self) -> Result<(), StorageError> {
-        if !identifier(self.id, true)
-            || self.codec_version.0 == 0
-            || self.key_grammar_version.0 != 1
-        {
-            return Err(unsupported());
-        }
+    fn validate_selector(&self) -> Result<(), StorageError> {
         match self.selector {
             FamilySelector::Table(table) => {
                 if !identifier(table, false)
@@ -179,6 +173,37 @@ impl FamilyRule {
                 }
             }
         }
+        Ok(())
+    }
+    fn validate_signing_floor(&self) -> Result<(), StorageError> {
+        for field in self.codec {
+            if matches!(
+                field.codec,
+                CodecRule::SqlCustodyRevision | CodecRule::SqlCustodyRevisionKey
+            ) && (self.id != crate::account_db::pairing::issued_revision::FAMILY
+                || self.merge != MergeRule::CursorMax
+                || !matches!(
+                    (field.name, field.codec),
+                    ("state_kind", CodecRule::SqlCustodyRevisionKey)
+                        | ("state_json", CodecRule::SqlCustodyRevision)
+                ))
+            {
+                return Err(unsupported());
+            }
+        }
+        Ok(())
+    }
+    /// Validate the compiled declaration before hashing or using its SQL projection.
+    /// # Errors
+    /// Refuses incomplete/ambiguous cells, keys, exclusions or recursive descriptors.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if !identifier(self.id, true)
+            || self.codec_version.0 == 0
+            || self.key_grammar_version.0 != 1
+        {
+            return Err(unsupported());
+        }
+        self.validate_selector()?;
         let current_mac = matches!(self.selector, FamilySelector::Table("account_mac_bundle"))
             && self.id == "sql/account_mac_bundle/portable"
             && self.key == ["bundle_id"];
@@ -201,6 +226,7 @@ impl FamilyRule {
         }) {
             return Err(unsupported());
         }
+        self.validate_signing_floor()?;
         let mut remaining = 4096;
         validate_fields(self.codec, 0, &mut remaining)?;
         if self.cells.len() > 256 || self.excluded.len() > 256 || self.key.len() > 256 {
@@ -264,6 +290,8 @@ impl FamilyRule {
                     field.codec,
                     CodecRule::SqlMacSubkeys
                         | CodecRule::SqlDeviceRef
+                        | CodecRule::SqlCustodyRevisionKey
+                        | CodecRule::SqlCustodyRevision
                         | CodecRule::SqlBytes { .. }
                         | CodecRule::SqlBase64 { .. }
                         | CodecRule::SqlI64 { .. }
@@ -288,8 +316,12 @@ impl FamilyRule {
                 CodecRule::Scalar { cell_type } | CodecRule::RequiresOwner { cell_type, .. } => {
                     Some(cell_type)
                 }
-                CodecRule::SqlMacSubkeys | CodecRule::SqlBytes { .. } => Some(CellType::Bytes),
-                CodecRule::SqlBase64 { .. } | CodecRule::SqlDeviceRef => Some(CellType::Utf8),
+                CodecRule::SqlMacSubkeys
+                | CodecRule::SqlCustodyRevision
+                | CodecRule::SqlBytes { .. } => Some(CellType::Bytes),
+                CodecRule::SqlBase64 { .. }
+                | CodecRule::SqlDeviceRef
+                | CodecRule::SqlCustodyRevisionKey => Some(CellType::Utf8),
                 CodecRule::SqlI64 { .. } => Some(CellType::I64),
                 _ => None,
             };
@@ -403,7 +435,10 @@ fn validate_codec(
     }
     *remaining -= 1;
     match codec {
-        CodecRule::SqlMacSubkeys | CodecRule::SqlDeviceRef => {
+        CodecRule::SqlMacSubkeys
+        | CodecRule::SqlDeviceRef
+        | CodecRule::SqlCustodyRevision
+        | CodecRule::SqlCustodyRevisionKey => {
             if depth != 1 {
                 return Err(unsupported());
             }
@@ -575,7 +610,6 @@ mod completion_local;
 mod contacts;
 mod conversations;
 mod events;
-mod groups;
 mod identity;
 mod integrations;
 mod keys;
@@ -590,6 +624,7 @@ mod receive;
 mod recovery;
 mod routing;
 mod runtime;
+mod signing_floor;
 mod surfaces;
 mod tail_application_local;
 mod tail_local;
@@ -601,7 +636,8 @@ pub const fn full_transfer_catalog() -> &'static [FamilyRule] {
     TABLE_CATALOG
 }
 static TABLE_CATALOG: &[FamilyRule] = &[
-    local_actor::GROUP_RULE,
+    local_actor::LEASE_STATUS_RULE,
+    local_actor::REFRESH_OWNER_RULE,
     local_actor::SAFETY_RULE,
     surfaces::RULE_0,       // sql/a2ui_surface_cache
     objects::RULE_1,        // sql/account_erasure_generation
@@ -643,16 +679,6 @@ static TABLE_CATALOG: &[FamilyRule] = &[
     contacts::RULE_37,      // sql/friend_link_projection
     contacts::RULE_38,      // sql/friend_projection
     keys::RULE_159,         // sql/full_imported_mac_bundle
-    groups::RULE_39,        // sql/group_ban_projection
-    groups::RULE_40,        // sql/group_control_event_seen
-    groups::RULE_41,        // sql/group_invite_projection
-    groups::RULE_42,        // sql/group_member_device_key
-    groups::RULE_43,        // sql/group_member_projection
-    groups::RULE_44,        // sql/group_message_tombstone_projection
-    groups::RULE_46,        // sql/group_projection
-    groups::RULE_47,        // sql/group_sender_identity_upgrade
-    groups::RULE_48,        // sql/group_sender_key_counter_seen
-    groups::RULE_160,       // sql/group_service_body_fence
     recovery::RULE_49,      // sql/guardian_recovery_share_projection/local
     recovery::RULE_50,      // sql/guardian_recovery_share_projection/portable
     routing::RULE_51,       // sql/home_node_binding
@@ -660,8 +686,6 @@ static TABLE_CATALOG: &[FamilyRule] = &[
     conversations::RULE_53, // sql/legacy_conversation_delivery_state
     conversations::RULE_54, // sql/legacy_conversation_read_state
     conversations::RULE_55, // sql/legacy_conversation_unread_marker
-    groups::RULE_56,        // sql/legacy_group_member_device_key
-    groups::RULE_57,        // sql/legacy_group_sender_key_counter_seen
     receipts::RULE_58,      // sql/legacy_receipt_projection
     progress::RULE_59,      // sql/lineage_checkpoint
     events::RULE_60,        // sql/local_event_counter
@@ -678,6 +702,7 @@ static TABLE_CATALOG: &[FamilyRule] = &[
     messages::RULE_71,      // sql/message_footprint_outbox_stage
     messages::RULE_72,      // sql/message_projection
     messages::RULE_73,      // sql/message_tombstone_projection
+    keys::RULE_161,         // sql/mls_kv/local
     receipts::RULE_74,      // sql/nack_state
     objects::RULE_75,       // sql/object_chunk/local
     objects::RULE_76,       // sql/object_chunk/portable
@@ -732,28 +757,26 @@ static TABLE_CATALOG: &[FamilyRule] = &[
     receipts::RULE_119,     // sql/receipt_projection
     receive::RULE_120,      // sql/receive_erased_input
     receive::RULE_121,      // sql/rejected_inbox_projection
-    groups::RULE_122,       // sql/root_group_control_event_seen
-    groups::RULE_123,       // sql/root_group_invite_identity
-    groups::RULE_124,       // sql/root_group_sender_key_counter_seen
     identity::RULE_125,     // sql/root_identity_key_upgrade
     identity::RULE_126,     // sql/runtime_account_identity
     receipts::RULE_127,     // sql/runtime_ack
-    runtime::RULE_128,      // sql/runtime_actor_state
-    objects::RULE_129,      // sql/runtime_attachment_budget
-    objects::RULE_130,      // sql/runtime_attachment_expiry
-    objects::RULE_131,      // sql/runtime_attachment_grant
-    objects::RULE_132,      // sql/runtime_attachment_reference
-    objects::RULE_133,      // sql/runtime_attachment_retirement
-    routing::RULE_134,      // sql/runtime_home_migration_job
-    routing::RULE_135,      // sql/runtime_home_migration_transition
-    receive::RULE_136,      // sql/runtime_inbox_changes
-    receive::RULE_137,      // sql/runtime_inbox_dead_letter
-    receive::RULE_138,      // sql/runtime_inbox_policy
-    receive::RULE_139,      // sql/runtime_inbox_recovery
-    receive::RULE_140,      // sql/runtime_inbox_retry
-    runtime::RULE_141,      // sql/runtime_journal
-    runtime::RULE_142,      // sql/runtime_journal_bounds
-    messages::RULE_143,     // sql/runtime_message_content
+    runtime::RULE_128,
+    signing_floor::RULE, // sql/runtime_actor_state
+    objects::RULE_129,   // sql/runtime_attachment_budget
+    objects::RULE_130,   // sql/runtime_attachment_expiry
+    objects::RULE_131,   // sql/runtime_attachment_grant
+    objects::RULE_132,   // sql/runtime_attachment_reference
+    objects::RULE_133,   // sql/runtime_attachment_retirement
+    routing::RULE_134,   // sql/runtime_home_migration_job
+    routing::RULE_135,   // sql/runtime_home_migration_transition
+    receive::RULE_136,   // sql/runtime_inbox_changes
+    receive::RULE_137,   // sql/runtime_inbox_dead_letter
+    receive::RULE_138,   // sql/runtime_inbox_policy
+    receive::RULE_139,   // sql/runtime_inbox_recovery
+    receive::RULE_140,   // sql/runtime_inbox_retry
+    runtime::RULE_141,   // sql/runtime_journal
+    runtime::RULE_142,   // sql/runtime_journal_bounds
+    messages::RULE_143,  // sql/runtime_message_content
     message_sequence::RULE,
     runtime::RULE_144,  // sql/runtime_operation
     runtime::RULE_145,  // sql/runtime_outbox
@@ -766,8 +789,5 @@ static TABLE_CATALOG: &[FamilyRule] = &[
     progress::RULE_152, // sql/schema_migration
     identity::RULE_153, // sql/self_device_control_log
     routing::RULE_154,  // sql/session_capability_cache
-    groups::RULE_155,   // sql/shared_group_floor_generation
-    groups::RULE_156,   // sql/shared_group_member_projection
-    groups::RULE_157,   // sql/shared_group_removal_floor
     progress::RULE_158, // sql/sync_checkpoint
 ];

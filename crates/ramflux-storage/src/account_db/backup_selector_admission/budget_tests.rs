@@ -9,7 +9,6 @@ use crate::{AccountDb, BackupDatabase, ObjectReferenceAdmission, ObjectReference
 use rusqlite::StatementStatus;
 use serde_json::json;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-const BINDINGS: &str = "SELECT copy_id,message_id FROM main.message_copy_binding UNION ALL SELECT copy_id,message_id FROM incoming.message_copy_binding";
 
 fn standalone(db: &Connection, sql: &str, message: Option<&str>) -> rusqlite::Result<u64> {
     let mut statement = db.prepare(sql)?;
@@ -39,12 +38,11 @@ fn sample(n: i64, m: usize) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
             .execute_batch("BEGIN; CREATE TABLE main.budget_numbers(i INTEGER PRIMARY KEY);")?;
         target.db.execute("INSERT INTO budget_numbers WITH RECURSIVE n(i) AS (SELECT 1 WHERE ?1>0 UNION ALL SELECT i+1 FROM n WHERE i<?1) SELECT i FROM n", [n])?;
         target.db.execute_batch(r"
-INSERT INTO message_copy_binding SELECT 'group:other:unrelated-'||i,'unrelated-'||i FROM budget_numbers;
-INSERT INTO message_copy_binding VALUES('group:missing:missing','message');
+INSERT INTO message_copy_binding SELECT 'payload:other:unrelated-'||i,'unrelated-'||i FROM budget_numbers;
+INSERT INTO message_copy_binding VALUES('payload:missing:missing','message');
 INSERT INTO runtime_actor_state SELECT 'budget/'||i,x'7b7d' FROM budget_numbers;
 INSERT INTO message_footprint SELECT 'unrelated-'||i,'actor','budget/'||i FROM budget_numbers;
 INSERT INTO message_footprint SELECT 'unrelated-'||i,'revocation_selector',json_object('selector','alias-'||i,'wire','wire-'||i,'manifest','manifest','commitment','c-'||i) FROM budget_numbers;
-INSERT INTO group_message_tombstone_projection SELECT 'other','unrelated-'||i,'delete','device','all',1,'',1 FROM budget_numbers;
 INSERT INTO message_tombstone_projection SELECT 'dm-delete-'||i,'other-dm','unrelated-tombstone-'||i,'all',1 FROM budget_numbers;
 INSERT INTO direct_message_projection(conversation_id,message_id,sender_id,encrypted_body,metadata_json,deleted,is_own,scrub_version,created_at) SELECT 'other-dm','unrelated-deleted-'||i,'peer',x'',x'7b7d',1,0,0,1 FROM budget_numbers;
 DROP TABLE budget_numbers; COMMIT;")?;
@@ -222,12 +220,8 @@ fn measure_candidates(
 ) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
     let mut measured = Vec::new();
     let mut statements = Vec::new();
-    for (schema, bindings) in [
-        ("main", BINDINGS),
-        ("incoming", BINDINGS),
-        ("main", "SELECT copy_id,message_id FROM main.message_copy_binding"),
-    ] {
-        statements.extend(restrictions::queries(schema, bindings));
+    for schema in ["main", "incoming"] {
+        statements.push(restrictions::query(schema));
     }
     for sql in statements {
         let mut total = 0;

@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# path | enclosing fn | ordinal | class | admission provenance or exclusion reason
+apps/ramflux-signaling/src/turn_control.rs | apply | 1 | E | excluded=bounded local gateway mTLS relay credential control outside Envelope/Ack/Nack containment

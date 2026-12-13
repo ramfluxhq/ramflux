@@ -33,6 +33,7 @@ struct Wire {
     owner_id: String,
     started_at: String,
     capabilities_url: String,
+    workspace_dir: Option<String>,
 }
 
 pub(crate) fn check_dir(path: &Path, memory: bool) -> Result<(), SdkError> {
@@ -185,6 +186,9 @@ fn read_runtime(path: &Path) -> Result<Wire, SdkError> {
         || wire.capabilities_url != format!("{}/api/capabilities", wire.api_base)
         || wire.pid == 0
         || parse_rfc3339(&wire.started_at).is_none()
+        || wire.workspace_dir.as_deref().is_some_and(|workspace| {
+            !field_ok(workspace, 4096) || !Path::new(workspace).is_absolute()
+        })
     {
         return Err(refused("runtime_invalid", "runtime.json"));
     }
@@ -258,6 +262,7 @@ fn macos_start(pid: u32) -> Option<i64> {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .output()
         .ok()?;
     if !output.status.success() {

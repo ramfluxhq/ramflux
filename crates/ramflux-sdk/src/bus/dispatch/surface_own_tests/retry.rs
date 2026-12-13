@@ -53,12 +53,13 @@ pub(super) async fn exhaust_parked_target(
 #[tokio::test]
 async fn parked_copy_is_indexed_when_due_and_fails_at_the_configured_lifetime() -> TestResult {
     let root = runtime_tests::root("own-copy-lifetime");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     source.client.set_offline_retention_secs(3_600)?;
     let (sibling, config, _, directory) = sibling_fixture(&root, &mut source).await?;
     let mut gateway = super::super::super::fixture::RecordingGateway::new(Arc::default());

@@ -183,7 +183,7 @@ fn checked_capability(attempt: &HomeRenewalAttempt<'_>) -> Result<Vec<u8>, Forma
     Ok(attempt.capability.to_vec())
 }
 
-/// Splits `RFC1 || LP(G) || LP(sig) || LP(receipt)` and verifies the signed grant prefix.
+/// Splits `RFC2 || LP(G) || LP(sig) || LP(receipt)` and verifies the signed grant prefix.
 /// A capability without a receipt is refused here, before any routing.
 fn grant_of_capability(capability: &[u8]) -> Result<VerifiedScopedGrant, FormatError> {
     let declared = capability
@@ -215,7 +215,7 @@ fn preflight_challenge(
     let grant = grant_of_capability(capability)?;
     let g = grant.grant();
     let target = AttachmentOperation::decode(target_operation)?;
-    if &g.grantee != requester {
+    if g.device_grantee()? != requester {
         return Err(FormatError("renewal requester"));
     }
     if target.audience != config.relay_audience {

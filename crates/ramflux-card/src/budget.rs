@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use crate::CardError;
+use crate::evaluation_clock::{EVALUATION, EvaluationClock};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -10,7 +11,6 @@ use web_time::Instant;
 
 pub(crate) const HEAP: usize = 32 * 1024 * 1024;
 pub(crate) const STACK: usize = 256 * 1024;
-const EVALUATION: Duration = Duration::from_millis(50);
 const CUMULATIVE: Duration = Duration::from_millis(100);
 const MAX_ADMISSIONS: usize = 128;
 const MAX_RESIDENT_VMS: usize = 2;
@@ -37,7 +37,7 @@ impl Drop for Resident {
 /// A maximum of 128 admissions also bounds bookkeeping for sub-clock operations.
 pub(crate) struct Budget {
     recent: std::collections::VecDeque<(Instant, Duration)>,
-    start: Instant,
+    start: EvaluationClock,
     remaining: Duration,
     pub(crate) exhausted: bool,
 }
@@ -45,7 +45,7 @@ impl Budget {
     pub(crate) fn new() -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             recent: std::collections::VecDeque::default(),
-            start: Instant::now(),
+            start: EvaluationClock::new(),
             remaining: EVALUATION,
             exhausted: false,
         }))
@@ -55,22 +55,24 @@ impl Budget {
         while self.recent.front().is_some_and(|(end, _)| now.duration_since(*end) >= WINDOW) {
             self.recent.pop_front();
         }
-        let spent: Duration = self.recent.iter().map(|(_, time)| *time).sum();
+        let spent =
+            self.recent.iter().fold(Duration::ZERO, |spent, (_, time)| spent.saturating_add(*time));
         if spent >= CUMULATIVE || self.recent.len() >= MAX_ADMISSIONS {
             return Err(CardError::Budget);
         }
-        self.start = now;
+        self.start = EvaluationClock::new();
         self.remaining = EVALUATION.min(CUMULATIVE.saturating_sub(spent));
         self.exhausted = false;
         Ok(())
     }
     pub(crate) fn interrupted(&mut self) -> bool {
-        self.exhausted |= self.start.elapsed() >= self.remaining;
+        self.exhausted |= self.start.exceeded(self.remaining);
         self.exhausted
     }
     pub(crate) fn finish(&mut self) -> Result<(), CardError> {
-        self.interrupted();
-        self.recent.push_back((Instant::now(), self.start.elapsed()));
+        let elapsed = self.start.elapsed();
+        self.exhausted |= self.start.wall_exceeded() || elapsed >= self.remaining;
+        self.recent.push_back((Instant::now(), elapsed));
         if self.exhausted { Err(CardError::Budget) } else { Ok(()) }
     }
 }
@@ -106,7 +108,7 @@ mod tests {
             CUMULATIVE,
         ));
         assert!(budget.begin().is_ok(), "expired work must leave the rolling window");
-        budget.start = Instant::now().checked_sub(EVALUATION).expect("test: monotonic evaluation");
+        budget.remaining = Duration::ZERO;
         assert!(
             matches!(budget.finish(), Err(CardError::Budget)),
             "overrun must be charged even if engine evaluation fails"

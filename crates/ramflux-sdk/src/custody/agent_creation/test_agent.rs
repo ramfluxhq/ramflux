@@ -179,6 +179,7 @@ pub(crate) fn create_test_agent(
                 profile_epoch: 1,
             },
             primary_branch_expires_at: primary_branch.body.expires_at,
+            parent: None,
         },
         now + 1,
     )?;

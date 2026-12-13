@@ -22,7 +22,7 @@ fn fixture() -> Result<serde_json::Value> {
 fn grant(j: &serde_json::Value) -> Result<VerifiedScopedGrant> {
     let c = &j["case"];
     let g = bytes(&c["grant_unsigned_hex"])?;
-    let mut b = b"RFC1".to_vec();
+    let mut b = b"RFC2".to_vec();
     b.extend(u32::try_from(g.len())?.to_be_bytes());
     b.extend(g);
     b.extend(64_u32.to_be_bytes());
@@ -43,7 +43,7 @@ async fn large_home_forwarding_preserves_authenticated_foreign_requester() -> Re
     assert_eq!(target.hash()?.as_slice(), bytes(&r["target_ohash_hex"])?);
     assert_ne!(target.hash()?, renew.hash()?);
     assert_eq!(request, RenewalRequest::new(&target, &renew.audience, renew.operation_id)?);
-    let q = grant.grant().grantee.clone();
+    let q = grant.grant().audience.device().expect("test: device grant audience").clone();
     let config = HomeRenewalConfig {
         source_issuer: renew.audience.clone(),
         relay_audience: target.audience.clone(),
@@ -105,7 +105,7 @@ fn large_home_egress_clamps_w_and_never_falls_back() -> Result {
         body: bytes(&r["renewal_body_hex"])?,
     };
     let (renew, target) = request.target()?;
-    let q = grant.grant().grantee.clone();
+    let q = grant.grant().audience.device().expect("test: device grant audience").clone();
     let config = HomeRenewalConfig {
         source_issuer: renew.audience.clone(),
         relay_audience: target.audience.clone(),
@@ -142,7 +142,7 @@ fn challenge_preflight_refuses_each_predicate_in_isolation_before_any_egress() -
         body: bytes(&r["renewal_body_hex"])?,
     };
     let (renew, target) = request.target()?;
-    let q = grant.grant().grantee.clone();
+    let q = grant.grant().audience.device().expect("test: device grant audience").clone();
     let config = HomeRenewalConfig {
         source_issuer: renew.audience.clone(),
         relay_audience: target.audience.clone(),
@@ -552,14 +552,15 @@ mod relay_clamp {
         };
         let f = RetirementFixture::new_with(&path, NOW, &spec);
         let g = f.grant.grant().clone();
+        let grantee = g.audience.device().expect("test: device grant audience");
         let capability = ramflux_protocol::decode_base64url(
             &f.registry.lookup(&g.grant_id)?.ok_or("row")?.capability,
         )?;
         let policy = RenewalPolicy { relay_audience: RELAY.into(), token_issuer: ISSUER.into() };
         let target = target_of(&g);
         let verdict = HomeVerdict {
-            account_anchor: g.grantee.account_anchor.clone(),
-            home_node: g.grantee.home_node_id.clone(),
+            account_anchor: grantee.account_anchor.clone(),
+            home_node: grantee.home_node_id.clone(),
             home_node_key: [9; 32],
             home_epoch: 1,
             home_record_hash: [3; 32],
@@ -573,9 +574,9 @@ mod relay_clamp {
                 &ChallengeMint {
                     capability: &capability,
                     target_operation: &encoded,
-                    requester: &g.grantee,
-                    home_node: &g.grantee.home_node_id,
-                    peer_node: &g.grantee.home_node_id,
+                    requester: grantee,
+                    home_node: &grantee.home_node_id,
+                    peer_node: &grantee.home_node_id,
                     verdict: &verdict,
                 },
                 NOW,
@@ -601,7 +602,7 @@ mod relay_clamp {
                 capability: &capability,
                 now: at,
             };
-            Ok(attest_requester(g.grantee.clone(), &g.grantee.home_node_id, &config, &attempt)?)
+            Ok(attest_requester(grantee.clone(), &grantee.home_node_id, &config, &attempt)?)
         };
         let admit = |w: &SignedHomeForward, nonce: u8| {
             f.registry.admit_renewal_after_authentication(
@@ -609,8 +610,8 @@ mod relay_clamp {
                     grant: &f.grant,
                     challenge: minted.challenge,
                     target_hash: target.hash().unwrap_or_default(),
-                    requester: &g.grantee,
-                    home_node: &g.grantee.home_node_id,
+                    requester: grantee,
+                    home_node: &grantee.home_node_id,
                     home_epoch: 1,
                     payload_generation: 1,
                     authority_generation: 3,
@@ -705,7 +706,7 @@ mod entrypoint {
         let owner_key = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
         let mut g = base.grant().clone();
         g.owner.signing_public_key = owner_key.verifying_key().to_bytes();
-        g.grantee = requester.clone();
+        g.audience = requester.clone().into();
         g.rights = rights;
         let signature = owner_key.sign(&g.signing_bytes()?).to_bytes();
         let verified = ScopedAttachmentGrant::decode_signed(&g.signed_bytes(&signature)?)?;

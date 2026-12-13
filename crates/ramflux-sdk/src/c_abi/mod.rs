@@ -140,6 +140,7 @@ struct CAbiError {
     code: RamfluxErrorCode,
     message: String,
     status: Option<i32>,
+    reason_code: Option<&'static str>,
 }
 
 type CAbiResult<T> = Result<T, CAbiError>;
@@ -203,6 +204,8 @@ struct ErrorJson<'a> {
     code: i32,
     name: &'a str,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<&'a str>,
     retry_after_ms: Option<u64>,
     correlation_id: String,
 }
@@ -805,6 +808,7 @@ fn error_json(error: &CAbiError) -> ErrorJson<'_> {
         code: error.code as i32,
         name: error.code.name(),
         message: &error.message,
+        reason_code: error.reason_code,
         retry_after_ms: (error.code == RamfluxErrorCode::AccountBusy).then_some(1_000),
         correlation_id: format!("cabi-{}", current_millis()),
     }
@@ -890,7 +894,17 @@ fn clear_optional_out_error(out_error_json: *mut *mut RamfluxBuffer) {
 }
 
 fn map_sdk_error(error: &SdkError) -> CAbiError {
-    CAbiError::new(sdk_error_code(error), error.to_string())
+    let mut mapped = CAbiError::new(sdk_error_code(error), error.to_string());
+    if matches!(
+        error,
+        SdkError::OperationReconciliationRequired(_)
+            | SdkError::Storage(
+                ramflux_storage::StorageError::OperationReconciliationRequired { .. }
+            )
+    ) {
+        mapped.reason_code = Some("OperationReconciliationRequired");
+    }
+    mapped
 }
 
 fn transport_error_code(error: &ramflux_transport::TransportError) -> RamfluxErrorCode {
@@ -931,7 +945,6 @@ macro_rules! sdk_invalid_argument {
             | SdkError::CustodyPublicationFailed
             | SdkError::SurfaceRefused { .. }
             | SdkError::SurfaceProtocol(_)
-            | SdkError::GroupRefused { .. }
             | SdkError::TaskRefused { .. }
             | SdkError::TaskDeliveryTooLarge { .. }
             | SdkError::SurfaceDeliveryTooLarge { .. }
@@ -939,9 +952,8 @@ macro_rules! sdk_invalid_argument {
             | SdkError::ContactInput(_)
             | SdkError::AccountNotOpen(_)
             | SdkError::AccountRestorePending(_)
-            | SdkError::AccountRestoreFailed { .. }
-            | SdkError::AccountManifestUnreadable
             | SdkError::LocalBus(_)
+            | SdkError::Mls { .. }
             | SdkError::LocalBusRefused { .. }
             | SdkError::InboundRejected(_)
             | SdkError::PayloadTooLarge
@@ -949,6 +961,7 @@ macro_rules! sdk_invalid_argument {
             | SdkError::InvalidOfflineRetention(_)
             | SdkError::PassphrasePolicy(_)
             | SdkError::InboundPending(_)
+            | SdkError::ReceiveSnapshotChanged
             | SdkError::SenderManifestRequired { .. }
             | SdkError::FreshHeadRequired { .. }
             | SdkError::PairRecoveryRequired
@@ -967,7 +980,9 @@ fn sdk_error_code(error: &SdkError) -> RamfluxErrorCode {
         SdkError::LifecycleShared(source) => sdk_error_code(source),
         SdkError::DirectoryAuthorityUnavailable { source, .. } => sdk_error_code(source),
         SdkError::DataRootInUse => RamfluxErrorCode::AccountBusy,
-        SdkError::PushRouteRefused(_) => RamfluxErrorCode::CapabilityRejected,
+        SdkError::PushRouteRefused(_) | SdkError::PushTestRefused { .. } => {
+            RamfluxErrorCode::CapabilityRejected
+        }
         SdkError::LocalBusRefused { code, .. } if code == "SessionLeaseBusy" => {
             RamfluxErrorCode::AccountBusy
         }
@@ -987,13 +1002,13 @@ fn sdk_error_code(error: &SdkError) -> RamfluxErrorCode {
         | SdkError::CapabilityDenied(_)
         | SdkError::GrantInvalidated
         | SdkError::RemoteAppApprovalRequired
-        | SdkError::Crypto(ramflux_crypto::CryptoError::GroupLeaseUnavailable)
         | SdkError::LocalBusPermissionDenied => RamfluxErrorCode::PermissionDenied,
         SdkError::CustodyRandomUnavailable
         | SdkError::HistoryEvidence(_)
         | SdkError::Crypto(_)
         | SdkError::SignatureVerificationFailed(_) => RamfluxErrorCode::CryptoFailed,
         SdkError::SurfaceCheckpointMismatch
+        | SdkError::PushKeysetCheckpointMalformed(_)
         | SdkError::StorageCapacity { .. }
         | SdkError::LegacyBindingChanged
         | SdkError::AccountIndexNotOpen
@@ -1131,18 +1146,6 @@ fn storage_error_code(error: &ramflux_storage::StorageError) -> RamfluxErrorCode
         | E::HistoryBundleHashMismatch
         | E::AuthorizationRejected
         | E::FootprintMigrationIncomplete
-        | E::GroupMemberLimitExceeded
-        | E::InvalidGroupRole(_)
-        | E::GroupPermissionDenied
-        | E::GroupControlReplay(_)
-        | E::GroupControlEpochMismatch { .. }
-        | E::GroupControlSigningKeyMissing(_)
-        | E::GroupInviteMissing(_)
-        | E::GroupInviteInvalidState { .. }
-        | E::GroupInviteExpired(_)
-        | E::GroupInviteAcceptorMismatch(_)
-        | E::SenderKeyNotDistributed
-        | E::GroupEpochAccessDenied
         | E::MessageNotFound(_)
         | E::MessageIdConflict(_)
         | E::EventIdConflict(_)
@@ -1169,20 +1172,22 @@ fn current_millis() -> u128 {
 
 impl CAbiError {
     fn new(code: RamfluxErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), status: None }
+        Self { code, message: message.into(), status: None, reason_code: None }
     }
 
     pub(super) fn with_status(status: i32, message: impl Into<String>) -> Self {
-        Self { code: RamfluxErrorCode::Internal, message: message.into(), status: Some(status) }
+        Self {
+            code: RamfluxErrorCode::Internal,
+            message: message.into(),
+            status: Some(status),
+            reason_code: None,
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "transport_error_tests.rs"]
 mod transport_error_tests;
-
-#[cfg(test)]
-mod group_error_tests;
 
 #[cfg(test)]
 #[test]

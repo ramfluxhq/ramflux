@@ -25,6 +25,7 @@ fn source_record(record: &FullResumeRecord) -> FullResumeRecord {
         transfer_id: record.transfer_id.clone(),
         base_manifest_hash: record.base_manifest_hash.clone(),
         base_record_hash: record.base_record_hash.clone(),
+        transfer_psk: record.transfer_psk.clone(),
     }
 }
 fn capture(

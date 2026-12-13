@@ -3,13 +3,14 @@
 
 //! Local ingress limits and permanent forward-refusal classification.
 //! Counters live on this process. They are not shared with other nodes.
+//! The limits themselves are an operator record in the federation store
+//! (`/admin/federation/ingress-limits`); an absent record means [`default_limits`].
+use ramflux_node_core::FederationIngressLimits;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-// One foreign node cannot fill one recipient. A person sends less than once a minute.
-const DEFAULT_PEER_RECIPIENT_PER_HOUR: u64 = 60;
-// Envelope JSON, not attachment bytes. One mebibyte an hour is many text messages.
-const DEFAULT_PEER_RECIPIENT_BYTES_PER_HOUR: u64 = 1024 * 1024;
+// Initial aggregate limits for a node whose operator has set no record. They protect the
+// node, not a conversation. The per-(peer node, recipient) limits start unlimited.
 // Several honest peers can still reach one person. Same order as the plan's unread cap,
 // counted as admissions because unread depth lives in the router store.
 const DEFAULT_RECIPIENT_PER_HOUR: u64 = 500;
@@ -25,15 +26,6 @@ const MAX_ID_LEN: usize = 256;
 const MAX_TUPLE_LEN: usize = 2048;
 const MAX_KEYS: usize = 8192;
 
-struct Config {
-    peer_recipient_per_hour: u64,
-    peer_recipient_bytes_per_hour: u64,
-    recipient_per_hour: u64,
-    recipient_bytes_per_hour: u64,
-    peer_per_minute: u64,
-    peer_bytes_per_hour: u64,
-}
-
 #[derive(Default)]
 struct Window {
     start: u64,
@@ -43,6 +35,7 @@ struct Window {
 
 #[derive(Default)]
 struct Tables {
+    limits: FederationIngressLimits,
     peer_recipient: HashMap<(String, String), Window>,
     recipient: HashMap<String, Window>,
     peer_minute: HashMap<String, Window>,
@@ -125,13 +118,16 @@ pub(crate) fn note_attempt(peer: &str, now: u64) -> Result<(), &'static str> {
         return Err("rejected_malformed");
     }
     let mut tables = tables().lock().map_err(|_| "rejected_limit")?;
+    let Some(per_minute) = tables.limits.peer_per_minute else {
+        return Ok(());
+    };
     if key_count(&tables) >= MAX_KEYS {
         sweep(&mut tables, now);
     }
     if key_count(&tables) >= MAX_KEYS && !tables.peer_minute.contains_key(peer) {
         return Err("rejected_limit");
     }
-    if over(tables.peer_minute.get(peer), now / MINUTE, config().peer_per_minute, u64::MAX, 0) {
+    if over(tables.peer_minute.get(peer), now / MINUTE, Some(per_minute), None, 0) {
         return Err("rejected_limit");
     }
     add_one(tables.peer_minute.entry(peer.to_owned()), now / MINUTE, 0);
@@ -183,9 +179,17 @@ pub(crate) fn reserve_delivery(
     if delivery_exceeds(&tables, peer, recipient, now, bytes) {
         return Err("rejected_limit");
     }
-    add_pair(tables.peer_recipient.entry((peer.to_owned(), recipient.to_owned())), hour, bytes);
-    add_one(tables.recipient.entry(recipient.to_owned()), hour, bytes);
-    add_one(tables.peer_hour.entry(peer.to_owned()), hour, bytes);
+    // An unlimited dimension keeps no counter, so a limit switched on later counts from then.
+    let limits = tables.limits;
+    if limits.peer_recipient_per_hour.is_some() || limits.peer_recipient_bytes_per_hour.is_some() {
+        add_pair(tables.peer_recipient.entry((peer.to_owned(), recipient.to_owned())), hour, bytes);
+    }
+    if limits.recipient_per_hour.is_some() || limits.recipient_bytes_per_hour.is_some() {
+        add_one(tables.recipient.entry(recipient.to_owned()), hour, bytes);
+    }
+    if limits.peer_bytes_per_hour.is_some() {
+        add_one(tables.peer_hour.entry(peer.to_owned()), hour, bytes);
+    }
     tables.reservations.insert(tuple.to_owned(), hour);
     Ok(())
 }
@@ -199,29 +203,37 @@ fn key_count(tables: &Tables) -> usize {
 }
 
 fn delivery_exceeds(tables: &Tables, peer: &str, recipient: &str, now: u64, bytes: u64) -> bool {
-    let config = config();
+    let limits = &tables.limits;
     let pair = (peer.to_owned(), recipient.to_owned());
     over(
         tables.peer_recipient.get(&pair),
         now / HOUR,
-        config.peer_recipient_per_hour,
-        config.peer_recipient_bytes_per_hour,
+        limits.peer_recipient_per_hour,
+        limits.peer_recipient_bytes_per_hour,
         bytes,
     ) || over(
         tables.recipient.get(recipient),
         now / HOUR,
-        config.recipient_per_hour,
-        config.recipient_bytes_per_hour,
+        limits.recipient_per_hour,
+        limits.recipient_bytes_per_hour,
         bytes,
-    ) || over(tables.peer_hour.get(peer), now / HOUR, u64::MAX, config.peer_bytes_per_hour, bytes)
+    ) || over(tables.peer_hour.get(peer), now / HOUR, None, limits.peer_bytes_per_hour, bytes)
 }
 
-fn over(window: Option<&Window>, start: u64, max_count: u64, max_bytes: u64, bytes: u64) -> bool {
+/// `None` skips that check; it is not a large number.
+fn over(
+    window: Option<&Window>,
+    start: u64,
+    max_count: Option<u64>,
+    max_bytes: Option<u64>,
+    bytes: u64,
+) -> bool {
     let (count, used) = match window {
         Some(window) if window.start == start => (window.count, window.bytes),
         _ => (0, 0),
     };
-    count >= max_count || used.saturating_add(bytes) > max_bytes
+    max_count.is_some_and(|max| count >= max)
+        || max_bytes.is_some_and(|max| used.saturating_add(bytes) > max)
 }
 
 fn add_pair(
@@ -267,39 +279,102 @@ fn sweep(tables: &mut Tables, now: u64) {
 
 fn tables() -> &'static Mutex<Tables> {
     static TABLES: OnceLock<Mutex<Tables>> = OnceLock::new();
-    TABLES.get_or_init(|| Mutex::new(Tables::default()))
+    TABLES.get_or_init(|| Mutex::new(Tables { limits: default_limits(), ..Tables::default() }))
 }
 
-fn config() -> &'static Config {
-    static CONFIG: OnceLock<Config> = OnceLock::new();
-    CONFIG.get_or_init(|| Config {
-        peer_recipient_per_hour: env_u64(
-            "RAMFLUX_FEDERATION_LIMIT_PEER_RECIPIENT_PER_HOUR",
-            DEFAULT_PEER_RECIPIENT_PER_HOUR,
-        ),
-        peer_recipient_bytes_per_hour: env_u64(
-            "RAMFLUX_FEDERATION_LIMIT_PEER_RECIPIENT_BYTES_PER_HOUR",
-            DEFAULT_PEER_RECIPIENT_BYTES_PER_HOUR,
-        ),
-        recipient_per_hour: env_u64(
-            "RAMFLUX_FEDERATION_LIMIT_RECIPIENT_PER_HOUR",
-            DEFAULT_RECIPIENT_PER_HOUR,
-        ),
-        recipient_bytes_per_hour: env_u64(
-            "RAMFLUX_FEDERATION_LIMIT_RECIPIENT_BYTES_PER_HOUR",
-            DEFAULT_RECIPIENT_BYTES_PER_HOUR,
-        ),
-        peer_per_minute: env_u64(
-            "RAMFLUX_FEDERATION_LIMIT_PEER_PER_MINUTE",
-            DEFAULT_PEER_PER_MINUTE,
-        ),
-        peer_bytes_per_hour: env_u64(
-            "RAMFLUX_FEDERATION_LIMIT_PEER_BYTES_PER_HOUR",
-            DEFAULT_PEER_BYTES_PER_HOUR,
-        ),
-    })
+/// Limits in force on a node whose operator has stored no record.
+#[must_use]
+pub(crate) fn default_limits() -> FederationIngressLimits {
+    FederationIngressLimits {
+        peer_recipient_per_hour: None,
+        peer_recipient_bytes_per_hour: None,
+        recipient_per_hour: Some(DEFAULT_RECIPIENT_PER_HOUR),
+        recipient_bytes_per_hour: Some(DEFAULT_RECIPIENT_BYTES_PER_HOUR),
+        peer_per_minute: Some(DEFAULT_PEER_PER_MINUTE),
+        peer_bytes_per_hour: Some(DEFAULT_PEER_BYTES_PER_HOUR),
+    }
 }
 
-fn env_u64(name: &str, default_value: u64) -> u64 {
-    ramflux_node_core::environment::parsed::<u64>(name).unwrap_or(default_value)
+/// Refuses a zero limit: blocking a peer node is the node-block record's job.
+///
+/// # Errors
+/// Returns the name of the first field set to zero.
+pub(crate) fn validate(limits: &FederationIngressLimits) -> Result<(), &'static str> {
+    let fields = [
+        ("peer_recipient_per_hour", limits.peer_recipient_per_hour),
+        ("peer_recipient_bytes_per_hour", limits.peer_recipient_bytes_per_hour),
+        ("recipient_per_hour", limits.recipient_per_hour),
+        ("recipient_bytes_per_hour", limits.recipient_bytes_per_hour),
+        ("peer_per_minute", limits.peer_per_minute),
+        ("peer_bytes_per_hour", limits.peer_bytes_per_hour),
+    ];
+    match fields.into_iter().find(|(_, value)| *value == Some(0)) {
+        Some((name, _)) => Err(name),
+        None => Ok(()),
+    }
+}
+
+/// Limits now in force.
+///
+/// # Errors
+/// Returns an error when the counter lock is poisoned.
+pub(crate) fn effective() -> Result<FederationIngressLimits, ramflux_node_core::NodeCoreError> {
+    tables().lock().map(|tables| tables.limits).map_err(|_| poisoned())
+}
+
+/// Applies the stored record, or the defaults when there is none, at service start.
+///
+/// # Errors
+/// Returns an error when the record cannot be read, holds a zero limit, or the lock is poisoned.
+pub(crate) fn load(
+    store: &ramflux_node_core::FederationRedbStore,
+) -> Result<FederationIngressLimits, ramflux_node_core::NodeCoreError> {
+    let limits = store.load_ingress_limits()?.unwrap_or_else(default_limits);
+    validate(&limits).map_err(|field| {
+        ramflux_node_core::NodeCoreError::InvalidConfiguration(format!(
+            "stored federation ingress limit {field} is zero"
+        ))
+    })?;
+    install(limits)?;
+    Ok(limits)
+}
+
+/// Stores the operator record and applies it to the running service at once.
+///
+/// # Errors
+/// Returns an error when the record cannot be stored or the lock is poisoned; the
+/// limits in force change only after the record is committed.
+pub(crate) fn store_and_apply(
+    store: &ramflux_node_core::FederationRedbStore,
+    limits: FederationIngressLimits,
+) -> Result<(), ramflux_node_core::NodeCoreError> {
+    let mut tables = tables().lock().map_err(|_| poisoned())?;
+    store.save_ingress_limits(&limits)?;
+    apply(&mut tables, limits);
+    Ok(())
+}
+
+// A dimension that becomes unlimited drops its counters, so switching it on again counts from then.
+fn apply(tables: &mut Tables, limits: FederationIngressLimits) {
+    if limits.peer_recipient_per_hour.is_none() && limits.peer_recipient_bytes_per_hour.is_none() {
+        tables.peer_recipient.clear();
+    }
+    if limits.recipient_per_hour.is_none() && limits.recipient_bytes_per_hour.is_none() {
+        tables.recipient.clear();
+    }
+    if limits.peer_per_minute.is_none() {
+        tables.peer_minute.clear();
+    }
+    if limits.peer_bytes_per_hour.is_none() {
+        tables.peer_hour.clear();
+    }
+    tables.limits = limits;
+}
+
+fn install(limits: FederationIngressLimits) -> Result<(), ramflux_node_core::NodeCoreError> {
+    tables().lock().map(|mut tables| apply(&mut tables, limits)).map_err(|_| poisoned())
+}
+
+fn poisoned() -> ramflux_node_core::NodeCoreError {
+    ramflux_node_core::NodeCoreError::ItestHttp("federation ingress limit lock poisoned".to_owned())
 }

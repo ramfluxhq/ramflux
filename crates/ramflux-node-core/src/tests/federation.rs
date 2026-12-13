@@ -614,6 +614,7 @@ fn federation_forward_requires_pinned_true_source_key() -> Result<(), Box<dyn st
         delivery_class: "opaque_event".to_owned(),
         required_capability: "opaque_delivery".to_owned(),
         envelope: envelope("env_true_key_forward", "target_node_b", DeliveryClass::Message),
+        send_cost: None,
     };
     let mut self_attested_capability = forward.clone();
     self_attested_capability.required_capability = "federation_relay".to_owned();

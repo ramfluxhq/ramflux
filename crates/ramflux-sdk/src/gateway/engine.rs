@@ -68,7 +68,7 @@ impl GatewaySessionClientTransport {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GatewayDirectMessage {
     pub conversation_id: String,
     pub message_id: String,
@@ -211,6 +211,8 @@ pub(crate) struct CallSubmitExtras {
     pub(crate) call_terminal: Option<String>,
     /// Recipient home. Absent keeps the submit on this node.
     pub(crate) target_node: Option<String>,
+    /// Sender work beside the sealed envelope.
+    pub(crate) send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 
 impl CallSubmitExtras {
@@ -231,6 +233,7 @@ impl CallSubmitExtras {
             call_ref: None,
             call_terminal: None,
             target_node: None,
+            send_cost: None,
         }
     }
 }
@@ -295,7 +298,7 @@ impl GatewaySessionEngine {
     ) -> Result<Self, SdkError> {
         config.refresh_auth_window();
         let (transport, mut stream, active_transport_kind) =
-            if let Some(custody) = super::custody::prepare(&config).await? {
+            if let Some(custody) = Box::pin(super::custody::prepare(&config)).await? {
                 let endpoint = config.clone();
                 let ((transport, kind), stream) = Box::pin(super::custody::authenticate(
                     custody,
@@ -324,7 +327,7 @@ impl GatewaySessionEngine {
                 read_gateway_server_frame_bytes(&mut *stream).await
             })
             .await?;
-        let (session, mode, ephemeral_negotiated) = match established {
+        let (session, mode, ephemeral_negotiated, push_mode, push_keyset) = match established {
             GatewayServerFrame::SessionEstablished { session } => {
                 let echo = super::session_push::EstablishmentEcho::from_bytes(&established_bytes)?;
                 let mode = super::session_push::negotiate(config.session_push_advertise, &echo)?;
@@ -332,6 +335,8 @@ impl GatewaySessionEngine {
                     gateway_session_state(&session, config.last_seen_inbox_seq),
                     mode,
                     echo.supports_ephemeral(),
+                    echo.push_mode_echo(),
+                    echo.push_keyset_echo(),
                 )
             }
             GatewayServerFrame::Nack { reason } => {
@@ -343,6 +348,12 @@ impl GatewaySessionEngine {
                 )));
             }
         };
+        crate::push_keyset::adopt_establishment(
+            &config,
+            push_mode.as_deref(),
+            push_keyset.as_ref(),
+            crate::push_keyset::unix_millis_now(),
+        );
         config.transport_kind = requested_transport_kind;
         let ephemeral_inbox = crate::ephemeral::session::SessionInbox::new();
         let mut engine = Self {
@@ -542,8 +553,17 @@ impl GatewaySessionEngine {
         envelope: ramflux_protocol::Envelope,
         extras: CallSubmitExtras,
     ) -> Result<Result<GatewayInboxEntry, super::session_push::SubmitRefusal>, SdkError> {
+        #[cfg(feature = "itest-mls-debug")]
+        let observation =
+            crate::bus::dispatch::debug_mls::observe::submit_metadata(&self.config, &envelope);
         let submit = self.make_submit(envelope, extras)?;
-        self.submit_frame(submit).await
+        let result = self.submit_frame(submit).await;
+        #[cfg(feature = "itest-mls-debug")]
+        crate::bus::dispatch::debug_mls::observe::submitted(
+            observation,
+            result.as_ref().is_ok_and(Result::is_ok),
+        );
+        result
     }
 
     fn make_submit(
@@ -616,7 +636,8 @@ impl GatewaySessionEngine {
             wake_id: extras.wake_id,
             call_ref: context.as_ref().map(|c| c.call_ref.clone()),
             call_terminal: extras.call_terminal,
-            call_context: context,
+            call_context: context.map(Box::new),
+            send_cost: extras.send_cost,
         })
     }
 
@@ -632,7 +653,8 @@ impl GatewaySessionEngine {
         let submit = self.make_submit(envelope, extras)?;
         let context = submit
             .call_context
-            .clone()
+            .as_deref()
+            .cloned()
             .ok_or_else(|| SdkError::GatewaySessionRejected("call_context_missing".into()))?;
         // An already-due control must not hit the wire. The gateway would still answer,
         // and that reply would arrive after this call had stopped reading.
@@ -643,7 +665,9 @@ impl GatewaySessionEngine {
         let deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
         self.pending_calls.install(context.clone(), deadline)?;
         let writes = self.wire_writes;
+        let trace_id = submit.envelope.envelope_id.clone();
         let admitted = tokio::time::timeout_at(deadline, self.submit_frame(submit)).await;
+        crate::client::call::signal_trace::envelope("submit_reply", &trace_id);
         let result = match admitted {
             Ok(Ok(Ok(_))) => self.await_call_decision(&context, action, deadline).await,
             Ok(Ok(Err(refusal))) => Err(SdkError::gateway_nack(refusal.reason().to_owned())),
@@ -653,6 +677,7 @@ impl GatewaySessionEngine {
             Err(_) if self.wire_writes != writes => self.drain_owed_submit_reply().await,
             Err(_) => Err(SdkError::GatewaySessionRejected("call_resolution_timeout".into())),
         };
+        crate::client::call::signal_trace::envelope("resolution_done", &trace_id);
         self.pending_calls.retire(&context);
         result
     }
@@ -749,7 +774,9 @@ impl GatewaySessionEngine {
         let expected_envelope_id = submit.envelope.envelope_id.clone();
         let expected_target_delivery_id = submit.envelope.target_delivery_id.clone();
         let submitted_envelope = submit.envelope.clone();
+        crate::client::call::signal_trace::envelope("submit_start", &expected_envelope_id);
         self.write_frame(&GatewayClientFrame::Submit { submit }).await?;
+        crate::client::call::signal_trace::envelope("submitted", &expected_envelope_id);
         if matches!(self.mode, super::session_push::SessionMode::Push { .. }) {
             return self.read_push_submit_reply(submitted_envelope).await;
         }
@@ -764,6 +791,14 @@ impl GatewaySessionEngine {
                     self.buffer_delivery(entry);
                 }
                 GatewayServerFrame::InBandWake { .. } => {}
+                GatewayServerFrame::PushKeyset { key_id, body, sig } => {
+                    let doc = crate::push_keyset::PushKeysetDoc { key_id, body, sig };
+                    crate::push_keyset::adopt_mid_session(
+                        &self.config,
+                        &doc,
+                        crate::push_keyset::unix_millis_now(),
+                    );
+                }
                 GatewayServerFrame::ForwardAck { ack }
                     if ack.envelope_id == expected_envelope_id
                         && ack.target_delivery_id == expected_target_delivery_id =>
@@ -839,6 +874,14 @@ impl GatewaySessionEngine {
                     self.buffer_delivery(entry);
                 }
                 GatewayServerFrame::InBandWake { .. } => {}
+                GatewayServerFrame::PushKeyset { key_id, body, sig } => {
+                    let doc = crate::push_keyset::PushKeysetDoc { key_id, body, sig };
+                    crate::push_keyset::adopt_mid_session(
+                        &self.config,
+                        &doc,
+                        crate::push_keyset::unix_millis_now(),
+                    );
+                }
                 GatewayServerFrame::Nack { reason } => {
                     return Err(SdkError::gateway_nack(reason));
                 }
@@ -873,6 +916,18 @@ impl GatewaySessionEngine {
         ack.signed = sdk_device_signed_fields(receiver.device_id(), "");
         ack.signed.signature =
             ramflux_crypto::sign_protocol_object_with_device_branch(branch.as_ref(), &ack)?;
+        let trace_id = ack.envelope_id.clone();
+        let result = self.send_signed_ack(ack).await;
+        if result.is_ok() {
+            crate::client::call::signal_trace::envelope("acked", &trace_id);
+        }
+        result
+    }
+
+    async fn send_signed_ack(
+        &mut self,
+        ack: ramflux_protocol::Ack,
+    ) -> Result<GatewayCursor, SdkError> {
         if matches!(self.mode, super::session_push::SessionMode::Push { .. }) {
             return self.push_ack(ack).await;
         }
@@ -936,6 +991,14 @@ impl GatewaySessionEngine {
             match self.read_reply(super::frame_dispatch::ExpectedReply::Resume).await? {
                 GatewayServerFrame::Deliver { entry } => delivered.push(entry),
                 GatewayServerFrame::InBandWake { .. } => {}
+                GatewayServerFrame::PushKeyset { key_id, body, sig } => {
+                    let doc = crate::push_keyset::PushKeysetDoc { key_id, body, sig };
+                    crate::push_keyset::adopt_mid_session(
+                        &self.config,
+                        &doc,
+                        crate::push_keyset::unix_millis_now(),
+                    );
+                }
                 GatewayServerFrame::Resume { entries } => {
                     delivered.extend(self.take_pending_deliveries());
                     delivered.extend(entries);
@@ -1081,6 +1144,89 @@ impl GatewaySessionEngine {
         }
     }
 
+    /// The MLS frames answer `Nack mls_dm_frames_unsupported` until the node wires them; that is
+    /// "not yet available", not a failed session.
+    fn mls_frame_nack(reason: String) -> SdkError {
+        if reason == crate::mls::order::UNSUPPORTED_NACK {
+            crate::mls::order::not_yet_available()
+        } else {
+            SdkError::gateway_nack(reason)
+        }
+    }
+
+    /// # Errors
+    /// Returns an error when the gateway rejects the publish or answers with another frame.
+    pub(crate) async fn publish_key_packages(
+        &mut self,
+        request: crate::mls::key_packages::KeyPackagePublishRequest,
+    ) -> Result<crate::mls::key_packages::KeyPackagePublishOutcome, SdkError> {
+        self.write_frame(&GatewayClientFrame::KeyPackagePublish { request }).await?;
+        match self.read_reply(super::frame_dispatch::ExpectedReply::PublishKeyPackages).await? {
+            GatewayServerFrame::KeyPackagePublished { response } => Ok(response),
+            GatewayServerFrame::Nack { reason } => Err(Self::mls_frame_nack(reason)),
+            other => Err(SdkError::GatewaySessionRejected(format!(
+                "expected key_package_published frame, got {other:?}"
+            ))),
+        }
+    }
+
+    /// # Errors
+    /// Returns an error when the gateway rejects the request or answers with another frame.
+    pub(crate) async fn key_package_status(
+        &mut self,
+    ) -> Result<crate::mls::key_packages::KeyPackageStatusResponse, SdkError> {
+        self.write_frame(&GatewayClientFrame::KeyPackageStatus {}).await?;
+        match self.read_reply(super::frame_dispatch::ExpectedReply::KeyPackageStatus).await? {
+            GatewayServerFrame::KeyPackageStatus { response } => Ok(response),
+            GatewayServerFrame::Nack { reason } => Err(Self::mls_frame_nack(reason)),
+            other => Err(SdkError::GatewaySessionRejected(format!(
+                "expected key_package_status frame, got {other:?}"
+            ))),
+        }
+    }
+
+    /// # Errors
+    /// Returns an error when the gateway rejects the request or answers with another frame.
+    pub(crate) async fn fetch_key_packages(
+        &mut self,
+        anchor: &str,
+    ) -> Result<crate::mls::key_packages::KeyPackageFetchResponse, SdkError> {
+        self.write_frame(&GatewayClientFrame::KeyPackageFetch { anchor: anchor.to_owned() })
+            .await?;
+        match self.read_reply(super::frame_dispatch::ExpectedReply::FetchKeyPackages).await? {
+            GatewayServerFrame::KeyPackages { response } => Ok(response),
+            GatewayServerFrame::Nack { reason } => Err(Self::mls_frame_nack(reason)),
+            other => Err(SdkError::GatewaySessionRejected(format!(
+                "expected key_packages frame, got {other:?}"
+            ))),
+        }
+    }
+
+    /// # Errors
+    /// Returns an error when the gateway rejects the request or answers with another frame.
+    pub(crate) async fn dm_order(
+        &mut self,
+        request: crate::mls::order::DmOrderOp,
+        orderer_node: Option<String>,
+    ) -> Result<crate::mls::order::DmOrderReply, SdkError> {
+        #[cfg(feature = "itest-mls-debug")]
+        let observation =
+            crate::bus::dispatch::debug_mls::observe::order_metadata(&self.config, &request);
+        self.write_frame(&GatewayClientFrame::DmOrder { request, orderer_node }).await?;
+        let result = match self.read_reply(super::frame_dispatch::ExpectedReply::DmOrder).await? {
+            GatewayServerFrame::DmOrder { reply } => Ok(reply),
+            GatewayServerFrame::Nack { reason } => Err(Self::mls_frame_nack(reason)),
+            other => Err(SdkError::GatewaySessionRejected(format!(
+                "expected dm_order frame, got {other:?}"
+            ))),
+        };
+        #[cfg(feature = "itest-mls-debug")]
+        if let Ok(reply) = &result {
+            crate::bus::dispatch::debug_mls::observe::wire(observation, reply);
+        }
+        result
+    }
+
     /// # Errors
     /// Returns an error when the gateway rejects v3 relay-token issuance or the response frame is
     /// not the expected v3 token frame.
@@ -1127,6 +1273,41 @@ impl GatewaySessionEngine {
         };
         self.write_frame(&GatewayClientFrame::VoiceLease { request: Box::new(request) }).await?;
         decode_voice_reply(self.read_reply(super::frame_dispatch::ExpectedReply::VoiceLease).await?)
+    }
+
+    /// Fetches reusable TURN REST credentials over the authenticated live session.
+    ///
+    /// The signed body is empty. The gateway names the account from the session.
+    ///
+    /// # Errors
+    /// Rejects transport loss, a signature refusal, a rate limit, or an unusable reply.
+    pub async fn turn_credentials(
+        &mut self,
+    ) -> Result<ramflux_protocol::TurnCredentials, SdkError> {
+        let body = ramflux_protocol::TurnCredentialRequest::default();
+        let request = ramflux_protocol::TurnCredentialFrame {
+            signed_request: self.signed_request(
+                "POST",
+                ramflux_protocol::TURN_CREDENTIAL_PATH,
+                "already_authed",
+                &body,
+            )?,
+            body,
+        };
+        self.write_frame(&GatewayClientFrame::TurnCredential { request: Box::new(request) })
+            .await?;
+        match self.read_reply(super::frame_dispatch::ExpectedReply::TurnCredentials).await? {
+            GatewayServerFrame::TurnCredentials { response } => match *response {
+                ramflux_protocol::TurnCredentialResponse::Issued { credentials } => Ok(credentials),
+                ramflux_protocol::TurnCredentialResponse::Refused { reason } => {
+                    Err(SdkError::GatewaySessionRejected(format!(
+                        "turn credentials refused: {reason:?}"
+                    )))
+                }
+            },
+            GatewayServerFrame::Nack { reason } => Err(SdkError::gateway_nack(reason)),
+            _ => Err(SdkError::GatewaySessionRejected("expected turn credentials".into())),
+        }
     }
 
     /// One call to the home relay's attachment plane over the authenticated live session. The
@@ -1202,6 +1383,7 @@ impl GatewaySessionEngine {
                 wake_id: None,
                 call_ref: None,
                 call_terminal: None,
+                send_cost: None,
             },
         })
         .await?;
@@ -1328,14 +1510,32 @@ async fn open_quic_gateway_session_transport(
     (GatewaySessionClientTransport, Box<dyn ramflux_transport::GatewaySessionTransport + Send>),
     SdkError,
 > {
-    let mut client = ramflux_transport::QuicGatewayClient::connect(
+    let tls = ramflux_transport::quic_gateway_session_client_config(
+        &config.ca_cert,
+        ramflux_transport::SESSION_MAX_IDLE_TIMEOUT,
+        ramflux_transport::SESSION_KEEP_ALIVE_INTERVAL,
+    )?;
+    let mut client = ramflux_transport::QuicGatewayClient::connect_pooled(
         config.bind_addr,
         config.gateway_addr,
         &config.server_name,
-        &config.ca_cert,
+        tls,
         timeout,
+        config.timeout,
     )
-    .await?;
+    .await
+    .map_err(|phase| {
+        use ramflux_transport::{QuicConnectPhase, TransportError};
+        match phase {
+            QuicConnectPhase::Setup(message) | QuicConnectPhase::HandshakeFailed(message) => {
+                TransportError::Quic(message)
+            }
+            QuicConnectPhase::HandshakeTimeout => {
+                TransportError::Quic("gateway QUIC handshake timed out".to_owned())
+            }
+            QuicConnectPhase::HandshakeSecurity(message) => TransportError::Tls(message),
+        }
+    })?;
     client.set_session_timeout(config.timeout);
     let stream = client.open_bidi_stream().await?;
     Ok((GatewaySessionClientTransport::Quic { _client: client }, Box::new(stream)))
@@ -1366,12 +1566,18 @@ pub(crate) async fn write_gateway_client_frame(
 }
 
 /// Reads one frame and keeps its bytes for the second (echo) decode of the establishment.
-async fn read_gateway_server_frame_bytes(
+pub(crate) async fn read_gateway_server_frame_bytes(
     stream: &mut (dyn ramflux_transport::GatewaySessionTransport + Send),
 ) -> Result<(GatewayServerFrame, Vec<u8>), SdkError> {
     let body = ramflux_transport::GatewaySessionFrameSource::recv_frame(stream)
         .await
         .map_err(SdkError::from)?;
+    decode_gateway_server_frame_bytes(body)
+}
+
+pub(crate) fn decode_gateway_server_frame_bytes(
+    body: Vec<u8>,
+) -> Result<(GatewayServerFrame, Vec<u8>), SdkError> {
     ramflux_protocol::validate_call_resolution_frame(&body)?;
     let frame = ramflux_protocol::parse_i_json(&body)
         .map_err(ramflux_transport::TransportError::from)

@@ -50,23 +50,16 @@ impl RamfluxClient {
                 };
                 &text_content
             };
-            authored = self.prepare_authored_content(&mut message, None, content)?;
+            authored = self.prepare_authored_content(&mut message, content)?;
             authored.wire.as_slice()
         } else {
             plaintext
         };
-        let sealed = self
-            .seal_federated_message_async(
-                engine,
-                SealForward {
-                    message: &message,
-                    plaintext,
-                    federation,
-                    route: route.clone(),
-                    timeout,
-                },
-            )
-            .await?;
+        self.prepare_federated_dm_async(engine, &message, federation, timeout).await?;
+        let sealed = self.seal_federated_message(
+            engine,
+            SealForward { message: &message, plaintext, route: route.clone() },
+        )?;
         let pending = self.prepare_federated_packet(
             engine,
             &mut message,
@@ -104,25 +97,6 @@ impl RamfluxClient {
             },
         )
         .await
-    }
-
-    pub(crate) async fn forward_federated_sealed_async(
-        &self,
-        engine: &mut impl GatewaySessionAccess,
-        message: &mut GatewayDirectMessage,
-        sealed: crate::client::routed::SealedRouted,
-        federation: &LocalBusFederationRoute,
-        timeout: Duration,
-    ) -> Result<SdkFederatedEnvelopeForwardResponse, SdkError> {
-        let envelope =
-            gateway_envelope_from_sealed(&engine.sealing_config()?, message, sealed, None)?;
-        trace_forward(federation, &envelope);
-        let home = crate::client::recipient_home::pin_choice(
-            self,
-            message.recipient_principal_commitment.as_deref().unwrap_or(""),
-            Some(federation.target_node_id.as_str()),
-        )?;
-        bounded_submit(engine, federation, home.as_deref(), envelope, timeout).await
     }
 }
 

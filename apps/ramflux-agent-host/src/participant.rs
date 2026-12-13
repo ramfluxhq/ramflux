@@ -4,7 +4,7 @@
 use crate::{AgentBus, Checkpoint, Error, Result};
 use serde_json::{Value, json};
 
-async fn directory_find(
+pub(crate) async fn directory_find(
     bus: &mut impl AgentBus,
     method: &str,
     field: &str,
@@ -92,7 +92,6 @@ pub(crate) async fn identity(
     state.account_id = account.into();
     state.principal_id = principal.into();
     state.device_id = device.into();
-    state.native_account = status.get("client_mode").is_none();
     Ok(status
         .get("custodian_account_id")
         .and_then(Value::as_str)
@@ -125,68 +124,163 @@ pub(crate) async fn conversation(
     let Some(row) =
         directory_find(bus, "conversation.directory", "conversations", |r| r["id"] == id).await?
     else {
-        return Ok(None);
+        return group_conversation(bus, id).await;
     };
     if row["removed"] == true || row["deleted"] == true {
         return Ok(None);
     }
-    if let Some(group) = row["group_id"].as_str() {
-        let membership = bus.request("group.members", json!({"group_id":group}), None).await?;
-        if membership["deleted"] == true
-            || !array_has(&membership["members"], &state.device_id)
-                && !array_has(&membership["members"], &state.principal_id)
-        {
-            return Ok(None);
-        }
-        if state.native_account && !pinned_native_member(bus, state, &membership).await? {
-            return Ok(None);
-        }
-    } else if row["kind"] != "direct" || !array_has(&row["participants"], &state.principal_id) {
+    if !row["group_id"].is_null()
+        || row["kind"] != "direct"
+        || !array_has(&row["participants"], &state.principal_id)
+    {
         return Ok(None);
     }
     Ok(Some(row))
 }
 
-async fn pinned_native_member(
-    bus: &mut impl AgentBus,
-    state: &Checkpoint,
-    membership: &Value,
-) -> Result<bool> {
-    // The effective device list alone is a display projection. Require the signed,
-    // root-qualified roster and the current verified self identity as well.
-    let Some(own) = directory_find(bus, "identity.directory", "identities", |row| {
-        row["is_self"] == true && row["principal_id"] == state.principal_id
-    })
-    .await?
-    else {
-        return Ok(false);
-    };
-    let Some(root) = own["contact_identity_commitment"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok(false);
-    };
-    let Some(device) = own["devices"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["device_id"] == state.device_id))
-    else {
-        return Ok(false);
-    };
-    let Some(key) = device["signing_public_key"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok(false);
-    };
-    Ok(array_has(&membership["members"], &state.device_id)
-        && membership["member_roster"].as_array().is_some_and(|members| {
-            members.iter().any(|member| {
-                let pin = &member["identity"];
-                pin["principal_id"] == state.principal_id
-                    && pin["root_commitment"] == root
-                    && (pin["device_id"] != state.device_id || pin["signing_public_key"] == key)
-            })
-        })
-        && !membership["excluded_devices"].as_array().is_some_and(|rows| {
-            rows.iter()
-                .any(|row| row["root_commitment"] == root && row["device_id"] == state.device_id)
-        }))
+/// A group id is 32 bytes as base64url (43 chars) or hex (64 chars).
+fn is_group_id(id: &str) -> bool {
+    (id.len() == 43
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+        || (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
+
+/// Pseudo conversation row for an MLS group this account is currently an active member of.
+/// The group id is the conversation id. `group.list` carries only joined, not removed, groups.
+async fn group_conversation(bus: &mut impl AgentBus, id: &str) -> Result<Option<Value>> {
+    if !is_group_id(id) {
+        return Ok(None);
+    }
+    let mut cursor = Value::Null;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let page = bus.request("group.list", json!({"limit":100,"cursor":cursor}), None).await?;
+        let batch = page["groups"].as_array().ok_or(Error::State)?;
+        if batch.len() > 100
+            || serde_json::to_vec(&page).map_err(|_| Error::State)?.len() > 1_048_576
+        {
+            return Err(Error::Limit);
+        }
+        if let Some(row) = batch.iter().find(|row| row["group_id"] == id) {
+            if row["state"] != "active" {
+                return Ok(None);
+            }
+            let members = row["members"].as_u64().filter(|count| *count > 0).ok_or(Error::State)?;
+            return Ok(Some(json!({
+                "id": id, "group_id": id, "kind": "group",
+                "title": row["name"], "member_count": members,
+            })));
+        }
+        let next = page["cursor"].clone();
+        if next.is_null() {
+            return Ok(None);
+        }
+        let key = next.as_str().filter(|s| !s.is_empty() && s.len() <= 4096).ok_or(Error::State)?;
+        if seen.len() >= 1_000 || !seen.insert(key.to_owned()) {
+            return Err(Error::Limit);
+        }
+        cursor = next;
+    }
+}
+
+/// This account's own roster anchor in an MLS group (`group.members` row with `is_me`).
+pub(crate) async fn group_self_anchor(bus: &mut impl AgentBus, group_id: &str) -> Result<String> {
+    let mut cursor = Value::Null;
+    for _ in 0..64 {
+        let page = bus
+            .request(
+                "group.members",
+                json!({"group_id":group_id,"limit":200,"cursor":cursor}),
+                None,
+            )
+            .await?;
+        let rows = page["rows"].as_array().ok_or(Error::State)?;
+        if let Some(own) = rows.iter().find(|row| row["is_me"] == true) {
+            return field(own, "anchor").map(str::to_owned);
+        }
+        cursor = page["cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    Err(Error::IdentityLost)
+}
+
+/// Resolve a reply through at most ten 200-row pages, respecting the visible history floor.
+pub(crate) async fn group_reply_author(
+    bus: &mut impl AgentBus,
+    group_id: &str,
+    post: &Value,
+    own_anchor: &str,
+) -> Result<Option<String>> {
+    let Some(target) = post["reply_to"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(row) =
+        crate::group_history::find(bus, group_id, target, post["log_seq"].as_u64()).await?
+    else {
+        return Ok(None);
+    };
+    if row["author"]["is_me"] == true {
+        return Ok(Some(own_anchor.to_owned()));
+    }
+    Ok(row["author"]["anchor"].as_str().filter(|id| !id.is_empty()).map(str::to_owned))
+}
+
+/// Bridge sender of a group post. The MLS post author carries a roster anchor and the AI flag
+/// only, so the anchor stands in for the principal and device identifiers.
+pub(crate) fn group_post_sender(post: &Value) -> Result<Value> {
+    let anchor = field(&post["author"], "anchor")?;
+    let timestamp = post["appended_at"].as_u64().ok_or(Error::MalformedField("appended_at"))?;
+    let kind = if post["author"]["ai_flag"] == true { "headless_ai" } else { "human" };
+    Ok(
+        json!({"principal_id":anchor,"device_id":anchor,"kind":kind,"trust":"unverified","is_self":false,"timestamp_ms":timestamp}),
+    )
+}
+
+pub(crate) fn group_author_kind(post: &Value) -> crate::loop_guard::AuthorKind {
+    if post["author"]["ai_flag"] == true {
+        crate::loop_guard::AuthorKind::Agent
+    } else {
+        crate::loop_guard::AuthorKind::Human
+    }
+}
+
+pub(crate) fn group_display_name(post: &Value) -> String {
+    post["author"]["display"]
+        .as_str()
+        .filter(|name| !name.is_empty() && name.len() <= 256)
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(128)
+        .collect()
+}
+
+pub(crate) fn group_mentions(post: &Value, own_anchor: &str) -> bool {
+    post["mentions"].as_array().is_some_and(|rows| rows.iter().any(|row| row == own_anchor))
+}
+
+/// One MLS `group.send` reply. The post id of the input is the reply target.
+pub(crate) fn group_outputs(
+    state: &Checkpoint,
+    group_id: &str,
+    input_id: &str,
+    text: &str,
+    index: usize,
+) -> Result<Vec<crate::checkpoint::Output>> {
+    let operation = ramflux_protocol::hash_base64url(
+        "ramflux.agent.reply.group.v1",
+        &ramflux_protocol::canonical_json_bytes(&(&state.account_id, group_id, input_id, index))
+            .map_err(|_| Error::State)?,
+    );
+    Ok(vec![crate::checkpoint::Output {
+        method: "group.send".into(),
+        operation_id: operation,
+        body: json!({"group_id":group_id,"text":text,"reply_to":input_id}),
+    }])
+}
+
 pub(crate) fn array_has(value: &Value, id: &str) -> bool {
     value.as_array().is_some_and(|values| values.iter().any(|v| v == id))
 }
@@ -199,6 +293,29 @@ pub(crate) fn field<'a>(value: &'a Value, key: &'static str) -> Result<&'a str> 
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 1024)
         .ok_or(Error::MalformedField(key))
+}
+
+pub(crate) async fn bridge_sender(bus: &mut impl AgentBus, message: &Value) -> Result<Value> {
+    let root = field(&message["author"], "account_anchor")?;
+    let device = field(&message["author"], "device_id")?;
+    let identity = directory_find(bus, "identity.directory", "identities", |row| {
+        row["contact_identity_commitment"] == root
+    })
+    .await?
+    .ok_or(Error::Unauthorized)?;
+    let principal = field(&identity, "principal_id")?;
+    let kind = match identity["kind"].as_str() {
+        Some("headless_ai" | "bot" | "workflow") => "headless_ai",
+        Some("human") => "human",
+        _ => return Err(Error::Unauthorized),
+    };
+    let timestamp = message
+        .get("hlc_ms")
+        .and_then(Value::as_u64)
+        .ok_or(Error::MalformedField("message timestamp"))?;
+    Ok(
+        serde_json::json!({"principal_id":principal,"device_id":device,"kind":kind,"trust":match identity["safety_state"].as_str() { Some("verified") => "verified", Some("verification_stale") => "stale", _ => "unverified" },"is_self":false,"timestamp_ms":timestamp}),
+    )
 }
 
 pub(crate) async fn sender_display_name(
@@ -270,70 +387,87 @@ pub(crate) async fn reply_outputs(
         .map_err(|_| Error::State)?,
     );
     let message_id = format!("agent-{operation}");
-    let mut body = json!({"conversation_id":conversation_id,"message_id":message_id,"sender_id":state.device_id,"encrypted_body_base64":"","plaintext_body_base64":ramflux_protocol::encode_base64url(text.as_bytes())});
-    if let Some(group) = conversation["group_id"].as_str() {
-        body["group_id"] = json!(group);
-        if state.native_account {
-            body["sender_id"] = json!(state.principal_id);
-        }
-        Ok(vec![crate::checkpoint::Output {
-            method: "group.send".into(),
-            operation_id: operation,
-            body,
-        }])
-    } else {
-        let peer = direct_peer(bus, message).await?;
-        let principal = field(&peer, "principal_id")?.to_owned();
-        if principal == state.principal_id || !array_has(&conversation["participants"], &principal)
-        {
-            return Err(Error::Unauthorized);
-        }
-        let devices = peer["devices"]
-            .as_array()
-            .filter(|devices| !devices.is_empty())
-            .ok_or(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound))?;
-        let mut active = devices
-            .iter()
-            .filter(|device| device["revoked"] != true && device["status"] != "revoked")
-            .collect::<Vec<_>>();
-        active.sort_by_key(|device| device["device_id"].as_str());
-        if active.is_empty() {
-            return Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound));
-        }
-        if active.len() > 96 {
-            return Err(Error::Limit);
-        }
-        let created_at = crate::bus::now_ms() / 1000;
-        let mut outputs = Vec::with_capacity(active.len());
-        for device in active {
-            let mut body = body.clone();
-            let device_id = field(device, "device_id")
-                .map_err(|_| Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound))?;
-            let delivery_id = field(device, "target_delivery_id")
-                .map_err(|_| Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound))?;
-            let operation_id = ramflux_protocol::hash_base64url(
-                "ramflux.agent.reply.device.v1",
-                &ramflux_protocol::canonical_json_bytes(&(&operation, device_id))
-                    .map_err(|_| Error::State)?,
-            );
-            body["recipient_device_id"] = json!(device_id);
-            body["recipient_principal_commitment"] =
-                json!(field(&peer, "contact_identity_commitment")?);
-            body["target_delivery_id"] = json!(delivery_id);
-            body["source_principal_id"] = json!(state.principal_id);
-            body["envelope_id"] = json!(format!("agent-env-{operation_id}"));
-            // Freeze this timestamp in the prepared checkpoint so retries reuse the same intent.
-            // A delayed input must not inherit an expired gateway delivery timestamp.
-            body["created_at"] = json!(created_at);
-            body["ttl"] = json!(300);
-            outputs.push(crate::checkpoint::Output {
-                method: "message.submit".into(),
-                operation_id,
-                body,
-            });
-        }
-        Ok(outputs)
+    let body = json!({"conversation_id":conversation_id,"message_id":message_id,"sender_id":state.device_id,"encrypted_body_base64":"","plaintext_body_base64":ramflux_protocol::encode_base64url(text.as_bytes())});
+    if !conversation["group_id"].is_null() {
+        return Err(Error::Unauthorized);
     }
+    let peer = direct_peer(bus, message).await?;
+    let principal = field(&peer, "principal_id")?.to_owned();
+    if principal == state.principal_id || !array_has(&conversation["participants"], &principal) {
+        return Err(Error::Unauthorized);
+    }
+    let devices = peer["devices"]
+        .as_array()
+        .filter(|devices| !devices.is_empty())
+        .ok_or(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound))?;
+    let mut active = devices
+        .iter()
+        .filter(|device| device["revoked"] != true && device["status"] != "revoked")
+        .collect::<Vec<_>>();
+    active.sort_by_key(|device| device["device_id"].as_str());
+    if active.is_empty() {
+        return Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound));
+    }
+    if active.len() > 96 {
+        return Err(Error::Limit);
+    }
+    let created_at = crate::bus::now_ms() / 1000;
+    let mut outputs = Vec::with_capacity(active.len());
+    for device in active {
+        let mut body = body.clone();
+        let device_id = field(device, "device_id")
+            .map_err(|_| Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound))?;
+        let delivery_id = field(device, "target_delivery_id")
+            .map_err(|_| Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound))?;
+        let operation_id = ramflux_protocol::hash_base64url(
+            "ramflux.agent.reply.device.v1",
+            &ramflux_protocol::canonical_json_bytes(&(&operation, device_id))
+                .map_err(|_| Error::State)?,
+        );
+        body["recipient_device_id"] = json!(device_id);
+        body["recipient_principal_commitment"] =
+            json!(field(&peer, "contact_identity_commitment")?);
+        body["target_delivery_id"] = json!(delivery_id);
+        body["source_principal_id"] = json!(state.principal_id);
+        body["envelope_id"] = json!(format!("agent-env-{operation_id}"));
+        // Freeze this timestamp in the prepared checkpoint so retries reuse the same intent.
+        // A delayed input must not inherit an expired gateway delivery timestamp.
+        body["created_at"] = json!(created_at);
+        body["ttl"] = json!(300);
+        outputs.push(crate::checkpoint::Output {
+            method: "message.submit".into(),
+            operation_id,
+            body,
+        });
+    }
+    Ok(outputs)
+}
+
+/// One native message on the existing conversation pipeline, without an invented input author.
+pub(crate) fn unsolicited_outputs(
+    state: &Checkpoint,
+    conversation: &str,
+    turn_message: &str,
+    text: &str,
+    index: usize,
+    group: bool,
+) -> Result<Vec<crate::checkpoint::Output>> {
+    let operation = ramflux_protocol::hash_base64url(
+        "ramflux.agent.unsolicited.reply.v1",
+        &ramflux_protocol::canonical_json_bytes(&(
+            &state.account_id,
+            conversation,
+            turn_message,
+            index,
+        ))
+        .map_err(|_| Error::State)?,
+    );
+    let (method, body) = if group {
+        ("group.send", json!({"group_id":conversation,"text":text}))
+    } else {
+        ("conversation.send", json!({"conversation_id":conversation,"text":text}))
+    };
+    Ok(vec![crate::checkpoint::Output { method: method.into(), operation_id: operation, body }])
 }
 
 #[cfg(test)]

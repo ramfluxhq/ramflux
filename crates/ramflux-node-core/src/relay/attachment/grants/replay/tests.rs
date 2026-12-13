@@ -188,7 +188,14 @@ fn replay_proof_fields_and_cross_field_rules_refuse_without_consumption() {
     );
     let aborted: Result<super::super::GrantPublicationLease, AttachmentReplayError> =
         f.registry.lease_with_admission(&f.grant, 1, now, Into::into, |tx| {
-            consume(tx, "node-a", &f.grant.grant().grantee, &good, now, Limits::default())?;
+            consume(
+                tx,
+                "node-a",
+                f.grant.grant().audience.device().expect("test: device grant audience"),
+                &good,
+                now,
+                Limits::default(),
+            )?;
             Err(AttachmentReplayError::Invalid)
         });
     assert!(matches!(aborted, Err(AttachmentReplayError::Invalid)));
@@ -217,7 +224,7 @@ fn replay_proof_fields_and_cross_field_rules_refuse_without_consumption() {
             "changing one signed timestamp cannot reopen a consumed nonce"
         );
     }
-    let g = f.grant.grant().grantee.clone();
+    let g = f.grant.grant().audience.device().expect("test: device grant audience").clone();
     let digest = principal("node-a", &g);
     let mut routing = g.clone();
     routing.home_node_id = "new-home".into();
@@ -237,7 +244,8 @@ fn replay_proof_fields_and_cross_field_rules_refuse_without_consumption() {
     let mut rotated = f.grant.grant().clone();
     rotated.grant_id = [180; 32];
     rotated.rights = 1;
-    rotated.grantee.home_node_id = "new-home".into();
+    rotated.audience.device_mut().expect("test: device grant audience").home_node_id =
+        "new-home".into();
     let rotated = signed(&rotated);
     f.registry
         .register(
@@ -259,10 +267,22 @@ fn replay_proof_fields_and_cross_field_rules_refuse_without_consumption() {
     for field in 0..4 {
         let mut bad = f.grant.grant().clone();
         match field {
-            0 => bad.grantee.account_anchor.push('x'),
-            1 => bad.grantee.device_id.push('x'),
-            2 => bad.grantee.device_epoch += 1,
-            _ => bad.grantee.signing_public_key[0] ^= 1,
+            0 => bad
+                .audience
+                .device_mut()
+                .expect("test: device grant audience")
+                .account_anchor
+                .push('x'),
+            1 => {
+                bad.audience.device_mut().expect("test: device grant audience").device_id.push('x');
+            }
+            2 => bad.audience.device_mut().expect("test: device grant audience").device_epoch += 1,
+            _ => {
+                bad.audience
+                    .device_mut()
+                    .expect("test: device grant audience")
+                    .signing_public_key[0] ^= 1;
+            }
         }
         let bad = signed(&bad);
         assert!(matches!(
@@ -302,7 +322,7 @@ fn assert_replay_budgets_and_indexed_gc_keep_unrelated_principals_live() {
     let path = path("capacity");
     let f = RetirementFixture::new_at(&path, crate::now_unix_seconds());
     let now = f.now;
-    let requester = f.grant.grant().grantee.clone();
+    let requester = f.grant.grant().audience.device().expect("test: device grant audience").clone();
     let tx = f.registry.ledger.db.begin_write().unwrap();
     // Real unrelated nonce, expiry and principal rows, not an unrelated-table distraction.
     for n in 0..256u64 {

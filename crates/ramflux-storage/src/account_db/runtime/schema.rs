@@ -44,8 +44,7 @@ impl AccountDb {
                 fingerprint TEXT NOT NULL,
                 response_json TEXT,
                 operation_kind TEXT
-             );
-             CREATE TABLE IF NOT EXISTS group_service_body_fence (message_id TEXT PRIMARY KEY, body_hash BLOB NOT NULL);",
+             );",
         )?;
         let operation_kind: i64 = self.connection.query_row(
             "SELECT count(*) FROM pragma_table_info('runtime_operation') WHERE name='operation_kind'",
@@ -56,13 +55,13 @@ impl AccountDb {
             self.connection
                 .execute_batch("ALTER TABLE runtime_operation ADD COLUMN operation_kind TEXT")?;
         }
+        self.install_pending_operation_index()?;
         // This value comes from the supervisor account record, never from a contact directory.
         self.connection.execute(
             "INSERT INTO runtime_account_identity VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET principal_commitment=excluded.principal_commitment WHERE principal_commitment<>excluded.principal_commitment",
             params![self.principal_commitment],
         )?;
         self.install_event_counter_schema()?;
-        self.install_group_message_retention_schema()?;
         let columns: i64 = self.connection.query_row(
             "SELECT count(*) FROM pragma_table_info('runtime_outbox') WHERE name='keys_json'",
             [],
@@ -104,6 +103,7 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
         self.install_inbox_recovery_schema()?;
         self.connection.call(|db| super::super::message_footprint::install(db))?;
         self.install_own_copy_schema()?;
+        self.install_relationship_reporting()?;
         transaction.commit()?;
         Ok(())
     }
@@ -133,6 +133,8 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
             "pairing_own_sync",
             // Data-only source-qualified MAC verifiers have no domain rowid.
             "full_imported_mac_bundle",
+            // MLS state is a rowid-less device-local table; no domain event is published for it.
+            "mls_kv",
         ] {
             for operation in ["insert", "update", "delete"] {
                 self.connection.execute_batch(&format!(
@@ -147,7 +149,7 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
         self.remove_local_bookkeeping_triggers()?;
         let mut statement = self.connection.prepare(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
-             AND name NOT IN ('gateway_receive_receipt','gateway_receive_work','gateway_ack_intent','gateway_inbox_loss','gateway_receive_epoch','message_footprint_migration','receive_erased_input','raw_inner_owner','raw_inner_copy','raw_inner_evidence','pairing_floor','pairing_live','pairing_head','pairing_terminal','pairing_adoption','pairing_full_tail','pairing_source_cleanup','pairing_full_tail_apply','pairing_full_tail_dependency','pairing_full_completion','pairing_own_sync','full_imported_mac_bundle') AND lower(name) NOT GLOB 'local_search_*' AND name NOT LIKE 'account_mac_%' AND name NOT LIKE 'object_segment_%' AND name NOT LIKE 'object_retention_%' AND name NOT LIKE 'object_erasure_%' AND name NOT LIKE 'object_reference_%' AND name NOT LIKE 'object_legacy_%' AND name NOT LIKE 'object_identity_%' AND name NOT LIKE 'object_payload_%' AND name NOT LIKE 'object_transport_%' AND name NOT IN ('object_message_reference','object_runtime_response','account_erasure_generation') AND name NOT LIKE 'backup_archived_%' AND name NOT LIKE 'runtime_attachment_%' AND name NOT LIKE 'runtime_home_migration_%' AND name NOT LIKE 'runtime_own_copy_%' AND name NOT IN ('local_event_counter','message_footprint','message_copy_binding','message_footprint_actor_stage','message_footprint_outbox_stage','message_footprint_journal_stage','runtime_account_identity','runtime_privacy_maintenance','runtime_outbox','runtime_receipt_retention','runtime_operation','schema_migration','account_key_check','runtime_journal','runtime_journal_bounds','runtime_unrouted','runtime_message_content','runtime_inbox_dead_letter','runtime_inbox_retry','runtime_inbox_recovery','runtime_inbox_policy','runtime_inbox_changes','contact_request_decision','contact_link_decision','contact_message_fence_retention')"
+             AND name NOT IN ('gateway_receive_receipt','gateway_receive_work','gateway_ack_intent','gateway_inbox_loss','gateway_receive_epoch','message_footprint_migration','receive_erased_input','raw_inner_owner','raw_inner_copy','raw_inner_evidence','pairing_floor','pairing_live','pairing_head','pairing_terminal','pairing_adoption','pairing_full_tail','pairing_source_cleanup','pairing_full_tail_apply','pairing_full_tail_dependency','pairing_full_completion','pairing_own_sync','full_imported_mac_bundle','mls_kv') AND lower(name) NOT GLOB 'local_search_*' AND name NOT LIKE 'account_mac_%' AND name NOT LIKE 'object_segment_%' AND name NOT LIKE 'object_retention_%' AND name NOT LIKE 'object_erasure_%' AND name NOT LIKE 'object_reference_%' AND name NOT LIKE 'object_legacy_%' AND name NOT LIKE 'object_identity_%' AND name NOT LIKE 'object_payload_%' AND name NOT LIKE 'object_transport_%' AND name NOT IN ('object_message_reference','object_runtime_response','account_erasure_generation') AND name NOT LIKE 'backup_archived_%' AND name NOT LIKE 'runtime_attachment_%' AND name NOT LIKE 'runtime_home_migration_%' AND name NOT LIKE 'runtime_own_copy_%' AND name NOT IN ('local_event_counter','message_footprint','message_copy_binding','message_footprint_actor_stage','message_footprint_outbox_stage','message_footprint_journal_stage','runtime_account_identity','runtime_privacy_maintenance','runtime_outbox','runtime_receipt_retention','runtime_operation','schema_migration','account_key_check','runtime_journal','runtime_journal_bounds','runtime_unrouted','runtime_message_content','runtime_inbox_dead_letter','runtime_inbox_retry','runtime_inbox_recovery','runtime_inbox_policy','runtime_inbox_changes','contact_request_decision','contact_link_decision','contact_message_fence_retention')"
         )?;
         let tables = statement
             .query_map([], |row| row.get::<_, String>(0))?
@@ -177,7 +179,7 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
                 // Typing may persist only the ratchet/allowance, without an outbox trail.
                 let private_pair = if table == "runtime_actor_state" {
                     format!(
-                        "{source}.state_kind NOT LIKE 'dm-pair/session/%' AND {source}.state_kind NOT LIKE 'dm-pair/ephemeral-seals/%'"
+                        "{source}.state_kind NOT LIKE 'dm-pair/session/%' AND {source}.state_kind NOT LIKE 'dm-pair/ephemeral-seals/%' AND {source}.state_kind NOT IN ('relationship/dirty','relationship/ack')"
                     )
                 } else {
                     "1".to_owned()
@@ -244,6 +246,26 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
                 ))?;
             }
         }
+        Ok(())
+    }
+}
+
+impl AccountDb {
+    fn install_relationship_reporting(&self) -> Result<(), StorageError> {
+        for table in ["friend_link_projection", "contact_link_decision", "contact_request_decision"]
+        {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                self.connection.execute_batch(&format!(
+                    "CREATE TRIGGER IF NOT EXISTS relationship_dirty_{table}_{event} AFTER {event} ON {table} BEGIN
+                     INSERT INTO runtime_actor_state(state_kind,state_json) VALUES('relationship/dirty',CAST('1' AS BLOB))
+                     ON CONFLICT(state_kind) DO UPDATE SET state_json=CAST(CAST(state_json AS INTEGER)+1 AS BLOB);
+                     END;"
+                ))?;
+            }
+        }
+        // Every reopened/restored account reconciles even if a backup carried an old ACK.
+        self.connection
+            .execute("DELETE FROM runtime_actor_state WHERE state_kind='relationship/ack'", [])?;
         Ok(())
     }
 }

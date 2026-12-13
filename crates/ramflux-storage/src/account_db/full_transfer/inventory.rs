@@ -100,7 +100,11 @@ pub(in crate::account_db) fn inspect(
                 // names, filters or rowid are interpreted here.
                 let sql = format!("SELECT count(*) FROM \"{table}\"");
                 family.source_rows = U64(if table == "runtime_actor_state" {
-                    super::catalog::local_actor::unprojected_rows(connection, rules)?
+                    if rule.id == crate::account_db::pairing::issued_revision::FAMILY {
+                        connection.query_row("SELECT count(*) FROM runtime_actor_state WHERE state_kind>='custody-issued-revision/' AND state_kind<'custody-issued-revision0'",[],|r|r.get(0))?
+                    } else {
+                        super::catalog::local_actor::unprojected_rows(connection, rules)?
+                    }
                 } else {
                     connection.query_row(&sql, [], |row| row.get(0))?
                 });

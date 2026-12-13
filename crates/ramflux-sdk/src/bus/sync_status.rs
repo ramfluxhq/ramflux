@@ -39,43 +39,80 @@ pub(super) fn record_with_reason(
     reason: Option<&str>,
 ) -> Result<(), SdkError> {
     let db = account.client.account_db()?;
+    let node_id = db.load_actor_state::<Option<String>>("sync/node-id")?.flatten();
+    let samples = [
+        (
+            "sync.status",
+            "sync/status",
+            json!({"state":state,"reason_code":reason,"unrouted":db.unrouted_count()?,"last_run":at}),
+        ),
+        (
+            "node.health",
+            "sync/health",
+            json!({
+                "node_id":node_id,
+                "state":if state=="error" {"unavailable"}else{"connected"},
+                "transport":account.engine.as_ref().map(|e|e.active_transport_kind().wire_name()),
+                "last_run":at,
+            }),
+        ),
+    ];
+    // An unchanged pass only advances the poll time, kept in memory (see `read`): rewriting the
+    // samples on every idle pass made each pass a write transaction plus an outbox publication.
+    // The first pass of a process persists once so a restart keeps a recent durable poll time.
+    let mut changed = Vec::with_capacity(samples.len());
+    for (_, storage, body) in &samples {
+        let old = db.load_actor_state::<Value>(storage)?;
+        changed.push(old.as_ref().is_none_or(|old| semantic(old) != semantic(body)));
+    }
+    if poll_time(db).is_some() && !changed.contains(&true) {
+        note_poll_time(db, at);
+        return Ok(());
+    }
     db.write_transaction(|| {
         let tick = db
             .load_actor_state::<u64>("sync/tick")?
             .unwrap_or_default()
             .checked_add(1)
             .ok_or_else(|| SdkError::LocalBus("sync counter exhausted".into()))?;
-        let node_id = db.load_actor_state::<Option<String>>("sync/node-id")?.flatten();
-        let samples = [
-            (
-                "sync.status",
-                "sync/status",
-                json!({"state":state,"reason_code":reason,"unrouted":db.unrouted_count()?,"last_run":at}),
-            ),
-            (
-                "node.health",
-                "sync/health",
-                json!({
-                    "node_id":node_id,
-                    "state":if state=="error" {"unavailable"}else{"connected"},
-                    "transport":account.engine.as_ref().map(|e|e.active_transport_kind().wire_name()),
-                    "last_run":at,
-                }),
-            ),
-        ];
-        for (topic, storage, body) in samples {
-            let old = db.load_actor_state::<Value>(storage)?;
-            if old.as_ref().is_none_or(|old| semantic(old) != semantic(&body)) {
-                let event = db.append_journal(&format!("{topic}:{tick}"), topic, &body, at, None)?;
-                db.persist_actor_state(&format!("{storage}/event"), &json!({"seq":event.seq,"at":event.at}))?;
+        for ((topic, storage, body), changed) in samples.iter().zip(&changed) {
+            if *changed {
+                let event = db.append_journal(&format!("{topic}:{tick}"), topic, body, at, None)?;
+                db.persist_actor_state(
+                    &format!("{storage}/event"),
+                    &json!({"seq":event.seq,"at":event.at}),
+                )?;
             }
             // Latest samples remain durable/readable independently of journal transitions.
-            db.persist_actor_state(storage, &body)?;
+            db.persist_actor_state(storage, body)?;
         }
         db.persist_actor_state("sync/tick", &tick)?;
-        Ok(())
-    })
+        Ok::<(), SdkError>(())
+    })?;
+    note_poll_time(db, at);
+    Ok(())
 }
+
+/// Poll time of the latest pass per account database file, including passes that persisted
+/// nothing because no sample changed.
+fn poll_times() -> &'static std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, i64>> {
+    static POLL_TIMES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, i64>>,
+    > = std::sync::OnceLock::new();
+    POLL_TIMES.get_or_init(Default::default)
+}
+
+fn note_poll_time(db: &AccountDb, at: i64) {
+    poll_times()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(db.path.clone(), at);
+}
+
+fn poll_time(db: &AccountDb) -> Option<i64> {
+    poll_times().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&db.path).copied()
+}
+
 fn semantic(body: &Value) -> Value {
     let mut stable = body.clone();
     if let Some(fields) = stable.as_object_mut() {
@@ -91,7 +128,14 @@ pub(super) fn read(db: &AccountDb) -> Result<Value, SdkError> {
         ("sync_status", "sync/status", "sync.status"),
         ("node_health", "sync/health", "node.health"),
     ] {
-        if let Some(body) = db.load_actor_state::<Value>(storage)? {
+        if let Some(mut body) = db.load_actor_state::<Value>(storage)? {
+            // A pass that changed nothing advanced only the in-memory poll time.
+            if let Some(at) = poll_time(db)
+                && let Some(fields) = body.as_object_mut()
+                && fields.get("last_run").and_then(Value::as_i64).is_none_or(|stored| stored < at)
+            {
+                fields.insert("last_run".to_owned(), json!(at));
+            }
             let coordinates =
                 if let Some(saved) = db.load_actor_state::<Value>(&format!("{storage}/event"))? {
                     saved
@@ -113,19 +157,6 @@ pub(super) fn read(db: &AccountDb) -> Result<Value, SdkError> {
             "ready"
         });
     Ok(result)
-}
-
-pub(super) fn optional_manifest(path: &Path) -> Option<LocalBusPersistedAccount> {
-    if !super::daemon::account_manifest_available(path) {
-        return None;
-    }
-    match read_local_bus_account_manifest(path) {
-        Ok(manifest) => Some(manifest),
-        Err(error) => {
-            tracing::warn!(%error,"account manifest unavailable; optional node and display metadata omitted");
-            None
-        }
-    }
 }
 
 #[cfg(test)]

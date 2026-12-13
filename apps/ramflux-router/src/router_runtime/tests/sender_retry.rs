@@ -346,6 +346,7 @@ fn forwarded_conflict_uses_typed_refusal_reply() -> anyhow::Result<()> {
         peer_node_id: "test-peer".into(),
         envelope: changed(&envelope, &fixture.state)?,
         migration_evidence: None,
+        send_cost: None,
     })?;
     assert_eq!(reply["accepted"], false);
     assert_eq!(reply["retryable"], false);

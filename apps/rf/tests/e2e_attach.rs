@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! ATTACH-SEND-01 r2 (review M1): real accounts, real daemons, the real gateway and the real
-//! relay. A file is sent in a DM and in a group of three, received, imported by every
+//! relay. A file is sent in a DM, received, imported by every
 //! recipient and by the sender, revoked, and then refused. No seeded rows, no test plane.
 #![cfg(all(unix, feature = "itest-memory-vault"))]
 
@@ -13,16 +13,27 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use e2e::{
-    Account, Daemon, boot_stack_with_relay, configure_node, create_account, dm_conversation,
-    dump_logs, exchange_contacts, group_create, rf_json_timeout, rf_output_with_timeout,
-    start_daemon, unique, wait_dm_texts, wait_group_texts, wait_json,
+    Account, Daemon, Stack, boot_stack_with_relay, configure_node, contains_all_texts,
+    create_account, dm_conversation, dump_logs, rf_json, rf_json_timeout, rf_output_with_timeout,
+    start_daemon, unique,
 };
 use serde_json::Value;
 
-/// Generous per-call budget: one send streams the file through the gateway and the relay.
-const CALL: Duration = Duration::from_secs(120);
-/// Total time a step may keep retrying a refusal that is expected to clear.
-const STEP: Duration = Duration::from_secs(150);
+/// Budget of one step, retries included. The runner terminates the test at 60 s, so every
+/// step must fail with its own diagnostics well before that; a normal step takes under 7 s.
+const STEP: Duration = Duration::from_secs(30);
+/// Floor for the last call of a step, so a call is never started with no time at all.
+const MIN_CALL: Duration = Duration::from_secs(1);
+
+/// Names the step on stderr, so a run the runner terminates still shows where it was.
+fn step(name: &str, started: Instant) {
+    eprintln!("e2e_attach step {name} at {:.1}s", started.elapsed().as_secs_f64());
+}
+
+/// Time left in a step, never below [`MIN_CALL`].
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now()).max(MIN_CALL)
+}
 
 fn file_bytes(length: usize, seed: u8) -> Vec<u8> {
     (0..length).map(|index| u8::try_from(index % 241).unwrap_or(0).wrapping_add(seed)).collect()
@@ -34,7 +45,7 @@ fn until_ok(daemon: &Daemon, args: &[&str]) -> e2e::Result<Value> {
     let deadline = Instant::now() + STEP;
     let mut first = None;
     loop {
-        match rf_json_timeout(&daemon.socket, args, CALL) {
+        match rf_json_timeout(&daemon.socket, args, remaining(deadline)) {
             Ok(value) => return Ok(value),
             Err(error) if Instant::now() >= deadline => {
                 let log = std::fs::read_to_string(daemon.data_root.join("daemon.log"))
@@ -67,7 +78,7 @@ fn send_fresh(
         let message = unique(prefix);
         let owned = build(&message);
         let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-        match rf_json_timeout(&daemon.socket, &args, CALL) {
+        match rf_json_timeout(&daemon.socket, &args, remaining(deadline)) {
             Ok(value) => return Ok(value),
             Err(error) if Instant::now() >= deadline => {
                 refusals.push(error.to_string());
@@ -94,10 +105,75 @@ fn send_fresh(
     }
 }
 
+/// Polls one CLI command until `ready` accepts its JSON, within one [`STEP`]. A timeout names
+/// the command and carries the last value or refusal seen.
+fn poll_step(daemon: &Daemon, args: &[&str], ready: impl Fn(&Value) -> bool) -> e2e::Result<Value> {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let last = match rf_json_timeout(&daemon.socket, args, remaining(deadline)) {
+            Ok(value) if ready(&value) => return Ok(value),
+            Ok(value) => value.to_string(),
+            Err(error) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            let tail: String = last.chars().take(2000).collect();
+            return Err(format!("{args:?} not ready within {STEP:?}; last={tail}").into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn declared(daemon: &Daemon, account: &Account) -> e2e::Result<()> {
-    wait_json(daemon, &["account", "status", "--account", &account.id], |value| {
+    poll_step(daemon, &["account", "status", "--account", &account.id], |value| {
         value["layer_declaration"]["state"] == "fresh"
     })?;
+    Ok(())
+}
+
+/// Whether `owner`'s contact list names `peer` (same fields the shared helper accepts).
+fn lists_peer(value: &Value, peer: &Account) -> bool {
+    value["contacts"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["principal_id"] == peer.principal_id.as_str()
+                || row["root_commitment"] == peer.principal_commitment.as_str()
+                || row["target_id"] == peer.principal_id.as_str()
+                || row["requester_id"] == peer.principal_id.as_str()
+        })
+    })
+}
+
+/// The account's contact card, retried while its publication is pending, within one [`STEP`].
+fn contact_card(daemon: &Daemon, account: &Account) -> e2e::Result<String> {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let args = ["contact", "card", "--account", account.id.as_str()];
+        match rf_json_timeout(&daemon.socket, &args, remaining(deadline)) {
+            Ok(value) => {
+                return value["card"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("contact card without card: {value}").into());
+            }
+            Err(error)
+                if error.to_string().contains("PublicationPending")
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(error) => return Err(format!("contact card: {error}").into()),
+        }
+    }
+}
+
+/// Exchanges contact cards and waits until each side lists the other, every wait bounded by
+/// [`STEP`].
+fn exchange(a: &Daemon, alice: &Account, b: &Daemon, bob: &Account) -> e2e::Result<()> {
+    let alice_card = contact_card(a, alice)?;
+    let bob_card = contact_card(b, bob)?;
+    rf_json(&b.socket, &["contact", "add", "--account", &bob.id, "--card", &alice_card])?;
+    rf_json(&a.socket, &["contact", "add", "--account", &alice.id, "--card", &bob_card])?;
+    poll_step(a, &["contact", "list", "--account", &alice.id], |value| lists_peer(value, bob))?;
+    poll_step(b, &["contact", "list", "--account", &bob.id], |value| lists_peer(value, alice))?;
     Ok(())
 }
 
@@ -113,6 +189,7 @@ fn import(
     account: &Account,
     message: &str,
     output: &Path,
+    timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
     let output_text = output.to_string_lossy().into_owned();
     rf_output_with_timeout(
@@ -129,8 +206,36 @@ fn import(
             "--output",
             &output_text,
         ],
-        CALL,
+        timeout,
     )
+}
+
+/// Observe asynchronous retirement without accepting another CLI failure as pending.
+fn revoke_status(
+    daemon: &Daemon,
+    account: &Account,
+    message: &str,
+    timeout: Duration,
+) -> e2e::Result<Value> {
+    let args = ["object", "revoke", "--account", &account.id, "--message", message];
+    let output = rf_output_with_timeout(&daemon.socket, &args, timeout)?;
+    let value: Value = serde_json::from_slice(&output.stdout)?;
+    let settled = output.status.success() && value["state"] == "relay_erased";
+    // The CLI deliberately exits 1 until the authenticated source acknowledges erasure.
+    // Only that exact status, state and refusal may reach the existing bounded poll loop.
+    let pending = output.status.code() == Some(1)
+        && value["state"] == "retirement_pending"
+        && String::from_utf8_lossy(&output.stderr).trim() == "retirement_pending";
+    if settled || pending {
+        return Ok(value);
+    }
+    Err(format!(
+        "rf {args:?} unexpected retirement result ({}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .into())
 }
 
 /// Imports until it succeeds: the message may still be settling on the receiving daemon.
@@ -142,7 +247,7 @@ fn import_ok(
 ) -> e2e::Result<Vec<u8>> {
     let deadline = Instant::now() + STEP;
     loop {
-        let result = import(daemon, account, message, output)?;
+        let result = import(daemon, account, message, output, remaining(deadline))?;
         if result.status.success() {
             return Ok(std::fs::read(output)?);
         }
@@ -179,28 +284,44 @@ fn scratch(daemon: &Daemon, name: &str) -> e2e::Result<PathBuf> {
 #[ignore = "cli e2e: CI job cli-e2e only; not a local lane gate"]
 #[test]
 fn a_file_is_sent_received_imported_revoked_and_then_refused() -> e2e::Result<()> {
+    let started = Instant::now();
+    step("boot", started);
     let stack = boot_stack_with_relay()?;
     let alice_d = start_daemon(&stack, "alice")?;
     let bob_d = start_daemon(&stack, "bob")?;
-    configure_node(&alice_d, &stack.discovery_url)?;
-    configure_node(&bob_d, &stack.discovery_url)?;
-    let alice = create_account(&alice_d, "Alice")?;
-    let bob = create_account(&bob_d, "Bob")?;
-    exchange_contacts(&alice_d, &alice, &bob_d, &bob)?;
+    run(&stack, &alice_d, &bob_d, started)
+        .map_err(|error| format!("{error}; logs={}", dump_logs(&stack, &[&alice_d, &bob_d])))?;
+    step("done", started);
+    Ok(())
+}
+
+/// The scenario after boot; every error leaves through the caller, which adds the node and
+/// daemon logs.
+fn run(stack: &Stack, alice_d: &Daemon, bob_d: &Daemon, started: Instant) -> e2e::Result<()> {
+    step("configure nodes", started);
+    configure_node(alice_d, &stack.discovery_url)?;
+    configure_node(bob_d, &stack.discovery_url)?;
+    step("create accounts", started);
+    let alice = create_account(alice_d, "Alice")?;
+    let bob = create_account(bob_d, "Bob")?;
+    step("exchange contacts", started);
+    exchange(alice_d, &alice, bob_d, &bob)?;
     let conversation = dm_conversation(&alice, &bob)?;
-    let logs = || dump_logs(&stack, &[&alice_d, &bob_d]);
-    enable(&alice_d, &alice).map_err(|error| format!("{error}; logs={}", logs()))?;
-    enable(&bob_d, &bob).map_err(|error| format!("{error}; logs={}", logs()))?;
+    step("enable attachments", started);
+    enable(alice_d, &alice)?;
+    enable(bob_d, &bob)?;
 
     // Five MiB: two segments and ten network chunks through the gateway and the relay.
-    let source = scratch(&alice_d, "source.bin")?;
+    let source = scratch(alice_d, "source.bin")?;
     let original = file_bytes(5 * 1024 * 1024, 7);
     std::fs::write(&source, &original)?;
     let source_text = source.to_string_lossy().into_owned();
-    declared(&alice_d, &alice)?;
-    declared(&bob_d, &bob)?;
+    step("layer declarations", started);
+    declared(alice_d, &alice)?;
+    declared(bob_d, &bob)?;
+    step("send", started);
     let caption = "a real file over the real wire";
-    let sent = send_fresh(&alice_d, "attach", |message| {
+    let sent = send_fresh(alice_d, "attach", |message| {
         [
             "dm",
             "send",
@@ -229,34 +350,35 @@ fn a_file_is_sent_received_imported_revoked_and_then_refused() -> e2e::Result<()
         ]
         .map(str::to_owned)
         .to_vec()
-    })
-    .map_err(|error| format!("{error}; logs={}", logs()))?;
+    })?;
     assert_eq!(sent["delivery_state"], "submitted", "the send reached every device: {sent}");
     let sent_id = sent["message_id"].as_str().ok_or("sent message id")?.to_owned();
 
-    let received = wait_dm_texts(&bob_d, &bob, &conversation, &[caption])?;
+    step("receive", started);
+    let received = poll_step(
+        bob_d,
+        &["dm", "read", "--account", &bob.id, "--conversation", &conversation],
+        |value| contains_all_texts(value, &[caption]),
+    )?;
     let received_id = message_id(&received, caption)?;
     assert_eq!(received_id, sent_id, "sender and receiver name the message the same way");
 
-    let bob_out = scratch(&bob_d, "received.bin")?;
-    let bob_bytes = import_ok(&bob_d, &bob, &received_id, &bob_out)
-        .map_err(|error| format!("{error}; logs={}", logs()))?;
+    step("recipient import", started);
+    let bob_out = scratch(bob_d, "received.bin")?;
+    let bob_bytes = import_ok(bob_d, &bob, &received_id, &bob_out)?;
     assert_eq!(bob_bytes, original, "the recipient imports the exact bytes");
 
-    let alice_out = scratch(&alice_d, "own-copy.bin")?;
-    let alice_bytes = import_ok(&alice_d, &alice, &sent_id, &alice_out)
-        .map_err(|error| format!("{error}; logs={}", logs()))?;
+    step("sender import", started);
+    let alice_out = scratch(alice_d, "own-copy.bin")?;
+    let alice_bytes = import_ok(alice_d, &alice, &sent_id, &alice_out)?;
     assert_eq!(alice_bytes, original, "the sender imports its own file");
 
     // Revoke at the sender, then every later import is refused and a failed import keeps
     // the earlier output untouched.
+    step("revoke", started);
     let deadline = Instant::now() + STEP;
     let erased = loop {
-        let state = rf_json_timeout(
-            &alice_d.socket,
-            &["object", "revoke", "--account", &alice.id, "--message", &sent_id],
-            CALL,
-        )?;
+        let state = revoke_status(alice_d, &alice, &sent_id, remaining(deadline))?;
         if state["state"] == "relay_erased" || Instant::now() >= deadline {
             break state;
         }
@@ -264,7 +386,8 @@ fn a_file_is_sent_received_imported_revoked_and_then_refused() -> e2e::Result<()
     };
     assert_eq!(erased["state"], "relay_erased", "the relay confirmed the cleanup: {erased}");
 
-    let refused = import(&bob_d, &bob, &received_id, &bob_out)?;
+    step("refused imports", started);
+    let refused = import(bob_d, &bob, &received_id, &bob_out, STEP)?;
     assert!(!refused.status.success(), "a revoked file must not import again");
     let reason = String::from_utf8_lossy(&refused.stderr).into_owned();
     assert!(
@@ -272,76 +395,8 @@ fn a_file_is_sent_received_imported_revoked_and_then_refused() -> e2e::Result<()
         "the recipient is refused with the stable code, got {reason:?}"
     );
     assert_eq!(std::fs::read(&bob_out)?, original, "a failed import never touches its output");
-    let own = import(&alice_d, &alice, &sent_id, &alice_out)?;
+    let own = import(alice_d, &alice, &sent_id, &alice_out, STEP)?;
     assert!(!own.status.success(), "the sender is refused as well");
     assert_eq!(std::fs::read(&alice_out)?, original, "the sender's earlier output stays");
-    Ok(())
-}
-
-#[ignore = "cli e2e: CI job cli-e2e only; not a local lane gate"]
-#[test]
-fn a_file_in_a_group_of_three_reaches_both_members() -> e2e::Result<()> {
-    let stack = boot_stack_with_relay()?;
-    let alice_d = start_daemon(&stack, "alice")?;
-    let bob_d = start_daemon(&stack, "bob")?;
-    let carol_d = start_daemon(&stack, "carol")?;
-    for daemon in [&alice_d, &bob_d, &carol_d] {
-        configure_node(daemon, &stack.discovery_url)?;
-    }
-    let alice = create_account(&alice_d, "Alice")?;
-    let bob = create_account(&bob_d, "Bob")?;
-    let carol = create_account(&carol_d, "Carol")?;
-    exchange_contacts(&alice_d, &alice, &bob_d, &bob)?;
-    exchange_contacts(&alice_d, &alice, &carol_d, &carol)?;
-    exchange_contacts(&bob_d, &bob, &carol_d, &carol)?;
-    let logs = || dump_logs(&stack, &[&alice_d, &bob_d, &carol_d]);
-    for (daemon, account) in [(&alice_d, &alice), (&bob_d, &bob), (&carol_d, &carol)] {
-        enable(daemon, account).map_err(|error| format!("{error}; logs={}", logs()))?;
-    }
-    let group = unique("e2e-attach-group");
-    group_create(&alice_d, &alice, &group, &[&bob, &carol])?;
-
-    let source = scratch(&alice_d, "group-source.bin")?;
-    let original = file_bytes(1_200_000, 31);
-    std::fs::write(&source, &original)?;
-    let source_text = source.to_string_lossy().into_owned();
-    for (daemon, account) in [(&alice_d, &alice), (&bob_d, &bob), (&carol_d, &carol)] {
-        declared(daemon, account)?;
-    }
-    let caption = "a file for the whole group";
-    let sent = send_fresh(&alice_d, "group-attach", |message| {
-        [
-            "group",
-            "send",
-            "--account",
-            &alice.id,
-            "--group",
-            &group,
-            "--conversation",
-            &group,
-            "--message",
-            message,
-            "--sender",
-            &alice.device_id,
-            "--body",
-            caption,
-            "--attach",
-            &source_text,
-        ]
-        .map(str::to_owned)
-        .to_vec()
-    })
-    .map_err(|error| format!("{error}; logs={}", logs()))?;
-    assert_eq!(sent["delivery_state"], "submitted", "the group send was admitted: {sent}");
-
-    for (daemon, account, name) in [(&bob_d, &bob, "bob"), (&carol_d, &carol, "carol")] {
-        let view = wait_group_texts(daemon, account, &group, &group, &[caption])
-            .map_err(|error| format!("{error}; logs={}", logs()))?;
-        let id = message_id(&view, caption)?;
-        let out = scratch(daemon, &format!("group-{name}.bin"))?;
-        let bytes = import_ok(daemon, account, &id, &out)
-            .map_err(|error| format!("{error}; logs={}", logs()))?;
-        assert_eq!(bytes, original, "{name} imports the exact bytes from its own entry");
-    }
     Ok(())
 }

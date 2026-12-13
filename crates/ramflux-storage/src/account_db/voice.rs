@@ -11,7 +11,7 @@ impl AccountDb {
         &self,
         live_only: bool,
     ) -> Result<Vec<ramflux_protocol::CallRow>, StorageError> {
-        let mut query=self.connection.prepare("SELECT state_json FROM runtime_actor_state WHERE substr(state_kind,1,13)='voice/public/' AND (?1=0 OR json_extract(CAST(state_json AS TEXT),'$.state')!='ended') ORDER BY (json_extract(CAST(state_json AS TEXT),'$.state')='ended'),json_extract(CAST(state_json AS TEXT),'$.created_at') DESC,state_kind LIMIT 128")?;
+        let mut query=self.connection.prepare("SELECT state_json FROM runtime_actor_state WHERE state_kind>='voice/public/' AND state_kind<'voice/public0' AND (?1=0 OR json_extract(CAST(state_json AS TEXT),'$.state')!='ended') ORDER BY (json_extract(CAST(state_json AS TEXT),'$.state')='ended'),json_extract(CAST(state_json AS TEXT),'$.created_at') DESC,state_kind LIMIT 128")?;
         let rows = query.query_map(params![live_only], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|bytes| Ok(serde_json::from_slice(&bytes?)?)).collect()
     }

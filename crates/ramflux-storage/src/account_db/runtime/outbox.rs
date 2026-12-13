@@ -70,6 +70,17 @@ impl AccountDb {
         )?;
         Ok(())
     }
+
+    /// Drops published outbox receipts, as a journal retention pass does, without the pass.
+    ///
+    /// # Errors
+    /// Returns BEGIN, SQL or COMMIT errors.
+    pub fn drop_published_outbox(&self) -> Result<(), StorageError> {
+        self.write_transaction(|| {
+            self.connection.execute("DELETE FROM runtime_outbox WHERE published=1", [])?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

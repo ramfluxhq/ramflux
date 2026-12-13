@@ -39,6 +39,39 @@ lines.append("]")
 print("\n".join(lines))
 PY
 ) || exit 1
+# Optional public gateway limits from the operator file; unset keeps the gateway defaults.
+gateway_limits=$(python3 - <<'PY'
+import os
+import re
+import sys
+
+
+def number(name):
+    raw = os.environ.get(name, "")
+    if raw == "":
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", raw):
+        sys.exit(f"{name} must be a positive integer")
+    return int(raw)
+
+
+lines = []
+for key in ("INBOUND_FRAME_BUDGET_BYTES", "INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES"):
+    value = number("DEMO_GATEWAY_" + key)
+    if value is not None:
+        lines.append(f"{key.lower()} = {value}")
+for section in ("TCP_TLS", "QUIC"):
+    total = number(f"DEMO_GATEWAY_{section}_MAX_CONNECTIONS")
+    source = number(f"DEMO_GATEWAY_{section}_MAX_CONNECTIONS_PER_SOURCE")
+    if total is None and source is None:
+        continue
+    if total is None or source is None or source > total:
+        sys.exit(f"DEMO_GATEWAY_{section}_MAX_CONNECTIONS and _PER_SOURCE are set together, per source <= total")
+    lines += [f"[gateway.{section.lower()}]", f"max_connections = {total}",
+              f"max_connections_per_source = {source}"]
+print("\n".join(lines))
+PY
+) || exit 1
 if [ "${1:-}" = --check ]; then
   exit 0
 fi
@@ -64,6 +97,11 @@ for service in gateway router notify federation relay signaling retention; do
   capability_prefix=
   authority_endpoint=
   authority_origins=
+  gateway_extra=
+  if [ "$service" = gateway ] && [ -n "$gateway_limits" ]; then
+    gateway_extra="
+$gateway_limits"
+  fi
   if [ "$service" = router ] || [ "$service" = federation ]; then
     capability_prefix="$capability_block
 "
@@ -111,7 +149,7 @@ retention = "$(endpoint_for retention)"
 ${authority_endpoint}
 
 [gateway]
-public_listen_addr = "0.0.0.0:443"
+public_listen_addr = "0.0.0.0:443"${gateway_extra}
 
 [signaling]
 turn_udp_addr = "0.0.0.0:3478"

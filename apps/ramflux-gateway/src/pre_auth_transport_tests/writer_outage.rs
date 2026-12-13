@@ -81,6 +81,7 @@ fn overflow_operations() -> anyhow::Result<Vec<GatewayClientFrame>> {
                 signed_request,
                 envelope,
                 target_node: None,
+                send_cost: None,
             },
         },
     ];

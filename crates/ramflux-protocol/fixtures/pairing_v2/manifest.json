@@ -22,7 +22,7 @@
   "oracle": "scripts/check-pairing-oracle.py",
   "secrets": "synthetic only",
   "custody_control_sha256": "400efa43d0ba3b9262ff3ccc141fc60eec777cb9c0ac7015b3f9422ae233da87",
-  "oracle_sha256": "3e4abce9a45b9ee2fc8def789abe7c75c1b889dd1d97bdc8e0e5e0cb8777b2ac",
+  "oracle_sha256": "574db0ca8a0b2e9c2779d286d197dcfa6500a9c3223c41d7511e1b2d17d09282",
   "adapter_sha256": "996cfcee105a5a051a768582bbb5e731dd90df9f16b1939b884ee1012d6edd20",
   "openssl": {
     "version": "3.6.2",

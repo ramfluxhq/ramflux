@@ -19,6 +19,9 @@ pub struct SelfSync {
     pub mute: bool,
     #[prost(uint64, tag = "6")]
     pub revision: u64,
+    /// One bounded avatar-forward chunk. Empty for every other operation.
+    #[prost(bytes = "vec", tag = "7")]
+    pub avatar_forward: ::prost::alloc::vec::Vec<u8>,
 }
 impl serde::Serialize for SelfSync {
     #[allow(deprecated)]
@@ -46,6 +49,9 @@ impl serde::Serialize for SelfSync {
         if self.revision != 0 {
             len += 1;
         }
+        if !self.avatar_forward.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("ramflux.message.v1.SelfSync", len)?;
         if self.operation != 0 {
             struct_ser.serialize_field("operation", &self.operation)?;
@@ -67,6 +73,14 @@ impl serde::Serialize for SelfSync {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("revision", ToString::to_string(&self.revision).as_str())?;
         }
+        if !self.avatar_forward.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field(
+                "avatarForward",
+                pbjson::private::base64::encode(&self.avatar_forward).as_str(),
+            )?;
+        }
         struct_ser.end()
     }
 }
@@ -76,8 +90,17 @@ impl<'de> serde::Deserialize<'de> for SelfSync {
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] =
-            &["operation", "read_through", "readThrough", "draft", "pin", "mute", "revision"];
+        const FIELDS: &[&str] = &[
+            "operation",
+            "read_through",
+            "readThrough",
+            "draft",
+            "pin",
+            "mute",
+            "revision",
+            "avatar_forward",
+            "avatarForward",
+        ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Operation,
@@ -86,6 +109,7 @@ impl<'de> serde::Deserialize<'de> for SelfSync {
             Pin,
             Mute,
             Revision,
+            AvatarForward,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -113,6 +137,7 @@ impl<'de> serde::Deserialize<'de> for SelfSync {
                             "pin" => Ok(GeneratedField::Pin),
                             "mute" => Ok(GeneratedField::Mute),
                             "revision" => Ok(GeneratedField::Revision),
+                            "avatarForward" | "avatar_forward" => Ok(GeneratedField::AvatarForward),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -136,6 +161,7 @@ impl<'de> serde::Deserialize<'de> for SelfSync {
                 let mut pin__ = None;
                 let mut mute__ = None;
                 let mut revision__ = None;
+                let mut avatar_forward__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -182,6 +208,14 @@ impl<'de> serde::Deserialize<'de> for SelfSync {
                                 map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0,
                             );
                         }
+                        GeneratedField::AvatarForward => {
+                            if avatar_forward__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("avatarForward"));
+                            }
+                            avatar_forward__ = Some(
+                                map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0,
+                            );
+                        }
                     }
                 }
                 Ok(SelfSync {
@@ -191,6 +225,7 @@ impl<'de> serde::Deserialize<'de> for SelfSync {
                     pin: pin__,
                     mute: mute__.unwrap_or_default(),
                     revision: revision__.unwrap_or_default(),
+                    avatar_forward: avatar_forward__.unwrap_or_default(),
                 })
             }
         }

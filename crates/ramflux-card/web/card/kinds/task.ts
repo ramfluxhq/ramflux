@@ -28,11 +28,16 @@ export const render: KindRenderer = (n, c) => {
     const list = a.steps as {
         text: string;
         status: string;
+        detail?: string;
     }[] ?? [];
     for (const step of list) {
         const row = el('li', 'rf-task__step');
         row.dataset.status = step.status;
-        row.append(icon(step.status === 'completed' ? 'checkCircle' : step.status === 'refused' ? 'cancel' : 'schedule'), el('span', 'rf-secondary', step.text));
+        const text = el('span', 'rf-task__step-text');
+        text.append(el('span', 'rf-secondary', step.text));
+        if (typeof step.detail === 'string' && step.detail)
+            text.append(el('span', 'rf-task__step-detail', step.detail));
+        row.append(icon(step.status === 'completed' ? 'checkCircle' : step.status === 'refused' ? 'cancel' : 'schedule'), text);
         steps.append(row);
     }
     if (list.length > 3) {

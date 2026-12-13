@@ -79,7 +79,14 @@ pub(crate) async fn handle(
             wait(bus, job(started)?, BackupJobState::Done).await?
         }
     };
-    let mut output = serde_json::to_value(&response)?;
+    print_json(&completion(&response, socket)?)
+}
+
+fn completion(
+    response: &BackupJob,
+    socket: &std::path::Path,
+) -> Result<serde_json::Value, RfError> {
+    let mut output = serde_json::to_value(response)?;
     if let Some(account) = &response.installed_account {
         output["local_account_id"] = account.local_account_id.clone().into();
         if let Some(networking) = account.networking {
@@ -87,6 +94,15 @@ pub(crate) async fn handle(
             if networking == ramflux_sdk::custody::CreationState::NetworkingPending
                 && response.archive.as_ref().is_some_and(|archive| !archive.merge)
             {
+                let guidance = json!({
+                    "state": "authorization_required",
+                    "next": "account.recover",
+                    "message": "Content restored. Authorize this device with your recovery phrase; waiting or unlocking alone does not authorize it. Recovery revokes all old active devices. Group keys and owner authority are not restored; ask a group administrator for a fresh invitation."
+                });
+                output
+                    .as_object_mut()
+                    .ok_or_else(|| RfError::Message("Backup result is not an object.".into()))?
+                    .insert("restore_guidance".into(), guidance);
                 output["next_command"] = json!([
                     "rf",
                     "--socket",
@@ -98,7 +114,7 @@ pub(crate) async fn handle(
             }
         }
     }
-    print_json(&output)
+    Ok(output)
 }
 
 fn job(mut response: serde_json::Value) -> Result<BackupJob, RfError> {

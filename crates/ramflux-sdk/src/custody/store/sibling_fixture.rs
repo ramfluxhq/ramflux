@@ -71,6 +71,7 @@ pub(crate) fn install_sibling_fixture(setup: SiblingSetup<'_>) -> Result<(), Sdk
         local_account_id: id.into(),
         local_device_id: device.into(),
         state: CreationState::NetworkingPending,
+        last_registration_hash: None,
         networking_reason: None,
         networking_node: None,
         capacity_retry_at: None,

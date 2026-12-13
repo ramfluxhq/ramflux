@@ -70,9 +70,7 @@ pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
             | ramflux_crypto::CryptoError::TransparencyProofFailed
             | ramflux_crypto::CryptoError::InvalidHomeNodeMigrationProof(_)
             | ramflux_crypto::CryptoError::Pairing(_)
-            | ramflux_crypto::CryptoError::SFrame(_)
             | ramflux_crypto::CryptoError::VoiceRebind(_)
-            | ramflux_crypto::CryptoError::MembershipCommitmentMismatch
             | ramflux_crypto::CryptoError::ReportFrameTooShort
             | ramflux_crypto::CryptoError::ReportInnerLengthMismatch
             | ramflux_crypto::CryptoError::ReportPaddingOrHeaderRefused
@@ -80,8 +78,6 @@ pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
             | ramflux_crypto::CryptoError::ReportA0TooLarge
             | ramflux_crypto::CryptoError::NodeReportReceiptTooLarge
             | ramflux_crypto::CryptoError::NodeReportReceiptMismatch
-            | ramflux_crypto::CryptoError::GroupReportOpeningMissing
-            | ramflux_crypto::CryptoError::GroupReportAuthorMissing
             | ramflux_crypto::CryptoError::AeadFailed
             | ramflux_crypto::CryptoError::KeyCommitmentMismatch
             | ramflux_crypto::CryptoError::CommitmentMismatch
@@ -96,13 +92,52 @@ pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
         SdkError::Protocol(ramflux_protocol::ProtocolError::IJson(_)) => Some("i_json_rejected"),
         SdkError::Crypto(ramflux_crypto::CryptoError::Protocol(_))
         | SdkError::Json(_)
-        | SdkError::Protocol(_) => Some("schema_invalid"),
+        | SdkError::Protocol(_)
+        // An oversized body stays oversized on every retry.
+        | SdkError::PayloadTooLarge => Some("schema_invalid"),
         SdkError::InboundRejected(_) | SdkError::CallControlReceiptCapacity { .. } => {
             Some("routing_rejected")
         }
         // `HeadChanged` stays off this list. A stale observation is retryable until
         // a head refresh fails to advance the local epoch (`head_refresh::inbound`).
         _ => None,
+    }
+}
+
+/// What the receive pass does with one inbox entry whose MLS open failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MlsDisposition {
+    /// The local store or random source failed: the device is not ready, hold the pass.
+    Local,
+    /// The group, its commit log or its authority can still arrive: park under the bounded retry.
+    Park,
+    /// The entry can never open on this device: settle it with a logged reason.
+    Settle,
+}
+
+/// Maps a typed `SdkError::Mls` code. A future epoch is caught up before the open
+/// (`prepare_routed_mls_epoch`), so `wrong_epoch` reaching the open is a past epoch: one
+/// outside the retained window (`MAX_PAST_EPOCHS`) never opens again and settles.
+/// `dm_order_refused` and `policy_rejected` from re-establishing a known scope settle too.
+#[must_use]
+pub(crate) fn mls_disposition(code: &str) -> MlsDisposition {
+    match code {
+        "storage" | "rng_unavailable" => MlsDisposition::Local,
+        "no_group"
+        | "authority_needed"
+        | "epoch_changed"
+        | "not_ready"
+        | "policy_not_ready"
+        | "operation_pending"
+        | "queued"
+        | "host_unreachable"
+        | "rate_limited"
+        | "reconciliation_required"
+        | "internal" => MlsDisposition::Park,
+        // removed, not_member, not_found, decrypt_failed (including a consumed generation),
+        // wrong_epoch, credential_rejected, policy_rejected, dm_order_refused, too_large, mls
+        // and the rest.
+        _ => MlsDisposition::Settle,
     }
 }
 
@@ -116,6 +151,13 @@ pub(crate) struct VerifiedInboxFailure {
 }
 
 impl VerifiedInboxFailure {
+    /// An authenticated source this account is related to (accepted contact, own device,
+    /// admitted pending contact or pending pair recovery).
+    #[must_use]
+    pub(crate) const fn trusted(&self) -> bool {
+        self.trusted
+    }
+
     #[must_use]
     pub(crate) fn policy(&self) -> ramflux_storage::InboxFailurePolicy<'_> {
         ramflux_storage::InboxFailurePolicy {
@@ -134,11 +176,21 @@ pub(crate) fn verified_failure_policy(
     entry: &GatewayInboxEntry,
     at: i64,
 ) -> Result<VerifiedInboxFailure, SdkError> {
-    let verified_source =
-        client.authenticated_device_identity(HeadUse::NewAuthorization, entry).ok();
+    // Candidate directory writes roll back when a joined sibling awaits consent metadata.
+    // Its exact-envelope, authenticated MLS preview still identifies the source for the
+    // existing related-peer hold budget; it never authorizes projection or a later retry.
+    let admitted_source = client.admitted_pending_contact_source(entry, local).ok().flatten();
+    let verified_source = client
+        .authenticated_device_identity(HeadUse::NewAuthorization, entry)
+        .ok()
+        .or_else(|| admitted_source.clone());
     let authenticated = verified_source.is_some();
-    let opened = if authenticated { client.open_routed(entry, local).ok() } else { None };
-    let group = opened.as_ref().and_then(|opened| opened.routing.group_id.as_deref());
+    // Policy discovery must not consume an MLS generation before W1 records its disposition.
+    let opened = if authenticated {
+        client.preview_inbound_route(entry, local).ok().flatten()
+    } else {
+        None
+    };
     let db = client.account_db()?;
     let source_record =
         verified_source.as_ref().and_then(|source| db.client_device_record(source).ok().flatten());
@@ -146,29 +198,27 @@ pub(crate) fn verified_failure_policy(
         .as_ref()
         .and_then(|record| record["principal_id"].as_str())
         .filter(|principal| *principal == entry.envelope.source_principal_id);
-    let related = if let Some(group) = group {
-        verified_source.as_ref().is_some_and(|source| {
-            db.has_root_bound_group_membership(group, source).unwrap_or(false)
-        })
-    } else {
-        verified_source.as_ref().is_some_and(|source| {
-            client
-                .local_device_identity(local)
-                .and_then(|local| client.pair_recovery_pending(&local, source))
-                .unwrap_or(false)
-        }) || verified_principal.is_some_and(|principal| {
-            client.friend_link_peer_is_accepted(principal).unwrap_or(false)
-                || client
-                    .device_branch
-                    .as_ref()
-                    .is_some_and(|branch| branch.principal_id == principal)
-        })
-    };
+    let related =
+        admitted_source.as_ref().is_some_and(|source| Some(source) == verified_source.as_ref())
+            || verified_source.as_ref().is_some_and(|source| {
+                client.friend_link_peer_is_accepted(source.root_commitment()).unwrap_or(false)
+                    || client
+                        .local_device_identity(local)
+                        .and_then(|local| client.pair_recovery_pending(&local, source))
+                        .unwrap_or(false)
+            })
+            || verified_principal.is_some_and(|principal| {
+                client.friend_link_peer_is_accepted(principal).unwrap_or(false)
+                    || client
+                        .device_branch
+                        .as_ref()
+                        .is_some_and(|branch| branch.principal_id == principal)
+            });
     // A failed cache lookup is a dependency miss, not a second failure that wedges the inbox.
     let missing_manifest =
         source_record.as_ref().is_none_or(|record| record.get("x25519_identity_public").is_none());
-    let target_dependency = if let Some(opened) = opened.as_ref() {
-        missing_generated_target(client, &opened.body)?
+    let target_dependency = if let Some((_, body)) = opened.as_ref() {
+        missing_generated_target(client, body)?
     } else {
         None
     };
@@ -182,8 +232,6 @@ pub(crate) fn verified_failure_policy(
         )
     } else if let Some(subject) = target_dependency {
         ("message_target", subject)
-    } else if let Some(group) = group {
-        ("group", group.to_owned())
     } else {
         ("none", String::new())
     };
@@ -272,6 +320,43 @@ mod tests {
         }
         assert_eq!(deterministic(&SdkError::IdentityRootMissing), None);
     }
+
+    #[test]
+    fn mls_failures_hold_the_pass_only_for_local_conditions() {
+        for code in ["storage", "rng_unavailable"] {
+            assert_eq!(mls_disposition(code), MlsDisposition::Local, "{code} is a local condition");
+        }
+        for code in [
+            "no_group",
+            "authority_needed",
+            "epoch_changed",
+            "not_ready",
+            "policy_not_ready",
+            "operation_pending",
+            "queued",
+            "host_unreachable",
+            "rate_limited",
+            "reconciliation_required",
+            "internal",
+        ] {
+            assert_eq!(mls_disposition(code), MlsDisposition::Park, "{code} can still resolve");
+        }
+        for code in [
+            "removed",
+            "not_member",
+            "not_found",
+            "decrypt_failed",
+            "wrong_epoch",
+            "credential_rejected",
+            "policy_rejected",
+            "dm_order_refused",
+            "too_large",
+            "mls",
+        ] {
+            assert_eq!(mls_disposition(code), MlsDisposition::Settle, "{code} never opens later");
+        }
+        assert_eq!(deterministic(&SdkError::PayloadTooLarge), Some("schema_invalid"));
+    }
 }
 
 #[cfg(test)]
@@ -288,17 +373,12 @@ mod immutable_crypto_refusal_tests {
             CryptoError::InvalidPublicKeyLength(7),
             CryptoError::IdentityAuthority("scope denied"),
             CryptoError::DeviceRevoked,
-            CryptoError::GroupReportOpeningMissing,
             CryptoError::NodeReportReceiptMismatch,
         ] {
             assert_eq!(deterministic(&SdkError::Crypto(error)), Some("authentication_failed"));
         }
-        for error in [
-            CryptoError::GroupLeaseUnavailable,
-            CryptoError::GroupSenderKeyUnavailable,
-            CryptoError::MaxSkipExceeded,
-            CryptoError::RandomUnavailable("local".into()),
-        ] {
+        for error in [CryptoError::MaxSkipExceeded, CryptoError::RandomUnavailable("local".into())]
+        {
             assert_eq!(deterministic(&SdkError::Crypto(error)), None);
         }
     }

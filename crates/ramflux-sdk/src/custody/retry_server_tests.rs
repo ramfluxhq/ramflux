@@ -34,7 +34,11 @@ struct Script {
     ordinary: Option<ordinary::SessionScript>,
     protocol_errors: Vec<String>,
 }
+#[path = "gateway_mls_fixture.rs"]
+mod mls;
+
 struct Fixture {
+    mls: Arc<mls::Node>,
     _root: tempfile::TempDir,
     config: CustodyNetworkConfig,
     vault: Arc<MemoryPrimaryVault>,
@@ -79,34 +83,16 @@ impl Fixture {
             busy: points.iter().copied().collect(),
             ..Script::default()
         }));
-        let context =
-            Arc::new(Context { router, store, service, script: Arc::clone(&script), node: proxy });
-        let server = tokio::spawn(async move {
-            let mut sessions = tokio::task::JoinSet::new();
-            loop {
-                let (socket, _) = listener.accept().await?;
-                context.script.lock().map_err(|_| "script lock")?.accepted += 1;
-                let stream = acceptor.accept(socket).await?;
-                if context.script.lock().map_err(|_| "script lock")?.ordinary.is_some() {
-                    let context = Arc::clone(&context);
-                    sessions.spawn(async move {
-                        if let Err(error) = handle(stream, &context).await {
-                            context
-                                .script
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .protocol_errors
-                                .push(error.to_string());
-                        }
-                    });
-                    continue;
-                }
-                if let Err(error) = handle(stream, &context).await {
-                    eprintln!("custody retry server failed: {error}");
-                    return Err(error);
-                }
-            }
+        let mls = Arc::new(mls::Node::new(Arc::clone(&store)));
+        let context = Arc::new(Context {
+            router,
+            store,
+            service,
+            script: Arc::clone(&script),
+            node: proxy,
+            mls: Arc::clone(&mls),
         });
+        let server = tokio::spawn(serve(listener, acceptor, context));
         let config = CustodyNetworkConfig {
             pairing_admission: None,
             account_root: root.path().into(),
@@ -126,9 +112,53 @@ impl Fixture {
             allow_no_channel_binding: false,
             timeout: Duration::from_secs(5),
         };
-        Ok(Self { _root: root, config, vault, script, server })
+        Ok(Self { mls, _root: root, config, vault, script, server })
     }
 }
+async fn serve(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    context: Arc<Context>,
+) -> Result {
+    let mut sessions = tokio::task::JoinSet::new();
+    loop {
+        let (socket, _) = listener.accept().await?;
+        context.script.lock().map_err(|_| "script lock")?.accepted += 1;
+        let stream = match acceptor.accept(socket).await {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ) && context.script.lock().map_err(|_| "script lock")?.ordinary.is_some() =>
+            {
+                // A preempted maintenance lookup may close before its handshake finishes.
+                // Other sessions still own the fixture listener and its protocol assertions.
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if context.script.lock().map_err(|_| "script lock")?.ordinary.is_some() {
+            let context = Arc::clone(&context);
+            sessions.spawn(async move {
+                if let Err(error) = handle(stream, &context).await {
+                    context
+                        .script
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .protocol_errors
+                        .push(error.to_string());
+                }
+            });
+            continue;
+        }
+        if let Err(error) = handle(stream, &context).await {
+            eprintln!("custody retry server failed: {error}");
+            return Err(error);
+        }
+    }
+}
+
 fn create(root: &Path, vault: &MemoryPrimaryVault) -> Result {
     let now = crate::custody::network::now()?;
     let mut ceremony = CreationCeremony::begin(root, crate::custody::tests::input("alice"), now)?;
@@ -142,6 +172,7 @@ fn create(root: &Path, vault: &MemoryPrimaryVault) -> Result {
     Ok(())
 }
 struct Context {
+    mls: Arc<mls::Node>,
     router: Arc<ramflux_node_core::RouterCore>,
     store: Arc<ramflux_node_core::RouterRedbStore>,
     service: Arc<ramflux_node_core::CustodyService>,
@@ -178,7 +209,7 @@ async fn handle(
         }
         let frame: CustodyClientFrame = decode(&bytes, MAX_CUSTODY_FRAME_BYTES)?;
         if let CustodyClientFrame::GatewayHandoff { session_id } = &frame {
-            return ordinary::ordinary(&mut stream, session_id, &context.script).await;
+            return ordinary::ordinary(&mut stream, session_id, context).await;
         }
         let point = match &frame {
             CustodyClientFrame::CustodyOpen { .. } => Some(Point::Open),

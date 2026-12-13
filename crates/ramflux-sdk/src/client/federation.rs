@@ -20,15 +20,6 @@ struct FederatedSendOptions {
 }
 
 impl RamfluxClient {
-    #[cfg(test)]
-    pub(crate) async fn forward_federated_envelope(
-        engine: &mut impl GatewaySessionAccess,
-        federation: &LocalBusFederationRoute,
-        envelope: ramflux_protocol::Envelope,
-    ) -> Result<SdkFederatedEnvelopeForwardResponse, SdkError> {
-        async_send::submit_over_session(engine, federation, None, envelope).await
-    }
-
     pub async fn send_plaintext_federated_direct_message(
         &self,
         engine: &mut impl GatewaySessionAccess,
@@ -42,7 +33,6 @@ impl RamfluxClient {
             .map_err(|_| SdkError::LocalBus("Message text must be UTF-8".into()))?;
         let prepared = self.prepare_authored_content(
             &mut message,
-            None,
             &ramflux_protocol::message::Content {
                 value: Some(ramflux_protocol::message::content::Value::Message(
                     ramflux_protocol::message::Message { text: text.into(), ..Default::default() },
@@ -103,13 +93,16 @@ impl RamfluxClient {
             match crate::client::recipient_home::fetch_base(pinned, fingerprint.as_deref(), true)
                 .await?
             {
-                Some(base) => self.seal_routed_federated_as(
-                    engine,
-                    &message,
-                    plaintext,
-                    Some(&base),
-                    options.route.clone(),
-                )?,
+                Some(base) => {
+                    self.seal_routed_federated_as(
+                        engine,
+                        &message,
+                        plaintext,
+                        Some(&base),
+                        options.route.clone(),
+                    )
+                    .await?
+                }
                 None => {
                     self.seal_routed_as(engine, &message, plaintext, options.route.clone()).await?
                 }
@@ -136,6 +129,7 @@ impl RamfluxClient {
     ) -> Result<PendingForward, SdkError> {
         let _ = options.franking;
         let envelope = crate::dm::gateway_envelope_from_sealed(
+            self,
             &engine.sealing_config()?,
             message,
             sealed,
@@ -234,7 +228,6 @@ fn contact_message(
     )?;
     let prepared = client.prepare_authored_content(
         &mut message,
-        None,
         &g::Content { value: Some(g::content::Value::Control(control)) },
     )?;
     Ok((message, prepared.wire.clone()))

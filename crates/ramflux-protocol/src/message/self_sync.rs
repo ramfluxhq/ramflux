@@ -7,7 +7,7 @@ use super::{
     validation::{self, ValidationError},
 };
 
-/// Permanent operation numbers. Values from eight onward are reserved.
+/// Permanent operation numbers. Values from nine onward are reserved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Operation {
@@ -18,6 +18,7 @@ pub enum Operation {
     PinClear = 5,
     MuteSet = 6,
     MuteClear = 7,
+    AvatarForward = 8,
 }
 
 impl Operation {
@@ -29,6 +30,7 @@ impl Operation {
             Self::DraftSet | Self::DraftClear => "draft",
             Self::PinSet | Self::PinClear => "pin",
             Self::MuteSet | Self::MuteClear => "mute",
+            Self::AvatarForward => "avatar",
         }
     }
 }
@@ -45,6 +47,7 @@ pub fn validate(value: &SelfSync) -> Result<Operation, ValidationError> {
         5 => Operation::PinClear,
         6 => Operation::MuteSet,
         7 => Operation::MuteClear,
+        8 => Operation::AvatarForward,
         _ => return Err(ValidationError::Content),
     };
     if value.revision == 0
@@ -53,6 +56,8 @@ pub fn validate(value: &SelfSync) -> Result<Operation, ValidationError> {
         || value.draft.is_some() != (operation == Operation::DraftSet)
         || value.pin.is_some() != matches!(operation, Operation::PinSet | Operation::PinClear)
         || value.mute != (operation == Operation::MuteSet)
+        || value.avatar_forward.is_empty() == (operation == Operation::AvatarForward)
+        || value.avatar_forward.len() > crate::avatar::MAX_FORWARD_CHUNK
     {
         return Err(ValidationError::Content);
     }
@@ -66,7 +71,6 @@ pub fn validate(value: &SelfSync) -> Result<Operation, ValidationError> {
     }
     if let Some(draft) = &value.draft {
         if !draft.erasure_nonce.is_empty()
-            || draft.sealed_group.is_some()
             || !draft.media.is_empty()
             || draft.forward.is_some()
             || draft.text.len() > 65_536

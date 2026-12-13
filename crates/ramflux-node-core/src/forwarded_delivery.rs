@@ -25,6 +25,8 @@ pub struct ForwardedEnvelopeRequest {
     pub peer_node_id: String,
     pub envelope: ramflux_protocol::Envelope,
     pub migration_evidence: Option<ForwardedMigrationEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 /// Metadata captured by forwarded acceptance, never reconstructed by authenticating a reply.
 pub struct ForwardedSubmission {
@@ -176,7 +178,8 @@ impl RouterCore {
         ramflux_protocol::ephemeral::require_durable(&request.envelope)?;
         let pin_admission =
             FOREIGN_PIN_ADMISSION.lock().map_err(|e| NodeCoreError::Redb(e.to_string()))?;
-        let ForwardedEnvelopeRequest { envelope, migration_evidence, peer_node_id } = request;
+        let ForwardedEnvelopeRequest { envelope, migration_evidence, peer_node_id, send_cost } =
+            request;
         // Verify sender bytes without persistence, then the complete sealed proof, before pins.
         crate::DeviceAuthKeyResponse::forwarded_envelope_source(&envelope)?;
         let proof = migration_evidence.as_ref().and_then(|e| e.commit_proof.as_ref());
@@ -202,6 +205,7 @@ impl RouterCore {
             return Err(NodeCoreError::HomeMigration(Refusal::DormantInbox));
         }
         let lease = store.acquire_submission(&envelope.target_delivery_id)?;
+        let now_u64 = now;
         let now = i64::try_from(now).unwrap_or(i64::MAX);
         let deadline = crate::inbox_retain_until(&envelope, now);
         let deadline =
@@ -239,6 +243,13 @@ impl RouterCore {
             });
         }
         self.prepare_publication_target(store, &envelope.target_delivery_id)?;
+        let _policy_admission = store.open_account_admission()?;
+        if self.has_local_custody_target(&envelope.target_delivery_id, now_u64)?
+            && let Some(code) =
+                self.open_account_refusal(store, &source, &envelope, send_cost.as_ref(), now_u64)?
+        {
+            return Err(NodeCoreError::Unauthorized(code.to_owned()));
+        }
         let replay = crate::envelope_replay_tuple_key(&source, &envelope);
         let outcome = self.submit_envelope_at(&source, envelope, now);
         let entry = accepted_entry(&outcome);

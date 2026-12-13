@@ -151,6 +151,15 @@ impl RamfluxClient {
         principal: &str,
         device: &str,
     ) -> Result<String, SdkError> {
+        self.task_signer_key_for(HeadUse::NewAuthorization, principal, device)
+    }
+
+    pub(super) fn task_signer_key_for(
+        &self,
+        purpose: HeadUse,
+        principal: &str,
+        device: &str,
+    ) -> Result<String, SdkError> {
         if let Some(local) = &self.device_branch
             && local.principal_id == principal
             && local.device_id == device
@@ -160,7 +169,7 @@ impl RamfluxClient {
             ));
         }
         let identity = self.peer_device_identity(principal, device)?;
-        self.require_cached_root_authority(HeadUse::NewAuthorization, &identity)?;
+        self.require_cached_root_authority(purpose, &identity)?;
         let record = self
             .account_db()?
             .client_device_record(&identity)?

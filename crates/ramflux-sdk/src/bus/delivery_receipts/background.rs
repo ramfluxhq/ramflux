@@ -5,8 +5,8 @@
 
 use super::{
     ATTEMPTS, Duration, GATEWAY_RETRY_AT, GatewayDirectMessage, LIFETIME, LocalBusAccountState,
-    PREFIX, SCAN, SCAN_CURSOR, SdkError, Work, discard, finish, finish_with, mpsc,
-    now_unix_timestamp, postpone, receipt_message,
+    PREFIX, SCAN, SCAN_CURSOR, SdkError, Work, discard, finish, finish_with, now_unix_timestamp,
+    postpone, receipt_message,
 };
 use crate::bus::connection_manager::{AccountWork, SessionContext};
 use crate::client::routed::{SendMaterial, SendMaterialRequest};
@@ -54,7 +54,10 @@ impl ReceiptWork {
     }
 }
 
-pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWork>) {
+pub(crate) async fn run(
+    context: SessionContext,
+    writer: crate::bus::connection_manager::WorkSender,
+) {
     let mut cancel = context.cancel.clone();
     loop {
         let result = tokio::select! {
@@ -81,7 +84,7 @@ pub(crate) async fn run(context: SessionContext, writer: mpsc::Sender<AccountWor
 
 async fn pass(
     context: &SessionContext,
-    writer: &mpsc::Sender<AccountWork>,
+    writer: &crate::bus::connection_manager::WorkSender,
 ) -> Result<bool, SdkError> {
     let generation = context.generation;
     let (reply, response) = oneshot::channel();
@@ -292,7 +295,12 @@ fn seal(
             crate::client::routed::Route::receipt(),
             material,
         )?;
-        crate::dm::gateway_generated_envelope_from_sealed(&config, &mut plan.message, sealed)
+        crate::dm::gateway_generated_envelope_from_sealed(
+            &account.client,
+            &config,
+            &mut plan.message,
+            sealed,
+        )
     });
     let packet = match prepared {
         Ok(packet) => packet,
@@ -466,51 +474,6 @@ mod retention_tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn test_fetch_material(
-    context: &SessionContext,
-    config: crate::GatewaySessionConfig,
-) -> Result<SendMaterial, SdkError> {
-    let work = Work {
-        status_id: String::new(),
-        conversation: String::new(),
-        message: String::new(),
-        wire_message: None,
-        receiver: String::new(),
-        sender: "receipt-peer".into(),
-        root: None,
-        at: 0,
-        sealed_at: 0,
-        retry_from: 0,
-        attempts: 0,
-        next_at: 0,
-        packet: None,
-    };
-    let message = GatewayDirectMessage {
-        conversation_id: String::new(),
-        message_id: String::new(),
-        envelope_id: String::new(),
-        source_principal_id: String::new(),
-        sender_id: String::new(),
-        recipient_device_id: None,
-        recipient_principal_commitment: None,
-        target_delivery_id: String::new(),
-        encrypted_body: Vec::new(),
-        created_at: 0,
-        ttl: crate::offline_retention::RECEIPT_TTL_SECS,
-    };
-    let mut plan = Plan {
-        key: String::new(),
-        fingerprint: serde_json::Value::Null,
-        work,
-        message,
-        body: Vec::new(),
-        config: crate::bus::connection_manager::SessionMetadata::sealing_config_for(&config)?,
-        request: Some(SendMaterialRequest { root: None, prekey: Some("receipt-peer".into()) }),
-    };
-    fetch_material(context, &mut plan).await
-}
-
 // Run the actual courier loop; the fixture owns only its account-writer checkpoints.
 #[cfg(test)]
 pub(crate) async fn test_flush(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {
@@ -524,8 +487,9 @@ pub(crate) async fn test_flush(account: &mut LocalBusAccountState) -> Result<usi
         handle.stop().await;
     }
     account.ensure_gateway_live().await?;
-    let context = account.connection.as_ref().ok_or_else(stopped)?.test_context();
-    let (writer, mut checkpoints) = mpsc::channel(2);
+    let (writer, mut checkpoints) = crate::bus::connection_manager::WorkSender::channel(2);
+    let context =
+        account.connection.as_ref().ok_or_else(stopped)?.test_context_with_work(writer.clone());
     let courier = run(context, writer);
     tokio::pin!(courier);
     let mut sent = 0;
@@ -555,7 +519,8 @@ pub(crate) async fn test_flush(account: &mut LocalBusAccountState) -> Result<usi
                     }
                     work @ ReceiptWork::Seal { .. } => apply(account, work),
                 },
-                _ => return Err(stopped()),
+                Some(work) => crate::bus::connection_manager::test_work::apply(account, work).await?,
+                None => return Err(stopped()),
             }
         }
     }

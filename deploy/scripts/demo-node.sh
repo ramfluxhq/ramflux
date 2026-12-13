@@ -74,11 +74,21 @@ export DEMO_ADMIN_LOOPBACK_PORT RAMFLUX_ROUTER_ADMIN_PORT RAMFLUX_ROUTER_ADMIN_E
 RAMFLUX_DEVICE_PAIRING_ENABLED=${RAMFLUX_DEVICE_PAIRING_ENABLED:-0}
 case "$RAMFLUX_DEVICE_PAIRING_ENABLED" in 0|1) ;; *) fail 'RAMFLUX_DEVICE_PAIRING_ENABLED must be 0 or 1' ;; esac
 export RAMFLUX_DEVICE_PAIRING_ENABLED
+RAMFLUX_DEMO_TURN_ENABLED=${RAMFLUX_DEMO_TURN_ENABLED:-0}
+case "$RAMFLUX_DEMO_TURN_ENABLED" in 0|1) ;; *) fail 'RAMFLUX_DEMO_TURN_ENABLED must be 0 or 1' ;; esac
+export RAMFLUX_DEMO_TURN_ENABLED
+# Preparation and certificate renewal remain explicit operator steps.
+case "$command" in
+  up|upgrade) python3 "$script_dir/demo-node-config.py" "$repo" "$DEMO_DATA_DIR" turn-runtime >/dev/null ;;
+esac
 DEMO_USERNAME_DIRECTORY=${DEMO_USERNAME_DIRECTORY:-0}
 case "$DEMO_USERNAME_DIRECTORY" in 0|1) ;; *) fail 'DEMO_USERNAME_DIRECTORY must be 0 or 1' ;; esac
+DEMO_USERNAME_EXTERNAL_CENTER=${DEMO_USERNAME_EXTERNAL_CENTER:-0}
+case "$DEMO_USERNAME_EXTERNAL_CENTER" in 0|1) ;; *) fail 'DEMO_USERNAME_EXTERNAL_CENTER must be 0 or 1' ;; esac
 DEMO_USERNAME_CENTER_PORT=${DEMO_USERNAME_CENTER_PORT-59484}
 DEMO_USERNAME_HOME_PORT=${DEMO_USERNAME_HOME_PORT-59485}
 export DEMO_USERNAME_DIRECTORY DEMO_USERNAME_CENTER_PORT DEMO_USERNAME_HOME_PORT
+export DEMO_USERNAME_EXTERNAL_CENTER
 case "$DEMO_HOST" in ''|*[!a-zA-Z0-9.-]*|-*) fail 'DEMO_HOST must be a DNS name or IPv4 address' ;; esac
 case "$DEMO_NODE_ID" in ''|*[!a-zA-Z0-9.-]*|-*) fail 'invalid DEMO_NODE_ID' ;; esac
 case "$DEMO_PROJECT" in [a-z0-9]*) ;; *) fail 'invalid DEMO_PROJECT' ;; esac
@@ -142,10 +152,10 @@ validate_federation_limit RAMFLUX_FEDERATION_PUBLIC_REQUEST_TIMEOUT_SECONDS "$RA
 RAMFLUX_FEDERATION_ADMIN_MAX_HEADER_BYTES=${RAMFLUX_FEDERATION_ADMIN_MAX_HEADER_BYTES-65536}
 validate_federation_limit RAMFLUX_FEDERATION_ADMIN_MAX_HEADER_BYTES "$RAMFLUX_FEDERATION_ADMIN_MAX_HEADER_BYTES" 65536
 federation_admin_body_default=1048576
-if [ "$DEMO_USERNAME_DIRECTORY" = 1 ]; then federation_admin_body_default=5242880; fi
+if [ "$DEMO_USERNAME_DIRECTORY" = 1 ] || [ "$DEMO_USERNAME_EXTERNAL_CENTER" = 1 ]; then federation_admin_body_default=5242880; fi
 RAMFLUX_FEDERATION_ADMIN_MAX_BODY_BYTES=${RAMFLUX_FEDERATION_ADMIN_MAX_BODY_BYTES-$federation_admin_body_default}
 validate_federation_limit RAMFLUX_FEDERATION_ADMIN_MAX_BODY_BYTES "$RAMFLUX_FEDERATION_ADMIN_MAX_BODY_BYTES" 67108864
-if [ "$DEMO_USERNAME_DIRECTORY" = 1 ] && [ "$RAMFLUX_FEDERATION_ADMIN_MAX_BODY_BYTES" -lt 5242880 ]; then
+if { [ "$DEMO_USERNAME_DIRECTORY" = 1 ] || [ "$DEMO_USERNAME_EXTERNAL_CENTER" = 1 ]; } && [ "$RAMFLUX_FEDERATION_ADMIN_MAX_BODY_BYTES" -lt 5242880 ]; then
   fail 'username home requires RAMFLUX_FEDERATION_ADMIN_MAX_BODY_BYTES >= 5242880'
 fi
 RAMFLUX_FEDERATION_ADMIN_REQUEST_TIMEOUT_SECONDS=${RAMFLUX_FEDERATION_ADMIN_REQUEST_TIMEOUT_SECONDS-30}
@@ -188,6 +198,12 @@ if [ "$RAMFLUX_ROUTER_ADMIN_ENABLED" = 1 ] && [ -n "$RAMFLUX_DEMO_VOICE_UDP_PORT
   [ "$RAMFLUX_ROUTER_ADMIN_PORT" -ne "$RAMFLUX_DEMO_VOICE_UDP_PORT" ] || fail 'router admin loopback port conflicts with another demo port'
 fi
 export RAMFLUX_DEMO_VOICE_UDP_PORT
+case "$command" in
+  up|upgrade) python3 "$script_dir/demo-node-config.py" "$repo" "$DEMO_DATA_DIR" username-validate ;;
+esac
+case "$command" in
+  up|upgrade) python3 "$script_dir/demo-node-config.py" "$repo" "$DEMO_DATA_DIR" centre-edge-validate ;;
+esac
 case "$DEMO_DATA_DIR" in /*) ;; *) fail 'DEMO_DATA_DIR must be absolute' ;; esac
 verify_published_discovery() {
   discovery_pin=$1
@@ -219,6 +235,9 @@ if [ "$flag" = --remote ]; then
   exit 0
 fi
 sh "$script_dir/provision-node.sh" --check
+for window in "${RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW:-}" "${RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW:-}"; do
+  case "$window" in '') ;; 0*|*[!0-9]*) fail 'RAMFLUX_GATEWAY_QUIC_*_WINDOW must be empty or a positive integer' ;; esac
+done
 
 # Canonicalize before checking ownership or allowing recursive deletion.
 case "$command" in
@@ -427,6 +446,9 @@ case "$source_address_mode" in
     detected_source_limits=off
     ;;
 esac
+# The generator trusts the bridge gateway as pairing proxy only for rootful publishing.
+DEMO_SOURCE_ADDRESS_MODE=$source_address_mode
+export DEMO_SOURCE_ADDRESS_MODE
 if [ "$source_limits_operator_set" -eq 0 ]; then
   RAMFLUX_FEDERATION_PER_SOURCE_LIMITS=$detected_source_limits
   if [ "$detected_source_limits" = off ]; then
@@ -457,6 +479,9 @@ compose() (
   if [ "$RAMFLUX_ROUTER_ADMIN_ENABLED" = 1 ]; then
     set -- "$@" -f "$state/compose.router-admin.yml"
   fi
+  if [ "$RAMFLUX_DEMO_TURN_ENABLED" = 1 ]; then
+    set -- "$@" -f "$state/compose.turn.yml"
+  fi
   set -- "$@" -f "$state/demo-override.json"
   clean_env python3 "$script_dir/compose-preflight.py" \
     --provider "$preflight_provider" "$@" || exit 1
@@ -466,6 +491,7 @@ compose() (
       if [ "$DEMO_USERNAME_DIRECTORY" = 1 ]; then
         set -- "$@" ramflux-gateway ramflux-router ramflux-notify ramflux-federation \
           ramflux-relay ramflux-signaling ramflux-retention ramflux-username-witness ramflux-username-center
+        if [ "$RAMFLUX_DEMO_TURN_ENABLED" = 1 ]; then set -- "$@" ramflux-turn; fi
       fi
       ;;
     health-ps|status) set -- "$@" ps ;;
@@ -504,6 +530,7 @@ compose_up() {
 inspect_services() {
   username_services=
   [ "$DEMO_USERNAME_DIRECTORY" != 1 ] || username_services="username-witness username-center"
+  if [ "$RAMFLUX_DEMO_TURN_ENABLED" = 1 ]; then username_services="$username_services turn"; fi
   health_problem=
   for service in gateway router notify federation relay signaling retention $username_services; do
     service_ids=$(runtime ps -aq \
@@ -549,6 +576,10 @@ if sys.argv[3] and state["Status"] == "running" and health.get("Status") == "hea
 print(state["Status"], health.get("Status", "missing"))
 ' "$owner" "$service" "$RAMFLUX_DEMO_VOICE_UDP_PORT" "$DEMO_HOST:$RAMFLUX_DEMO_VOICE_UDP_PORT" "$DEMO_BIND_ADDR") || { health_problem="cannot inspect ramflux-$service"; return 2; }
     case "$service_state" in
+      'running missing')
+        [ "$service" = turn ] || { health_problem="ramflux-$service: $service_state"; return 2; }
+        if [ "$health_verbose" = 1 ]; then printf 'ramflux-turn: running (no image healthcheck)\n'; fi
+        ;;
       'running healthy')
         if [ "$health_verbose" = 1 ]; then printf 'ramflux-%s: %s\n' "$service" "$service_state"; fi
         ;;
@@ -567,7 +598,7 @@ wait_for_services() {
   health_deadline=$(( $(date +%s) + DEMO_HEALTH_TIMEOUT_SECONDS ))
   while :; do
     if inspect_services; then
-      if [ "$DEMO_USERNAME_DIRECTORY" = 1 ]; then
+      if [ "$DEMO_USERNAME_DIRECTORY" = 1 ] || [ "$RAMFLUX_DEMO_TURN_ENABLED" = 1 ]; then
         printf 'all selected demo services are healthy\n'
       else
         printf 'all seven demo services are healthy\n'
@@ -603,6 +634,12 @@ load_applied_overlays() {
   RAMFLUX_ROUTER_ADMIN_ENABLED=$(sed -n 's/^RAMFLUX_ROUTER_ADMIN_ENABLED=//p' "$state/runtime.env" | tail -n 1)
   RAMFLUX_ROUTER_ADMIN_ENABLED=${RAMFLUX_ROUTER_ADMIN_ENABLED:-0}
   export RAMFLUX_DEMO_VOICE_UDP_PORT DEMO_ADMIN_LOOPBACK_PORT RAMFLUX_ROUTER_ADMIN_PORT RAMFLUX_ROUTER_ADMIN_ENABLED
+  load_applied_turn
+}
+load_applied_turn() {
+  RAMFLUX_DEMO_TURN_ENABLED=$(sed -n 's/^RAMFLUX_DEMO_TURN_ENABLED=//p' "$state/runtime.env" | tail -n 1)
+  RAMFLUX_DEMO_TURN_ENABLED=${RAMFLUX_DEMO_TURN_ENABLED:-0}
+  export RAMFLUX_DEMO_TURN_ENABLED
 }
 # Inspect the intended images before prepare/recover can write any managed state.
 case "$command" in
@@ -670,6 +707,7 @@ owner=$(cat "$state/owner.token")
 if [ "$command" = rollback ] || [ "$command" = recover ]; then
   load_applied_overlays
 fi
+case "$command" in down|status|logs) load_applied_turn ;; esac
 check_resources
 if [ -n "$state_service" ]; then
   printf 'stopping project %s for service-state operation: %s\n' "$DEMO_PROJECT" "$state_service"
@@ -689,6 +727,7 @@ case "$command" in
     # Service identities and certificate SPIFFE identities must use the same node id.
       python3 "$script_dir/demo-node-config.py" "$repo" "$state" set-node-id "$DEMO_NODE_ID"
       python3 "$script_dir/demo-node-config.py" "$repo" "$state" username-material
+      python3 "$script_dir/demo-node-config.py" "$repo" "$state" centre-edge-material
     # The signing seed has its own mount, shared only by federation and retention.
       [ ! -e "$state/certs/federation/node-signing.key" ] || fail "obsolete layout: $state/certs/federation/node-signing.key; the node identity key lives only in certs/node-identity (no migration before v1; redeploy into a fresh data directory)"
       chmod 755 "$state/certs/node-identity"
@@ -749,6 +788,8 @@ RAMFLUX_FEDERATION_PUBLIC_SOURCE_IDLE_SECONDS=$RAMFLUX_FEDERATION_PUBLIC_SOURCE_
 RAMFLUX_FEDERATION_MESH_PORT=127.0.0.1:$DEMO_MESH_PORT
 RAMFLUX_SIGNALING_TURN_UDP_PORT=$DEMO_BIND_ADDR:$DEMO_TURN_PORT
 RAMFLUX_SIGNALING_TURN_TCP_PORT=$DEMO_BIND_ADDR:$DEMO_TURN_PORT
+RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW=${RAMFLUX_GATEWAY_QUIC_RECEIVE_WINDOW:-}
+RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW=${RAMFLUX_GATEWAY_QUIC_STREAM_RECEIVE_WINDOW:-}
 ENV
       # Discovery signs "X.Y.Z (sha)". Prebuilt deploys already inspected that image.
       if [ -n "$image_product_env" ]; then
@@ -768,6 +809,7 @@ RAMFLUX_RELAY_VOICE_CONTROL_ENDPOINT=ramflux-relay:17450
 ENV
       fi
       python3 "$script_dir/demo-node-config.py" "$repo" "$state" append-custody-runtime "$runtime_pending"
+      python3 "$script_dir/demo-node-config.py" "$repo" "$state" turn-runtime >> "$runtime_pending"
       python3 - "$runtime_pending" "$state/runtime.env" <<'PY'
 import os
 from pathlib import Path

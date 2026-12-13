@@ -8,9 +8,6 @@ pub use call_types::*;
 #[path = "call_action.rs"]
 mod call_action_types;
 pub use call_action_types::*;
-#[path = "call_action_ack.rs"]
-mod call_action_ack_types;
-pub use call_action_ack_types::*;
 #[path = "call_action_answer.rs"]
 mod call_action_answer_types;
 pub use call_action_answer_types::*;
@@ -26,27 +23,30 @@ pub use call_action_failed_types::*;
 #[path = "call_action_hangup.rs"]
 mod call_action_hangup_types;
 pub use call_action_hangup_types::*;
+#[path = "call_action_ice.rs"]
+mod call_action_ice_types;
+pub use call_action_ice_types::*;
 #[path = "call_action_invite.rs"]
 mod call_action_invite_types;
 pub use call_action_invite_types::*;
-#[path = "call_action_ready.rs"]
-mod call_action_ready_types;
-pub use call_action_ready_types::*;
 #[path = "call_action_reject.rs"]
 mod call_action_reject_types;
 pub use call_action_reject_types::*;
-#[path = "call_action_rekey.rs"]
-mod call_action_rekey_types;
-pub use call_action_rekey_types::*;
-#[path = "call_action_rekey_ack.rs"]
-mod call_action_rekey_ack_types;
-pub use call_action_rekey_ack_types::*;
+#[path = "call_action_restart.rs"]
+mod call_action_restart_types;
+pub use call_action_restart_types::*;
 #[path = "call_action_ringing.rs"]
 mod call_action_ringing_types;
 pub use call_action_ringing_types::*;
+#[path = "call_action_sdp.rs"]
+mod call_action_sdp_types;
+pub use call_action_sdp_types::*;
 #[path = "call_action_timeout.rs"]
 mod call_action_timeout_types;
 pub use call_action_timeout_types::*;
+#[path = "call_action_video_track.rs"]
+mod call_action_video_track_types;
+pub use call_action_video_track_types::*;
 #[path = "call_control.rs"]
 mod call_control_types;
 pub use call_control_types::*;
@@ -65,6 +65,12 @@ pub use call_summary_outcome_types::*;
 #[path = "call_summary_participant.rs"]
 mod call_summary_participant_types;
 pub use call_summary_participant_types::*;
+#[path = "call_video_offer.rs"]
+mod call_video_offer_types;
+pub use call_video_offer_types::*;
+#[path = "call_video_selection.rs"]
+mod call_video_selection_types;
+pub use call_video_selection_types::*;
 #[path = "needs_me.rs"]
 mod needs_me_types;
 pub use needs_me_types::*;

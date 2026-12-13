@@ -697,6 +697,7 @@ where
             &serde_json::json!({
                 "verified_source_node_id": request.source_node_id,
                 "envelope": request.envelope,
+                "send_cost": request.send_cost,
             }),
         )?;
         return serde_json::from_value(response)
@@ -746,6 +747,7 @@ where
             peer_node_id: request.source_node_id.clone(),
             envelope: request.envelope.clone(),
             migration_evidence: request.migration_evidence.clone(),
+            send_cost: request.send_cost.clone(),
         },
     )?;
     if response.accepted && !response.retryable {
@@ -1187,6 +1189,7 @@ mod tests {
                 collapse_tag: Some("IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI".to_owned()),
                 report_commitment: Some("MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM".to_owned()),
             },
+            send_cost: None,
         };
 
         let rejected = ensure_receive_target_node(&request, "node_b.example");

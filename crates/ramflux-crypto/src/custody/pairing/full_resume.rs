@@ -3,7 +3,8 @@
 
 //! Endpoint H1 trust is the local SAS context/grant/lease, never a node's replacement keys.
 use super::{
-    FullDataKeys, FullSenderSetup, HpkeSecrets, PairingRole, open_full_receiver, setup_full_sender,
+    FullDataKeys, FullHpkeScope, FullSenderSetup, HpkeSecrets, PairingRole, open_full_receiver,
+    setup_full_sender,
 };
 use crate::{CryptoError, verify_canonical_signature};
 use ramflux_protocol::custody::{
@@ -23,6 +24,8 @@ use zeroize::Zeroizing;
 
 mod record;
 pub use record::FullResumeRecord;
+/// The 32-byte hybrid transfer PSK, boxed so holders stay small; wiped on drop.
+pub type TransferPsk = Box<Zeroizing<[u8; 32]>>;
 
 type Result<T> = std::result::Result<T, CryptoError>;
 /// Created from both-human-confirmed SAS by its owner; saved only in the local encrypted stage.
@@ -36,16 +39,24 @@ pub struct FullResumeTrust {
     th: [u8; 32],
     allow_sas_key: bool,
     lease_expires_at: u64,
+    transfer_psk: TransferPsk,
+}
+/// Outputs of the mutually confirmed SAS that the resume trust keeps: TH and the transfer PSK.
+pub(super) struct ConfirmedSas {
+    pub(super) role: PairingRole,
+    pub(super) th: [u8; 32],
+    pub(super) transfer_psk: TransferPsk,
 }
 impl FullResumeTrust {
     pub(super) fn from_confirmed(
-        role: PairingRole,
+        confirmed: ConfirmedSas,
         context: TranscriptV3,
         grant: DataGrant,
         lease: &Envelope<DataLease>,
         start: &StartFull,
-        th: [u8; 32],
     ) -> Result<Self> {
+        let ConfirmedSas { role, th, transfer_psk } = confirmed;
+        super::hpke::require_transfer_psk(&transfer_psk)?;
         context.validate()?;
         start.validate()?;
         grant.validate()?;
@@ -72,6 +83,7 @@ impl FullResumeTrust {
             th,
             allow_sas_key: true,
             lease_expires_at: lease.body.expires_at,
+            transfer_psk,
         })
     }
     /// Actual verified lease deadline, which may precede the grant deadline.
@@ -131,6 +143,7 @@ impl FullResumeTrust {
             checked: None,
             base_record_hash: self.context.initiator.common.record_hash.clone(),
             base_manifest_hash: self.base_manifest_hash.clone(),
+            transfer_psk: self.transfer_psk.clone(),
         };
         let (frozen_sas, actual) = match self.role {
             PairingRole::Initiator => {
@@ -172,6 +185,7 @@ pub struct FullResumeAttempt {
     checked: Option<ResumeProof>,
     base_record_hash: String,
     base_manifest_hash: String,
+    transfer_psk: TransferPsk,
 }
 impl Drop for FullResumeAttempt {
     fn drop(&mut self) {
@@ -268,6 +282,7 @@ impl FullResumeAttempt {
             base_manifest_hash: self.base_manifest_hash.clone(),
             grant: self.grant.clone(),
             th: self.th,
+            transfer_psk: self.transfer_psk.clone(),
         })
     }
 }
@@ -282,6 +297,7 @@ pub struct VerifiedFullResume {
     base_manifest_hash: String,
     grant: DataGrant,
     th: [u8; 32],
+    transfer_psk: TransferPsk,
 }
 impl Drop for VerifiedFullResume {
     fn drop(&mut self) {
@@ -314,8 +330,7 @@ impl VerifiedFullResume {
         setup_full_sender(
             self.own.take().ok_or(CryptoError::Pairing("WrongContext"))?,
             &self.peer,
-            &self.th,
-            binding,
+            FullHpkeScope { th: &self.th, binding, psk: &self.transfer_psk },
         )
     }
     /// # Errors
@@ -335,8 +350,7 @@ impl VerifiedFullResume {
             &self.peer,
             enc,
             confirmation,
-            &self.th,
-            binding,
+            FullHpkeScope { th: &self.th, binding, psk: &self.transfer_psk },
         )
     }
     /// Open a polled control using only locally frozen operands for info/AAD.

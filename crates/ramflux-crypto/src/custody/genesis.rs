@@ -11,9 +11,9 @@ use crate::{CryptoError, DeviceBranch, X25519KeyPair};
 use ramflux_protocol::{
     DeviceSetStatus, PrincipalKind,
     custody::{
-        BranchCertificate, CustodyKind, Device, DeviceRef, DeviceSet, Envelope, MASTER_SCOPES,
-        MAX_BRANCH_LEASE_SECONDS, MasterCertificate, MigrationState, Profile, SectionHashes,
-        encode_epoch, object_hash,
+        BranchCertificate, CustodyKind, Device, DeviceRef, DeviceSet, Envelope,
+        GENESIS_BRANCH_CAPABILITIES, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS, MasterCertificate,
+        MigrationState, Profile, SectionHashes, encode_epoch, object_hash,
     },
     domain, encode_base64url,
 };
@@ -92,10 +92,7 @@ pub fn create_genesis(
         branch_signing_public_key: encode_base64url(branch.signing_key.verifying_key().to_bytes()),
         agreement_public_key: encode_base64url(agreement.public),
         branch_cert_id: input.branch_cert_id,
-        branch_capabilities: ["call", "group", "message", "register", "sync"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+        branch_capabilities: GENESIS_BRANCH_CAPABILITIES.into_iter().map(str::to_owned).collect(),
         issued_at: input.issued_at,
         branch_not_before: input.issued_at,
         branch_expires_at,

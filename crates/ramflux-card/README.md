@@ -144,18 +144,28 @@ sheets. Only one sheet may be active, with security sheets taking precedence.
   Cancel and a single tap Open. M3 consumes the request, rechecks authority and
   uses a qualified browser-only handoff; no author event or prefetch.
 - Image contains only an attachment selector, description, fit and variant.
-  M3 verifies conversation membership, exact manifest digest, access and erasure
-  before delivering encoded bytes out of band. JSON/JS never receive bytes,
-  paths, URLs or data URIs. B owns PNG/JPEG header checks and decoding: encoded
-  <=8 MiB, dimension <=4096, <=4,194,304 pixels/16 MiB RGBA, <=32 MiB decoded per
-  session and one decode in flight. It copies borrowed callback bytes before
-  posting to UI and releases buffers on cancellation/erasure. These decoder and
-  authenticated-fetch behaviors are downstream requirements, not runtime proof.
+  The SDK resolves the selector against the account's object directory before a
+  batch leaves it: the object must belong to the card's conversation, match the
+  exact manifest digest and not be erased or oversize. The host then receives
+  `{"retrieval":"object", object_id, manifest_digest, transfer_state, size, mime}`
+  (or `{"retrieval":"unavailable"}`) and reads the bytes through the object read
+  APIs. JSON/JS never receive bytes, paths, URLs or data URIs. B owns PNG/JPEG
+  header checks and decoding: encoded <=8 MiB, dimension <=4096, <=4,194,304
+  pixels/16 MiB RGBA, <=32 MiB decoded per session and one decode in flight, and
+  it releases buffers on cancellation/erasure. These decoder behaviors are
+  downstream requirements, not runtime proof.
 
-`HostSlotReply` and borrowed `ImageResult` define the downstream boundary; the
-runtime grants no authority to them. M3 must consume each confirmation once.
+`HostSlotReply` defines the downstream boundary for link and approval slots; the
+runtime grants no authority to it. The SDK must consume each confirmation once.
 Chart retains independent series/labels/raw integers and requires a complete
-native table alternative (up to 32 rows). Table keys are unique and rows must be
+native table alternative (up to 32 rows). `kind` is `line`, `bar`, `pie` or
+`donut`; at most six series of 32 points. A series `tone` (1..6) selects the host
+palette token `chart_1`..`chart_6`; without it the position does. Cards carry no
+colour values. Pie and donut take exactly one series with non-negative values.
+Table has at most six columns; a column `align` is `start`, `center` or `end`.
+Display hints without behaviour: Button `variant` `danger`, CheckBox `variant`
+`checkbox`/`toggle`, ChoicePicker option `description` and option `variant`
+(`default`/`primary`/`danger`), Task step `detail`. Table keys are unique and rows must be
 rectangular. Task is untrusted reported status. Icon accepts bounded named icons
 or path data (4 KiB/1024 commands/finite coordinates), never an SVG document.
 
@@ -173,19 +183,28 @@ makes the VM inactive; hosts must cancel requests. Resume drops a failed VM,
 clears old callbacks/sheets, retains consumed submits and drafts, and rebuilds
 with a fresh token identity using the same cumulative execution budget.
 
+Clock selection, the wall ceiling and the open phone-performance question are
+documented in [card sessions](../../docs/card_session.md).
+
 The offline `card-pack` tool signs the linted `library/form.js` from a 32-byte
 Ed25519 seed (`SigningKey::from_bytes`) plus release metadata. The seed is an
 operator file and is never committed. The SDK bundles the ABI 5 development
-package at release 1:3; its seed was generated outside the repository and removed
+package at release 1:4; its seed was generated outside the repository and removed
 after packaging. Only the public verification key is committed. Do not ship that
 development key in a release. Production custody is an owner decision: an offline
 seed, used only by `card-pack`.
 
 The ABI 4 development key is retired. Its descriptor pin
 `56436c14b29b5b4f2b2c4672ffd346a3406ed8f2f4a832487b6a9f68d38cafa9`
-(host ABI 4, catalog `rf-card/v1`, release 1:2) is not admitted. SDK
-`include/card/policy.json` `exact_descriptor_sha256` admits only the ABI 5
-descriptor `0b50eae6d66a57455d21b3854e2de6d58da90740bd4303db60d7f427b984792d`.
+(host ABI 4, catalog `rf-card/v1`, release 1:2) is not admitted.
+Release 1:3 and its development key are retired. Its descriptor pin
+`0b50eae6d66a57455d21b3854e2de6d58da90740bd4303db60d7f427b984792d`
+(host ABI 5, catalog digest
+`1c0aad5a05bd59bd14faf0750b3bfb778d06fa10bdbba588ca9c0abb5bb35d1b`) is not
+admitted. SDK `include/card/policy.json` `exact_descriptor_sha256` admits only the
+release 1:4 descriptor
+`08d7a320300221428e029c1b170faee9b5c38c13007e9065da44d04d11530391` (catalog
+digest `3aea60db3411681cf9381f19d1e85c5030847d322b0e29b896efe1ea703913a0`).
 ABI 5 requires fresh artifacts; old artifacts fail admission.
 `card-render PACKAGE_PREFIX ENVELOPE [UPDATED]`
 loads `.qjb`, `.descriptor.json`, `.sig`, `.pub` and the independently pinned

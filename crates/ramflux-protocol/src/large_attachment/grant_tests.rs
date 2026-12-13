@@ -22,7 +22,7 @@ fn scoped_grant_matches_frozen_bytes_and_refuses_signature_substitution() {
                 .collect::<Vec<_>>()
         };
         let g = read("grant_unsigned_hex");
-        let mut signed = b"RFC1".to_vec();
+        let mut signed = b"RFC2".to_vec();
         signed.extend(u32::try_from(g.len()).unwrap().to_be_bytes());
         signed.extend(&g);
         signed.extend(64_u32.to_be_bytes());

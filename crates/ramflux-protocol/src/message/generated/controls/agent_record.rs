@@ -35,6 +35,11 @@ pub struct AgentRecord {
     pub role: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "12")]
     pub base: ::core::option::Option<EventIdentity>,
+    /// Rf agent id of the parent. Absent is top-level. `children` is filled on read, never stored.
+    #[prost(string, optional, tag = "13")]
+    pub parent: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "14")]
+    pub children: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 impl serde::Serialize for AgentRecord {
     #[allow(deprecated)]
@@ -80,6 +85,12 @@ impl serde::Serialize for AgentRecord {
         if self.base.is_some() {
             len += 1;
         }
+        if self.parent.is_some() {
+            len += 1;
+        }
+        if !self.children.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("ramflux.message.v1.AgentRecord", len)?;
         if !self.agent_anchor.is_empty() {
             struct_ser.serialize_field("agentAnchor", &self.agent_anchor)?;
@@ -117,6 +128,12 @@ impl serde::Serialize for AgentRecord {
         if let Some(v) = self.base.as_ref() {
             struct_ser.serialize_field("base", v)?;
         }
+        if let Some(v) = self.parent.as_ref() {
+            struct_ser.serialize_field("parent", v)?;
+        }
+        if !self.children.is_empty() {
+            struct_ser.serialize_field("children", &self.children)?;
+        }
         struct_ser.end()
     }
 }
@@ -141,6 +158,8 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
             "access",
             "role",
             "base",
+            "parent",
+            "children",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -156,6 +175,8 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
             Access,
             Role,
             Base,
+            Parent,
+            Children,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -191,6 +212,8 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
                             "access" => Ok(GeneratedField::Access),
                             "role" => Ok(GeneratedField::Role),
                             "base" => Ok(GeneratedField::Base),
+                            "parent" => Ok(GeneratedField::Parent),
+                            "children" => Ok(GeneratedField::Children),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -220,6 +243,8 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
                 let mut access__ = None;
                 let mut role__ = None;
                 let mut base__ = None;
+                let mut parent__ = None;
+                let mut children__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -298,6 +323,18 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
                             }
                             base__ = map_.next_value()?;
                         }
+                        GeneratedField::Parent => {
+                            if parent__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("parent"));
+                            }
+                            parent__ = map_.next_value()?;
+                        }
+                        GeneratedField::Children => {
+                            if children__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("children"));
+                            }
+                            children__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(AgentRecord {
@@ -313,6 +350,8 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
                     access: access__,
                     role: role__.unwrap_or_default(),
                     base: base__,
+                    parent: parent__,
+                    children: children__.unwrap_or_default(),
                 })
             }
         }

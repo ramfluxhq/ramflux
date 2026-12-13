@@ -31,7 +31,9 @@ pub(super) fn preflight(
             ..
         }
     ) {
-        return Err(invalid());
+        return Err(RfError::PairingMessage(
+            "Confirming with --peer-sas-file requires --peer-sas-attended.",
+        ));
     }
     let needs_input =
         matches!(action, PairingAction::Confirm { matches: true, peer_sas_file: None, .. });
@@ -45,7 +47,11 @@ pub(super) fn preflight_requirements(
     if ((needs_output && output.is_none()) || needs_input)
         && super::super::account_ceremony::Terminal::open().is_err()
     {
-        return Err(invalid());
+        return Err(RfError::PairingMessage(if needs_input {
+            "No controlling terminal is available; use --peer-sas-file with --peer-sas-attended to confirm the SAS comparison."
+        } else {
+            "No controlling terminal is available; pass --sas-out <private-file> to display the SAS comparison."
+        }));
     }
     output.map(|path| InvitationOutput::create(path.into())).transpose()
 }

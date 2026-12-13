@@ -40,7 +40,8 @@ fn invitation() -> ResultOf<Invitation> {
     invitation.validate()?;
     Ok(invitation)
 }
-fn ceremony(role: PairingRole) -> ResultOf<Ceremony> {
+/// The responder encapsulates to the initiator's ML-KEM key from the clear context offer.
+fn ceremony(role: PairingRole, offered_kem_key: Option<String>) -> ResultOf<Ceremony> {
     let invitation = invitation()?;
     let master = ramflux_crypto::public_key_base64url_from_seed(&[10; 32]);
     let full = CommonV3::from_full_invitation(&invitation, master.clone())?;
@@ -57,6 +58,7 @@ fn ceremony(role: PairingRole) -> ResultOf<Ceremony> {
         display_name: role.as_str().into(),
     });
     c.full = Some(FullCeremony::new(full, None));
+    c.offered_kem_key = offered_kem_key;
     let seed = if role == PairingRole::Initiator { 70 } else { 71 };
     let reference = if role == PairingRole::Initiator { reference("A") } else { reference("B") };
     PairingActor::start_full_sas(
@@ -68,6 +70,9 @@ fn ceremony(role: PairingRole) -> ResultOf<Ceremony> {
         )),
     )?;
     Ok(c)
+}
+fn offer_key(c: &Ceremony) -> ResultOf<String> {
+    Ok(c.full.as_ref().ok_or("full")?.pending.as_ref().ok_or("pending")?.kem_offer_key()?)
 }
 fn exchange_commits(a: &mut Ceremony, b: &mut Ceremony) -> ResultOf {
     PairingActor::queue_full_commit(a)?;
@@ -97,8 +102,8 @@ fn reveal(c: &mut Ceremony) -> ResultOf<Vec<u8>> {
 }
 #[test]
 fn pairing_full_actor_v3_sas_uses_owned_hpke_halves_and_same_committed_transcript() -> ResultOf {
-    let mut a = ceremony(PairingRole::Initiator)?;
-    let mut b = ceremony(PairingRole::Responder)?;
+    let mut a = ceremony(PairingRole::Initiator, None)?;
+    let mut b = ceremony(PairingRole::Responder, Some(offer_key(&a)?))?;
     PairingActor::maybe_full_reveal(&mut a)?;
     assert!(a.outbound.is_empty(), "revealed before peer commitment");
     exchange_commits(&mut a, &mut b)?;
@@ -125,8 +130,8 @@ fn pairing_full_actor_v3_sas_uses_owned_hpke_halves_and_same_committed_transcrip
 }
 #[test]
 fn pairing_full_actor_v2_reveal_refused_without_consuming_frozen_v3_attempt() -> ResultOf {
-    let mut a = ceremony(PairingRole::Initiator)?;
-    let mut b = ceremony(PairingRole::Responder)?;
+    let mut a = ceremony(PairingRole::Initiator, None)?;
+    let mut b = ceremony(PairingRole::Responder, Some(offer_key(&a)?))?;
     exchange_commits(&mut a, &mut b)?;
     let br = reveal(&mut b)?;
     let mut downgraded: serde_json::Value = ramflux_protocol::parse_i_json(&br)?;

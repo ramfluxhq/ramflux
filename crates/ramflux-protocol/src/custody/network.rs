@@ -130,12 +130,27 @@ impl CustodyProofAction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CustodySessionAction {
-    UsernameDirectory { request: Box<crate::username_directory::NativeUsernameRequest> },
-    Lookup { device_ref: DeviceRef },
-    Submit { envelope: Box<crate::Envelope> },
-    Inbox { after_seq: u64, limit: u32 },
-    Ack { ack: Box<crate::Ack> },
-    HomeMigration { request: Box<crate::home_migration::Request> },
+    UsernameDirectory {
+        request: Box<crate::username_directory::NativeUsernameRequest>,
+    },
+    Lookup {
+        device_ref: DeviceRef,
+    },
+    Submit {
+        envelope: Box<crate::Envelope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_cost: Option<crate::send_cost::SendCost>,
+    },
+    Inbox {
+        after_seq: u64,
+        limit: u32,
+    },
+    Ack {
+        ack: Box<crate::Ack>,
+    },
+    HomeMigration {
+        request: Box<crate::home_migration::Request>,
+    },
     Close,
 }
 /// Durable new-principal daily window identified by the receiving node.
@@ -259,6 +274,11 @@ pub enum CustodyRefusal {
     /// The stored custodian anchor, the stored host owner and the proposed owner are not
     /// one account. A missing stored owner is the same refusal. Cross-human transfer is refused.
     OwnerContinuity,
+    RecipientPolicyUnavailable,
+    RecipientBlocked,
+    ReachClosed,
+    SendCostRequired,
+    SendCostRejected,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -439,6 +459,11 @@ impl CustodyRefusal {
             Self::AgentRetired => "agent_retired",
             Self::RecipientUnreachable => "recipient_unreachable",
             Self::OwnerContinuity => "owner_continuity",
+            Self::RecipientPolicyUnavailable => "recipient_policy_unavailable",
+            Self::RecipientBlocked => "recipient_blocked",
+            Self::ReachClosed => "reach_closed",
+            Self::SendCostRequired => "send_cost_required",
+            Self::SendCostRejected => "send_cost_rejected",
         }
     }
 }

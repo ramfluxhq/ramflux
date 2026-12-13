@@ -56,8 +56,13 @@ fn later_second_reblock_does_not_conflict() -> Result<(), SdkError> {
 }
 
 #[test]
-fn removal_scope_cycles_in_one_consent_epoch_have_distinct_ids() -> Result<(), SdkError> {
-    let (_root, client) = unlocked_client("decision-remove-cycle")?;
+fn removal_scope_cycles_in_one_consent_epoch_have_distinct_ids()
+-> crate::client::native_test_support::TestResult {
+    let fixture = crate::client::native_test_support::Fixture::blocking(
+        "principal_contact",
+        "device_contact",
+    )?;
+    let client = fixture.client;
     client.establish_friend_link("link", "principal_contact", "peer")?;
     client.remove_friend_link_at("link", "me", 1000)?;
     let first = checkpoint(&client, "friend.control")?;
@@ -75,7 +80,6 @@ fn removal_scope_cycles_in_one_consent_epoch_have_distinct_ids() -> Result<(), S
     client.unblock_friend_link_at("link", 1001)?;
     client.remove_friend_link_at("link", "me", 1002)?;
     assert_ne!(checkpoint(&client, "friend.control")?, last);
-    drop(client);
     Ok(())
 }
 

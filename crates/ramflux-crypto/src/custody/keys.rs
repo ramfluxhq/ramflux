@@ -4,7 +4,7 @@
 //! Separate offline-master and primary self-signing capabilities.
 use super::RecoveryPhrase;
 use crate::CryptoError;
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use ramflux_protocol::{custody, domain, encode_base64url};
 use sha2::Sha256;
@@ -146,8 +146,45 @@ impl SelfSigningKey {
     pub fn public_key(&self) -> String {
         encode_base64url(self.0.verifying_key().to_bytes())
     }
-    pub(crate) fn sign_group_state_bytes(&self, bytes: &[u8]) -> String {
+    pub(crate) fn sign_bytes(&self, bytes: &[u8]) -> String {
         encode_base64url(self.0.sign(bytes).to_bytes())
+    }
+
+    /// Sign one personal avatar author body. The caller passes the canonical JSON body only.
+    /// The domain is fixed here so this key cannot sign an arbitrary purpose.
+    #[must_use]
+    pub fn sign_avatar_author(&self, canonical_body: &[u8]) -> String {
+        let message = ramflux_protocol::avatar::author_signing_message(canonical_body);
+        encode_base64url(self.0.sign(&message).to_bytes())
+    }
+
+    /// Verify one personal avatar author body with the certificate self-signing key.
+    /// The caller passes the canonical JSON body only. A bad key or signature is false.
+    #[must_use]
+    pub fn verify_avatar_author(public_key: &str, canonical_body: &[u8], signature: &str) -> bool {
+        let Ok(raw_key) = ramflux_protocol::decode_base64url(public_key) else {
+            return false;
+        };
+        let Ok(raw_key) = <[u8; 32]>::try_from(raw_key) else {
+            return false;
+        };
+        if ramflux_protocol::encode_base64url(raw_key) != public_key {
+            return false;
+        }
+        let Ok(raw_signature) = ramflux_protocol::decode_base64url(signature) else {
+            return false;
+        };
+        let Ok(raw_signature) = <[u8; 64]>::try_from(raw_signature) else {
+            return false;
+        };
+        if ramflux_protocol::encode_base64url(raw_signature) != signature {
+            return false;
+        }
+        let Ok(key) = VerifyingKey::from_bytes(&raw_key) else {
+            return false;
+        };
+        let message = ramflux_protocol::avatar::author_signing_message(canonical_body);
+        key.verify_strict(&message, &Signature::from_bytes(&raw_signature)).is_ok()
     }
     /// Certify branch keys with explicit operation scopes and a bounded lease.
     /// # Errors

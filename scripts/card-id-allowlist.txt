@@ -1,0 +1,38 @@
+# Tokens that are standards, ciphers or protocol names, not work items.
+# One entry per line: TOKEN or PREFIX* then a reason. PREFIX* exempts every
+# added token that starts with PREFIX. Blank lines and # lines are ignored.
+
+SHA-256  SHA-2 digest length
+AES-128-GCM  AEAD cipher name
+AES-192-GCM  AEAD cipher name
+AES-256-GCM  AEAD cipher name
+CHACHA20-POLY1305  AEAD cipher name
+XCHACHA20-POLY1305  AEAD cipher name
+HKDF-SHA-256  HKDF with SHA-256
+HKDF-SHA-512  HKDF with SHA-512
+HMAC-SHA-256  HMAC with SHA-256
+SHA3-256  SHA-3 digest length
+SHA3-384  SHA-3 digest length
+SHA3-512  SHA-3 digest length
+X25519  Curve25519 Diffie-Hellman function
+P-256  NIST P-256 curve
+P-384  NIST P-384 curve
+P-521  NIST P-521 curve
+HPKE  hybrid public key encryption
+TLS-1.2  TLS protocol version
+TLS-1.3  TLS protocol version
+UTF-8  Unicode encoding
+UTF-16  Unicode encoding
+UTF-32  Unicode encoding
+H.264  video codec
+VP8  video codec
+VP9  video codec
+ISO-*  ISO standard number, including ISO-3166-1
+RFC-*  IETF RFC number, including RFC-9420; the spaced form RFC 9420 is not a hyphenated token
+CVE-*  CVE vulnerability record CVE-YYYY-NNNN
+GHSA-*  GitHub Security Advisory identifier
+RUSTSEC-*  RustSec advisory identifier
+I-JSON  Internet JSON profile name
+C-ABI  C application binary interface
+B-TREE  SQLite explain-plan operator
+D-BUS  D-Bus message bus

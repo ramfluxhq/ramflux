@@ -29,6 +29,8 @@ struct AccountPin {
     hash: String,
     revoked_ids: BTreeSet<String>,
     devices: BTreeMap<String, (u64, String, String)>,
+    #[serde(default)]
+    branch_leases: BTreeMap<String, ramflux_protocol::custody::BranchCertificate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current_record: Option<Envelope<DeviceSet>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -74,6 +76,32 @@ pub enum PinOutcome {
     Fenced(CustodyConflictAlert),
 }
 impl AuthorityPins {
+    /// Require that a local redo never weakens its captured authenticated denial floor.
+    /// # Errors
+    /// Rejects identity/epoch rollback, erased revocations or a lost current-range fork fence.
+    pub fn require_floor(&self, floor: &Self, anchor: &str) -> Result<(), CryptoError> {
+        let Some(old) = floor.accounts.get(anchor) else { return Ok(()) };
+        let current =
+            self.accounts.get(anchor).ok_or_else(|| reject("custody pin floor absent"))?;
+        let range = decode_epoch(old.epoch)?.0;
+        if current.principal_id != old.principal_id
+            || current.principal_kind != old.principal_kind
+            || current.epoch < old.epoch
+            || (current.epoch == old.epoch && current.hash != old.hash)
+            || !current.revoked_ids.is_superset(&old.revoked_ids)
+            || (old.fenced_ranges.contains(&range) && !current.fenced_ranges.contains(&range))
+            || old.devices.iter().any(|(id, (epoch, signing, agreement))| {
+                current.devices.get(id).is_none_or(|(new_epoch, new_signing, new_agreement)| {
+                    new_epoch < epoch
+                        || (new_epoch == epoch
+                            && (new_signing != signing || new_agreement != agreement))
+                })
+            })
+        {
+            return Err(reject("custody durable pin floor rollback"));
+        }
+        Ok(())
+    }
     /// Highest authenticated range, including a conflicting range that was fenced.
     /// This is a recovery selection floor and grants no authority.
     #[must_use]
@@ -159,6 +187,7 @@ impl AuthorityPins {
                 hash,
                 revoked_ids: record.revoked_ids().clone(),
                 devices,
+                branch_leases: indexed_leases(record)?,
                 current_record: Some(record.envelope().clone()),
                 range_records: BTreeMap::from([(range, record.envelope().clone())]),
                 conflicts: BTreeMap::new(),
@@ -237,6 +266,36 @@ fn observe_existing(
     if pin.fenced_ranges.contains(&range) {
         return fence(pin, record.envelope(), previous, range, CustodyConflictKind::RecordHead);
     }
+    if let Some(previous) = previous.or(pin.current_record.as_ref()) {
+        super::verify_branch_extensions(previous, record.envelope())?;
+    }
+    for device in &body.devices {
+        let qualified =
+            crate::RootQualifiedDeviceRef::from_custody_record(record, &device.device_id)?;
+        if body.master_certificate.body.custody_kind
+            == ramflux_protocol::custody::CustodyKind::LocalHuman
+            && let Some(next) = &device.branch_certificate
+            && let Some(old) = pin.branch_leases.get(qualified.storage_key())
+            && old.device_epoch == next.body.device_epoch
+            && old.master_certificate_hash == next.body.master_certificate_hash
+            && *old != next.body
+            && !super::branch_renewal::verify_capability_reissue(old, &next.body)?
+        {
+            let mut fixed = next.body.clone();
+            fixed.not_before = old.not_before;
+            fixed.expires_at = old.expires_at;
+            fixed.cert_id.clone_from(&old.cert_id);
+            if fixed != *old
+                || next.body.not_before < old.not_before
+                || next.body.expires_at <= old.expires_at
+                || next.body.expires_at.checked_sub(next.body.not_before)
+                    != old.expires_at.checked_sub(old.not_before)
+                || next.body.cert_id == old.cert_id
+            {
+                return Err(reject("custody branch lease rollback"));
+            }
+        }
+    }
     validate_transition(pin, record)?;
     pin.certificates.insert(range, certificate);
     pin.epoch = body.device_set_epoch;
@@ -246,6 +305,7 @@ fn observe_existing(
     prune_evidence(pin, None)?;
     pin.revoked_ids.extend(record.revoked_ids().iter().cloned());
     pin.devices.extend(devices);
+    pin.branch_leases = indexed_leases(record)?;
     Ok(PinOutcome::Advanced)
 }
 
@@ -395,6 +455,24 @@ fn indexed_devices(
                     device.agreement_key_commitment.clone(),
                 ),
             ))
+        })
+        .collect()
+}
+
+fn indexed_leases(
+    record: &VerifiedRecord,
+) -> Result<BTreeMap<String, ramflux_protocol::custody::BranchCertificate>, CryptoError> {
+    record
+        .envelope()
+        .body
+        .devices
+        .iter()
+        .filter_map(|device| {
+            device.branch_certificate.as_ref().map(|certificate| {
+                let qualified =
+                    crate::RootQualifiedDeviceRef::from_custody_record(record, &device.device_id)?;
+                Ok((qualified.storage_key().to_owned(), certificate.body.clone()))
+            })
         })
         .collect()
 }

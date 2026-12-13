@@ -70,6 +70,7 @@ pub(crate) fn submit(
         wake_id: None,
         call_ref: None,
         call_terminal: None,
+        send_cost: None,
     })
 }
 

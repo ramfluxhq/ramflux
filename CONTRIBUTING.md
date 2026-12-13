@@ -47,6 +47,11 @@ cargo test --features realnet
 - Prefer feature-gating heavy or optional code paths.
 - Follow Conventional Commits for messages: `feat:`, `fix:`, `perf:`,
   `refactor:`, `test:`, `docs:`, `chore:`.
+- Internal work-item identifiers stay in the private tracker. Do not add
+  them to this repository. A commit subject for new work describes the
+  change. `scripts/check-card-ids.py` rejects identifiers added since the
+  branch base. Standards and cipher names that would otherwise look
+  similar are listed, each with a reason, in `scripts/card-id-allowlist.txt`.
 
 ## Pull requests
 

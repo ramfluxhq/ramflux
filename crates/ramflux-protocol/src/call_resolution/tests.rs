@@ -47,6 +47,7 @@ fn context_and_complete_nullable_submit_have_stable_canonical_bytes() -> TestRes
         call_ref: carrier.call_ref.as_deref(),
         call_terminal: None,
         call_context: carrier.call_context.as_ref(),
+        send_cost: None,
     })?;
     for field in ["call_intent", "wake_id", "call_terminal"] {
         assert_eq!(

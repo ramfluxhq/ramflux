@@ -28,6 +28,8 @@ pub(super) struct Calls {
     background: bool,
     next: Instant,
     backoff: Duration,
+    /// Last unacknowledged relationship generation that pulled the next delivery forward.
+    woken: Option<u64>,
 }
 impl Default for Calls {
     fn default() -> Self {
@@ -37,6 +39,7 @@ impl Default for Calls {
             background: false,
             next: Instant::now() + Duration::from_secs(1),
             backoff: Duration::from_secs(1),
+            woken: None,
         }
     }
 }
@@ -119,6 +122,7 @@ impl AccountRuntime {
         }
         match adapter::delivery_status(&self.state, &self.id) {
             Ok(Some(prepared)) => {
+                tracing::debug!(step = prepared.step(), "username delivery started");
                 self.username.spawn(prepared, None, Instant::now() + self.timeouts.command);
             }
             Ok(None) => self.username.next = Instant::now() + Duration::from_secs(60),
@@ -190,19 +194,44 @@ impl AccountRuntime {
             });
             Ok(self.complete_command(&command, result, reply))
         } else {
-            if let Ok(result) = result {
-                match adapter::delivery_retry(&self.state, &self.id, &result.response_body) {
-                    Ok(Some(prepared)) => {
-                        self.username.spawn(prepared, None, Instant::now() + self.timeouts.command);
+            match result {
+                Ok(result) => {
+                    match adapter::delivery_retry(&self.state, &self.id, &result.response_body) {
+                        Ok(Some(prepared)) => {
+                            self.username.spawn(
+                                prepared,
+                                None,
+                                Instant::now() + self.timeouts.command,
+                            );
+                        }
+                        Ok(None) => self.username.next = Instant::now() + Duration::from_secs(60),
+                        Err(error) => tracing::debug!(
+                            error_code = crate::prelude::local_bus_error_code(&error),
+                            "username retry refused"
+                        ),
                     }
-                    Ok(None) => self.username.next = Instant::now() + Duration::from_secs(60),
-                    Err(error) => tracing::debug!(
-                        error_code = crate::prelude::local_bus_error_code(&error),
-                        "username retry refused"
-                    ),
                 }
+                Err(error) => tracing::debug!(
+                    error_code = crate::prelude::local_bus_error_code(&error),
+                    "username delivery failed"
+                ),
             }
             Ok(false)
+        }
+    }
+    /// A relationship change made outside a foreground contact command (a peer's acceptance,
+    /// an own-agent auto-accept, a sibling device's sync) is reported on the next turn instead
+    /// of waiting out the idle interval. Each new generation pulls delivery forward once.
+    pub(super) fn wake_username_for_relationship(&mut self) {
+        if self.username.task.is_some() {
+            return;
+        }
+        let Ok(pending) = adapter::relationship::pending_generation(&self.state, &self.id) else {
+            return;
+        };
+        if pending.is_some() && pending != self.username.woken {
+            self.username.woken = pending;
+            self.username.next = self.username.next.min(Instant::now());
         }
     }
 }

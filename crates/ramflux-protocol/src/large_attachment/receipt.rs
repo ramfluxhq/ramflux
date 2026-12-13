@@ -12,6 +12,33 @@ pub struct AttachmentRegistrationReceipt {
     pub expires_at: u64,
 }
 impl AttachmentRegistrationReceipt {
+    /// Extract the owner-signed grant to select its audience before source verification.
+    /// This proves neither registration nor current serving authority.
+    /// # Errors
+    /// Refuses malformed containers, absent receipts and invalid owner signatures.
+    pub fn signed_grant(input: &[u8]) -> Result<VerifiedScopedGrant, FormatError> {
+        if input.len() > 8192 {
+            return Err(FormatError("capability cap"));
+        }
+        let mut cursor = Cursor(input);
+        if cursor.take(4)? != b"RFC2" {
+            return Err(FormatError("capability version"));
+        }
+        let length = usize::try_from(cursor.u32()?).map_err(|_| FormatError("grant length"))?;
+        cursor.take(length)?;
+        if cursor.u32()? != 64 {
+            return Err(FormatError("grant signature length"));
+        }
+        cursor.take(64)?;
+        let prefix = input.len() - cursor.0.len();
+        let length = usize::try_from(cursor.u32()?).map_err(|_| FormatError("receipt length"))?;
+        if cursor.take(length)?.is_empty() || !cursor.0.is_empty() {
+            return Err(FormatError("capability receipt"));
+        }
+        let prefix = input.get(..prefix).ok_or(FormatError("grant length"))?;
+        ScopedAttachmentGrant::decode_signed(prefix)
+    }
+
     /// # Errors
     /// Refuses invalid identity or zero epochs/generations.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, FormatError> {
@@ -32,7 +59,7 @@ impl AttachmentRegistrationReceipt {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, FormatError> {
         signing("ramflux.attachment.registration.sign.v1", &self.canonical_bytes()?)
     }
-    /// Appends a source-signed receipt to the RFC1 capability. Source key is pinned separately.
+    /// Appends a source-signed receipt to the RFC2 capability. Source key is pinned separately.
     /// # Errors
     /// Refuses grant/epoch/expiry mismatch, invalid fields or a bad source signature.
     pub fn capability(
@@ -69,7 +96,7 @@ impl AttachmentRegistrationReceipt {
             return Err(FormatError("capability cap"));
         }
         let mut c = Cursor(input);
-        if c.take(4)? != b"RFC1" {
+        if c.take(4)? != b"RFC2" {
             return Err(FormatError("capability version"));
         }
         let n = usize::try_from(c.u32()?).map_err(|_| FormatError("grant length"))?;
@@ -109,7 +136,7 @@ impl AttachmentRegistrationReceipt {
             return Err(FormatError("capability cap"));
         }
         let mut c = Cursor(input);
-        if c.take(4)? != b"RFC1" {
+        if c.take(4)? != b"RFC2" {
             return Err(FormatError("capability version"));
         }
         let n = usize::try_from(c.u32()?).map_err(|_| FormatError("grant length"))?;

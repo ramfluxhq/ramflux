@@ -79,6 +79,19 @@ impl NodeServiceSigningKey {
         ramflux_crypto::sign_node_report_receipt_with_seed(&input, self.seed)
     }
 
+    /// # Errors
+    /// Returns an error when the parameter body cannot be canonicalized.
+    pub fn sign_send_cost_parameters(
+        &self,
+        body: &ramflux_protocol::send_cost::SendCostParametersBody,
+    ) -> Result<String, ramflux_crypto::CryptoError> {
+        let canonical = ramflux_protocol::canonical_json_bytes(body)?;
+        let mut bytes = ramflux_protocol::send_cost::SEND_COST_PARAMS.as_bytes().to_vec();
+        bytes.push(0);
+        bytes.extend(canonical);
+        Ok(ramflux_crypto::sign_canonical_bytes_with_seed(&bytes, self.seed))
+    }
+
     #[must_use]
     pub fn sign_push_route_control(&self, body: &[u8]) -> String {
         let mut bytes = b"ramflux.notify.route_control.v1\0".to_vec();

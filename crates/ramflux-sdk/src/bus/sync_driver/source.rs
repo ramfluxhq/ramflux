@@ -8,7 +8,6 @@ use crate::bus::{
 };
 use crate::client::routed::PreparedInbound;
 pub(crate) mod failure;
-mod group;
 
 pub(crate) mod hold;
 mod native;
@@ -121,6 +120,13 @@ fn request(
             return Ok(None);
         }
         if crate::client::routed::decode(&entry.envelope).is_err() {
+            return Ok(None);
+        }
+        if crate::bus::dispatch::conversation_security::stranger_welcome_bytes(
+            &entry.envelope.encrypted_payload,
+        )
+        .is_some()
+        {
             return Ok(None);
         }
         if account.client.contact_bootstrap_required(entry)? {

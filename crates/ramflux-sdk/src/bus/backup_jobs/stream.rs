@@ -12,18 +12,13 @@ impl Supervisor {
         request: LocalBusFrame,
         connection: &LocalBusConnectionState,
     ) -> Result<(), SdkError> {
-        let topics = request
-            .body
-            .get("topics")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| refused("invalid_subscription"))?;
-        if topics.len() != 1 || topics[0].as_str() != Some(BACKUP_JOB_TOPIC) {
-            return Err(refused("daemon_scope_jobs_only"));
-        }
+        check_topics(&request)?;
         if request.body.get("attended_frontend").and_then(serde_json::Value::as_bool) == Some(true)
         {
             self.daemon_attended.borrow_mut().insert(connection.connection_id);
         }
+        let scope = self.authorize_backup(None, connection)?;
+        let fences = std::sync::Arc::clone(&self.app_fences);
         let jobs = self.backup_jobs.clone();
         let (floor, head) = {
             let state = jobs.state.lock().map_err(|_| refused("interrupted"))?;
@@ -74,16 +69,32 @@ impl Supervisor {
                     return;
                 };
                 for (seq, row) in page {
+                    // Hidden rows still advance the daemon cursor; scope and lock apply on replay too.
+                    if !jobs
+                        .scoped_job_visible(&row.job_id, scope.as_deref(), &fences)
+                        .unwrap_or(false)
+                    {
+                        cursor = seq;
+                        continue;
+                    }
+                    let Ok(account) = jobs.job_account(&row.job_id) else {
+                        cursor = seq;
+                        continue;
+                    };
+                    let Ok(job_outbound) = outbound.for_backup_job(account.as_deref()) else {
+                        cursor = seq;
+                        continue;
+                    };
                     if outbound.capacity() <= 1 {
                         crate::bus::subscription::lagged(&outbound, &request, cursor);
                         return;
                     }
-                    let Ok(body) = serde_json::to_value(row) else { return };
+                    let Ok(body) = super::account_events::event_body(&row) else { return };
                     let mut frame =
                         local_bus_event(&request, "", "account", BACKUP_JOB_TOPIC, body);
                     frame.account_id = None;
                     frame.seq = Some(seq);
-                    if outbound.try_send(frame).is_err() {
+                    if job_outbound.try_send(frame).is_err() {
                         return;
                     }
                     cursor = seq;
@@ -94,4 +105,18 @@ impl Supervisor {
         self.replace_backup_stream(connection.connection_id, task);
         Ok(())
     }
+}
+
+fn check_topics(request: &LocalBusFrame) -> Result<(), SdkError> {
+    let topics = request
+        .body
+        .get("topics")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| refused("invalid_subscription"))?;
+    if topics.len() != 1
+        || topics.first().and_then(serde_json::Value::as_str) != Some(BACKUP_JOB_TOPIC)
+    {
+        return Err(refused("daemon_scope_jobs_only"));
+    }
+    Ok(())
 }

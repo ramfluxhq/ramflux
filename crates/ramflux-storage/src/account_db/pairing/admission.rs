@@ -45,6 +45,34 @@ impl PairingAdmissionReader {
         root: &Path,
         account: &str,
     ) -> Result<Option<AdoptionRow>, StorageError> {
+        let connection = self.connection_for(root, account)?;
+        if super::refresh_owner::refresh_pending(&connection)? {
+            return Err(StorageError::PairingField("PublicationPending"));
+        }
+        super::journal::read_adoption(&connection, account)
+    }
+    /// Recheck an established ordinary connection against the actual selected writer's slot.
+    /// # Errors
+    /// Refuses a retired/changed writer or an active installation handover.
+    pub fn require_no_refresh(&self) -> Result<(), StorageError> {
+        self.read_for(self.index.root(), &self.account_id).map(|_| ())
+    }
+    /// Exact pending renewal read for the sealed candidate-only publisher. Grants no session.
+    /// # Errors
+    /// Refuses stale selection, a closed writer, or invalid journal metadata.
+    pub fn renewal_head_for(
+        &self,
+        root: &Path,
+        account: &str,
+    ) -> Result<Option<crate::HeadRow>, StorageError> {
+        let connection = self.connection_for(root, account)?;
+        super::journal::read_head(&connection, account)
+    }
+    fn connection_for(
+        &self,
+        root: &Path,
+        account: &str,
+    ) -> Result<crate::database::Connection, StorageError> {
         let account_root = std::fs::canonicalize(root.join("accounts").join(account))?;
         let selected = self.index.account(account)?;
         crate::account_erase::refuse_removed(&selected)?;
@@ -58,7 +86,7 @@ impl PairingAdmissionReader {
         }
         let connection =
             self.connection.upgrade_account_writer().ok_or(StorageError::AuthorizationRejected)?;
-        super::journal::read_adoption(&connection, account)
+        Ok(connection)
     }
 }
 

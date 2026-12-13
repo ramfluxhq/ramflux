@@ -114,11 +114,9 @@ the bus frame limit; oversized responses return an error directing callers to
 ## Native groups
 
 A born-v3 group has one signed conversation, selected at creation. `rf group
-create` uses the group id for that conversation. Later `group send` and `group
-read` commands resolve their conversation selector to that same thread; the send
-response reports its conversation id. Both participants therefore use the same
-group history even when their commands supply a different local conversation
-name.
+create` uses the group id for that conversation. Later `group send`, `group refresh` and `group
+history` commands address the group by `--group-id`; both participants therefore
+use the same group history.
 
 When a native account is unlocked, cached group links from earlier CLI versions
 are reconciled with the verified signed conversation before networking starts.
@@ -126,6 +124,26 @@ Group commands also reconcile their selected group before applying a control.
 Unrelated group metadata and existing conversation/history records are retained.
 Empty selector conversation threads created by earlier versions remain visible
 by design; this repair does not sweep or delete them.
+
+Group administration (each prints the bus JSON; the commands that carry a retry
+identity take an optional `--operation-id`, a fresh one is generated when omitted):
+
+```sh
+rf group member unban --account A --group-id G --anchor ANCHOR
+rf group bans list --account A --group-id G [--cursor ANCHOR] [--limit N]
+rf group owner transfer --account A --group-id G --to ANCHOR [--operation-id ID]
+rf group dissolve --account A --group-id G [--operation-id ID]
+rf group join --account A cancel --request-id REQUEST_ID [--operation-id ID]
+```
+
+For an online handover to another of your own devices, use `--to ANCHOR/DEVICE_ID`.
+Using your own anchor alone selects the requesting device. The current owner device must be
+online to execute the transfer; retry a queued request with the same operation ID. Check the
+returned owner device, then remove the old device. Removing or recovering an account device
+does not itself transfer group ownership, and revoking the owner's device before the handover leaves the group without an owner able to act.
+
+`group bans list` is admin-only and reads local state. `group member unban` needs no
+operation id.
 
 Free-text `--body` and `--name` values can start with a hyphen in either split or
 `--flag=value` form. Administrative token parsing is unchanged; use the equals
@@ -177,8 +195,10 @@ Configure and confirm the restored daemon's home node through `rf node add`,
 rf --socket /tmp/restored.sock account recover --account=RESTORED_ACCOUNT
 rf --socket /tmp/restored.sock account status --account=RESTORED_ACCOUNT
 rf --socket /tmp/restored.sock dm list --account=RESTORED_ACCOUNT --conversation=DM_THREAD
-rf --socket /tmp/restored.sock group read --account=RESTORED_ACCOUNT \
-  --group=GROUP_ID --conversation=GROUP_ID
+rf --socket /tmp/restored.sock group refresh --account=RESTORED_ACCOUNT \
+  --group-id=GROUP_ID
+rf --socket /tmp/restored.sock group history --account=RESTORED_ACCOUNT \
+  --group-id=GROUP_ID
 ```
 
 Recovery requires a local controlling terminal. Confirm the displayed account

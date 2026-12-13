@@ -87,6 +87,7 @@ pub(super) fn entry(
             SendMaterial { manifest: None, bundle: Some(bundle) },
         )?;
         crate::dm::gateway_generated_envelope_from_sealed(
+            source,
             &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&config)?,
             &mut message,
             sealed,
@@ -111,7 +112,6 @@ fn own_forward(
     target.receive_surface_control(
         &entry(source, target, &signed.message_id)?,
         "thread",
-        None,
         &control.bytes()?,
     )?;
     Ok(())
@@ -165,12 +165,11 @@ async fn two_terminals_per_identity_share_one_action_executor_and_decision_body(
         context: Some(super::super::control::OwnContext {
             conversation_id: "thread".into(),
             participants: vec!["author".into(), "human".into()],
-            group: None,
             friend: None,
         }),
         manifests: Vec::new(),
     };
-    b2.receive_surface_control(&entry(b1, b2, "receipt")?, "thread", None, &control.bytes()?)?;
+    b2.receive_surface_control(&entry(b1, b2, "receipt")?, "thread", &control.bytes()?)?;
     assert!(project(b2, &first, "b2-replay")?.accepted);
     let retry = action(a2, "another-terminal", 1, &hash)?;
     assert_eq!(
@@ -262,51 +261,6 @@ async fn own_history_retains_closed_surfaces_with_full_finality_and_quoted_fallb
     assert_eq!(view["fallback_text"], super::super::fallback::render("author", "Working"));
     assert_eq!(view["is_action_executor"], false);
     assert!(!project(target, &first, "covered-create")?.retryable);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn own_surface_history_omits_group_state_below_the_current_membership_floor() -> TestResult {
-    crate::client::native_test_support::watchdog::within(
-        own_surface_history_omits_group_state_below_the_current_membership_floor_body(),
-    )
-    .await?
-}
-async fn own_surface_history_omits_group_state_below_the_current_membership_floor_body()
--> TestResult {
-    let t = Box::pin(Terminals::new()).await?;
-    let source = &t.clients[0];
-    source.create_group("g", source.owned_device_identity()?.storage_key())?;
-    let db = source.account_db()?;
-    db.persist_client_record("conversation", "thread", &json!({"kind":"group","group_id":"g"}))?;
-    let mut first =
-        carrier(source, PayloadKind::Event, "create", &event(1, C::CreateSurface(snapshot()))?)?;
-
-    first = source.sign_surface_carrier(first)?;
-    source.project_surface_message(
-        "thread",
-        "group-create",
-        super::super::SurfaceSender {
-            principal: "author",
-            device: source.owned_device_identity()?.device_id(),
-            envelope_id: "group-create",
-            expires_at: None,
-            group_epoch: Some(1),
-        },
-        &first.bytes()?,
-        false,
-    )?;
-    assert_eq!(source.own_surface_history_export(None)?.checkpoints.len(), 1);
-    db.upsert_group_local_membership_snapshot(
-        "g",
-        5,
-        128,
-        "none",
-        source.owned_device_identity()?.storage_key(),
-        "owner",
-        5,
-    )?;
-    assert_eq!(source.own_surface_history_controls()?.len(), 0);
     Ok(())
 }
 

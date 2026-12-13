@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # path | enclosing fn | ordinal | class | admission provenance or exclusion reason
+apps/ramflux-router/src/attachment_reader.rs | route | 1 | A | strict=parse_i_json; admission=bounded same-node gateway or federation mTLS reader handoff
+apps/ramflux-router/src/cross_node_forward/attachment_reader.rs | attachment_reader | 1 | A | strict=parse_i_json; admission=bounded same-node federation or relay mTLS reader reply
 apps/ramflux-router/src/attachment_renew_home.rs | capability_of | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-router/src/attachment_renew_home.rs | route | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-router/src/attachment_source.rs | requester_of | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-router/src/attachment_source.rs | route | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-router/src/forward_http.rs | post | 1 | B | strict=parse_i_json; admission=B ingress boundary
+apps/ramflux-router/src/group_routes.rs | route | 1 | A | strict=parse_i_json; admission=authenticated gateway group session op (anonymous, no source)
 apps/ramflux-router/src/handlers.rs | authenticated_principal_mesh_response | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-router/src/handlers.rs | forward_authority_response | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 apps/ramflux-router/src/handlers.rs | handle_itest_directory_request | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -51,6 +54,14 @@ apps/ramflux-router/src/serve.rs | submit_raw_envelope | 1 | A | strict=decode_s
 apps/ramflux-router/src/cross_node_forward.rs | forward | 1 | B | strict=parse_i_json; admission=bounded authenticated federation forward response
 apps/ramflux-router/src/ingress_decode.rs | malformed_target | 1 | E | excluded=bounded identifier extraction for permanent refusal; no envelope admission
 apps/ramflux-router/src/ingress_decode.rs | open_submitted | 1 | A | strict=decode_signed_envelope_ijson; admission=ordinary mesh envelope submission
-apps/ramflux-router/src/ingress_decode.rs | open_verified_source | 1 | B | strict=parse_i_json; admission=authenticated forwarded envelope wrapper
-apps/ramflux-router/src/ingress_decode.rs | open_verified_source | 2 | C | admission=apps/ramflux-router/src/ingress_decode.rs#open_verified_source#1
 apps/ramflux-router/src/cross_node_submit.rs | respond | 1 | A | strict=parse_i_json; admission=authenticated gateway cross-node envelope submit
+apps/ramflux-router/src/cross_node_forward.rs | forward_dm_order | 1 | A | strict=parse_i_json; admission=same-node federation reply of a signed dm_order call
+apps/ramflux-router/src/dm_routes.rs | dm_order | 1 | A | strict=parse_i_json; admission=authenticated gateway session dm_order call
+apps/ramflux-router/src/dm_routes.rs | dm_order_inbound | 1 | A | strict=parse_i_json; admission=same-node federation after peer signature verification
+apps/ramflux-router/src/dm_routes.rs | key_package_fetch | 1 | A | strict=parse_i_json; admission=authenticated gateway session or same-node federation public fetch
+apps/ramflux-router/src/dm_routes.rs | key_package_publish | 1 | A | strict=parse_i_json; admission=authenticated gateway session key package publish
+apps/ramflux-router/src/dm_routes.rs | key_package_status | 1 | A | strict=parse_i_json; admission=authenticated gateway session key package status
+apps/ramflux-router/src/handlers.rs | open_account_policy | 1 | B | strict=parse_i_json; admission=bounded federation-service-authenticated home policy projection before durable routing publication
+apps/ramflux-router/src/ingress_decode.rs | open_carrier | 1 | B | strict=parse_i_json; admission=authenticated forwarded envelope wrapper
+apps/ramflux-router/src/ingress_decode.rs | open_carrier | 2 | C | admission=apps/ramflux-router/src/ingress_decode.rs#open_carrier#1
+apps/ramflux-router/src/ingress_decode.rs | open_carrier | 3 | C | admission=apps/ramflux-router/src/ingress_decode.rs#open_carrier#1

@@ -41,8 +41,14 @@ pub(crate) fn create_from_plan(
         lifecycle: LIFECYCLE_ACTIVE.into(),
         identity: mint(None, &plan.agent_anchor, &plan.desktop, plan.issued_at)?,
         change_seq: 0,
+        parent: plan.parent.clone(),
         provider: intent.provider.clone(),
         model: intent.model.clone(),
+        autonomy: intent.autonomy.clone(),
+        prompt: intent.prompt.clone(),
+        tools: intent.tools.clone(),
+        enabled: intent.enabled,
+        revision: intent.revision.clone(),
         max_concurrent_turns: intent.max_concurrent_turns,
         max_cost_per_day_cents: intent.max_cost_per_day_cents,
     };
@@ -76,8 +82,14 @@ pub(crate) fn seed_for_test(
         lifecycle: LIFECYCLE_ACTIVE.into(),
         identity: mint(None, agent, author, now)?,
         change_seq: 0,
+        parent: None,
         provider: None,
         model: None,
+        autonomy: None,
+        prompt: None,
+        tools: None,
+        enabled: None,
+        revision: None,
         max_concurrent_turns: None,
         max_cost_per_day_cents: None,
     };
@@ -176,8 +188,6 @@ pub(crate) fn mint(
         }),
         device_sequence,
         hlc,
-        group_id: None,
-        group_epoch: None,
     };
     ramflux_protocol::message::identity::order_key(&identity)
         .map_err(|_| SdkError::CustodySetupInvalid)?;

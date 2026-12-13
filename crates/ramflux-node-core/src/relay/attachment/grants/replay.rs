@@ -38,9 +38,10 @@ pub enum AttachmentReplayError {
 }
 impl ScopedGrantRegistry {
     /// Atomically admits a current grant and consumes its authenticated requester's
-    /// nonce before returning publication ownership. P9 MUST first verify trust,
-    /// token/PoP, canonical operation and exact method/range/body binding. All future
-    /// native verifiers use this shared owner; this does not activate any endpoint.
+    /// nonce before returning publication ownership. The source first verifies the registered
+    /// capability and the device session or audience-key `PoP`, including exact operation binding.
+    /// A forwarding relay additionally verifies its source token. Every native verifier uses
+    /// this shared owner; this method alone authenticates no request or endpoint.
     /// # Errors
     /// Refuses invalid/expired/replayed proofs, clock rollback, capacity and stale grants.
     pub fn admit_operation_after_authentication(
@@ -68,7 +69,7 @@ impl ScopedGrantRegistry {
         proof: &AttachmentReplayProof,
         now: u64,
     ) -> Result<super::GrantPublicationLease, AttachmentReplayError> {
-        if caller != &grant.grant().grantee {
+        if grant.grant().audience.device().map_err(super::invalid)? != caller {
             return Err(AttachmentLedgerError::Conflict.into());
         }
         self.admit_operation_after_authentication(grant, right, proof, now)
@@ -114,10 +115,10 @@ impl ScopedGrantRegistry {
             return Err(AttachmentLedgerError::Expired.into());
         }
         payload.require_bound_generation()?;
-        consume(
+        storage::consume_audience(
             tx,
             &self.authority.source,
-            &grant.grant().grantee,
+            &grant.grant().audience,
             proof,
             effective,
             storage::Limits::default(),

@@ -8,10 +8,7 @@ use crate::bus::connection_manager::{AccountWork, ReceiveTurn, SessionMetadata};
 use crate::bus::state::LocalBusAccountState;
 #[cfg(test)]
 use crate::bus::{actor::AccountCommand, mutation_intent::MutationIntent};
-use crate::prelude::{
-    SdkError, local_bus_account_manifest_path, read_local_bus_account_manifest,
-    write_local_bus_account_manifest,
-};
+use crate::prelude::SdkError;
 use tokio::time::{Instant, timeout_at};
 
 enum WorkRace {
@@ -22,6 +19,16 @@ enum WorkRace {
 
 impl AccountRuntime {
     pub(super) fn start_connection(&mut self) -> Result<(), SdkError> {
+        if self.groups.is_none()
+            && let Some(account) = self.state.accounts.get(&self.id)
+            && let Ok(root) = crate::mls::group::data_root(&account.client)
+        {
+            self.groups = Some(crate::mls::group::Background::start(
+                root,
+                self.id.clone(),
+                self.connection_sender.clone(),
+            )?);
+        }
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             self.transfers.restart();
             account.timeouts = self.timeouts.clone();
@@ -65,7 +72,8 @@ impl AccountRuntime {
         work: AccountWork,
     ) -> Result<(), SdkError> {
         #[cfg(test)]
-        let outcome = matches!(&work, AccountWork::Connected { .. } | AccountWork::Failed { .. });
+        let outcome =
+            matches!(work.peek(), AccountWork::Connected { .. } | AccountWork::Failed { .. });
         let result = self.apply_connection_work(work).await;
         #[cfg(test)]
         if outcome && let Some(gate) = &self.state.config.test_network_command_gate {
@@ -204,7 +212,7 @@ impl AccountRuntime {
         #[cfg(test)]
         if self.state.config.test_network_command_gate.is_some() {
             let outcome =
-                matches!(&work, AccountWork::Connected { .. } | AccountWork::Failed { .. });
+                matches!(work.peek(), AccountWork::Connected { .. } | AccountWork::Failed { .. });
             self.apply_connection_work(work).await?;
             if outcome && let Some(gate) = &self.state.config.test_network_command_gate {
                 gate.applied.notify_one();
@@ -223,6 +231,37 @@ impl AccountRuntime {
         &mut self,
         work: AccountWork,
     ) -> Result<(), SdkError> {
+        let (work, stamp) = work.take_stamp();
+        match &work {
+            AccountWork::ApplyPage { entry, .. } => crate::client::call::signal_trace::envelope(
+                "actor_receive_entry",
+                &entry.entry.envelope.envelope_id,
+            ),
+            AccountWork::PrepareMlsReceive { entry, .. } => {
+                crate::client::call::signal_trace::envelope(
+                    "actor_prepare_mls_entry",
+                    &entry.envelope.envelope_id,
+                );
+            }
+            AccountWork::StageIntake { entry, .. } => crate::client::call::signal_trace::envelope(
+                "actor_intake_entry",
+                &entry.envelope.envelope_id,
+            ),
+            _ => {}
+        }
+        let _work_span = match stamp {
+            Some(stamp) => crate::client::call::signal_trace::Work::from_queue(&stamp),
+            None => crate::client::call::signal_trace::Work::start(work.kind(), None),
+        };
+        if self.state.accounts.get(&self.id).is_some_and(|account| {
+            account
+                .client
+                .account_db()
+                .is_ok_and(|db| db.authority_refresh_pending().unwrap_or(true))
+        }) && !matches!(work, AccountWork::Failed { .. } | AccountWork::Fatal { .. })
+        {
+            return Ok(());
+        }
         // Ready courier checkpoints can starve the Send queue containing session I/O
         // and heartbeat tasks. Give that queue a turn before the next checkpoint.
         // Receive-turn arms retain their generation check without a new suspension:
@@ -282,6 +321,9 @@ impl AccountRuntime {
         // A directory attempt awaits one queued command between commits. That
         // retry cannot hold the account borrow the other arms use.
         let work = match work {
+            AccountWork::GroupPoll { generation, notices, foreground, reply } => {
+                return Ok(self.apply_group_poll(generation, notices, foreground, reply).await);
+            }
             AccountWork::Directory(work) => {
                 self.apply_directory_pausing(*work).await?;
                 return Ok(false);
@@ -296,9 +338,21 @@ impl AccountRuntime {
         };
         let mut publish_networking = false;
         match work {
+            AccountWork::Stamped { .. } => return Err(super::stopped()),
             AccountWork::Fatal { generation, error } => {
                 if generation == handle.generation() {
                     return Err(error);
+                }
+            }
+            AccountWork::EnsureDm { generation, anchor, manifest, class, reply } => {
+                if generation == handle.generation() && !reply.is_closed() {
+                    let _ =
+                        reply.send(Self::apply_mls_prepare(account, anchor, manifest, class).await);
+                }
+            }
+            AccountWork::PrepareMlsReceive { generation, entry, reply } => {
+                if generation == handle.generation() && !reply.is_closed() {
+                    let _ = reply.send(Self::apply_mls_receive(account, &entry).await);
                 }
             }
             AccountWork::Courier(work) => {
@@ -319,7 +373,7 @@ impl AccountRuntime {
                     super::super::delivery_receipts::apply_background(account, *work);
                 }
             }
-            AccountWork::Directory(_) => return Ok(false),
+            AccountWork::Directory(_) | AccountWork::GroupPoll { .. } => return Ok(false),
             AccountWork::PrepareReceiveEpoch { .. }
             | AccountWork::ResetReceiveEpoch { .. }
             | AccountWork::PrepareReceive { .. }
@@ -346,6 +400,7 @@ impl AccountRuntime {
                 let _ = reply.send(result);
             }
             AccountWork::Connected { metadata, reply } => {
+                account.branch_lease.wake();
                 if reply.is_closed() || metadata.generation != handle.generation() {
                     return Ok(false);
                 }
@@ -354,16 +409,81 @@ impl AccountRuntime {
                 let _ = reply.send(result);
             }
             AccountWork::Failed { generation, error } => {
-                if generation == handle.generation() && account.client.born_v3_account.is_some() {
-                    super::super::native_account::record_networking(account, Some(&error))?;
-                    publish_networking = true;
-                    if super::super::host_branch::stop_if_revoked(account, &error).await {
-                        handle.signal_stop();
-                    }
-                }
+                publish_networking =
+                    Self::apply_connection_failure(account, &handle, generation, &error).await?;
             }
         }
         Ok(publish_networking)
+    }
+
+    async fn apply_connection_failure(
+        account: &mut LocalBusAccountState,
+        handle: &crate::bus::connection_manager::ConnectionHandle,
+        generation: u64,
+        error: &SdkError,
+    ) -> Result<bool, SdkError> {
+        if generation != handle.generation() || account.client.born_v3_account.is_none() {
+            return Ok(false);
+        }
+        super::super::native_account::record_networking(account, Some(error))?;
+        if super::super::host_branch::stop_if_revoked(account, error).await {
+            handle.signal_stop();
+        }
+        Ok(true)
+    }
+
+    async fn apply_group_poll(
+        &mut self,
+        generation: u64,
+        notices: Vec<[u8; 32]>,
+        foreground: bool,
+        reply: tokio::sync::oneshot::Sender<()>,
+    ) -> bool {
+        let current = self.groups.as_ref().is_some_and(|groups| groups.generation == generation)
+            && !reply.is_closed();
+        if current
+            && let Some(account) = self.state.accounts.get_mut(&self.id)
+            && let Err(error) =
+                Box::pin(crate::mls::group::poll_account(account, notices, foreground)).await
+        {
+            tracing::debug!(%error, "group lifecycle deferred");
+        }
+        let _ = reply.send(());
+        current
+    }
+
+    async fn apply_mls_prepare(
+        account: &mut LocalBusAccountState,
+        anchor: Option<(String, String)>,
+        manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
+        class: crate::bus::connection_manager::CallClass,
+    ) -> Result<(), SdkError> {
+        let Some((anchor, operation)) = anchor else {
+            return crate::bus::dispatch::conversation_security::on_unlock(account).await;
+        };
+        if let Some(manifest) = manifest {
+            account.client.accept_fetched_device_manifest(*manifest, &anchor, "mls-prepare")?;
+        }
+        let mut engine = account.session_client().await?.with_class(class);
+        let result = crate::bus::dispatch::conversation_security::ensure_dm(
+            &account.client,
+            &mut engine,
+            &anchor,
+            &operation,
+        )
+        .await;
+        account.apply_session_metadata(engine);
+        result
+    }
+
+    async fn apply_mls_receive(
+        account: &mut LocalBusAccountState,
+        entry: &crate::GatewayInboxEntry,
+    ) -> Result<(), SdkError> {
+        let mut engine = account.session_client().await?;
+        let result = account.client.prepare_routed_mls_epoch(&mut engine, entry).await;
+        account.apply_session_metadata(engine);
+        result
     }
 
     /// The contact courier's production pass. Durable queue updates and the submit
@@ -821,16 +941,6 @@ impl AccountRuntime {
             )
             .await?;
             super::super::native_account::record_networking(account, None)?;
-        } else {
-            let root = account.client.account_index()?.root();
-            let path = local_bus_account_manifest_path(root, &self.id);
-            if let Ok(mut manifest) = read_local_bus_account_manifest(&path)
-                && manifest.activation_pending
-            {
-                manifest.activation_pending = false;
-                write_local_bus_account_manifest(root, &manifest)?;
-                account.activation_pending = false;
-            }
         }
         account.finish_restored_resume_checkpoint(true)?;
         account.client.complete_backup_activation()?;

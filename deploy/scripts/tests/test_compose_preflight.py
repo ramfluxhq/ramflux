@@ -17,7 +17,8 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / "compose-preflight.py"
 spec = importlib.util.spec_from_file_location("preflight", SCRIPT)
 preflight = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(preflight)
+with mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    spec.loader.exec_module(preflight)
 
 
 class PreflightUnitTests(unittest.TestCase):
@@ -26,11 +27,26 @@ class PreflightUnitTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_username_home_requires_complete_rendered_pins(self):
+        fields = ("CENTER_URL", "CENTER_ID", "CENTER_PUBLIC_KEY", "CENTER_TLS_SERVER_NAME",
+                  "CENTER_CA_FILE", "TRUST_GENERATION", "HOME_DB", "HOME_URL",
+                  "HOME_TLS_SERVER_NAME", "LISTEN_ADDR")
+        complete = {"RAMFLUX_USERNAME_" + suffix: "concrete" for suffix in fields}
+        complete["RAMFLUX_USERNAME_ROLE"] = "home"
+        self.assertEqual(preflight.validate_rendered([complete]), set())
+        for suffix in fields:
+            key = "RAMFLUX_USERNAME_" + suffix
+            invalid = preflight.validate_rendered([{**complete, key: ""}])
+            self.assertEqual(invalid, {key}, "missing home input must fail closed by name")
+
     def test_relay_trust_inputs_refuse_empty_and_unresolved_rendered_values(self):
         keys = (
             "RAMFLUX_FEDERATION_TRUST_ENDPOINT",
             "RAMFLUX_FEDERATION_PROVIDER_OFFLINE_ROOT_PUBLIC_KEY",
             "RAMFLUX_FEDERATION_TRUST_ISSUER_NODE_ID",
+            "RAMFLUX_SIGNALING_TURN_CONTROL_ENDPOINT",
+            "RAMFLUX_TURN_SECRET_FILE",
+            "RAMFLUX_TURN_URLS",
         )
         for key in keys:
             for value in ("", "  ", "${S70_DO_NOT_LOG:?private-sentinel}"):

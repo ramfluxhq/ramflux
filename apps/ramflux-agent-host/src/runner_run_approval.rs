@@ -16,6 +16,9 @@ pub(crate) async fn forward<E: EngineProvider>(
     engine: &mut E,
     event: &LocalBusFrame,
 ) -> Result<()> {
+    if engine.signed_bridge_approvals() {
+        return Ok(());
+    }
     let Some(decision) = owner_decision(event) else { return Ok(()) };
     let posted =
         engine.post_run_approval(decision.session, decision.approval_id, decision.name).await?;
@@ -30,6 +33,9 @@ pub(crate) async fn post_owner_decision<E: EngineProvider>(
     engine: &mut E,
     event: &LocalBusFrame,
 ) -> Result<()> {
+    if engine.signed_bridge_approvals() {
+        return Ok(());
+    }
     let Some(decision) = owner_decision(event) else { return Ok(()) };
     let posted =
         engine.post_run_approval(decision.session, decision.approval_id, decision.name).await?;

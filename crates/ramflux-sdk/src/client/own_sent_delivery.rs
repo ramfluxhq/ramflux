@@ -20,19 +20,14 @@ impl RamfluxClient {
                 SdkError::InboundPending("own-device local manifest unavailable".into())
             })?;
         self.verify_own_copy_manifest(&manifest, local.root_commitment())?;
-        if let Some(native) = &manifest.custody {
-            let current = self
-                .current_custody_authority(local.root_commitment(), crate::custody::network_now()?)?
-                .ok_or(SdkError::NetworkingPending)?;
-            if current.envelope() != &native.publication.record {
-                return Err(SdkError::InboundPending(
-                    "own-device local manifest needs refresh".into(),
-                ));
-            }
-            self.require_cached_root_authority(HeadUse::NewAuthorization, &local)?;
-        } else if manifest.signed_device_set != self.observed_device_set(local.root_commitment())? {
+        let native = manifest.custody.as_ref().ok_or(SdkError::CustodyModeDowngrade)?;
+        let current = self
+            .current_custody_authority(local.root_commitment(), crate::custody::network_now()?)?
+            .ok_or(SdkError::NetworkingPending)?;
+        if current.envelope() != &native.publication.record {
             return Err(SdkError::InboundPending("own-device local manifest needs refresh".into()));
         }
+        self.require_cached_root_authority(HeadUse::NewAuthorization, &local)?;
         Ok(manifest)
     }
     fn verify_own_copy_manifest(
@@ -41,7 +36,7 @@ impl RamfluxClient {
         expected: &str,
     ) -> Result<(), SdkError> {
         if manifest.custody.is_none() {
-            return super::identity_authority::verify_manifest(manifest, expected);
+            return Err(SdkError::CustodyModeDowngrade);
         }
         let wall = now_unix_timestamp();
         let network = crate::custody::network_now()?;
@@ -66,15 +61,10 @@ impl RamfluxClient {
             return Ok(Some(manifest));
         }
         let local = self.owned_device_identity()?;
-        let epoch = if let Some(current) =
-            self.current_custody_authority(local.root_commitment(), crate::custody::network_now()?)?
-        {
-            json!(ramflux_protocol::custody::object_hash(current.envelope())?)
-        } else {
-            json!(
-                self.observed_device_set(local.root_commitment())?.map(|set| set.device_set_epoch)
-            )
-        };
+        let current = self
+            .current_custody_authority(local.root_commitment(), crate::custody::network_now()?)?
+            .ok_or(SdkError::NetworkingPending)?;
+        let epoch = json!(ramflux_protocol::custody::object_hash(current.envelope())?);
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         let old = db.load_actor_state::<serde_json::Value>("own-device/manifest-refresh")?;
@@ -93,37 +83,22 @@ impl RamfluxClient {
     pub(crate) fn own_sent_has_siblings(&self) -> Result<bool, SdkError> {
         let local = self.owned_device_identity()?;
         let now = crate::custody::network_now()?;
-        if let Some(current) = self.current_custody_authority(local.root_commitment(), now)? {
-            return Ok(current.envelope().body.devices.iter().any(|device| {
-                device.device_id != local.device_id()
-                    && current
-                        .authorize(
-                            &ramflux_protocol::custody::DeviceRef {
-                                account_anchor: local.root_commitment().into(),
-                                device_id: device.device_id.clone(),
-                                device_epoch: device.device_epoch,
-                            },
-                            "sync",
-                            now,
-                        )
-                        .is_ok()
-            }));
-        }
-        if self.born_v3_account.is_some()
-            || self.custody_epoch_floor(local.root_commitment())?.is_some()
-        {
-            return Err(SdkError::InboundPending(
-                "own-device custody authority unavailable".into(),
-            ));
-        }
-        let set = self
-            .observed_device_set(local.root_commitment())?
-            .ok_or_else(|| SdkError::InboundPending("own-device signed set unavailable".into()))?;
-        let root = self.identity_root.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-        ramflux_crypto::verify_signed_device_set(&root.signing_key.verifying_key(), &set)?;
-        Ok(set.devices.iter().any(|d| {
-            d.status == ramflux_protocol::DeviceSetStatus::Active
-                && d.device_id != local.device_id()
+        let current = self
+            .current_custody_authority(local.root_commitment(), now)?
+            .ok_or(SdkError::NetworkingPending)?;
+        Ok(current.envelope().body.devices.iter().any(|device| {
+            device.device_id != local.device_id()
+                && current
+                    .authorize(
+                        &ramflux_protocol::custody::DeviceRef {
+                            account_anchor: local.root_commitment().into(),
+                            device_id: device.device_id.clone(),
+                            device_epoch: device.device_epoch,
+                        },
+                        "sync",
+                        now,
+                    )
+                    .is_ok()
         }))
     }
     #[cfg(test)]

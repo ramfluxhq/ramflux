@@ -81,6 +81,14 @@ impl RamfluxClient {
         device_id: &str,
     ) -> Result<PairingHistoryProgress, SdkError> {
         let target = self.device_identity_for_root(root, device_id)?;
+        // Enrollment authorizes the sibling before its prekey-backed route is projected.
+        // Retry the verified job once publication supplies that metadata.
+        if self.account_db()?.client_device_record(&target)?.is_none() {
+            return Ok(PairingHistoryProgress::Pending);
+        }
+        // Retry block staging even when the history transfer was already created. A prior
+        // failed block stage must not be hidden by the durable history job's progress.
+        self.stage_block_decisions_to(&target, crate::time::now_unix_timestamp())?;
         match self.generated_history_transfer_done(&target)? {
             Some(true) => Ok(PairingHistoryProgress::Complete),
             Some(false) => Ok(PairingHistoryProgress::Pending),

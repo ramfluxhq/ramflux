@@ -9,7 +9,6 @@ use ramflux_protocol::large_attachment::{
     ContentManifest, PLAINTEXT_SEGMENT_BYTES, QualifiedOwner, SegmentLayout,
 };
 
-use super::chunks;
 use super::codes::{CODE_LAYOUT_INVALID, CODE_SEAL_FAILED, Refusal};
 use super::meta::Row;
 use super::store::Store;
@@ -30,6 +29,7 @@ pub(crate) fn seal_persisted(
     row: &Row,
     owner: &QualifiedOwner,
     key: &SigningKey,
+    journal: &dyn super::upload::AckJournal,
 ) -> Result<SealedFile, Refusal> {
     let length = row.plaintext_length.ok_or(Refusal::new(CODE_SEAL_FAILED))?;
     let object_id = row.object_id.ok_or(Refusal::new(CODE_SEAL_FAILED))?;
@@ -41,7 +41,7 @@ pub(crate) fn seal_persisted(
     }
     let mut sealer = SegmentSealer::from_persisted(*file_key, object_id, layout)
         .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-    let digests = write_segments(store, &row.prepare_id, &mut sealer, layout, count)?;
+    let digests = write_segments(store, row, &mut sealer, layout, count, journal)?;
     let manifest = ContentManifest {
         object_id,
         owner: owner.clone(),
@@ -58,20 +58,23 @@ pub(crate) fn seal_persisted(
 
 fn write_segments(
     store: &Store,
-    prepare_id: &str,
+    row: &Row,
     sealer: &mut SegmentSealer,
     layout: SegmentLayout,
     count: u32,
+    journal: &dyn super::upload::AckJournal,
 ) -> Result<Vec<[u8; 32]>, Refusal> {
     let mut digests = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     for index in 0..count {
+        journal.check_active()?;
+        store.check_live_generation(row)?;
         // Plaintext window, ciphertext and the AEAD working copy of one segment.
         let _held = super::budget::memory(
             3 * u64::from(ramflux_protocol::large_attachment::SEGMENT_BYTES),
         )?;
-        let cipher = seal_index(store, prepare_id, sealer, layout, index)?;
+        let cipher = seal_index(store, row, sealer, layout, index)?;
         let name = segment_name(index)?;
-        store.write_named(prepare_id, &name, &cipher)?;
+        store.write_named(&row.prepare_id, &name, &cipher)?;
         #[cfg(test)]
         if crash_after(index) {
             return Err(Refusal::new(CODE_SEAL_FAILED));
@@ -83,7 +86,7 @@ fn write_segments(
 
 fn seal_index(
     store: &Store,
-    prepare_id: &str,
+    row: &Row,
     sealer: &mut SegmentSealer,
     layout: SegmentLayout,
     index: u32,
@@ -96,7 +99,7 @@ fn seal_index(
         Vec::new()
     } else {
         let size = usize::try_from(len).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
-        chunks::read_range(&store.plain_path(prepare_id), offset, size)?
+        store.read_plain_range(row, offset, size)?
     };
     sealer.seal(u64::from(index), &plain).map_err(|_| Refusal::new(CODE_SEAL_FAILED))
 }

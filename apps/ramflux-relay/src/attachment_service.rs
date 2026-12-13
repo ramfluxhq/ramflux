@@ -11,19 +11,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
-use ramflux_node_core::backend::{AttachmentBackend, BackendSegment, LocalAttachmentBackend};
+use ramflux_node_core::backend::{AttachmentBackend, LocalAttachmentBackend};
 use ramflux_node_core::{
     ATTACHMENT_CALL_BODY_MAX, ATTACHMENT_MESH_PATH, AttachmentAuthority, AttachmentAuthorityReply,
     AttachmentCall, AttachmentLedgerError, AttachmentMeshReply, AttachmentMeshRequest,
-    AttachmentOwner, AttachmentPolicy, AttachmentReplayError, AttachmentReplayProof,
-    AttestedRegistration, NodeServiceConfig, OwnerAdmission, OwnerAdmissionError, RelayRedbStore,
-    RequesterWire, RetirementOutcome, ScopedGrantRegistry, WireBytes,
+    AttachmentPolicy, AttachmentReplayError, AttestedRegistration, NodeServiceConfig,
+    OwnerAdmission, OwnerAdmissionError, RelayRedbStore, RequesterWire, RetirementOutcome,
+    ScopedGrantRegistry, WireBytes,
 };
 use ramflux_protocol::large_attachment::{
-    AttachmentRegistrationReceipt, AttachmentRetirement, ContentManifest, QualifiedOwner,
-    ScopedAttachmentGrant,
+    AttachmentRetirement, ContentManifest, QualifiedOwner, ScopedAttachmentGrant,
 };
 
+mod reader;
 mod status;
 
 const ADDR_ENV: &str = "RAMFLUX_RELAY_ATTACHMENT_ADDR";
@@ -32,10 +32,6 @@ const SOURCE_ENV: &str = "RAMFLUX_RELAY_ATTACHMENT_SOURCE";
 const GENERATION_ENV: &str = "RAMFLUX_RELAY_ATTACHMENT_GENERATION";
 const WORKERS: usize = 8;
 const REQUEST_BUDGET: Duration = Duration::from_secs(20);
-/// One network chunk is the most a single read returns.
-const READ_MAX: u64 = 524_288;
-/// Reader right bit: GET.
-const RIGHT_GET: u32 = 1;
 const GATEWAY_SERVICE: &str = "ramflux-gateway";
 const WIRE_MAX: usize = ATTACHMENT_CALL_BODY_MAX * 2 + 8192;
 
@@ -55,6 +51,17 @@ pub(crate) struct AttachmentService {
     source: String,
     generation: u64,
     home: String,
+}
+
+pub(super) struct ServedReply {
+    frame: AttachmentMeshReply,
+    lease: Option<ramflux_node_core::GrantPublicationLease>,
+}
+
+impl From<AttachmentMeshReply> for ServedReply {
+    fn from(frame: AttachmentMeshReply) -> Self {
+        Self { frame, lease: None }
+    }
 }
 
 /// Starts the surface when `RAMFLUX_RELAY_ATTACHMENT_ADDR` is set.
@@ -111,8 +118,10 @@ pub(crate) fn serve_one(
     let identity = ramflux_node_core::parse_mesh_spiffe_uri(
         accepted.peer_spiffe_uri.as_deref().unwrap_or_default(),
     )?;
-    if identity.service_id != GATEWAY_SERVICE || identity.node_id != node {
-        anyhow::bail!("attachment surface requires the local gateway mTLS identity");
+    if !matches!(identity.service_id.as_str(), GATEWAY_SERVICE | "ramflux-router")
+        || identity.node_id != node
+    {
+        anyhow::bail!("attachment surface requires a local gateway or reader router identity");
     }
     let mut stream = accepted.stream;
     stream.sock.set_read_timeout(Some(REQUEST_BUDGET))?;
@@ -129,12 +138,32 @@ pub(crate) fn serve_one(
         )?;
         return Ok(());
     }
-    let reply = match ramflux_protocol::parse_i_json::<AttachmentMeshRequest>(&request.body) {
-        Ok(parsed) => service.handle(&owner_of(&parsed.requester), parsed.call, now()),
-        Err(_) => refuse(CODE_LAYOUT),
+    let mut reply = match ramflux_protocol::parse_i_json::<AttachmentMeshRequest>(&request.body) {
+        Ok(parsed) => {
+            if identity.service_id == "ramflux-router"
+                && (parsed.requester.is_some()
+                    || ramflux_node_core::attachment_reader_source(&parsed.call).as_deref()
+                        != Ok(node))
+            {
+                return ramflux_transport::write_mesh_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &refuse(CODE_NOT_GRANTEE),
+                )
+                .map_err(Into::into);
+            }
+            let requester = parsed.requester.as_ref().map(owner_of);
+            service.handle(requester.as_ref(), parsed.call, now())
+        }
+        Err(_) => refuse(CODE_LAYOUT).into(),
     };
-    ramflux_transport::write_mesh_json_response(&mut stream, "200 OK", &reply)?;
+    if reply.lease.as_ref().is_some_and(|lease| lease.check_current(now()).is_err()) {
+        reply.frame = refuse(CODE_NOT_GRANTEE);
+    }
+    // A successful retirement cannot ACK while ciphertext or a token is buffered here.
+    ramflux_transport::write_mesh_json_response(&mut stream, "200 OK", &reply.frame)?;
     ramflux_transport::close_mesh_server_stream(&mut stream)?;
+    drop(reply);
     Ok(())
 }
 
@@ -201,11 +230,61 @@ impl AttachmentService {
     /// Serves one call for an authenticated requester.
     pub(crate) fn handle(
         &self,
-        requester: &QualifiedOwner,
+        requester: Option<&QualifiedOwner>,
         call: AttachmentCall,
         now: u64,
-    ) -> AttachmentMeshReply {
+    ) -> ServedReply {
         let registry = self.registry.with_deadline(Some(Instant::now() + REQUEST_BUDGET));
+        if let AttachmentCall::ReaderAuthority { capability } = &call {
+            let at = match ramflux_protocol::large_attachment::AttachmentRegistrationReceipt::signed_grant(&capability.0) {
+                Ok(grant) => grant.grant().issued_at,
+                Err(_) => return refuse(CODE_NOT_GRANTEE).into(),
+            };
+            let verified = ramflux_protocol::large_attachment::AttachmentRegistrationReceipt::decode_capability(
+                &capability.0, &self.source, self.generation, &self.signer.verifying_key().to_bytes(), at,
+            );
+            return match verified {
+                Ok((grant, _))
+                    if matches!(
+                        grant.grant().audience,
+                        ramflux_protocol::large_attachment::AttachmentAudience::OpaqueKey(_)
+                    ) && grant.grant().owner.home_node_id == self.home =>
+                {
+                    self.authority().into()
+                }
+                _ => refuse(CODE_NOT_GRANTEE).into(),
+            };
+        }
+        if let AttachmentCall::Read {
+            operation,
+            capability,
+            object_id,
+            manifest_hash,
+            index,
+            offset,
+            length,
+            reader_proof,
+        } = call
+        {
+            return self.read(
+                &registry,
+                requester,
+                &reader::ReadRequest {
+                    operation,
+                    capability: &capability.0,
+                    object: &object_id.0,
+                    manifest: &manifest_hash.0,
+                    index,
+                    offset,
+                    length,
+                    proof: reader_proof.as_ref(),
+                },
+                now,
+            );
+        }
+        let Some(requester) = requester else {
+            return refuse(CODE_NOT_GRANTEE).into();
+        };
         match call {
             AttachmentCall::Authority => self.authority(),
             AttachmentCall::AccountStatus => status::account(&registry, requester),
@@ -234,27 +313,14 @@ impl AttachmentService {
             AttachmentCall::Register { upload_id, manifest, grant } => {
                 self.register(&registry, requester, [&upload_id.0, &manifest.0, &grant.0], now)
             }
-            AttachmentCall::Read {
-                capability,
-                object_id,
-                manifest_hash,
-                index,
-                offset,
-                length,
-            } => {
-                let range = ReadRange { index, offset, length };
-                self.read(
-                    &registry,
-                    requester,
-                    [&capability.0, &object_id.0, &manifest_hash.0],
-                    &range,
-                    now,
-                )
+            AttachmentCall::ReaderAuthority { .. } | AttachmentCall::Read { .. } => {
+                refuse(CODE_LAYOUT)
             }
             AttachmentCall::Retire { retirement, signature } => {
                 self.retire(&registry, requester, &retirement.0, &signature.0, now)
             }
         }
+        .into()
     }
 
     fn authority(&self) -> AttachmentMeshReply {
@@ -303,86 +369,6 @@ impl AttachmentService {
         }
     }
 
-    fn read(
-        &self,
-        registry: &ScopedGrantRegistry,
-        requester: &QualifiedOwner,
-        [capability, object, manifest_hash]: [&Vec<u8>; 3],
-        range: &ReadRange,
-        now: u64,
-    ) -> AttachmentMeshReply {
-        let (Ok(object_id), Ok(manifest_hash)) = (
-            <[u8; 32]>::try_from(object.as_slice()),
-            <[u8; 32]>::try_from(manifest_hash.as_slice()),
-        ) else {
-            return refuse(CODE_LAYOUT);
-        };
-        if range.length == 0 || range.length > READ_MAX {
-            return refuse(CODE_LAYOUT);
-        }
-        let key = self.signer.verifying_key().to_bytes();
-        let Ok((grant, _)) = AttachmentRegistrationReceipt::decode_capability(
-            capability,
-            &self.source,
-            self.generation,
-            &key,
-            now,
-        ) else {
-            return refuse(CODE_NOT_GRANTEE);
-        };
-        if grant.grant().object_id != object_id || grant.grant().manifest_hash != manifest_hash {
-            return refuse(CODE_LAYOUT);
-        }
-        let mut nonce = [0_u8; 32];
-        if getrandom::fill(&mut nonce).is_err() {
-            return refuse(CODE_UNAVAILABLE);
-        }
-        let proof =
-            AttachmentReplayProof { nonce, issued_at: now, expires_at: now.saturating_add(30) };
-        let lease = match registry
-            .admit_reader_after_authentication(requester, &grant, RIGHT_GET, &proof, now)
-        {
-            Ok(lease) => lease,
-            Err(error) => return replay_code(&error),
-        };
-        let segment = match Self::segment(registry, &grant, range.index) {
-            Ok(segment) => segment,
-            Err(code) => return refuse(code),
-        };
-        let mut output = Vec::new();
-        let read = lease.publish(now, || {
-            self.backend
-                .read_range(&segment, range.offset, range.length, &mut output)
-                .map_err(|_| AttachmentLedgerError::State)
-        });
-        match read {
-            Ok(()) => ok(output),
-            Err(error) => ledger_code(&error),
-        }
-    }
-
-    /// The manifest comes from the committed ledger row, never from process memory.
-    fn segment(
-        registry: &ScopedGrantRegistry,
-        grant: &ramflux_protocol::large_attachment::VerifiedScopedGrant,
-        index: u64,
-    ) -> Result<BackendSegment, &'static str> {
-        let row = registry
-            .lookup(&grant.grant().grant_id)
-            .map_err(|_| CODE_UNAVAILABLE)?
-            .ok_or(CODE_NOT_GRANTEE)?;
-        let owner =
-            AttachmentOwner::from_authenticated_session(&grant.grant().owner.account_anchor)
-                .map_err(|_| CODE_LAYOUT)?;
-        let record =
-            registry.ledger_reservation(&owner, &row.upload_id).map_err(|_| CODE_UNAVAILABLE)?;
-        let generation = record.committed_generation.ok_or(CODE_UNAVAILABLE)?;
-        let native =
-            ContentManifest::decode_signed(&record.manifest_bytes).map_err(|_| CODE_UNAVAILABLE)?;
-        let index = u32::try_from(index).map_err(|_| CODE_LAYOUT)?;
-        BackendSegment::from_manifest(&native, generation, index).map_err(|_| CODE_LAYOUT)
-    }
-
     fn retire(
         &self,
         registry: &ScopedGrantRegistry,
@@ -417,12 +403,6 @@ impl AttachmentService {
             Err(_) => refuse(CODE_UNAVAILABLE),
         }
     }
-}
-
-struct ReadRange {
-    index: u64,
-    offset: u64,
-    length: u64,
 }
 
 fn owner(

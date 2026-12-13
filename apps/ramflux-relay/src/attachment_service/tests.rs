@@ -139,8 +139,8 @@ fn certs(root: &std::path::Path) -> Result<Certs, Box<dyn std::error::Error>> {
             root,
             &ca_cert,
             &ca_key,
-            "ramflux-router",
-            "spiffe://localhost/ramflux-router",
+            "ramflux-notify",
+            "spiffe://localhost/ramflux-notify",
         )?,
     })
 }
@@ -192,7 +192,7 @@ impl World {
         requester: &QualifiedOwner,
         call: AttachmentCall,
     ) -> Result<AttachmentMeshReply, Box<dyn std::error::Error>> {
-        let body = AttachmentMeshRequest { requester: wire(requester), call };
+        let body = AttachmentMeshRequest { requester: Some(wire(requester)), call };
         Ok(ramflux_transport::MeshHttpClient::new().post_json_with_deadline(
             &self.addr,
             ATTACHMENT_MESH_PATH,
@@ -359,7 +359,7 @@ fn register(
         object_id: up.object,
         manifest_hash: up.hash,
         owner: owner.clone(),
-        grantee: grantee.clone(),
+        audience: grantee.clone().into(),
         epoch: 1,
         rights: 15,
         issued_at: now,
@@ -388,6 +388,8 @@ fn read(
     world.call(
         reader,
         AttachmentCall::Read {
+            operation: ramflux_protocol::attachment_wire::AttachmentReadOperation::Get,
+            reader_proof: None,
             capability: capability.to_vec().into(),
             object_id: up.object.to_vec().into(),
             manifest_hash: up.hash.to_vec().into(),
@@ -450,7 +452,11 @@ fn owner_upload_register_read_and_last_retire_erase_the_object() -> TestResult {
         &world.authority_key,
         crate::config::now_unix_seconds(),
     )?;
-    assert_eq!(decoded.grant().grantee, reader, "the capability names the grantee");
+    assert_eq!(
+        decoded.grant().audience.device().expect("test: device grant audience"),
+        &reader,
+        "the capability names the grantee"
+    );
     assert_eq!(up.native.manifest().object_id, up.object);
 
     let body = read(&world, &reader, &up, &first.capability)?;
@@ -461,6 +467,8 @@ fn owner_upload_register_read_and_last_retire_erase_the_object() -> TestResult {
     let wrong_object = world.call(
         &reader,
         AttachmentCall::Read {
+            operation: ramflux_protocol::attachment_wire::AttachmentReadOperation::Get,
+            reader_proof: None,
             capability: first.capability.clone().into(),
             object_id: vec![1; 32].into(),
             manifest_hash: up.hash.to_vec().into(),
@@ -471,7 +479,7 @@ fn owner_upload_register_read_and_last_retire_erase_the_object() -> TestResult {
     )?;
     assert_eq!(wrong_object.code.as_deref(), Some("layout_invalid"));
 
-    // A peer other than the gateway is closed before any request is read.
+    // A peer that is neither a gateway nor a reader router is closed before any request is read.
     let denied = world.post(&world.other, &owner, AttachmentCall::Authority);
     assert!(denied.is_err(), "a non-gateway peer must not be served: {denied:?}");
 

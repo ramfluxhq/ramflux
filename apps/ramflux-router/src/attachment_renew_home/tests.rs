@@ -21,7 +21,7 @@ fn renewal_grant() -> VerifiedScopedGrant {
     let j = renewal_vectors();
     let c = &j["case"];
     let g = unhex(c["grant_unsigned_hex"].as_str().unwrap());
-    let mut signed = b"RFC1".to_vec();
+    let mut signed = b"RFC2".to_vec();
     signed.extend(u32::try_from(g.len()).unwrap().to_be_bytes());
     signed.extend(&g);
     signed.extend(64_u32.to_be_bytes());
@@ -50,7 +50,7 @@ fn forwarded(cap: &[u8]) -> ForwardedRenewal {
 }
 /// A complete, real challenge request for the same grant.
 fn challenge_request(cap: &[u8], g: &VerifiedScopedGrant) -> ChallengeEnvelope {
-    let r = &g.grant().grantee;
+    let r = g.grant().audience.device().expect("test: device grant audience");
     ChallengeEnvelope {
         capability: cap.to_vec(),
         target_operation: hex_field(&["target_operation_hex"]),
@@ -75,7 +75,7 @@ fn other_grant(case: usize) -> VerifiedScopedGrant {
     .unwrap();
     let c = &j["cases"][case];
     let g = unhex(c["grant_unsigned_hex"].as_str().unwrap());
-    let mut signed = b"RFC1".to_vec();
+    let mut signed = b"RFC2".to_vec();
     signed.extend(u32::try_from(g.len()).unwrap().to_be_bytes());
     signed.extend(&g);
     signed.extend(64_u32.to_be_bytes());
@@ -108,7 +108,7 @@ fn capability(
     let sig = signer.sign(&r.signing_bytes().unwrap()).to_bytes();
     r.capability(g, &sig, &signer.verifying_key().to_bytes()).unwrap()
 }
-/// Length of the `RFC1 || LP(G) || LP(sig)` prefix.
+/// Length of the `RFC2 || LP(G) || LP(sig)` prefix.
 fn prefix_len(cap: &[u8]) -> usize {
     8 + usize::try_from(u32::from_be_bytes(cap[4..8].try_into().unwrap())).unwrap() + 4 + 64
 }

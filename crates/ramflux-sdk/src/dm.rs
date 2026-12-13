@@ -43,6 +43,7 @@ impl SdkDmFrankingMetadata {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+#[allow(dead_code, reason = "MLS: allowance removed in D16")]
 pub(crate) struct SdkReceivedFrankingMetadata {
     pub(crate) sender_device_id_hash: String,
     pub(crate) message_event_id: String,
@@ -248,7 +249,7 @@ mod tests {
             matches!(
                 result,
                 Err(SdkError::Crypto(ramflux_crypto::CryptoError::Protocol(
-                    ramflux_protocol::ProtocolError::SenderTranscriptProfile
+                    ramflux_protocol::ProtocolError::SenderTranscriptProfile(_)
                 )))
             ),
             "retired JSON cannot select the current sender transcript"
@@ -513,30 +514,37 @@ fn refuse_direct_payload_without_committed_a0(body: &[u8]) -> Result<(), SdkErro
 }
 
 pub(crate) fn gateway_envelope_from_sealed(
+    client: &RamfluxClient,
     config: &SealingConfig,
     message: &mut GatewayDirectMessage,
-    sealed: crate::client::routed::SealedRouted,
+    mut sealed: crate::client::routed::SealedRouted,
     franking: Option<&SdkDmFrankingMetadata>,
 ) -> Result<ramflux_protocol::Envelope, SdkError> {
+    let authored = sealed.authored_inner.take();
     let suppress_wake = sealed.suppress_wake;
+    let clear_wake = sealed.clear_wake;
     let (packet, committed_a0, metadata_commitment) = sealed.into_parts();
     message.encrypted_body = serde_json::to_vec(&packet)?;
     let mut envelope =
         gateway_direct_message_envelope_sealed(config, message, franking, committed_a0.as_deref())?;
     add_message_metadata_commitment(config, &mut envelope, metadata_commitment)?;
-    if suppress_wake {
-        stamp_signed_silent_wake(config, &mut envelope)?;
+    stamp_wake_eligibility(config, &mut envelope, clear_wake, suppress_wake)?;
+    if let Some(inner) = authored {
+        client.retain_authored_sender_origin(&envelope, &inner)?;
     }
     Ok(envelope)
 }
 
 /// Durable constructor retaining the exact A0 and signed metadata committed by raw-I sealing.
 pub(crate) fn gateway_generated_envelope_from_sealed(
+    client: &RamfluxClient,
     config: &SealingConfig,
     message: &mut GatewayDirectMessage,
-    sealed: crate::client::routed::SealedRouted,
+    mut sealed: crate::client::routed::SealedRouted,
 ) -> Result<ramflux_protocol::Envelope, SdkError> {
+    let authored = sealed.authored_inner.take();
     let suppress_wake = sealed.suppress_wake;
+    let clear_wake = sealed.clear_wake;
     let (packet, committed, metadata) = sealed.into_parts();
     message.encrypted_body = serde_json::to_vec(&packet)?;
     let mut envelope = candidate_direct_message_envelope(
@@ -551,13 +559,14 @@ pub(crate) fn gateway_generated_envelope_from_sealed(
         },
     )?;
     add_message_metadata_commitment(config, &mut envelope, metadata)?;
-    if suppress_wake {
-        stamp_signed_silent_wake(config, &mut envelope)?;
-    }
+    stamp_wake_eligibility(config, &mut envelope, clear_wake, suppress_wake)?;
     ramflux_protocol::message::outer::decode_candidate_outer_ijson(
         &ramflux_protocol::canonical_json_bytes(&envelope)?,
     )
     .map_err(|error| SdkError::InboundRejected(format!("generated outer profile: {error}")))?;
+    if let Some(inner) = authored {
+        client.retain_authored_sender_origin(&envelope, &inner)?;
+    }
     Ok(envelope)
 }
 
@@ -567,6 +576,7 @@ pub(crate) fn gateway_ephemeral_envelope_from_sealed(
     sealed: crate::client::routed::SealedRouted,
 ) -> Result<ramflux_protocol::Envelope, SdkError> {
     let suppress_wake = sealed.suppress_wake;
+    let clear_wake = sealed.clear_wake;
     let (packet, committed, metadata_commitment) = sealed.into_parts();
     if metadata_commitment.is_some() {
         return Err(SdkError::InboundRejected("Message metadata on ephemeral delivery".into()));
@@ -583,17 +593,23 @@ pub(crate) fn gateway_ephemeral_envelope_from_sealed(
             outer_profile: None,
         },
     )?;
-    if suppress_wake {
-        stamp_signed_silent_wake(config, &mut envelope)?;
-    }
+    stamp_wake_eligibility(config, &mut envelope, clear_wake, suppress_wake)?;
     Ok(envelope)
 }
 
-fn stamp_signed_silent_wake(
+fn stamp_wake_eligibility(
     sealing: &SealingConfig,
     envelope: &mut ramflux_protocol::Envelope,
+    clear_wake: bool,
+    suppress_wake: bool,
 ) -> Result<(), SdkError> {
-    ramflux_protocol::message::wake_eligibility::mark_silent(&mut envelope.ext);
+    if clear_wake {
+        ramflux_protocol::message::wake_eligibility::mark_clear(&mut envelope.ext);
+    } else if suppress_wake {
+        ramflux_protocol::message::wake_eligibility::mark_silent(&mut envelope.ext);
+    } else {
+        return Ok(());
+    }
     let branch = sealing
         .config()
         .device_branch

@@ -146,7 +146,9 @@ pub(crate) fn retire_agent_material(
 }
 
 /// Removes the local directory of the agent account: its authority, account database and session
-/// files. The creation directory of the human is never removed here.
+/// files, including the managed host's bridge objects and pending attachment files.
+/// The supervisor closes the agent session and reaps its host before this erasure.
+/// The creation directory of the human is never removed here.
 fn remove_account_directory(store: &AgentCreationStore, account_id: &str) -> Result<(), SdkError> {
     let directory = store.root().join("custody_accounts").join(account_id);
     match std::fs::remove_dir_all(&directory) {

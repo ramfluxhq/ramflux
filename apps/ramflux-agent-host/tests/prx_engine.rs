@@ -112,7 +112,8 @@ async fn human_approval_resumes_as_another_detached_job() -> TestResult {
     let approval = engine.poll(2).await?;
     assert!(
         matches!(approval.as_slice(), [EngineEvent::ApprovalRequired { decision_id, approval, .. }]
-        if decision_id == "decision-1" && approval.tool == "filesystem.write" && approval.deadline_ms == 300_000)
+        if decision_id == "decision-1" && approval.tool == "filesystem.write" && approval.deadline_ms == Some(300_000)),
+        "HTTP approval event must retain the requested tool and finite expiry"
     );
     engine.acknowledge(&approval[0])?;
     engine.decide("conversation", "message", "decision-1", true, 2).await?;
@@ -253,7 +254,7 @@ async fn missing_session_is_recreated_once() -> TestResult {
 }
 
 #[tokio::test]
-async fn request_timeout_is_a_typed_visible_failure_without_token_text() -> TestResult {
+async fn submit_timeout_parks_a_retry_without_leaking_the_token() -> TestResult {
     let server = FakePrx::start(vec![Step {
         method: hyper::Method::POST,
         path: "/api/sessions",
@@ -263,9 +264,13 @@ async fn request_timeout_is_a_typed_visible_failure_without_token_text() -> Test
     }])
     .await?;
     let (_root, mut engine) = engine(&server, 1)?;
-    assert!(matches!(submit(&mut engine).await?.as_slice(), [EngineEvent::VisibleFailure { .. }]));
+    let events = submit(&mut engine).await?;
+    assert!(events.is_empty(), "a submit timeout stays parked until PRX answers or the deadline");
+    let checkpoint = serde_json::to_string(&engine.checkpoint()?)?;
+    assert!(checkpoint.contains("\"submissions\""), "the parked turn is in the checkpoint");
+    assert!(!checkpoint.contains("test-prx-token"), "the checkpoint must not contain the bearer");
     let error = Error::EngineTimeout.to_string();
-    assert!(!error.contains("test-prx-token"));
+    assert!(!error.contains("test-prx-token"), "timeout text must not contain the bearer");
     Ok(())
 }
 
@@ -458,7 +463,8 @@ async fn absent_prx_expiry_uses_the_configured_bound() -> TestResult {
     let (_root, mut engine) = engine(&server, 1)?;
     submit(&mut engine).await?;
     assert!(
-        matches!(engine.poll(2).await?.as_slice(), [EngineEvent::ApprovalRequired {approval, ..}] if approval.deadline_ms == 600_002)
+        matches!(engine.poll(2).await?.as_slice(), [EngineEvent::ApprovalRequired {approval, ..}] if approval.deadline_ms == Some(600_002)),
+        "missing PRX expiry must use the configured HTTP bound"
     );
     Ok(())
 }

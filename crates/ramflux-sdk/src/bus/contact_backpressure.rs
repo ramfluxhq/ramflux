@@ -36,6 +36,13 @@ pub(super) fn deferred(entry: &GatewayInboxEntry, error: &SdkError) -> bool {
     matches!(error, SdkError::ContactRequestCapacity(_)) && requester(entry).is_some()
 }
 impl Backpressure {
+    pub(crate) fn is_drained(&self) -> bool {
+        self.roots.is_empty()
+            && self.overflow.is_empty()
+            && self.floor.is_none()
+            && self.scan.is_none()
+    }
+
     pub fn load(client: &RamfluxClient, now: i64) -> Result<Self, SdkError> {
         let mut state = client.account_db()?.load_actor_state::<Self>(KEY)?.unwrap_or_default();
         state.roots.retain(|_, entry| entry.expires_at > now);

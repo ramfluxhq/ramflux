@@ -102,6 +102,9 @@ impl AccountDb {
     /// Refuses changed candidate identity or an invalid phase/context combination.
     pub fn commit_pairing_head(&self, head: &HeadRow) -> Result<(), StorageError> {
         let transaction = self.connection.immediate_transaction()?;
+        if self.authority_refresh_pending()? {
+            return Err(field("PublicationPending"));
+        }
         self.put_pairing_head(head)?;
         if let Some(mut live) = self
             .pairing_live_rows()?
@@ -189,8 +192,17 @@ impl AccountDb {
         adoption.validate()?;
         self.require_local(&adoption.account_id)?;
         let transaction = self.connection.immediate_transaction()?;
+        if self.authority_refresh_pending()? {
+            return Err(field("PublicationPending"));
+        }
         let head = self.pairing_head()?.ok_or(field("state"))?;
-        require(matches!(head.kind.as_str(), "head_update" | "layer_update" | "revoke"), "kind")?;
+        require(
+            matches!(
+                head.kind.as_str(),
+                "head_update" | "layer_update" | "revoke" | "branch_renewal"
+            ),
+            "kind",
+        )?;
         require(head.operation_id == adoption.operation_id, "operation_id")?;
         require(head.candidate_hash == adoption.record_hash, "record_hash")?;
         require(head.state == "acknowledged", "state")?;
@@ -234,6 +246,16 @@ impl AccountDb {
         adoption.validate()?;
         self.require_local(&adoption.account_id)?;
         let transaction = self.connection.immediate_transaction()?;
+        if self.authority_refresh_pending()? {
+            return Err(field("PublicationPending"));
+        }
+        self.put_install_adoption(adoption)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Caller owns the transaction and has checked its authority owner.
+    pub(super) fn put_install_adoption(&self, adoption: &AdoptionRow) -> Result<(), StorageError> {
         if let Some(mut live) = self
             .pairing_live_rows()?
             .into_iter()
@@ -247,7 +269,6 @@ impl AccountDb {
             self.put_pairing_live(&live)?;
         }
         self.put_pairing_adoption(adoption)?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -419,7 +440,7 @@ impl AccountDb {
         Ok(())
     }
 
-    fn require_local(&self, account_id: &str) -> Result<(), StorageError> {
+    pub(super) fn require_local(&self, account_id: &str) -> Result<(), StorageError> {
         if account_id == self.local_account_id { Ok(()) } else { Err(field("account_id")) }
     }
 
@@ -431,7 +452,11 @@ impl AccountDb {
         Ok(())
     }
 
-    fn delete_head(&self, account_id: &str, operation_id: &str) -> Result<(), StorageError> {
+    pub(super) fn delete_head(
+        &self,
+        account_id: &str,
+        operation_id: &str,
+    ) -> Result<(), StorageError> {
         self.connection.execute(
             "DELETE FROM pairing_head WHERE account_id=?1 AND operation_id=?2",
             params![account_id, operation_id],

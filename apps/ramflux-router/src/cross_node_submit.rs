@@ -50,6 +50,11 @@ fn sender_outcome(outcome: &str) -> &str {
         | "duplicate_federated_forward"
         | "federation_spooled_offline_peer" => "forwarded",
         "forward_retryable" => "aborted_retry_safe",
+        "send_cost_required"
+        | "send_cost_rejected"
+        | "reach_closed"
+        | "recipient_blocked"
+        | "recipient_policy_unavailable" => outcome,
         other if other.starts_with("rejected_") => other,
         _ => "rejected_federation",
     }

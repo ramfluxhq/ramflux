@@ -9,23 +9,25 @@ use ramflux_protocol::{
     NeedsMe, TaskDecision, TaskEvent, TaskEventBody, TaskResolve, TaskStart, TaskStatus, TaskStep,
     TaskUpdate,
 };
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
+fn native_account(
+    root: ramflux_test_support::TestPath,
+    id: &str,
+) -> Result<LocalBusAccountState, Box<dyn std::error::Error>> {
+    Ok(crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        root,
+        id,
+        &format!("device-{id}"),
+        id,
+    )?
+    .into_bus())
+}
 #[test]
 fn a_remote_requester_approval_round_trip_is_accepted_by_mcp_before_the_agent_resumes()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = runtime_tests::root("task-approval-mcp");
-    let mut agent = runtime_tests::account(
-        &root.join("agent"),
-        "agent",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
-    let human = runtime_tests::account(
-        &root.join("human"),
-        "human",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+    let mut agent = native_account(root.child("agent"), "agent")?;
+    let human = native_account(root.child("human"), "human")?;
     open_task(&human, &agent)?;
     let arguments = json!({"command":"echo approved"});
     let hash = ramflux_protocol::hash_base64url(
@@ -149,9 +151,9 @@ fn open_task(
     agent: &LocalBusAccountState,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (local, remote) in [(agent, human), (human, agent)] {
-        local.client.persist_identity_directory(&crate::client::task::tests::own::manifest(
-            &remote.client,
-        )?)?;
+        local.client.persist_observed_identity_directory_now(
+            &crate::client::task::tests::own::manifest(&remote.client)?,
+        )?;
         local.client.account_db()?.persist_client_record(
             "conversation",
             "thread",

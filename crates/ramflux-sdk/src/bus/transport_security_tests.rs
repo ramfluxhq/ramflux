@@ -18,7 +18,7 @@ struct Certificates {
 }
 impl Certificates {
     fn new(label: &str) -> TestResult<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let root = ramflux_test_support::TestPath::new()?.child("certs");
         std::fs::create_dir_all(&root)?;
         let mut ca = CertificateParams::new(Vec::<String>::new())?;

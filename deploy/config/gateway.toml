@@ -29,6 +29,12 @@ retention = "ramflux-retention:7443"
 
 [gateway]
 public_listen_addr = "0.0.0.0:443"
+# Bytes of partly read public inbound frames held at once over every connection and carrier
+# (default 32 MiB), and the share one source may hold (default 5 MiB; at least 5 MiB, the largest
+# frame, and at most the total). Only received bytes are charged. A read that does not fit closes
+# its stream or connection.
+# inbound_frame_budget_bytes = 33554432
+# inbound_frame_budget_per_source_bytes = 5242880
 
 # Default when omitted: small node, same full-validity share per root.
 # [gateway.replay]
@@ -42,6 +48,30 @@ public_listen_addr = "0.0.0.0:443"
 # per_root_share = 32768
 # storage_budget_bytes = 137438953472
 
+# TCP-TLS listener connection caps; defaults when omitted. A new connection over a cap is closed
+# before its TLS handshake. A source is one IPv4 address or one IPv6 /64.
+# [gateway.tcp_tls]
+# max_connections = 4096
+# max_connections_per_source = 128
+#
+# QUIC endpoint connection caps, separate from TCP-TLS so that filling one carrier leaves the
+# other open; defaults when omitted. Over a cap the attempt is refused before its handshake; an
+# unvalidated source address must first answer a stateless Retry once the endpoint is half full
+# or the source already holds a connection.
+# [gateway.quic]
+# max_connections = 1024
+# max_connections_per_source = 64
+#
+# A node with about 1 GiB of memory may lower [gateway.tcp_tls] to 1024 / 32.
+
 [signaling]
 turn_udp_addr = "0.0.0.0:3478"
 turn_tcp_addr = "0.0.0.0:3478"
+
+# Central push (rfc-push-1), disabled by default. Uncomment on a node that uses the central service.
+# Federation requires [node_report]; other consumers need only this section.
+# [push_central]
+# enabled = true
+# state_file = "/etc/ramflux/config/node-identity/central-push/state.json"
+# The state file is mode 0600: federation, gateway, notify and router must run as the same uid.
+# handoff_socket = "/etc/ramflux/config/node-identity/central-push/handoff.sock"

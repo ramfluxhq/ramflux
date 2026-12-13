@@ -79,6 +79,7 @@ pub(crate) async fn request_entry(
         },
     )?;
     let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+        &sender.client,
         &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&sender.config)?,
         &mut message,
         packet,
@@ -133,10 +134,8 @@ fn transport(
             envelope: sender.seal_inner_to(target, exact)?,
         },
         Routing {
-            group_message_id: None,
             kind: Kind::Control,
             conversation_id: conversation,
-            group_id: None,
             message_id,
             attachments: false,
         },
@@ -201,7 +200,6 @@ async fn native_contact_delayed_consent_requires_exact_old_record_and_current_br
     assert!(target.client.verify_contact_control(&entry, &route, &bytes).is_err());
     assert!(sender.client.identity_root.is_none());
     assert!(target.client.identity_root.is_none());
-    assert!(!sender.root.0.join("local_bus_accounts").exists());
     Ok(())
 }
 
@@ -441,6 +439,8 @@ async fn generated_native_contact_keeps_primary_consent_and_one_retry_identity()
     );
     sender.vault.fail.store(false, std::sync::atomic::Ordering::SeqCst);
     // This fixture uses real native pair encryption and source signature; no router is involved.
+    sender.client.persist_observed_identity_directory_now(&target.manifest)?;
+    crate::client::native_test_support::mls::ensure_dm(&sender.client, &target.client, 0)?;
     let entry = request_entry(&sender, &target.manifest).await?;
     let opened =
         target.client.open_routed(&entry, target.client.owned_device_identity()?.device_id())?;

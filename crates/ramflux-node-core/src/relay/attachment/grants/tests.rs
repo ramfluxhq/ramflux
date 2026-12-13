@@ -90,7 +90,10 @@ fn large_scoped_grants_bind_reference_owner_and_grantee() {
         let mut changed = grant.grant().clone();
         match field {
             0 => changed.reference_id[0] ^= 1,
-            1 => changed.grantee.device_id = "substituted-grantee".into(),
+            1 => {
+                changed.audience.device_mut().expect("test: device grant audience").device_id =
+                    "substituted-grantee".into();
+            }
             _ => changed.owner.account_anchor = "other-owner".into(),
         }
         let changed = signed(&changed);
@@ -99,7 +102,8 @@ fn large_scoped_grants_bind_reference_owner_and_grantee() {
     }
     let mut independent = grant.grant().clone();
     independent.grant_id[0] ^= 1;
-    independent.grantee.device_id = "independent-recipient".into();
+    independent.audience.device_mut().expect("test: device grant audience").device_id =
+        "independent-recipient".into();
     let independent = signed(&independent);
     let independent_auth = auth(&native, &independent, now);
     registry

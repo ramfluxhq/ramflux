@@ -64,14 +64,36 @@ impl VerifiedRecord {
         capability: &str,
         now: u64,
     ) -> Result<&BranchCertificate, CryptoError> {
+        self.authorize_with_reason(reference, capability, now)
+            .map_err(super::branch_proof::BranchProofError::into_error)
+    }
+    pub(super) fn authorize_with_reason(
+        &self,
+        reference: &DeviceRef,
+        capability: &str,
+        now: u64,
+    ) -> Result<&BranchCertificate, super::branch_proof::BranchProofError> {
+        use super::branch_proof::BranchProofError;
+        let refused = |reason, original| BranchProofError::new(reason, reject(original));
         let record = &self.envelope.body;
         if let Some(human) = &self.human_custodian {
-            human.authorize(&record.master_certificate.body.primary_device_ref, "register", now)?;
+            human.authorize_with_reason(
+                &record.master_certificate.body.primary_device_ref,
+                "register",
+                now,
+            )?;
         }
-        if reference.account_anchor != record.account_anchor
-            || self.revoked.contains(&reference.device_id)
-        {
-            return Err(reject("custody device anchor or revocation mismatch"));
+        if reference.account_anchor != record.account_anchor {
+            return Err(refused(
+                "device_account_anchor",
+                "custody device anchor or revocation mismatch",
+            ));
+        }
+        if self.revoked.contains(&reference.device_id) {
+            return Err(refused(
+                "device_revocation",
+                "custody device anchor or revocation mismatch",
+            ));
         }
         let device = record
             .devices
@@ -79,22 +101,31 @@ impl VerifiedRecord {
             .find(|d| {
                 d.device_id == reference.device_id && d.device_epoch == reference.device_epoch
             })
-            .ok_or_else(|| reject("custody device unavailable"))?;
-        let cert = &device
+            .ok_or_else(|| refused("device_reference_unavailable", "custody device unavailable"))?;
+        let certificate = device
             .branch_certificate
             .as_ref()
-            .filter(|_| device.status == DeviceSetStatus::Active)
-            .ok_or_else(|| reject("custody device revoked"))?
-            .body;
-        if now > MAX_SAFE_JSON_INTEGER
-            || cert.not_before > now.saturating_add(CLOCK_SKEW_SECONDS)
-            || now > cert.expires_at.saturating_add(CLOCK_SKEW_SECONDS)
-            || !cert.capabilities.iter().any(|cap| cap == capability)
-        {
-            return Err(reject("custody device lease or capability unavailable"));
+            .ok_or_else(|| refused("device_certificate_missing", "custody device revoked"))?;
+        if device.status != DeviceSetStatus::Active {
+            return Err(refused("device_not_active", "custody device revoked"));
+        }
+        let cert = &certificate.body;
+        let original = "custody device lease or capability unavailable";
+        if now > MAX_SAFE_JSON_INTEGER {
+            return Err(refused("device_time_integer", original));
+        }
+        if cert.not_before > now.saturating_add(CLOCK_SKEW_SECONDS) {
+            return Err(refused("device_lease_future", original));
+        }
+        if now > cert.expires_at.saturating_add(CLOCK_SKEW_SECONDS) {
+            return Err(refused("device_lease_expired", original));
+        }
+        if !cert.capabilities.iter().any(|cap| cap == capability) {
+            return Err(refused("device_capability", original));
         }
         Ok(cert)
     }
+
     /// Latest instant [`Self::authorize`] still accepts, including clock skew.
     /// A bound human custodian contributes the same window on its register lease.
     /// # Errors
@@ -147,56 +178,6 @@ impl VerifiedRecord {
     }
 }
 
-/// Verify the compact custody chain carried by a born-v3 group actor.
-pub(crate) fn verify_group_native_authority(
-    actor: &ramflux_protocol::group_state::GroupStateActor,
-    issued_at: Option<u64>,
-) -> Result<(), CryptoError> {
-    let authority = actor
-        .native_authority
-        .as_ref()
-        .ok_or_else(|| reject("native group authority unavailable"))?;
-    let master = &authority.master_certificate.body;
-    let branch = &authority.branch_certificate.body;
-    super::validate::master_body(master)?;
-    super::validate::branch_body(branch)?;
-    signature(
-        &key(&master.master_public_key)?,
-        domain::CUSTODY_MASTER_CERTIFICATE,
-        &authority.master_certificate,
-    )?;
-    signature(
-        &key(&master.self_signing_public_key)?,
-        domain::CUSTODY_BRANCH_CERTIFICATE,
-        &authority.branch_certificate,
-    )?;
-    if actor.identity.root_commitment != master.account_anchor
-        || actor.identity.principal_id != master.principal_id
-        || actor.identity.device_id != branch.device_id
-        || actor.identity.signing_public_key != branch.branch_signing_public_key
-        || actor.root_public_key != master.self_signing_public_key
-        || branch.account_anchor != master.account_anchor
-        || branch.principal_kind != master.principal_kind
-        || branch.master_certificate_hash != object_hash(&authority.master_certificate)?
-        || !branch.capabilities.iter().any(|capability| capability == "group")
-        || !actor.root_signature.is_empty()
-        || actor.identity.target_delivery_id
-            != ramflux_protocol::qualified_device_id(
-                &actor.identity.root_commitment,
-                &actor.identity.device_id,
-            )?
-    {
-        return Err(reject("native group actor authority mismatch"));
-    }
-    if let Some(now) = issued_at
-        && (master.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS)
-            || branch.not_before > now.saturating_add(CLOCK_SKEW_SECONDS)
-            || now > branch.expires_at.saturating_add(CLOCK_SKEW_SECONDS))
-    {
-        return Err(CryptoError::GroupLeaseUnavailable);
-    }
-    Ok(())
-}
 /// Verify exact native v3 authority, including every nested signature and key commitment.
 /// The caller must obtain the external human's current verified authority independently.
 /// # Errors

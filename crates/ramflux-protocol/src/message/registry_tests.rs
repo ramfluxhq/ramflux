@@ -29,8 +29,6 @@ fn kind_registry_is_exhaustive_and_reserved() -> TestResult {
     );
     assert!(proto.reserved_name.iter().any(|name| name == "KIND_LEGACY_OPAQUE"));
     for binding in CONTROLS {
-        // Tag 33 belongs to a parked branch, so operation 18 binds to tag 34 (SECONDARY-LAYER-01).
-        assert_ne!(binding.tag, 33, "tag 33 is reserved by a parked branch");
         let field = descriptor("Control")?.get_field(binding.tag).ok_or("Control arm missing")?;
         assert!(matches!(field.kind(), Kind::Message(message) if message.name()==binding.body));
     }
@@ -108,7 +106,7 @@ fn verify_approved_fields() -> TestResult {
         assert_eq!(actual, expected, "{message}.{name}");
         count += 1;
     }
-    assert_eq!(count, 484, "v3 native mapping inventory covers every descriptor field");
+    assert_eq!(count, 432, "v3 native mapping inventory covers every descriptor field");
     Ok(())
 }
 
@@ -203,7 +201,6 @@ fn all_kind_binding_round_trip() -> TestResult {
             targets: vec![reference.clone()],
             scope: 1,
             tombstone_id: vec![2; 32],
-            ..Default::default()
         }),
         content::Value::Reaction(Reaction {
             target: Some(reference.clone()),
@@ -314,7 +311,7 @@ fn verify_every_operation() -> TestResult {
                 // JsonValue.number/string/bool are primitive arms, covered by conformance;
                 // all message-valued operation arms, including unit markers, are exercised.
                 assert_eq!(
-                    scan_message(message.name(), &bytes, 4)?,
+                    scan_message(message.name(), &bytes, COMPILED_LAYER)?,
                     ScanOutcome::Supported,
                     "{}.{}",
                     message.name(),

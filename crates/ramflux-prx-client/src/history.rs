@@ -45,7 +45,6 @@ impl HistoryRow {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireRow {
     #[serde(default, deserialize_with = "crate::error::present")]
     role: Option<String>,
@@ -150,11 +149,12 @@ mod tests {
     }
 
     #[test]
-    fn row_shape_is_strict() {
+    fn row_ignores_unknown_fields_but_refuses_null_id() {
         let extra = decode_ok::<WireRow>(
             br#"{"role":"user","content":"x","timestamp":"t","agent":"main","x":1}"#,
         );
-        assert!(extra.is_err(), "unknown field refused");
+        let row = extra.expect("test: unknown history fields ignored");
+        assert_eq!(row.content.as_deref(), Some("x"), "unknown fields preserve history content");
         let null_id = decode_ok::<WireRow>(
             br#"{"role":"user","content":"x","timestamp":"t","agent":"main","message_id":null}"#,
         );

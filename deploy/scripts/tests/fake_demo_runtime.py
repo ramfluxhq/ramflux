@@ -122,16 +122,22 @@ if normalized and normalized[0] == "compose":
             (root / "router-loaded-record").write_bytes(record.read_bytes() if record.exists() else b"")
             loaded_version.write_text(version)
         deployed.touch()
+        turn_selected = values.get("RAMFLUX_DEMO_TURN_ENABLED") == "1"
+        if turn_selected:
+            services.append("turn")
         for service in services:
+            if service == "turn":
+                continue
             (root / "volume-data" / f"demo-test_{service}-redb").mkdir(parents=True, exist_ok=True)
         token = (state / "owner.token").read_text().strip()
         for service in services:
             resources[f"id-ramflux-{service}"] = {
                 "kind": "container", "project": "demo-test", "owner": token,
             }
-            resources[f"demo-test_{service}-redb"] = {
-                "kind": "volume", "project": "demo-test", "owner": token,
-            }
+            if service != "turn":
+                resources[f"demo-test_{service}-redb"] = {
+                    "kind": "volume", "project": "demo-test", "owner": token,
+                }
         override = json.loads((state / "demo-override.json").read_text())
         privacy_owner = override["volumes"].get("node-privacy", {}).get("labels", {}).get(
             "org.ramflux.demo.owner")
@@ -269,7 +275,7 @@ elif kind and control.get("foreign") == kind:
     print("foreign-resource")
 elif kind == "container" and deployed.exists():
     if service_filter:
-        if not control.get("stopped"):
+        if not control.get("stopped") and f"id-{service_filter}" in resources:
             print(f"id-{service_filter}")
             if control.get("duplicate"):
                 print(f"duplicate-{service_filter}")
@@ -307,7 +313,7 @@ elif args and (args[0] == "inspect" or (len(args) > 1 and args[1] == "inspect"))
             health = "starting"
         item = {"Config": {"Labels": {"org.ramflux.demo.owner": token}},
                 "State": {"Status": control.get("container_state", "running")}}
-        if not control.get("missing_health"):
+        if not control.get("missing_health") and args[-1] != "id-ramflux-turn":
             field = "Healthcheck" if provider != "docker" else "Health"
             item["State"][field] = {"Status": health}
         runtime_env = state / "runtime.env"

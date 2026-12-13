@@ -51,13 +51,39 @@ impl RamfluxClient {
     }
 
     /// This device as a record author: its root, device id and current epoch.
+    ///
+    /// The directory or roster epoch wins. A device that has not published either yet still
+    /// knows the epoch on its own branch, which is what a local block decision has to stamp.
     pub(crate) fn own_device_ref(&self) -> Result<DeviceRef, SdkError> {
         let own = self.owned_device_identity()?;
+        let device_epoch = match self.device_epoch_of(&own) {
+            Ok(epoch) => epoch,
+            Err(SdkError::InboundPending(reason))
+                if reason == "agent custody device epoch missing" =>
+            {
+                self.local_branch_epoch(&own)?
+            }
+            Err(error) => return Err(error),
+        };
         Ok(DeviceRef {
             account_anchor: own.root_commitment().into(),
             device_id: own.device_id().into(),
-            device_epoch: self.device_epoch_of(&own)?,
+            device_epoch,
         })
+    }
+
+    fn local_branch_epoch(
+        &self,
+        own: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<u64, SdkError> {
+        let branch = self
+            .device_branch
+            .as_ref()
+            .ok_or_else(|| SdkError::InboundPending("agent custody device epoch missing".into()))?;
+        if branch.device_id != own.device_id() || branch.device_epoch == 0 {
+            return Err(SdkError::InboundPending("agent custody device epoch missing".into()));
+        }
+        Ok(branch.device_epoch)
     }
 
     /// Persona edit on this device (contract 2 `AgentPersonaEdit`). `base` must be the stored
@@ -143,6 +169,35 @@ impl RamfluxClient {
         Ok(record)
     }
 
+    /// Sets the parent link and broadcasts the record. The same parent is left as it is.
+    ///
+    /// # Errors
+    /// `agent_not_found`, `agent_retired`, `stale_base`, and the store's refusals.
+    pub(crate) fn agent_set_parent(
+        &self,
+        agent: &str,
+        parent: Option<String>,
+        now: u64,
+    ) -> Result<StoredAgentRecord, SdkError> {
+        let current = self.agent_record_get(agent)?;
+        if current.parent == parent {
+            return Ok(current);
+        }
+        let author = self.own_device_ref()?;
+        let record = edit_record(
+            &self.agent_record_store()?,
+            agent,
+            &current.identity,
+            &author,
+            now,
+            |record| {
+                record.parent = parent;
+            },
+        )?;
+        self.stage_agent_metadata(&record, now)?;
+        Ok(record)
+    }
+
     /// Broadcasts the whole record to the other devices of this root as one `AgentHostPacket`
     /// (`metadata`, the own-device `stage`). The recipient names this root only.
     /// # Errors
@@ -177,7 +232,6 @@ impl RamfluxClient {
                 id: &id,
                 created_at,
                 conversation: &scope,
-                group: None,
                 body: &body,
             },
             None,

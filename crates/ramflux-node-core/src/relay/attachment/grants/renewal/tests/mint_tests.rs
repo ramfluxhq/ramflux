@@ -65,7 +65,10 @@ fn renewal_challenge_mint_refuses_every_substitution_without_inserting() {
     let mut req = e.mint_req(&op, &verdict, &e.cap);
     req.peer_node = "node-c";
     assert_eq!(refusal(mint(&req)), RenewalRefusal::HomeMismatch);
-    let stranger = QualifiedOwner { device_id: "other".into(), ..e.g().grantee.clone() };
+    let stranger = QualifiedOwner {
+        device_id: "other".into(),
+        ..e.g().audience.device().expect("test: device grant audience").clone()
+    };
     let mut req = e.mint_req(&op, &verdict, &e.cap);
     req.requester = &stranger;
     assert_eq!(refusal(mint(&req)), RenewalRefusal::ChallengeMismatch);

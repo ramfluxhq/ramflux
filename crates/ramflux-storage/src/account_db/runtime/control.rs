@@ -173,6 +173,23 @@ impl AccountDb {
             .query_map(params![prefix, end, limit.min(4096)], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    /// Keys of a namespace's rows that [`Self::expire_actor_states`] would delete at `now`, at
+    /// most `limit`, so the caller can settle each row before it goes.
+    /// # Errors
+    /// Rejects unsupported prefixes and returns SQL errors.
+    pub fn expired_actor_state_keys(
+        &self,
+        prefix: &str,
+        now: i64,
+        limit: u32,
+    ) -> Result<Vec<String>, StorageError> {
+        let end = namespace_end(prefix)?;
+        let mut query=self.connection.prepare("SELECT state_kind FROM runtime_actor_state WHERE state_kind>=?1 AND state_kind<?2 AND CASE WHEN json_valid(CAST(state_json AS TEXT)) THEN COALESCE(CAST(json_extract(CAST(state_json AS TEXT),'$.expires_at') AS INTEGER),0) ELSE 0 END<=?3 ORDER BY state_kind LIMIT ?4")?;
+        Ok(query
+            .query_map(params![prefix, end, now, limit.min(4096)], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
 }
 
 #[cfg(test)]

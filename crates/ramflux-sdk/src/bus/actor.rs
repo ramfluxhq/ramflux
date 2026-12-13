@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 use tokio::sync::oneshot;
 
+/// The account thread runs the whole group engine (join, admission commit, replay) as nested
+/// futures on its own stack. The 2 MiB thread default overflowed in the first real run (the
+/// daemon aborted after the owner's admission commit); the stack is reserved, not committed.
+const ACCOUNT_THREAD_STACK_BYTES: usize = 32 * 1024 * 1024;
+
 pub(super) type AccountInitializer =
     Box<dyn FnOnce(AccountIndex) -> Result<LocalBusAccountState, SdkError> + Send>;
 
@@ -46,7 +51,7 @@ pub(super) enum AgentPrivate {
 pub(super) enum PrivateCommand {
     Media {
         command: super::media::MediaCommand,
-        reply: oneshot::Sender<Result<crate::client::call::InProcessMediaStatus, SdkError>>,
+        reply: oneshot::Sender<Result<super::media::MediaResult, SdkError>>,
     },
     SearchRebuild {
         owner: u64,
@@ -74,11 +79,21 @@ pub(super) enum PrivateCommand {
         reply: oneshot::Sender<Result<ramflux_storage::WrappedAccountDbKey, SdkError>>,
     },
     Capture(oneshot::Sender<Result<super::backup_jobs::CapturedAccount, SdkError>>),
+    JournalBackup {
+        row: Box<crate::backup::BackupJob>,
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
     /// An agent creation command; boxed so the agent payloads do not grow this enum.
     Agent(Box<AgentPrivate>),
     /// Commits one owner copy of an agent-activity row. The supervisor routes it.
     ProjectActivity {
         activity: Box<OwnerActivity>,
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
+    /// Drop the card sessions of bus connections that closed. Fire and forget.
+    CardSweep,
+    /// Best-effort `route.delete` for every joined group before the account is erased.
+    DropGroupRoutes {
         reply: oneshot::Sender<Result<(), SdkError>>,
     },
     AuthorizeBackup {
@@ -93,6 +108,17 @@ pub(super) enum PrivateCommand {
     /// Reopen descriptors closed by `ReleaseFiles`. Does not ask for the unlock code.
     #[cfg(feature = "c-abi")]
     ReopenFiles {
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
+    /// Whether this account has a live or pending call. Answered in the normal command order,
+    /// so it sees every invite or answer admitted before it.
+    #[cfg(feature = "c-abi")]
+    LiveCallProbe {
+        reply: oneshot::Sender<Result<bool, SdkError>>,
+    },
+    /// Reconcile the owned media session and journal any row that is now due.
+    #[cfg(feature = "c-abi")]
+    MediaTick {
         reply: oneshot::Sender<Result<(), SdkError>>,
     },
 }
@@ -215,13 +241,17 @@ impl AccountActor {
             },
         );
         let ActorLaunch { actor, bootstrap, initialized, finished, wait_for_initial } = launch;
-        std::thread::Builder::new().name("ramflux-account".to_owned()).spawn(move || {
-            let result = super::account_runtime::run(bootstrap);
-            if let Err(error) = &result {
-                tracing::warn!(%error, "account actor stopped");
-            }
-            let _ = finished.send(ActorExit::Complete(result.map_err(|error| error.to_string())));
-        })?;
+        std::thread::Builder::new()
+            .name("ramflux-account".to_owned())
+            .stack_size(ACCOUNT_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let result = super::account_runtime::run(bootstrap);
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "account actor stopped");
+                }
+                let _ =
+                    finished.send(ActorExit::Complete(result.map_err(|error| error.to_string())));
+            })?;
         if wait_for_initial {
             initialized.recv().map_err(|_| stopped())?;
         }
@@ -341,6 +371,12 @@ impl AccountActor {
         response.await.map_err(|_| stopped())?
     }
 
+    pub(super) async fn drop_group_routes(&self) -> Result<(), SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::DropGroupRoutes { reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
     #[cfg(feature = "c-abi")]
     pub(super) async fn release_files(&self) -> Result<(), SdkError> {
         let (reply, response) = oneshot::channel();
@@ -352,6 +388,20 @@ impl AccountActor {
     pub(super) async fn reopen_files(&self) -> Result<(), SdkError> {
         let (reply, response) = oneshot::channel();
         self.send_private(PrivateCommand::ReopenFiles { reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
+    #[cfg(feature = "c-abi")]
+    pub(super) async fn live_call_probe(&self) -> Result<bool, SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::LiveCallProbe { reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
+    #[cfg(feature = "c-abi")]
+    pub(super) async fn media_tick(&self) -> Result<(), SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::MediaTick { reply })?;
         response.await.map_err(|_| stopped())?
     }
 
@@ -435,6 +485,15 @@ impl AccountActor {
         Ok(captured)
     }
 
+    pub(super) async fn journal_backup_job(
+        &self,
+        row: crate::backup::BackupJob,
+    ) -> Result<(), SdkError> {
+        let (reply, response) = oneshot::channel();
+        self.send_private(PrivateCommand::JournalBackup { row: Box::new(row), reply })?;
+        response.await.map_err(|_| stopped())?
+    }
+
     pub(super) fn authorize_backup_publication(&self, generation: i64) -> Result<(), SdkError> {
         let (reply, response) = oneshot::channel();
         let (outbound, _events) = mpsc::channel(1);
@@ -470,6 +529,11 @@ impl AccountActor {
     ) -> Result<super::backup_jobs::MissingAttachments, SdkError> {
         self.reader_pool()?.backup_missing_references().await
     }
+    /// Ask the actor to drop the card sessions of connections that closed.
+    pub(super) fn sweep_card_sessions(&self) -> Result<(), SdkError> {
+        self.send_private(PrivateCommand::CardSweep)
+    }
+
     pub(super) fn send_private(&self, backup: PrivateCommand) -> Result<(), SdkError> {
         let (outbound, _events) = mpsc::channel(1);
         let lifecycle = is_lifecycle_private(&backup);
@@ -503,6 +567,19 @@ impl AccountActor {
         self.readers.lock().map_err(|_| stopped())?.clone().ok_or_else(stopped)
     }
 
+    /// Whether both handles drive the same running actor.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.sender.same_channel(&other.sender)
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    /// Open, with a connection that has not reached `Live` yet.
+    pub(super) fn awaiting_live_networking(&self) -> bool {
+        self.readers
+            .lock()
+            .is_ok_and(|readers| readers.as_ref().is_some_and(AccountReaders::networking_not_live))
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.readers.lock().is_ok_and(|readers| readers.is_some())
     }
@@ -512,8 +589,13 @@ impl AccountActor {
         matches!(*self.done.borrow(), ActorExit::Complete(_))
     }
 
-    pub(super) async fn stop(&self) -> Result<(), SdkError> {
+    /// Asks the actor to stop without waiting; `stop` then only waits for the exit.
+    pub(super) fn signal_stop(&self) {
         let _ = self.shutdown_signal.send(true);
+    }
+
+    pub(super) async fn stop(&self) -> Result<(), SdkError> {
+        self.signal_stop();
         let mut done = self.done.clone();
         loop {
             let status = done.borrow().clone();

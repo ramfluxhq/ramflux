@@ -38,9 +38,9 @@ fn missing_confirmation_and_missing_custody_account_refuse_without_changing_the_
     assert!(matches!(refused, Err(SdkError::CustodyModeDowngrade)), "{refused:?}");
     let after = db.client_record("identity", "owner")?.ok_or("row")?;
     assert_eq!(after["device_set_hash"], before["device_set_hash"]);
-    assert_eq!(
-        peer.client.read_profile_facts("owner").ok_or("profile")?.profile.display_name,
-        "Owner"
+    assert!(
+        peer.client.read_profile_facts("owner").is_none(),
+        "a signed legacy set cannot provide current custody profile facts"
     );
     // A reader with no born account cannot treat the contact as unverified.
     assert!(matches!(
@@ -152,15 +152,14 @@ fn profile_epoch_floor_survives_restart_and_rejects_new_device_sets_with_old_pro
     let mut omitted = legacy;
     sign_set(&owner, &mut omitted, 4)?;
     assert!(observe(&peer.client, &omitted).is_err());
-    assert_eq!(
-        peer.client.verified_identity_profile("alice")?.ok_or("profile")?.display_name,
-        "Current"
+    assert!(
+        peer.client.verified_identity_profile("alice")?.is_none(),
+        "legacy profile floors remain checked but cannot authorize a current profile"
     );
     Ok(())
 }
 #[test]
-fn public_profile_is_published_by_the_device_set_signer_and_survives_device_set_changes()
--> TestResult {
+fn legacy_profile_publication_cannot_supply_current_custody_profile_reads() -> TestResult {
     let owner = Actor::new("alice", "alice-phone", 191, 192, 1)?;
     let second = Actor::new("alice", "alice-laptop", 191, 193, 1)?;
     let peer = Actor::new("bob", "bob", 201, 202, 1)?;
@@ -169,9 +168,9 @@ fn public_profile_is_published_by_the_device_set_signer_and_survives_device_set_
     let first = enroll(&mut node, &owner, None)?;
     let added = enroll(&mut node, &second, Some(&first))?;
     observe(&peer.client, &added)?;
-    assert_eq!(
-        peer.client.verified_identity_profile("alice")?.ok_or("profile")?.display_name,
-        "Public Alice"
+    assert!(
+        peer.client.verified_identity_profile("alice")?.is_none(),
+        "a legacy publication cannot replace current custody profile authority"
     );
     assert_eq!(
         added.signed_device_set.as_ref().ok_or("set")?.profile,
@@ -180,17 +179,17 @@ fn public_profile_is_published_by_the_device_set_signer_and_survives_device_set_
     owner.client.set_identity_display_name("New Public Alice")?;
     let updated = enroll(&mut node, &owner, Some(&added))?;
     observe(&peer.client, &updated)?;
-    assert_eq!(
-        peer.client.verified_identity_profile("alice")?.ok_or("profile")?.display_name,
-        "New Public Alice"
+    assert!(
+        peer.client.verified_identity_profile("alice")?.is_none(),
+        "a legacy publication cannot replace current custody profile authority"
     );
     let mut cold = RamfluxClient::new();
     cold.open_account_index(&owner.path)?;
     cold.unlock_account(&owner.id, b"test-secret")?;
     assert!(cold.identity_root.is_none(), "read-model profile verification needs no root secret");
-    assert_eq!(
-        cold.verified_identity_profile("alice")?.ok_or("cold profile")?.display_name,
-        "New Public Alice"
+    assert!(
+        cold.verified_identity_profile("alice")?.is_none(),
+        "reopening must not turn a legacy publication into current profile authority"
     );
     Ok(())
 }

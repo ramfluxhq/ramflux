@@ -12,8 +12,10 @@ use zeroize::Zeroizing;
 
 pub mod owner;
 mod refresh;
+pub(crate) use refresh::baseline as validate_completed_refresh_baseline;
 pub(crate) use refresh::has_selected as has_selected_full_generation;
 pub(crate) use refresh::preserve as preserved_refresh_adoption;
+pub(crate) use refresh::validate_handover as validate_refresh_generation;
 const LIMIT: usize = 4096;
 fn pending() -> SdkError {
     SdkError::PairingCode("PublicationPending")

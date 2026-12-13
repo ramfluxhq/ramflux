@@ -167,6 +167,7 @@ mod tests {
             enabled: true,
             limits: None,
             approval_wait_secs: DEFAULT_APPROVAL_WAIT_SECS,
+            parent_name: None,
         }
     }
 

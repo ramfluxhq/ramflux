@@ -7,6 +7,7 @@ use super::{BornAccount, CreationState, StoredAuthority, directory, invalid};
 use crate::SdkError;
 use crate::custody::PrimaryVault;
 use crate::custody::pairing::install_store::Install;
+use crate::custody::pairing::publication::head_changed;
 use ramflux_crypto::custody::{AuthorityPins, PinOutcome};
 use ramflux_protocol::custody::{CustodyAuthority, object_hash};
 use std::{fs, path::Path};
@@ -46,11 +47,14 @@ fn verify_keys_and_record(
 ) -> Result<(), SdkError> {
     let verified = ramflux_crypto::custody::verify_publication(authority, now)?;
     let body = &verified.envelope().body;
-    if body.account_anchor != install.account_anchor
-        || install.record_hash.as_deref() != Some(object_hash(verified.envelope())?.as_str())
-        || install.recipient_ref.account_anchor != body.account_anchor
-    {
-        return Err(SdkError::PairingCode("HeadChanged"));
+    if body.account_anchor != install.account_anchor {
+        return Err(head_changed("acknowledge_install_anchor"));
+    }
+    if install.record_hash.as_deref() != Some(object_hash(verified.envelope())?.as_str()) {
+        return Err(head_changed("acknowledge_install_record"));
+    }
+    if install.recipient_ref.account_anchor != body.account_anchor {
+        return Err(head_changed("acknowledge_install_recipient_anchor"));
     }
     let cert = verified.authorize(&install.recipient_ref, "register", now)?;
     let branch =
@@ -133,7 +137,7 @@ fn write_verified_authority(
             stored.pins.observe_with_previous(&verified, Some(&stored.record))?,
             PinOutcome::Advanced | PinOutcome::Unchanged
         ) {
-            return Err(SdkError::PairingCode("HeadChanged"));
+            return Err(head_changed("acknowledge_write_pins"));
         }
         stored
     } else {
@@ -148,6 +152,7 @@ fn write_verified_authority(
             local_account_id: install.account_id.clone(),
             local_device_id: install.recipient_ref.device_id.clone(),
             state: CreationState::NetworkingPending,
+            last_registration_hash: None,
             networking_reason: None,
             networking_node: None,
             capacity_retry_at: None,
@@ -186,7 +191,13 @@ fn write_verified_authority(
     ));
     let result = (|| {
         super::create_private_temp(&temp, &bytes)?;
-        fs::rename(&temp, dir.join("authority.json"))?;
+        super::record_trace::write(
+            "pairing_authority_install",
+            root,
+            &install.account_id,
+            &stored.record,
+            || fs::rename(&temp, dir.join("authority.json")),
+        )?;
         crate::platform::fs::sync_path(&dir)?;
         Ok::<_, SdkError>(())
     })();
@@ -210,7 +221,16 @@ pub(crate) fn matches_generation_install(
 }
 fn matches_authority_owners(account: &BornAccount, install: &Install) -> Result<bool, SdkError> {
     Ok(object_hash(account.record())?.as_str() == install.record_hash.as_deref().unwrap_or("")
-        && account.local_account_id() == install.account_id
+        && matches_local_install_owners(account, install)?)
+}
+
+// Local key locators only. A completed DB/generation receipt is still required for refresh;
+// these fields never prove that the installed authority is current for ordinary admission.
+pub(crate) fn matches_local_install_owners(
+    account: &BornAccount,
+    install: &Install,
+) -> Result<bool, SdkError> {
+    Ok(account.local_account_id() == install.account_id
         && account.local_device_id()? == install.recipient_ref.device_id
         && account.record().body.account_anchor == install.account_anchor
         && account.branch_vault_ref() == install.branch_vault_ref

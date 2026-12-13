@@ -15,6 +15,8 @@ pub enum CallSummaryOutcome {
     Cancelled = 4,
     AnsweredElsewhere = 5,
     Failed = 6,
+    /// A missed incoming call whose pending identity change was never admitted.
+    IdentityChangePending = 7,
 }
 impl CallSummaryOutcome {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -30,6 +32,7 @@ impl CallSummaryOutcome {
             Self::Cancelled => "CALL_SUMMARY_OUTCOME_CANCELLED",
             Self::AnsweredElsewhere => "CALL_SUMMARY_OUTCOME_ANSWERED_ELSEWHERE",
             Self::Failed => "CALL_SUMMARY_OUTCOME_FAILED",
+            Self::IdentityChangePending => "CALL_SUMMARY_OUTCOME_IDENTITY_CHANGE_PENDING",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -42,6 +45,7 @@ impl CallSummaryOutcome {
             "CALL_SUMMARY_OUTCOME_CANCELLED" => Some(Self::Cancelled),
             "CALL_SUMMARY_OUTCOME_ANSWERED_ELSEWHERE" => Some(Self::AnsweredElsewhere),
             "CALL_SUMMARY_OUTCOME_FAILED" => Some(Self::Failed),
+            "CALL_SUMMARY_OUTCOME_IDENTITY_CHANGE_PENDING" => Some(Self::IdentityChangePending),
             _ => None,
         }
     }
@@ -60,6 +64,7 @@ impl serde::Serialize for CallSummaryOutcome {
             Self::Cancelled => "CALL_SUMMARY_OUTCOME_CANCELLED",
             Self::AnsweredElsewhere => "CALL_SUMMARY_OUTCOME_ANSWERED_ELSEWHERE",
             Self::Failed => "CALL_SUMMARY_OUTCOME_FAILED",
+            Self::IdentityChangePending => "CALL_SUMMARY_OUTCOME_IDENTITY_CHANGE_PENDING",
         };
         serializer.serialize_str(variant)
     }
@@ -78,6 +83,7 @@ impl<'de> serde::Deserialize<'de> for CallSummaryOutcome {
             "CALL_SUMMARY_OUTCOME_CANCELLED",
             "CALL_SUMMARY_OUTCOME_ANSWERED_ELSEWHERE",
             "CALL_SUMMARY_OUTCOME_FAILED",
+            "CALL_SUMMARY_OUTCOME_IDENTITY_CHANGE_PENDING",
         ];
         struct GeneratedVisitor;
         impl serde::de::Visitor<'_> for GeneratedVisitor {
@@ -115,6 +121,9 @@ impl<'de> serde::Deserialize<'de> for CallSummaryOutcome {
                         Ok(CallSummaryOutcome::AnsweredElsewhere)
                     }
                     "CALL_SUMMARY_OUTCOME_FAILED" => Ok(CallSummaryOutcome::Failed),
+                    "CALL_SUMMARY_OUTCOME_IDENTITY_CHANGE_PENDING" => {
+                        Ok(CallSummaryOutcome::IdentityChangePending)
+                    }
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }

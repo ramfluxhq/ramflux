@@ -24,6 +24,9 @@ async fn dispatch_task_inner(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let id = request_account_id(request)?;
+    if request.method == "task.accept" {
+        super::notification_class::gate_task_accept(request, state)?;
+    }
     if matches!(request.method.as_str(), "task.get" | "task.list") {
         return Ok(local_bus_ok(read_task(&local_bus_account(state, id)?.client, request)?));
     }

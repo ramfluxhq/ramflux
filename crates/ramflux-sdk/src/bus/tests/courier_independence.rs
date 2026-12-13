@@ -8,7 +8,38 @@ use super::receive_ack::{Started, command, controls, start};
 use crate::bus::delivery_receipts::test_hooks::{Hook, Registration, register};
 use crate::prelude::*;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+struct StageTiming {
+    started: Instant,
+    stage: Cell<(&'static str, Instant)>,
+}
+impl StageTiming {
+    fn new() -> Self {
+        let started = Instant::now();
+        Self { started, stage: Cell::new(("fixture", started)) }
+    }
+    fn enter(&self, stage: &'static str) {
+        self.stage.set((stage, Instant::now()));
+    }
+    fn context(&self) -> String {
+        let (stage, entered) = self.stage.get();
+        format!(
+            "stage={stage} stage_elapsed={:?} elapsed={:?}",
+            entered.elapsed(),
+            self.started.elapsed()
+        )
+    }
+}
+
+async fn timed_case(erase: bool) -> Case {
+    let timing = StageTiming::new();
+    let result =
+        crate::bus::connection_manager::tests::watchdog(Box::pin(case(erase, &timing))).await;
+    result.map_err(|error| format!("{error}; {}", timing.context()).into())
+}
 
 struct Rig {
     started: Started,
@@ -22,10 +53,10 @@ struct Rig {
     peer_root: String,
     message: String,
     wire: String,
-    sibling: String,
 }
-async fn rig() -> Case<Rig> {
+async fn rig(timing: &StageTiming) -> Case<Rig> {
     let mut fixture = Box::pin(Fixture::new("courier-receipt-independence")).await?;
+    timing.enter("fixture-inbound");
     fixture.inbound().await?;
     let entry = fixture.gateway.lock().map_err(|_| "gateway")?.inbox[0].clone();
     let (route, _) = fixture
@@ -35,6 +66,7 @@ async fn rig() -> Case<Rig> {
         .ok_or("direct route")?;
     let wire = entry.envelope.envelope_id.clone();
     let (registration, hook) = register(wire.clone());
+    timing.enter("fixture-later-inbound");
     fixture.inbound().await?;
     let receive_hold = Arc::new(GatewayHold::default());
     let later = {
@@ -53,10 +85,10 @@ async fn rig() -> Case<Rig> {
         .ok_or("later direct route")?
         .0
         .message_id;
-    let sibling = fixture.sibling.client.owned_device_identity()?.device_id().to_owned();
     let peer_root = fixture.peer.client.owned_device_identity()?.root_commitment().to_owned();
     let reader = fixture.source.client.account_db()?.open_reader()?;
     let gateway = Arc::clone(&fixture.gateway);
+    timing.enter("actor-start");
     let started = Box::pin(start(fixture)).await?;
     Ok(Rig {
         started,
@@ -70,7 +102,6 @@ async fn rig() -> Case<Rig> {
         peer_root,
         message: route.message_id,
         wire,
-        sibling,
     })
 }
 async fn send(started: &Started, peer: &str, id: &str) -> Case<String> {
@@ -94,43 +125,37 @@ fn receipt(reader: &AccountDb, wire: &str) -> Case<Option<(String, Value)>> {
     }
     Ok(None)
 }
-fn pending_summary(reader: &AccountDb) -> Case<Vec<Value>> {
-    reader.actor_state_keys("own-history/pending/")?.into_iter().take(8).map(|key| {
-        let row = reader.load_actor_state::<Value>(&key)?.ok_or("pending work")?;
-        Ok(json!({"owner":row["owner"],"target":row["target"],"sealed":!row["envelope"].is_null(),"attempts":row["attempts"]}))
-    }).collect()
-}
-async fn progress(rig: &Rig, outgoing: &str) -> Case {
+/// Own-authored sends no longer ride a separate own-device copy courier: the sibling is a leaf of
+/// the same DM group, so one submitted application message reaches it (option A, `10889fd25`).
+/// The independence evidence is therefore that the outgoing message itself reaches the gateway
+/// while the receipt's network phase is held.
+async fn progress(rig: &Rig, baseline: usize) -> Case {
+    let peer_target = ramflux_protocol::qualified_device_id(&rig.peer_root, "device-peer")?;
     let snapshot = || -> Case<(usize, bool, bool)> {
-        let acked = rig.gateway.lock().map_err(|_| "gateway")?.acked.len();
-        let mut copied = false;
-        for key in rig.reader.actor_state_keys("own-history/staged/")? {
-            let encoded = key.strip_prefix("own-history/staged/").ok_or("staged prefix")?;
-            let (_, target, _, owner, _): (
-                ramflux_protocol::message::QualifiedDevice,
-                ramflux_protocol::message::QualifiedDevice,
-                String,
-                Vec<u8>,
-                Vec<u8>,
-            ) = serde_json::from_slice(&ramflux_protocol::decode_base64url(encoded)?)?;
-            if target.device_id == rig.sibling
-                && ramflux_protocol::encode_base64url(owner) == outgoing
-            {
-                let staging: String = rig.reader.load_actor_state(&key)?.ok_or("staged binding")?;
-                copied =
-                    !rig.reader.actor_state_exists(&format!("own-history/pending/{staging}"))?;
-            }
-        }
+        let (acked, submitted) = {
+            let gateway = rig.gateway.lock().map_err(|_| "gateway")?;
+            (
+                gateway.acked.len(),
+                gateway
+                    .sent
+                    .iter()
+                    .skip(baseline)
+                    .any(|sent| sent.target_delivery_id == peer_target),
+            )
+        };
         let stored = rig
             .reader
             .direct_message_by_id(&rig.later_message)?
             .is_some_and(|message| !message.deleted);
-        Ok((acked, copied, stored))
+        Ok((acked, submitted, stored))
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The same bound as the sibling waits of this case: the three conditions are polled, never
+    // slept for. A cold DM group, the later receive range and the ACK flush all complete on a
+    // loaded runner well inside it (about 0.3 s on an idle one).
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let (acked, copied, stored) = snapshot()?;
-            if acked >= 3 && copied && stored {
+            let (acked, submitted, stored) = snapshot()?;
+            if acked >= 3 && submitted && stored {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -140,29 +165,29 @@ async fn progress(rig: &Rig, outgoing: &str) -> Case {
     .map_err(|_| {
         snapshot().map_or_else(
             |error| format!("progress: {error}"),
-            |(acked, copied, stored)| {
-                format!("progress: acked={acked} copied={copied} stored={stored}; outgoing={outgoing}; staged={:?}; pending={:?}; captures={:?}",
-                    rig.reader.actor_state_keys("own-history/staged/"),
-                    pending_summary(&rig.reader),
-                    rig.reader.actor_state_keys("own-history/capture/"))
+            |(acked, submitted, stored)| {
+                let journal = rig.reader.journal_bounds().and_then(|bounds| {
+                    rig.reader.journal_after(bounds.head_seq.saturating_sub(16), 16)
+                });
+                format!(
+                    "progress: acked={acked} submitted={submitted} stored={stored} later={} journal={journal:?}",
+                    rig.later_message
+                )
             },
         )
     })?
 }
 #[tokio::test(flavor = "current_thread")]
 async fn couriers_are_independent_when_receipt_network_hangs_then_fails() -> Case {
-    LocalSet::new()
-        .run_until(Box::pin(crate::bus::connection_manager::tests::watchdog(Box::pin(case(false)))))
-        .await
+    LocalSet::new().run_until(Box::pin(timed_case(false))).await
 }
 #[tokio::test(flavor = "current_thread")]
 async fn stale_receipt_apply_drops_a_network_result_after_its_message_is_deleted() -> Case {
-    LocalSet::new()
-        .run_until(Box::pin(crate::bus::connection_manager::tests::watchdog(Box::pin(case(true)))))
-        .await
+    LocalSet::new().run_until(Box::pin(timed_case(true))).await
 }
-async fn case(erase: bool) -> Case {
-    let mut rig = Box::pin(rig()).await?;
+async fn case(erase: bool, timing: &StageTiming) -> Case {
+    let mut rig = Box::pin(rig(timing)).await?;
+    timing.enter("receipt-network-enter");
     tokio::time::timeout(Duration::from_secs(10), async {
         while !rig.hook.has_entered() {
             tokio::task::yield_now().await;
@@ -170,6 +195,7 @@ async fn case(erase: bool) -> Case {
     })
     .await
     .map_err(|_| "receipt network did not enter")?;
+    timing.enter("inbox-ack-enter");
     tokio::time::timeout(Duration::from_secs(10), async {
         while !rig.receive_hold.seen.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::task::yield_now().await;
@@ -189,6 +215,7 @@ async fn case(erase: bool) -> Case {
     let initial_control = Arc::new(GatewayHold::default());
     rig.gateway.lock().map_err(|_| "gateway")?.ack_hold = Some(Arc::clone(&initial_control));
     rig.receive_hold.release.notify_one();
+    timing.enter("initial-control-ack-enter");
     tokio::time::timeout(Duration::from_secs(10), async {
         while !initial_control.seen.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::task::yield_now().await;
@@ -196,24 +223,52 @@ async fn case(erase: bool) -> Case {
     })
     .await
     .map_err(|_| "initial-range ACK did not enter hold")?;
-    assert_eq!(rig.gateway.lock().map_err(|_| "gateway")?.acked.len(), 1);
+    assert_eq!(
+        rig.gateway.lock().map_err(|_| "gateway")?.acked.len(),
+        1,
+        "initial-range ACK count changed; {}",
+        timing.context()
+    );
     // The new inbox range and outbound command arrive only after the receipt is held.
     rig.gateway.lock().map_err(|_| "gateway")?.inbox.extend(std::mem::take(&mut rig.later));
     if let Some(handle) = rig.started.actor.connection_for_test() {
         handle.redrive_receive();
     }
     initial_control.release.notify_one();
+    timing.enter("controls");
     controls(&rig.started.actor).await?;
-    let outgoing = send(&rig.started, &rig.peer_root, &format!("{}-outgoing", rig.wire)).await?;
-    progress(&rig, &outgoing).await?;
-    assert!(!rig.hook.has_applied(), "receipt must remain held while other work completes");
+    let baseline = rig.gateway.lock().map_err(|_| "gateway")?.sent.len();
+    timing.enter("submit-outgoing");
+    send(&rig.started, &rig.peer_root, &format!("{}-outgoing", rig.wire)).await?;
+    timing.enter("receive-and-submit-progress");
+    progress(&rig, baseline).await?;
+    assert!(
+        !rig.hook.has_applied(),
+        "receipt must remain held while other work completes; {}",
+        timing.context()
+    );
+    finish_case(rig, erase, &key, &before, timing).await
+}
+async fn finish_case(
+    rig: Rig,
+    erase: bool,
+    key: &str,
+    before: &Value,
+    timing: &StageTiming,
+) -> Case {
     if erase {
+        timing.enter("delete-local-message");
         rig.started.actor.request(command("message.delete",json!({
             "conversation_id":rig.started.conversation,"message_id":rig.message,"delete_scope":"local",
             "operation_id":format!("{}-delete",rig.wire),
         }))).await?;
-        assert!(receipt(&rig.reader, &rig.wire)?.is_none());
+        assert!(
+            receipt(&rig.reader, &rig.wire)?.is_none(),
+            "deleted receipt still exists; {}",
+            timing.context()
+        );
     }
+    timing.enter("receipt-apply");
     rig.hook.release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !rig.hook.has_applied() {
@@ -221,23 +276,39 @@ async fn case(erase: bool) -> Case {
         }
     })
     .await?;
+    timing.enter("receipt-result-check");
     if erase {
         assert!(
-            rig.reader.load_actor_state::<Value>(&key)?.is_none(),
-            "stale receipt result must not recreate its deleted row"
+            rig.reader.load_actor_state::<Value>(key)?.is_none(),
+            "stale receipt result must not recreate its deleted row; {}",
+            timing.context()
         );
     } else {
-        let failed = rig.reader.load_actor_state::<Value>(&key)?.ok_or("retry receipt")?;
-        assert_eq!(failed["attempts"].as_u64(), before["attempts"].as_u64().map(|n| n + 1));
-        assert!(failed["next_at"].as_i64().is_some_and(|at| at > now_unix_timestamp()));
+        let failed = rig.reader.load_actor_state::<Value>(key)?.ok_or("retry receipt")?;
+        assert_eq!(
+            failed["attempts"].as_u64(),
+            before["attempts"].as_u64().map(|n| n + 1),
+            "receipt failure must add one attempt; {}",
+            timing.context()
+        );
+        assert!(
+            failed["next_at"].as_i64().is_some_and(|at| at > now_unix_timestamp()),
+            "receipt failure must schedule retry; {}",
+            timing.context()
+        );
+        timing.enter("controls-after-failure");
         controls(&rig.started.actor).await?;
+        timing.enter("submit-after-failure");
         send(&rig.started, &rig.peer_root, &format!("{}-after-failure", rig.wire)).await?;
     }
+    timing.enter("actor-stop");
     rig.started.actor.stop().await?;
     let root = rig.started.root.clone();
     drop(rig.started.actor);
+    timing.enter("router-join");
     rig.started.router.await?;
     drop(rig.reader);
+    timing.enter("cleanup");
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

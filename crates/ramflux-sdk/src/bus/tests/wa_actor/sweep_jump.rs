@@ -27,19 +27,19 @@ pub(super) async fn jump_sweep(
     );
     assert_eq!(
         gateway.lock().map_err(|_| "gateway")?.resumes.len(),
-        1,
-        "no Resume until 900s snap={:?}",
+        2,
+        "no Resume beyond startup probes until 900s snap={:?}",
         handle.snapshot()
     );
     tokio::time::advance(Duration::from_millis(1_000)).await;
     pump_until(runtime, PHASE_WALL, "Sweep Resume at 900s", |_| {
-        Ok(gateway.lock().map_or(0, |g| g.resumes.len()) >= 2
+        Ok(gateway.lock().map_or(0, |g| g.resumes.len()) >= 3
             || handle.snapshot().state != NetworkingState::Live)
     })
     .await?;
     let resumes = gateway.lock().map_err(|_| "gateway")?.resumes.len();
     assert!(
-        resumes >= 2,
+        resumes >= 3,
         "Sweep Resume at 900s: resumes={resumes} trace={:?} err={:?} snap={:?}",
         handle.test_receive_trace(),
         handle.test_receive_last_error(),

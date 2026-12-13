@@ -734,7 +734,7 @@
     }
   },
   "artifacts": {
-    "oracle.py": "0a70684b15787de80b1d5636059c2acce0c9fcd31bf145c9819ad836ebbf4a7b",
+    "oracle.py": "b927ad8c8b9aeca463ce875feee8933bdff43af5f8c229a18f97ac3b4470a13c",
     "pure_blake3.py": "11735f50be9f369cc4148ae41f14ede97de850120e90176e862f8e0907abe139",
     "pure_blake3.LICENSE": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
     "requirements.txt": "36fa2d0406972eb5f653e3968186145342022f43ea9cd5c0114e31cc30ff4fd2",

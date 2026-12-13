@@ -10,6 +10,33 @@ pub(crate) const RELAY_TRUST_SNAPSHOT_CACHE_FILE_ENV: &str =
     "RAMFLUX_RELAY_TRUST_SNAPSHOT_CACHE_FILE";
 pub(crate) const RELAY_TRUST_SNAPSHOT_REFRESH_INTERVAL_ENV: &str =
     "RAMFLUX_RELAY_TRUST_SNAPSHOT_REFRESH_INTERVAL_SECONDS";
+pub(crate) const RELAY_CLIENT_QUIC_DISPATCH_MAX_ENV: &str =
+    "RAMFLUX_RELAY_CLIENT_QUIC_DISPATCH_MAX";
+/// Default bound on concurrently running client QUIC dispatches (verify + store commit). Sized to the
+/// point where the batching commit writer stops gaining throughput, so more concurrency only adds
+/// blocking threads and memory.
+pub(crate) const RELAY_CLIENT_QUIC_DISPATCH_MAX_DEFAULT: usize = 32;
+
+/// Resolves the client QUIC dispatch bound: unset yields the default; a positive integer overrides;
+/// `0` or a non-parseable value fails startup instead of silently falling back.
+pub(crate) fn relay_client_quic_dispatch_max() -> anyhow::Result<usize> {
+    parse_relay_client_quic_dispatch_max(
+        ramflux_node_core::environment::var(RELAY_CLIENT_QUIC_DISPATCH_MAX_ENV).ok().as_deref(),
+    )
+}
+
+pub(crate) fn parse_relay_client_quic_dispatch_max(raw: Option<&str>) -> anyhow::Result<usize> {
+    let Some(raw) = raw else {
+        return Ok(RELAY_CLIENT_QUIC_DISPATCH_MAX_DEFAULT);
+    };
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value > 0 && *value <= tokio::sync::Semaphore::MAX_PERMITS)
+        .ok_or_else(|| {
+            anyhow::anyhow!("{RELAY_CLIENT_QUIC_DISPATCH_MAX_ENV} must be a positive integer")
+        })
+}
 
 #[cfg(feature = "itest-media-udp")]
 pub(crate) fn relay_service_key(

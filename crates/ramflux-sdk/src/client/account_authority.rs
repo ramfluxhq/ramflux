@@ -33,6 +33,15 @@ impl RamfluxClient {
         Ok(ramflux_protocol::encode_base64url(root.signing_key.verifying_key().to_bytes()))
     }
 
+    /// False only on a paired sibling of a born account; accounts without custody state keep
+    /// the single-device behaviour.
+    pub(crate) fn signs_contact_consent_locally(&self) -> Result<bool, SdkError> {
+        match self.born_v3_account.as_deref() {
+            Some(account) => account.signs_contact_consent_locally(),
+            None => Ok(true),
+        }
+    }
+
     pub(crate) fn own_custody_device(
         &self,
         device: &str,

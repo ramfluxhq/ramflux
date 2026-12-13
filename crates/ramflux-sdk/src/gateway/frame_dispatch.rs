@@ -10,7 +10,9 @@ pub(crate) enum FrameKind {
     PushRouteRegistered,
     PushRouteRefused,
     PushRouteDeregistered,
+    PushRouteTested,
     VoiceLease,
+    TurnCredentials,
     Attachment,
     SessionEstablished,
     Deliver,
@@ -21,6 +23,10 @@ pub(crate) enum FrameKind {
     PrincipalManifest,
     PrekeyPublished,
     Prekey,
+    KeyPackagePublished,
+    KeyPackageStatus,
+    KeyPackages,
+    DmOrder,
     RelayTokenV3Issued,
     Ack,
     Cursor,
@@ -29,6 +35,8 @@ pub(crate) enum FrameKind {
     Heartbeat,
     Drain,
     InBandWake,
+    NotificationsCleared,
+    PushKeyset,
     Ephemeral,
     EphemeralResult,
     Close,
@@ -36,6 +44,9 @@ pub(crate) enum FrameKind {
     Resync,
     CallResolved,
     GrantRenewed,
+    GroupOpened,
+    GroupReply,
+    GroupLogGrew,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +64,9 @@ impl FrameKind {
             GatewayServerFrame::PushRouteRegistered { .. } => Self::PushRouteRegistered,
             GatewayServerFrame::PushRouteRefused { .. } => Self::PushRouteRefused,
             GatewayServerFrame::PushRouteDeregistered { .. } => Self::PushRouteDeregistered,
+            GatewayServerFrame::PushRouteTested { .. } => Self::PushRouteTested,
             GatewayServerFrame::VoiceLease { .. } => Self::VoiceLease,
+            GatewayServerFrame::TurnCredentials { .. } => Self::TurnCredentials,
             GatewayServerFrame::Attachment { .. } => Self::Attachment,
             GatewayServerFrame::SessionEstablished { .. } => Self::SessionEstablished,
             GatewayServerFrame::Deliver { .. } => Self::Deliver,
@@ -66,6 +79,10 @@ impl FrameKind {
             GatewayServerFrame::PrincipalManifest { .. } => Self::PrincipalManifest,
             GatewayServerFrame::PrekeyPublished { .. } => Self::PrekeyPublished,
             GatewayServerFrame::Prekey { .. } => Self::Prekey,
+            GatewayServerFrame::KeyPackagePublished { .. } => Self::KeyPackagePublished,
+            GatewayServerFrame::KeyPackageStatus { .. } => Self::KeyPackageStatus,
+            GatewayServerFrame::KeyPackages { .. } => Self::KeyPackages,
+            GatewayServerFrame::DmOrder { .. } => Self::DmOrder,
             GatewayServerFrame::RelayTokenV3Issued { .. } => Self::RelayTokenV3Issued,
             GatewayServerFrame::Ack { .. } => Self::Ack,
             GatewayServerFrame::Cursor { .. } => Self::Cursor,
@@ -74,11 +91,16 @@ impl FrameKind {
             GatewayServerFrame::Heartbeat { .. } => Self::Heartbeat,
             GatewayServerFrame::Drain { .. } => Self::Drain,
             GatewayServerFrame::InBandWake { .. } => Self::InBandWake,
+            GatewayServerFrame::NotificationsCleared {} => Self::NotificationsCleared,
+            GatewayServerFrame::PushKeyset { .. } => Self::PushKeyset,
             GatewayServerFrame::Ephemeral { .. } => Self::Ephemeral,
             GatewayServerFrame::EphemeralResult { .. } => Self::EphemeralResult,
             GatewayServerFrame::Close { .. } => Self::Close,
             GatewayServerFrame::CallResolved { .. } => Self::CallResolved,
             GatewayServerFrame::GrantRenewed { .. } => Self::GrantRenewed,
+            GatewayServerFrame::GroupOpened { .. } => Self::GroupOpened,
+            GatewayServerFrame::GroupReply { .. } => Self::GroupReply,
+            GatewayServerFrame::GroupLogGrew { .. } => Self::GroupLogGrew,
         }
     }
 
@@ -92,17 +114,22 @@ impl FrameKind {
 
     pub(crate) const fn class(self) -> FrameClass {
         match self {
-            Self::PushRouteRegistered | Self::PushRouteRefused | Self::PushRouteDeregistered => {
-                FrameClass::PushRoute
-            }
+            Self::PushRouteRegistered
+            | Self::PushRouteRefused
+            | Self::PushRouteDeregistered
+            | Self::PushRouteTested => FrameClass::PushRoute,
             Self::Deliver
             | Self::InBandWake
+            | Self::NotificationsCleared
+            | Self::PushKeyset
             | Self::Resync
             | Self::Ephemeral
-            | Self::CallResolved => FrameClass::Event,
+            | Self::CallResolved
+            | Self::GroupLogGrew => FrameClass::Event,
             Self::Drain | Self::Close => FrameClass::Terminal,
             Self::SessionEstablished => FrameClass::Unexpected,
             Self::VoiceLease
+            | Self::TurnCredentials
             | Self::Attachment
             | Self::ForwardAck
             | Self::OwnDeviceFanout
@@ -111,6 +138,10 @@ impl FrameKind {
             | Self::PrincipalManifest
             | Self::PrekeyPublished
             | Self::Prekey
+            | Self::KeyPackagePublished
+            | Self::KeyPackageStatus
+            | Self::KeyPackages
+            | Self::DmOrder
             | Self::RelayTokenV3Issued
             | Self::Ack
             | Self::Cursor
@@ -118,7 +149,9 @@ impl FrameKind {
             | Self::Nack
             | Self::Heartbeat
             | Self::EphemeralResult
-            | Self::GrantRenewed => FrameClass::Reply,
+            | Self::GrantRenewed
+            | Self::GroupOpened
+            | Self::GroupReply => FrameClass::Reply,
         }
     }
 }
@@ -136,9 +169,13 @@ pub(crate) enum ExpectedReply {
     PublishPrekey,
     Manifest,
     Prekey,
-
+    PublishKeyPackages,
+    KeyPackageStatus,
+    FetchKeyPackages,
+    DmOrder,
     RelayTokenV3,
     VoiceLease,
+    TurnCredentials,
     Attachment,
     PushRoute,
     GrantRenew,
@@ -164,15 +201,20 @@ impl ExpectedReply {
             Self::PublishPrekey => matches!(kind, FrameKind::PrekeyPublished),
             Self::Manifest => matches!(kind, FrameKind::PrincipalManifest),
             Self::Prekey => matches!(kind, FrameKind::Prekey),
-
+            Self::PublishKeyPackages => matches!(kind, FrameKind::KeyPackagePublished),
+            Self::KeyPackageStatus => matches!(kind, FrameKind::KeyPackageStatus),
+            Self::FetchKeyPackages => matches!(kind, FrameKind::KeyPackages),
+            Self::DmOrder => matches!(kind, FrameKind::DmOrder),
             Self::RelayTokenV3 => matches!(kind, FrameKind::RelayTokenV3Issued),
             Self::VoiceLease => matches!(kind, FrameKind::VoiceLease),
+            Self::TurnCredentials => matches!(kind, FrameKind::TurnCredentials),
             Self::Attachment => matches!(kind, FrameKind::Attachment),
             Self::PushRoute => matches!(
                 kind,
                 FrameKind::PushRouteRegistered
                     | FrameKind::PushRouteRefused
                     | FrameKind::PushRouteDeregistered
+                    | FrameKind::PushRouteTested
             ),
             Self::GrantRenew => matches!(kind, FrameKind::GrantRenewed),
         }

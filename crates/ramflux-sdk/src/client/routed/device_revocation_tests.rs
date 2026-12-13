@@ -68,7 +68,7 @@ async fn revoking_the_current_device_clears_all_pairs_and_fences_pair_traffic() 
         bob.receive(first.envelope, 1).await?;
         let incoming = entry(&carol, &bob, &text(&carol, &bob, "revoked-local-incoming")?)?;
         assert!(
-            bob.client.open_routed(&incoming, &bob.config.device_id).is_ok(),
+            bob.client.open_routed_for_apply(&incoming, &bob.config.device_id).is_ok(),
             "test: the pending packet was invalid before revocation"
         );
         let own = bob.client.owned_device_identity()?;
@@ -288,7 +288,7 @@ mod published_authority {
             local.receive(first.envelope, 1).await?;
             let incoming = entry(&peer, &local, &text(&peer, &local, "pending valid Message")?)?;
             assert!(
-                local.client.open_routed(&incoming, &local.config.device_id).is_ok(),
+                local.client.open_routed_for_apply(&incoming, &local.config.device_id).is_ok(),
                 "the pending packet was invalid before revocation"
             );
             let own = local.client.owned_device_identity()?;

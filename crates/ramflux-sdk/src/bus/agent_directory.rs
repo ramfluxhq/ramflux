@@ -139,6 +139,8 @@ fn wire_hosted(custodian: &str, row: &HostedAgent) -> g::AgentRecord {
         access: None,
         role: String::new(),
         base: None,
+        parent: None,
+        children: Vec::new(),
     }
 }
 

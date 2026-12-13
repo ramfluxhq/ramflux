@@ -20,11 +20,12 @@ async fn native_rekey() -> TestResult {
         &source.client.own_account_anchor()?,
         &peer.client.own_account_anchor()?,
     )?;
-    let (original, _) =
-        sibling_erasure::authored(&source, &mut peer, &conversation, "rekey-original").await?;
+    let (original, _, captured) =
+        sibling_erasure::authored_capture(&source, &mut peer, &conversation, "rekey-original")
+            .await?;
     let mut own = source.enroll_sibling("native-copy-rekey", "sibling").await?;
-    sibling_erasure::contact(&source, &peer, &mut own, &conversation).await?;
-    sibling_erasure::deliver(&source, &mut own, original.clone()).await?;
+    captured.admit_and_refuse(&source, &peer, &own)?;
+    assert!(captured.import(&source, &own)?, "late sibling must import real history before rekey");
     assert_eq!(own.client.direct_messages(&conversation)?.len(), 1);
     let source_identity = source.client.owned_device_identity()?;
     let target_identity = own.client.owned_device_identity()?;
@@ -46,22 +47,26 @@ async fn native_rekey() -> TestResult {
     )?;
     let packet_key = "own-device/committed-packet/rekey-packet";
     receipts::remember(db, packet_key, "packet-fingerprint", created_at + 900, false, created_at)?;
-    let fences = replay_rows(db, "own-device/sent-event/")?;
-    let bodies = replay_rows(db, "own-device/sent-event-body/")?;
-    assert_eq!(fences.len(), 1, "test: native copy must calibrate a real replay fence");
+    let fences = replay_rows(db, "routed/origin-evidence/")?;
+    let bodies = replay_rows(db, "routed/generated-identity/")?;
+    assert_eq!(fences.len(), 1, "test: history import must calibrate an actual durable origin row");
     let mut last_key = None;
     let mut provider = ramflux_storage::LocalVaultKeyWrappingProvider::new([8; 32]);
     for stage in 0..3 {
         rekey_stage(&mut own, &mut last_key, &mut provider, stage)?;
-        sibling_erasure::deliver(&source, &mut own, original.clone()).await?;
+        assert!(
+            !captured.import(&source, &own)?,
+            "rekey must preserve the history replay decision"
+        );
+        captured.assert_refused(&own, &peer.client.own_account_anchor()?)?;
         assert_eq!(
             own.client.direct_messages(&conversation)?.len(),
             1,
-            "a new genuine enclosing copy after rekey must not project a duplicate",
+            "a valid history item after rekey must not project a duplicate",
         );
         let db = own.client.account_db()?;
-        assert_eq!(replay_rows(db, "own-device/sent-event/")?, fences);
-        assert_eq!(replay_rows(db, "own-device/sent-event-body/")?, bodies);
+        assert_eq!(replay_rows(db, "routed/origin-evidence/")?, fences);
+        assert_eq!(replay_rows(db, "routed/generated-identity/")?, bodies);
         assert_receipt_replay(
             db,
             &receipt_key,
@@ -79,10 +84,17 @@ async fn native_rekey() -> TestResult {
         );
         assert_eq!(db.own_sent_replay_claim(&source_identity, &original.envelope_id)?, claim);
     }
-    let (fresh, _) =
-        sibling_erasure::authored(&source, &mut peer, &conversation, "rekey-fresh-original")
-            .await?;
-    sibling_erasure::deliver(&source, &mut own, fresh).await?;
+    let (_, _, fresh) = sibling_erasure::authored_capture(
+        &source,
+        &mut peer,
+        &conversation,
+        "rekey-fresh-original",
+    )
+    .await?;
+    assert!(
+        fresh.import(&source, &own)?,
+        "a fresh independently evidenced event must still import"
+    );
     assert_eq!(own.client.direct_messages(&conversation)?.len(), 2);
     Ok(())
 }

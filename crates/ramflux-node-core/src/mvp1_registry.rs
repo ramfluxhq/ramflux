@@ -178,6 +178,10 @@ pub struct DeviceManifestResponse {
     /// The fence scan `agent_hosts_of` is the source. Absent on a legacy manifest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosted_agents: Vec<HostedAgentDirectoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_cost: Option<Box<ramflux_protocol::send_cost::SignedSendCostParameters>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<Box<ramflux_protocol::account_reach::ReachRecord>>,
 }
 
 /// One agent the node still hosts for the account that owns this manifest.
@@ -918,6 +922,8 @@ impl IdentityRegistry {
             devices,
             agent_lifecycle: None,
             hosted_agents: Vec::new(),
+            send_cost: None,
+            reach: None,
         })
     }
 

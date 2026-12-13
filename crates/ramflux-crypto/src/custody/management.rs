@@ -84,7 +84,23 @@ impl SelfSigningKey {
         device_id: &str,
         now: u64,
     ) -> Result<Envelope<DeviceSet>, CryptoError> {
-        let mut body = Self::next_body(current, now)?;
+        let revision = decode_epoch(current.envelope().body.device_set_epoch)?
+            .1
+            .checked_add(1)
+            .ok_or_else(|| reject("custody revision exhausted"))?;
+        self.revoke_device_at_revision(current, device_id, now, revision)
+    }
+    /// Build at a revision reserved durably by the account writer before signing.
+    /// # Errors
+    /// Rejects invalid authority, time, revision or operation fields.
+    pub fn revoke_device_at_revision(
+        &self,
+        current: &VerifiedRecord,
+        device_id: &str,
+        now: u64,
+        revision: u64,
+    ) -> Result<Envelope<DeviceSet>, CryptoError> {
+        let mut body = Self::next_body_at_revision(current, now, revision)?;
         let device = body
             .devices
             .iter_mut()
@@ -112,7 +128,24 @@ impl SelfSigningKey {
         message_layer: SignedLayerDeclaration,
         now: u64,
     ) -> Result<Envelope<DeviceSet>, CryptoError> {
-        let mut body = Self::next_body(current, now)?;
+        let revision = decode_epoch(current.envelope().body.device_set_epoch)?
+            .1
+            .checked_add(1)
+            .ok_or_else(|| reject("custody revision exhausted"))?;
+        self.enroll_device_at_revision(current, certificate, message_layer, now, revision)
+    }
+    /// Build at a revision reserved durably by the account writer before signing.
+    /// # Errors
+    /// Rejects invalid authority, time, revision or operation fields.
+    pub fn enroll_device_at_revision(
+        &self,
+        current: &VerifiedRecord,
+        certificate: Envelope<BranchCertificate>,
+        message_layer: SignedLayerDeclaration,
+        now: u64,
+        revision: u64,
+    ) -> Result<Envelope<DeviceSet>, CryptoError> {
+        let mut body = Self::next_body_at_revision(current, now, revision)?;
         let branch = &certificate.body;
         if body.devices.len() >= MAX_ENROLLMENT_ROSTER
             || current.revoked_ids().contains(&branch.device_id)
@@ -161,7 +194,24 @@ impl SelfSigningKey {
         message_layer: SignedLayerDeclaration,
         now: u64,
     ) -> Result<Envelope<DeviceSet>, CryptoError> {
-        let mut body = Self::next_body(current, now)?;
+        let revision = decode_epoch(current.envelope().body.device_set_epoch)?
+            .1
+            .checked_add(1)
+            .ok_or_else(|| reject("custody revision exhausted"))?;
+        self.endorse_device_layer_at_revision(current, device_id, message_layer, now, revision)
+    }
+    /// Build at a revision reserved durably by the account writer before signing.
+    /// # Errors
+    /// Rejects invalid authority, time, revision or operation fields.
+    pub fn endorse_device_layer_at_revision(
+        &self,
+        current: &VerifiedRecord,
+        device_id: &str,
+        message_layer: SignedLayerDeclaration,
+        now: u64,
+        revision: u64,
+    ) -> Result<Envelope<DeviceSet>, CryptoError> {
+        let mut body = Self::next_body_at_revision(current, now, revision)?;
         let device = body
             .devices
             .iter_mut()
@@ -187,18 +237,20 @@ impl SelfSigningKey {
         self.sign_record(body)
     }
 
-    fn next_body(current: &VerifiedRecord, now: u64) -> Result<DeviceSet, CryptoError> {
+    pub(super) fn next_body_at_revision(
+        current: &VerifiedRecord,
+        now: u64,
+        reserved: u64,
+    ) -> Result<DeviceSet, CryptoError> {
         let mut body = current.envelope().body.clone();
         let (range, revision) = decode_epoch(body.device_set_epoch)?;
         if now < body.issued_at || now > ramflux_protocol::MAX_SAFE_JSON_INTEGER {
             return Err(reject("custody management time rollback"));
         }
-        body.device_set_epoch = encode_epoch(
-            range,
-            revision
-                .checked_add(1)
-                .ok_or_else(|| reject("custody range exhausted; master re-attestation required"))?,
-        )?;
+        if reserved <= revision {
+            return Err(reject("custody reserved revision rollback"));
+        }
+        body.device_set_epoch = encode_epoch(range, reserved)?;
         body.previous_record_hash = Some(object_hash(current.envelope())?);
         body.issued_at = now;
         Ok(body)

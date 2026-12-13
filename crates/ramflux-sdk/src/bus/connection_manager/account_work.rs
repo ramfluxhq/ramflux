@@ -71,11 +71,33 @@ impl ReceiveTurn {
 }
 
 pub(crate) enum AccountWork {
+    Stamped {
+        stamp: crate::client::call::signal_trace::Queued,
+        work: Box<AccountWork>,
+    },
+    GroupPoll {
+        generation: u64,
+        notices: Vec<[u8; 32]>,
+        foreground: bool,
+        reply: oneshot::Sender<()>,
+    },
     Fatal {
         generation: u64,
         error: SdkError,
     },
     Courier(crate::bus::couriers::writer::Checkpoint),
+    EnsureDm {
+        generation: u64,
+        anchor: Option<(String, String)>,
+        manifest: Option<Box<crate::SdkDeviceManifestResponse>>,
+        class: super::CallClass,
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
+    PrepareMlsReceive {
+        generation: u64,
+        entry: Box<crate::GatewayInboxEntry>,
+        reply: oneshot::Sender<Result<(), SdkError>>,
+    },
     Contacts(Box<crate::client::contact_requests::ContactWork>),
     OwnCopy(Box<crate::bus::own_device_copy::OwnCopyWork>),
     Receipts(Box<crate::bus::delivery_receipts::ReceiptWork>),
@@ -177,4 +199,101 @@ pub(crate) enum AccountWork {
         generation: u64,
         error: SdkError,
     },
+}
+
+/// Stamps the existing bounded mailbox without changing its capacity or send semantics.
+#[derive(Clone)]
+pub(crate) struct WorkSender {
+    sender: tokio::sync::mpsc::Sender<AccountWork>,
+    label: Option<&'static str>,
+}
+impl From<tokio::sync::mpsc::Sender<AccountWork>> for WorkSender {
+    fn from(sender: tokio::sync::mpsc::Sender<AccountWork>) -> Self {
+        Self { sender, label: None }
+    }
+}
+impl WorkSender {
+    pub(crate) fn channel(capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<AccountWork>) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
+        (sender.into(), receiver)
+    }
+    pub(crate) fn named(mut self, label: &'static str) -> Self {
+        self.label = Some(label);
+        self
+    }
+    pub(crate) async fn send(
+        &self,
+        work: AccountWork,
+    ) -> Result<(), Box<tokio::sync::mpsc::error::SendError<AccountWork>>> {
+        let work = if let Some(stamp) = crate::client::call::signal_trace::Queued::new(
+            self.label.unwrap_or_else(|| work.kind()),
+        ) {
+            AccountWork::Stamped { stamp, work: Box::new(work) }
+        } else {
+            work
+        };
+        self.sender.send(work).await.map_err(|error| {
+            let work = match error.0 {
+                AccountWork::Stamped { work, .. } => *work,
+                other => other,
+            };
+            Box::new(tokio::sync::mpsc::error::SendError(work))
+        })
+    }
+}
+impl AccountWork {
+    pub(crate) fn peek(&self) -> &Self {
+        match self {
+            Self::Stamped { work, .. } => work,
+            other => other,
+        }
+    }
+    pub(crate) fn take_stamp(self) -> (Self, Option<crate::client::call::signal_trace::Queued>) {
+        match self {
+            Self::Stamped { stamp, work } => (*work, Some(stamp)),
+            other => (other, None),
+        }
+    }
+    pub(crate) fn kind(&self) -> &'static str {
+        match self.peek() {
+            Self::GroupPoll { .. } => "GroupPoll",
+            Self::Fatal { .. } => "Fatal",
+            Self::Courier(_) => "Courier",
+            Self::EnsureDm { .. } => "EnsureDm",
+            Self::PrepareMlsReceive { .. } => "PrepareMlsReceive",
+            Self::Contacts(_) => "Contacts",
+            Self::OwnCopy(_) => "OwnCopy",
+            Self::Receipts(_) => "Receipts",
+            Self::Directory(work) => match work.as_ref() {
+                crate::bus::couriers::directory::DirectoryWork::HeadRefresh(_) => "Directory_head",
+                crate::bus::couriers::directory::DirectoryWork::PrepareBackfill { .. } => {
+                    "Directory_prepare_backfill"
+                }
+                crate::bus::couriers::directory::DirectoryWork::ApplyBackfill { .. } => {
+                    "Directory_apply_backfill"
+                }
+                crate::bus::couriers::directory::DirectoryWork::PrepareSafety { .. } => {
+                    "Directory_prepare_safety"
+                }
+                crate::bus::couriers::directory::DirectoryWork::ApplySafety { .. } => {
+                    "Directory_apply_safety"
+                }
+            },
+            Self::PrepareReceiveEpoch { .. } => "PrepareReceiveEpoch",
+            Self::ResetReceiveEpoch { .. } => "ResetReceiveEpoch",
+            Self::PrepareReceive { .. } => "PrepareReceive",
+            Self::ApplyPage { .. } => "ApplyPage",
+            Self::SettleRetained { .. } => "SettleRetained",
+            Self::AckPermit { .. } => "AckPermit",
+            Self::AckResults { .. } => "AckResults",
+            Self::AckFlush { .. } => "AckFlush",
+            Self::ReceiveObservation { .. } => "ReceiveObservation",
+            Self::StageIntake { .. } => "StageIntake",
+            Self::Metadata { .. } => "Metadata",
+            Self::Prepare { .. } => "Prepare",
+            Self::Connected { .. } => "Connected",
+            Self::Failed { .. } => "Failed",
+            Self::Stamped { .. } => "Stamped",
+        }
+    }
 }

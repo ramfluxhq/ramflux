@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-#![allow(unused_imports)]
-#![allow(clippy::wildcard_imports)]
-use super::*;
+//! `rf group` — one subcommand per `group.*` method. The handler prints bus JSON.
+
 use clap::{Args, Subcommand};
 
-use std::path::PathBuf;
 #[derive(Args)]
 pub(crate) struct GroupCommand {
     #[command(subcommand)]
@@ -16,251 +14,370 @@ pub(crate) struct GroupCommand {
 #[derive(Subcommand)]
 pub(crate) enum GroupAction {
     Create(GroupCreate),
-    Rename(GroupRename),
+    List(GroupList),
+    Info(GroupScoped),
+    Members(GroupPage),
+    Invite(GroupInvite),
+    /// `rf group join --account --link` or `rf group join --account pending`.
+    Join(GroupJoin),
+    Requests(GroupRequests),
     Send(GroupSend),
-    Read(GroupRead),
-    Message(GroupMessageCommand),
-    List(AccountSelector),
-    Members(GroupMembers),
-    Member(GroupMemberCommand),
-    Role(GroupRoleCommand),
-    Disappearing(GroupDisappearingCommand),
-    Mute(GroupMute),
+    History(GroupHistory),
+    Refresh(GroupRefresh),
+    #[command(name = "mark_read")]
+    MarkRead(GroupMarkRead),
+    Message(GroupMessage),
+    Leave(GroupScoped),
+    Member(GroupMember),
+    Owner(GroupOwner),
+    /// Dissolve the group (owner only).
+    Dissolve(GroupDissolve),
+    Bans(GroupBans),
+    Role(GroupRole),
+    Settings(GroupSettings),
+    #[command(name = "catch_up")]
+    CatchUp(GroupCatchUp),
+    Void(GroupVoid),
 }
 
 #[derive(Args)]
-pub(crate) struct GroupRename {
-    #[arg(allow_hyphen_values = true, long)]
+pub(crate) struct AccountOnly {
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) account: String,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupScoped {
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
     #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) name: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) request_id: Option<String>,
+    pub(crate) group_id: String,
 }
 
 #[derive(Args)]
 pub(crate) struct GroupCreate {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
     #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) creator: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) creator_signing_public_key: Option<String>,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) creator_target_delivery: Option<String>,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) member: Vec<String>,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) member_target_delivery: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct GroupMembers {
-    #[arg(allow_hyphen_values = true, long)]
     pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-}
-
-#[derive(Args)]
-pub(crate) struct GroupMemberCommand {
-    #[command(subcommand)]
-    pub(crate) action: GroupMemberAction,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum GroupMemberAction {
-    Add(Box<GroupMemberAdd>),
-    Kick(GroupMemberKick),
-    Remove(GroupMemberRemove),
-    List(GroupMembers),
-}
-
-#[derive(Args)]
-pub(crate) struct GroupMemberAdd {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) member_device: String,
-    #[arg(long, default_value = "member")]
-    pub(crate) role: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) member_signing_public_key: Option<String>,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) member_principal_commitment: Option<String>,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) target_delivery: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct GroupMemberRemove {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) actor: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) member_device: String,
-}
-
-#[derive(Args)]
-pub(crate) struct GroupMemberKick {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) actor: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) member_device: String,
     #[arg(long)]
-    pub(crate) reason: Option<String>,
+    pub(crate) name: String,
+    #[arg(long, default_value_t = 1000)]
+    pub(crate) tier: u64,
+    #[arg(long, default_value_t = false)]
+    pub(crate) approval: bool,
 }
 
 #[derive(Args)]
-pub(crate) struct GroupMessageCommand {
+pub(crate) struct GroupList {
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) account: String,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) cursor: Option<String>,
+    #[arg(long)]
+    pub(crate) limit: Option<u32>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupPage {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) cursor: Option<String>,
+    #[arg(long)]
+    pub(crate) limit: Option<u32>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupInvite {
     #[command(subcommand)]
-    pub(crate) action: GroupMessageAction,
+    pub(crate) action: InviteAction,
 }
 
 #[derive(Subcommand)]
-pub(crate) enum GroupMessageAction {
-    Delete(GroupMessageDelete),
+pub(crate) enum InviteAction {
+    Create(InviteCreate),
+    Revoke(InviteRevoke),
+    List(GroupScoped),
 }
 
 #[derive(Args)]
-pub(crate) struct GroupMessageDelete {
-    #[arg(allow_hyphen_values = true, long)]
+pub(crate) struct InviteCreate {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long)]
+    pub(crate) max_uses: Option<u32>,
+    #[arg(long)]
+    pub(crate) ttl_s: Option<u64>,
+}
+
+#[derive(Args)]
+pub(crate) struct InviteRevoke {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) invite_id: String,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupJoin {
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
     #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
+    pub(crate) link: Option<String>,
+    #[command(subcommand)]
+    pub(crate) pending: Option<JoinPending>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum JoinPending {
+    #[command(name = "pending")]
+    Pending,
+    /// Cancel a pending join request: `rf group join --account A cancel --request-id R`.
+    Cancel(JoinCancel),
+}
+
+#[derive(Args)]
+pub(crate) struct JoinCancel {
     #[arg(long, allow_hyphen_values = true)]
-    pub(crate) message: String,
-    #[arg(long = "scope", alias = "delete-scope", default_value = "everyone", value_parser = ["local", "everyone"])]
-    pub(crate) delete_scope: String,
-    /// Local retry token; the SDK allocates the generated Delete event.
+    pub(crate) request_id: String,
+    /// Retry identity; a fresh one is generated when omitted.
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) operation_id: Option<String>,
 }
 
 #[derive(Args)]
-pub(crate) struct GroupRoleCommand {
+pub(crate) struct GroupRequests {
     #[command(subcommand)]
-    pub(crate) action: GroupRoleAction,
+    pub(crate) action: RequestsAction,
 }
 
 #[derive(Subcommand)]
-pub(crate) enum GroupRoleAction {
-    Set(GroupRoleSet),
+pub(crate) enum RequestsAction {
+    List(GroupPage),
+    Approve(RequestId),
+    Decline(RequestId),
 }
 
 #[derive(Args)]
-pub(crate) struct GroupRoleSet {
-    #[arg(allow_hyphen_values = true, long)]
+pub(crate) struct RequestId {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) request_id: String,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupSend {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long)]
+    pub(crate) text: Option<String>,
+    #[arg(long)]
+    pub(crate) card_json: Option<String>,
+    /// Generated `MediaRef` JSON for already sealed, locally owned group files.
+    #[arg(long, requires = "operation_id", conflicts_with_all = ["prepare", "attach", "card_json"])]
+    pub(crate) media: Option<String>,
+    /// Stream this file through the shared attachment prepare pipeline.
+    #[arg(long, requires = "operation_id", conflicts_with_all = ["media", "prepare", "card_json"])]
+    pub(crate) attach: Vec<std::path::PathBuf>,
+    #[arg(long, requires = "operation_id", conflicts_with_all = ["media", "attach", "card_json"], allow_hyphen_values = true)]
+    pub(crate) prepare: Vec<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) operation_id: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) reply_to: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) mention: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupHistory {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long)]
+    pub(crate) after_log_seq: Option<u64>,
+    #[arg(long)]
+    pub(crate) before_log_seq: Option<u64>,
+    #[arg(long)]
+    pub(crate) limit: Option<u32>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupRefresh {
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) account: String,
     #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) actor: String,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) member_device: String,
+    pub(crate) group_id: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupMarkRead {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long)]
+    pub(crate) log_seq: u64,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupMessage {
+    #[command(subcommand)]
+    pub(crate) action: MessageAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum MessageAction {
+    Delete(MessageDelete),
+    Edit(MessageEdit),
+    React(MessageReact),
+}
+
+#[derive(Args)]
+pub(crate) struct MessageDelete {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) post_id: String,
+}
+
+#[derive(Args)]
+pub(crate) struct MessageEdit {
+    #[command(flatten)]
+    pub(crate) target: MessageDelete,
+    #[arg(long)]
+    pub(crate) text: String,
+    #[arg(long)]
+    pub(crate) expected_revision: u64,
+}
+
+#[derive(Args)]
+pub(crate) struct MessageReact {
+    #[command(flatten)]
+    pub(crate) target: MessageDelete,
+    #[arg(long)]
+    pub(crate) token: String,
+    #[arg(long, default_value_t = false)]
+    pub(crate) remove: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupMember {
+    #[command(subcommand)]
+    pub(crate) action: MemberAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum MemberAction {
+    Remove(MemberAnchor),
+    Ban(MemberAnchor),
+    Unban(MemberAnchor),
+}
+
+#[derive(Args)]
+pub(crate) struct GroupOwner {
+    #[command(subcommand)]
+    pub(crate) action: OwnerAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum OwnerAction {
+    Transfer(OwnerTransfer),
+}
+
+#[derive(Args)]
+pub(crate) struct OwnerTransfer {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    /// Account anchor of the new owner (an active member).
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) to: String,
+    /// Retry identity; a fresh one is generated when omitted.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) operation_id: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupDissolve {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    /// Retry identity; a fresh one is generated when omitted.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) operation_id: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupBans {
+    #[command(subcommand)]
+    pub(crate) action: BansAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BansAction {
+    List(GroupPage),
+}
+
+#[derive(Args)]
+pub(crate) struct MemberAnchor {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) anchor: String,
+}
+
+#[derive(Args)]
+pub(crate) struct GroupRole {
+    #[command(subcommand)]
+    pub(crate) action: RoleAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RoleAction {
+    Set(RoleSet),
+}
+
+#[derive(Args)]
+pub(crate) struct RoleSet {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) anchor: String,
     #[arg(long)]
     pub(crate) role: String,
 }
 
 #[derive(Args)]
-pub(crate) struct GroupDisappearingCommand {
+pub(crate) struct GroupSettings {
     #[command(subcommand)]
-    pub(crate) action: GroupDisappearingAction,
+    pub(crate) action: SettingsAction,
 }
 
 #[derive(Subcommand)]
-pub(crate) enum GroupDisappearingAction {
-    Set(GroupDisappearingSet),
-    Expire(GroupDisappearingExpire),
+pub(crate) enum SettingsAction {
+    Set(SettingsSet),
 }
 
 #[derive(Args)]
-pub(crate) struct GroupDisappearingSet {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
+pub(crate) struct SettingsSet {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
     #[arg(long)]
-    pub(crate) ttl_secs: i64,
+    pub(crate) name: Option<String>,
+    #[arg(long)]
+    pub(crate) approval: Option<bool>,
+    #[arg(long)]
+    pub(crate) push: Option<String>,
 }
 
 #[derive(Args)]
-pub(crate) struct GroupDisappearingExpire {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(long)]
-    pub(crate) now: Option<i64>,
+pub(crate) struct GroupCatchUp {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
+    #[arg(long, default_value_t = false)]
+    pub(crate) skip: bool,
 }
 
 #[derive(Args)]
-pub(crate) struct GroupMute {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
+pub(crate) struct GroupVoid {
+    #[command(flatten)]
+    pub(crate) group: GroupScoped,
     #[arg(long)]
-    pub(crate) unmute: bool,
-    #[arg(long)]
-    pub(crate) mute_until: Option<i64>,
-}
-
-#[derive(Args)]
-pub(crate) struct GroupSend {
-    /// Prepared r4 `MediaRef` JSON, including `large_manifest`. Repeat for multiple attachments.
-    #[arg(long)]
-    pub(crate) media_ref: Vec<PathBuf>,
-    /// File to send. Repeat at most 16 times. Each file is its own prepare.
-    #[arg(long)]
-    pub(crate) attach: Vec<PathBuf>,
-    /// Retired. Present means a content refusal. The value is not read.
-    #[arg(long)]
-    pub(crate) relay_url: Option<String>,
-    /// Retired. Present means a content refusal. The value is not read.
-    #[arg(long)]
-    pub(crate) attachment_chunk_size: Option<u64>,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) conversation: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) message: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) sender: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) body: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) envelope: Option<String>,
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) source_principal: Option<String>,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) target: Option<String>,
-    #[arg(long, default_value_t = 3_600)]
-    pub(crate) ttl: u32,
-}
-
-#[derive(Args)]
-pub(crate) struct GroupRead {
-    #[arg(allow_hyphen_values = true, long)]
-    pub(crate) account: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) group: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub(crate) conversation: String,
+    pub(crate) log_seq: u64,
 }

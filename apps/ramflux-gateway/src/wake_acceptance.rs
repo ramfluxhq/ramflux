@@ -573,7 +573,7 @@ fn owner_answer_submit(
     let mut submit = crate::session::submit_fixtures::signed_submit(&runtime, i64::try_from(now)?)?;
     submit.call_ref = Some(start.body.call_ref.clone());
     submit.call_terminal = Some("answer".to_owned());
-    submit.call_context = Some(ramflux_protocol::CallSubmitContext {
+    submit.call_context = Some(Box::new(ramflux_protocol::CallSubmitContext {
         version: 1,
         call_ref: start.body.call_ref.clone(),
         start_digest: digest.into(),
@@ -584,7 +584,7 @@ fn owner_answer_submit(
             .call_session_generation
             .clone()
             .ok_or("test: call generation")?,
-    });
+    }));
     Ok((runtime, submit))
 }
 

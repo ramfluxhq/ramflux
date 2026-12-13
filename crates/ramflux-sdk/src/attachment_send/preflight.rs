@@ -68,11 +68,11 @@ pub(crate) fn measure(
     Ok(())
 }
 
-/// A manifest-level read capability is not this layout.
+/// The manifest byte carrier contains the shared file key inside the MLS plaintext.
 /// # Errors
-/// Returns `layout_invalid` when the bytes are not empty.
+/// Returns `layout_invalid` unless the shared key is exactly 32 bytes.
 pub(crate) fn manifest_capability(bytes: &[u8]) -> Result<(), Refusal> {
-    if bytes.is_empty() { Ok(()) } else { Err(Refusal::new(CODE_LAYOUT_INVALID)) }
+    if bytes.len() == 32 { Ok(()) } else { Err(Refusal::new(CODE_LAYOUT_INVALID)) }
 }
 
 fn slots(
@@ -93,8 +93,8 @@ fn slots(
                 device_id: target.device_id.clone(),
                 device_epoch: target.device_epoch,
             },
-            encrypted_key: vec![1_u8; 80],
-            format: 1,
+            encrypted_key: Vec::new(),
+            format: 2,
             grant_id: vec![1_u8; 32],
             read_capability: vec![1_u8; length],
         });
@@ -109,7 +109,8 @@ pub(super) fn capability_len(
 ) -> Result<usize, Refusal> {
     let grant = qualified_len(&target.account_anchor, &target.device_id, &target.home_node_id)?
         .saturating_add(owner_len)
-        .saturating_add(8 + 128 + 8 + 4 + 8 + 8);
+        // RFG2 adds one audience tag before the qualified device payload.
+        .saturating_add(8 + 128 + 1 + 8 + 4 + 8 + 8);
     let signed = 4 + 4 + grant + 4 + 64;
     let receipt = 4 + 4 + 32 + 8 + 4 + source.len() + 8 + 8;
     let container = 4 + receipt + 4 + 64;
@@ -142,7 +143,7 @@ fn one_ref(file: &FileBound<'_>, slots: &[MediaKeySlot]) -> Result<MediaRef, Ref
         segment_digests: digests,
         key_slots: slots.to_vec(),
         relay_origin: "node".into(),
-        read_capability: Vec::new(),
+        read_capability: vec![1; 32],
         expires_at: 1,
         retention_class: "relay_retained.v1".into(),
     };

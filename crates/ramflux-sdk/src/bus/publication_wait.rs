@@ -38,12 +38,19 @@ pub(crate) const ATTACHMENT_SEND_BUDGET: Duration = Duration::from_hours(24);
 
 /// Whether a `conversation.send` request names at least one prepared attachment.
 pub(crate) fn carries_prepares(request: &super::protocol::LocalBusFrame) -> bool {
-    request.method == "conversation.send"
+    matches!(request.method.as_str(), "conversation.send" | "group.send")
         && request
             .body
             .get("prepares")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|prepares| !prepares.is_empty())
+}
+
+pub(crate) fn carries_group_media(request: &super::protocol::LocalBusFrame) -> bool {
+    request.method == "group.send"
+        && ["prepares", "media"]
+            .iter()
+            .any(|field| request.body.get(field).is_some_and(|value| !value.is_null()))
 }
 
 pub(super) async fn dispatch(
@@ -149,7 +156,7 @@ fn ordinary(method: &str) -> bool {
     {
         return false;
     }
-    method != "account.unlock" && method != "account.backup.import"
+    method != "account.unlock"
 }
 
 fn publication_pending(error: &SdkError) -> bool {
@@ -157,8 +164,7 @@ fn publication_pending(error: &SdkError) -> bool {
     for _ in 0..4 {
         match current {
             SdkError::PairingCode("PublicationPending") => return true,
-            SdkError::GroupRefused { source, .. }
-            | SdkError::ContactUnavailable(source)
+            SdkError::ContactUnavailable(source)
             | SdkError::DirectoryAuthorityUnavailable { source, .. } => current = source,
             _ => return false,
         }

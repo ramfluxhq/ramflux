@@ -127,11 +127,11 @@
   "register_control_capture": {
     "baseline": "71320bea98a387fb1d82ebc21890dfe8e2de40d4",
     "source_sha256": {
-      "crates/ramflux-protocol/src/custody/network.rs": "4e24aaf877ba022907e4a370af220d00040b61f7e2c876dc460c8771fd5fce14",
-      "crates/ramflux-protocol/src/custody/mod.rs": "8be2144faa5b4dd7d36b39d38cceae2ef63dffc939e8c3ce808ce8c01d1ba143",
+      "crates/ramflux-protocol/src/custody/network.rs": "c729f8ac36ce0770c8e4808d9d4013a1513942d05426abca8dab062516a01d28",
+      "crates/ramflux-protocol/src/custody/mod.rs": "c9caefd6b3580f0d86c7076e0d1ce92ed6b0f077367bad822193d44b900279c8",
       "crates/ramflux-protocol/src/custody/proof.rs": "751d245a4e490c958812b1315b0a748589dfc1890b78e25770edc096c237ad94",
-      "crates/ramflux-protocol/src/custody/types.rs": "c93e27936e90c38b29ad508b0ae3d38e791a144eb5f595c2e5120b5c535b453e",
-      "crates/ramflux-protocol/src/canonical_json.rs": "4a528281de4be14bc45797864f892d9f3084a3c751d866b6f909ad4f7c2ce63b",
+      "crates/ramflux-protocol/src/custody/types.rs": "366bc2e89872345ac0c488209d9352a4d5bf21e8f25d61da80f27c1c24034ef7",
+      "crates/ramflux-protocol/src/canonical_json.rs": "66ab1cb0ba3cf35e018551f837ac21c8ef60e8b1e7b92743b218fad3a8c5b18e",
       "crates/ramflux-protocol/src/encoding.rs": "9ab3f1d5f15f5c14dd026e92e008b1197008c93e54faf271cbd9057f859b2dfb"
     },
     "method": "One-shot standalone rustc capture outside checkout. Helper function bodies canonical_json_bytes, encode_base64url, framed_hash, signing_bytes and custody_action_hash extracted verbatim with git show at baseline; exact tagged CustodyProofAction declaration retained. Unused Publish/HomeMigration payload aliases are JSON Value; error alias is boxed Error. Register payload remains its original Value. Existing cached dependency rlibs used, no Cargo invocation or product consumer added. Ed25519-dalek signs the pinned JCS proof transcript. All four byte/hash/signature assertions match independently computed Python control. DeviceRef, BindingMode and BranchProofV3 declarations are also extracted from the pin; proof serialization uses the typed body, not a JSON Value.",
@@ -165,7 +165,7 @@
   "oracle_source_sha256": "56b5cf0feb3678c5c0589efd7feb1c0cec1808c599ae5e96337afa2575da93c7",
   "design_copy": {
     "path": "docs/design/dm_bootstrap_forward_secrecy_v3.md",
-    "sha256": "5ae96d4973ee8f5542d43554559882d7251390352afc73192474678a0b7c9cf7"
+    "sha256": "824408251da152d9a9ac7ce7056337d2c2b0c80ddc6d72a9e966bd309402dce3"
   },
   "openssl_source": {
     "version": "3.5.4",

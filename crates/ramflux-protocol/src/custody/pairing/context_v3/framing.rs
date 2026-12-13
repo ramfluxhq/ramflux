@@ -12,6 +12,8 @@ pub struct ContextOfferV3 {
     pub schema: String,
     pub version: u32,
     pub common: CommonV3,
+    /// The initiator's ML-KEM-768 key in clear; it must equal the key in its revealed context.
+    pub kem_encapsulation_key: String,
 }
 impl PairingWire for ContextOfferV3 {
     const LIMIT: usize = 16_384;
@@ -21,6 +23,7 @@ impl PairingWire for ContextOfferV3 {
     fn validate(&self) -> Result<()> {
         require(self.schema == "ramflux.pairing.ContextOffer.v3" && self.version == 3, "schema")?;
         self.common.validate()?;
+        super::super::kem::encapsulation_key(&self.kem_encapsulation_key, "kem_encapsulation_key")?;
         budget(self, Self::LIMIT)
     }
 }
@@ -65,6 +68,11 @@ mod tests {
             schema: "ramflux.pairing.ContextOffer.v3".into(),
             version: 3,
             common: context.common.clone(),
+            kem_encapsulation_key: context
+                .kem
+                .encapsulation_key()
+                .ok_or("initiator kem key")?
+                .to_owned(),
         };
         let offer_bytes = offer.to_wire_bytes()?;
         assert_eq!(ContextOfferV3::from_wire_bytes(&offer_bytes)?, offer);

@@ -3,6 +3,7 @@
 
 //! Demand preemption, failure backoff, and timer priority under repeated wakes.
 use super::*;
+use tokio::sync::mpsc;
 
 async fn next_work(receiver: &mut mpsc::Receiver<AccountWork>) -> TestResult<Work> {
     let AccountWork::Directory(work) =
@@ -48,7 +49,7 @@ async fn demand_during_large_connect_sweep_refreshes_before_network_wait() -> Te
     account.gateway_config.server_name = "test-gateway".into();
     account.gateway_config.ca_cert = native.root.0.join("ca.pem");
     let handle = account.connection.as_ref().ok_or("connection")?.clone();
-    let (writer, mut receiver) = mpsc::channel(2);
+    let (writer, mut receiver) = crate::bus::connection_manager::WorkSender::channel(2);
     let child =
         tokio::spawn(run_with_triggers(handle.test_context(), writer.clone(), writer, true, false));
     let mut fetched = BTreeSet::new();
@@ -138,7 +139,7 @@ async fn repeated_demand_cannot_starve_timer_and_failed_roots_back_off() -> Test
 
     // Hold a demand Prepare while the timer becomes due and another wake queues.
     // A Prepare error must also leave the registered child alive for that timer.
-    let (writer, mut receiver) = mpsc::channel(2);
+    let (writer, mut receiver) = crate::bus::connection_manager::WorkSender::channel(2);
     let child =
         tokio::spawn(run_with_triggers(handle.test_context(), writer.clone(), writer, false, true));
     let Work::Subscribe { reply } = next_work(&mut receiver).await? else {

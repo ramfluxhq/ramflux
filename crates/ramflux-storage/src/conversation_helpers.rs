@@ -22,6 +22,7 @@ pub(crate) fn has_unread_after_read(
                FROM direct_message_projection
               WHERE conversation_id = ?1
                 AND deleted = 0
+                AND is_own = 0
                 AND (
                     created_at > (
                         SELECT created_at
@@ -43,7 +44,7 @@ pub(crate) fn has_unread_after_read(
         None => connection.query_row(
             "SELECT COUNT(*)
                FROM direct_message_projection
-              WHERE conversation_id = ?1 AND deleted = 0",
+              WHERE conversation_id = ?1 AND deleted = 0 AND is_own = 0",
             params![conversation_id],
             |row| row.get(0),
         )?,
@@ -70,7 +71,7 @@ fn generated_unread_after_read(
     };
     let identity: EventIdentity = serde_json::from_slice(&marker)?;
     let marker = order_key(&identity).map_err(|_| StorageError::AuthorizationRejected)?;
-    let mut statement = connection.prepare("SELECT a.state_json FROM direct_message_projection m LEFT JOIN runtime_actor_state a ON a.state_kind='routed/generated-identity/'||m.message_id WHERE m.conversation_id=?1 AND m.deleted=0")?;
+    let mut statement = connection.prepare("SELECT a.state_json FROM direct_message_projection m LEFT JOIN runtime_actor_state a ON a.state_kind='routed/generated-identity/'||m.message_id WHERE m.conversation_id=?1 AND m.deleted=0 AND m.is_own=0")?;
     let rows =
         statement.query_map(params![conversation], |row| row.get::<_, Option<Vec<u8>>>(0))?;
     for row in rows {

@@ -87,6 +87,8 @@ pub fn copy_full_scalar_record(
                 | CodecRule::SqlBase64 { .. }
                 | CodecRule::SqlMacSubkeys
                 | CodecRule::SqlDeviceRef
+                | CodecRule::SqlCustodyRevisionKey
+                | CodecRule::SqlCustodyRevision
         ) && *kind != CellType::Null
         {
             let count = usize::try_from(length.0).map_err(|_| invalid())?;
@@ -144,6 +146,8 @@ fn validate_scalar_schema(rule: &FamilyRule, header: &RecordHeader) -> Result<()
             CodecRule::Scalar { .. }
                 | CodecRule::SqlMacSubkeys
                 | CodecRule::SqlDeviceRef
+                | CodecRule::SqlCustodyRevisionKey
+                | CodecRule::SqlCustodyRevision
                 | CodecRule::SqlBytes { .. }
                 | CodecRule::SqlBase64 { .. }
                 | CodecRule::SqlI64 { .. }
@@ -267,6 +271,15 @@ fn validate_sql_header(codec: &CodecRule, kind: CellType, length: u64) -> Result
     let valid = match codec {
         CodecRule::SqlMacSubkeys => kind == CellType::Bytes && length == 192,
         CodecRule::SqlDeviceRef => kind == CellType::Utf8 && (1..=512).contains(&length),
+        CodecRule::SqlCustodyRevisionKey => {
+            kind == CellType::Utf8
+                && length == super::super::pairing::issued_revision::KEY_BYTES as u64
+        }
+        CodecRule::SqlCustodyRevision => {
+            kind == CellType::Bytes
+                && (1..=super::super::pairing::issued_revision::VALUE_BYTES as u64)
+                    .contains(&length)
+        }
         CodecRule::SqlBytes { length: expected, nullable } => {
             (kind == CellType::Bytes && length == expected.0)
                 || (kind == CellType::Null && *nullable && length == 0)
@@ -288,6 +301,12 @@ fn validate_sql_value(codec: &CodecRule, kind: CellType, bytes: &[u8]) -> Result
     validate_sql_header(codec, kind, bytes.len() as u64)?;
     if kind == CellType::Null {
         return Ok(());
+    }
+    if matches!(codec, CodecRule::SqlCustodyRevisionKey) {
+        super::super::pairing::issued_revision::key(bytes)?;
+    }
+    if matches!(codec, CodecRule::SqlCustodyRevision) {
+        super::super::pairing::issued_revision::validate_value(bytes)?;
     }
     if matches!(codec, CodecRule::SqlDeviceRef) {
         super::super::mac_subkeys::full::decode_source_ref(bytes)?;

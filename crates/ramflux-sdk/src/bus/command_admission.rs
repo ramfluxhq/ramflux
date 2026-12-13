@@ -23,7 +23,7 @@ pub(super) struct CommandAdmission {
     post_claim_deadline: Instant,
     state: AtomicU8,
     readiness_pending: AtomicBool,
-    network_started: std::sync::OnceLock<std::time::Instant>,
+    network_started: std::sync::OnceLock<(std::time::Instant, Instant)>,
     pub(super) retain_completion: bool,
     #[cfg(test)]
     pub expired_replies: Option<std::sync::Arc<ExpiredReplies>>,
@@ -46,7 +46,15 @@ impl CommandAdmission {
     }
 
     pub(super) fn network_started(&self) -> std::time::Instant {
-        *self.network_started.get_or_init(std::time::Instant::now)
+        self.network_start().0
+    }
+
+    pub(super) fn network_deadline(&self, wait: std::time::Duration) -> Instant {
+        (self.network_start().1 + wait * 2).min(self.command_deadline)
+    }
+
+    fn network_start(&self) -> &(std::time::Instant, Instant) {
+        self.network_started.get_or_init(|| (std::time::Instant::now(), Instant::now()))
     }
 
     pub(super) fn is_claimed(&self) -> bool {

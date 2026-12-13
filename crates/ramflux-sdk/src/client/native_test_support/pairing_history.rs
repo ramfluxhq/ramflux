@@ -1,24 +1,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! Enrollment-history proof fixture on the generation-1 own-device carriers: received history
-//! travels as exact-item pages, own-authored group history as authored copies. The retired group
-//! codec and own-sync importer are deleted and never return.
+//! Enrollment-history proof fixture on the generation-1 own-device carrier: received and
+//! own-authored history both travel as exact-item pages carrying their original sender evidence.
+//! The retired group codec, own-sync importer and authored courier are deleted and never return.
 use super::*;
 use crate::client::generated_history::producer::Outgoing;
 use crate::client::routed::SendMaterial;
-use crate::custody::PrimaryVault;
 use crate::custody::tests::{Root, TestVault};
-use ramflux_protocol::message as g;
-use ramflux_protocol::{GroupStateChange, SharedGroupRole};
 use std::sync::Arc;
 
-const GROUP: &str = "enrollment-history-group";
-const THREAD: &str = "enrollment-history-thread";
 const DM_TEXT: &str = "native first-hand history";
 const ERASED_DM_TEXT: &str = "own-authored message erased before pairing";
 const OWN_DM_TEXT: &str = "own-authored history before pairing";
-const GROUP_TEXT: &str = "historical group message";
 const MAX_STEPS: usize = 16;
 
 /// What `seed` authored or received before the enrollment.
@@ -28,8 +22,6 @@ pub(crate) struct Seeded {
     own_dm_id: Vec<u8>,
     erased_dm_id: Vec<u8>,
     dm_conversation: String,
-    group_owner: String,
-    group_state: ramflux_crypto::VerifiedGroupState,
     peer_sessions: Vec<String>,
 }
 
@@ -58,8 +50,8 @@ impl Fixture {
     }
 }
 
-/// Seed one received first-hand DM and one own-authored group message, before any enrollment.
-pub(crate) async fn seed(source: &mut Fixture, vault: &dyn PrimaryVault) -> TestResult<Seeded> {
+/// Seed received and own-authored first-hand DMs, before any enrollment.
+pub(crate) async fn seed(source: &mut Fixture) -> TestResult<Seeded> {
     let mut peer = Fixture::new("enrollment-history-peer").await?;
     let (dm, _, dm_conversation) = Box::pin(history::receive_first_hand(source, &peer)).await?;
     let own_dm =
@@ -80,41 +72,6 @@ pub(crate) async fn seed(source: &mut Fixture, vault: &dyn PrimaryVault) -> Test
         "everyone",
         &ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
     )?;
-    let primary = source
-        .client
-        .born_v3_account
-        .as_ref()
-        .ok_or("test: native source account")?
-        .group_primary(vault)?;
-    source.client.shared_group_create_with_primary(
-        GROUP,
-        THREAD,
-        Some("Enrollment history".into()),
-        &source.config.target_delivery_id,
-        Some(&primary),
-    )?;
-    let group_state = source.client.shared_group_change_with_primary(
-        GROUP,
-        &source.config.target_delivery_id,
-        GroupStateChange::Add {
-            member: peer.client.owned_group_actor(&peer.config.target_delivery_id)?.identity,
-            role: SharedGroupRole::Member,
-        },
-        Some(&primary),
-    )?;
-    drop(primary);
-    let identity = source.client.allocate_generated_identity(
-        THREAD,
-        crate::client::generated_identity::now_ms(),
-        false,
-    )?;
-    let group_owner = ramflux_protocol::encode_base64url(&identity.id);
-    source.client.encrypt_generated_group_inner(
-        GROUP,
-        &source.config.device_id,
-        identity,
-        &g::Message { text: GROUP_TEXT.into(), ..Default::default() },
-    )?;
     let peer_sessions = source.client.account_db()?.actor_state_keys("dm-pair/")?;
     assert!(!peer_sessions.is_empty(), "test: the source holds no live pair session to protect");
     Ok(Seeded {
@@ -123,8 +80,6 @@ pub(crate) async fn seed(source: &mut Fixture, vault: &dyn PrimaryVault) -> Test
         own_dm_id: own_dm.id,
         erased_dm_id: erased.id,
         dm_conversation,
-        group_owner,
-        group_state,
         peer_sessions,
     })
 }
@@ -151,6 +106,8 @@ pub(crate) async fn deliver_pages(
     stop_after: Option<usize>,
     first_sequence: u64,
 ) -> TestResult<usize> {
+    // History delivery assumes an established self group; group bootstrap is tested separately.
+    super::mls::ensure_dm(&source.client, &target.client, 0)?;
     let mut delivered = 0;
     for _ in 0..MAX_STEPS {
         due(&source.client)?;
@@ -189,22 +146,15 @@ pub(crate) async fn verify(source: &Fixture, target: &mut Fixture, seeded: &Seed
     let prekeys_before = serde_json::to_value(target.client.load_x3dh_private_state(&own)?.bundle)?;
     target.client.persist_observed_identity_directory_now(&source.manifest)?;
     source.client.persist_observed_identity_directory_now(&target.manifest)?;
+    // Own-authored history may only name a peer the enrolled device already knows: its own
+    // contact backfill projects the accepted contact and its conversation before any page is
+    // imported. Without that, whichever own message sorts first in a one-second tie is refused.
+    target.accept_peer(&seeded.peer)?;
+    target.client.backfill_direct_conversations()?;
     assert!(
         source.client.start_generated_history_transfer(&target.config.device_id)?,
         "test: no history transfer was staged for the enrolled device"
     );
-    assert!(
-        source.client.prepare_authored_history(&source.config)?.is_none(),
-        "test: an authored copy was prepared while the history pages for its target are pending"
-    );
-    // A history job that fails (or a transfer that never completes) must not hold the copies for
-    // ever: once the bounded wait has passed the copy is released although the pages are pending.
-    source.client.age_authored_holds_for_test(601, false)?;
-    assert!(
-        source.client.prepare_authored_history(&source.config)?.is_some(),
-        "test: an authored copy stayed held past the bounded wait for the enrollment history"
-    );
-    source.client.age_authored_holds_for_test(0, true)?;
     let pages = deliver_pages(source, target, None, 1).await?;
     assert!(pages > 0, "test: no history page reached the enrolled device");
     assert_eq!(
@@ -225,35 +175,8 @@ pub(crate) async fn verify(source: &Fixture, target: &mut Fixture, seeded: &Seed
         Some(DM_TEXT),
         "test: the enrolled device cannot read the pre-enrollment DM"
     );
-    // Own-authored group history travels as an authored copy once the target holds the signed
-    // group state, exactly as the sibling group tests install it.
-    target
-        .client
-        .accept_shared_group_state(&seeded.group_state, &target.config.target_delivery_id)?;
-    // Every own-authored capture (the group message and the direct message) travels as an
-    // authored copy; drain the courier plan exactly as the background courier would.
-    let mut copies = 0_u64;
-    for _ in 0..MAX_STEPS {
-        let Some(plan) = source.client.prepare_authored_history(&source.config)? else { break };
-        let Some((plan, packet)) = source.client.seal_authored_history(
-            &crate::bus::connection_manager::SessionMetadata::sealing_config_for(&source.config)?,
-            plan,
-            source.material_for(target)?,
-        )?
-        else {
-            continue;
-        };
-        target.receive(packet, 1_000 + copies).await?;
-        source.client.complete_authored_history(&plan)?;
-        copies += 1;
-    }
-    assert!(copies > 0, "test: no authored history was staged for the enrolled device");
-    let group = target.client.generated_message_detail(THREAD, &seeded.group_owner)?;
-    assert_eq!(
-        group.message.text.as_deref(),
-        Some(GROUP_TEXT),
-        "test: the enrolled device cannot read the pre-enrollment group message"
-    );
+    // Own-authored history travels in the same pages, with its retained original evidence;
+    // there is no separate authored courier.
     assert_own_history(source, target, seeded)?;
     let target_sessions = target.client.account_db()?.actor_state_keys("dm-pair/")?;
     for session in &seeded.peer_sessions {

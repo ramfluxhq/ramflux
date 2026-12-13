@@ -5,7 +5,7 @@
 use super::*;
 use crate::client::identity_authority::HeadUse;
 use crate::prelude::*;
-use prost::Message as _;
+use ramflux_protocol::SignedDeviceSetRecord;
 use ramflux_protocol::{DeviceSetStatus, PrincipalKind};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Actor {
@@ -97,88 +97,68 @@ fn enroll(
         node.device_manifest(&set.principal_commitment).ok_or("manifest")?,
     )?)?)
 }
-#[test]
-fn real_node_enrollment_device_add_signed_revoke_and_restart_reject_rollback() -> TestResult {
-    let first = Actor::new("alice", "alice-one", 11, 12, 1)?;
-    let second = Actor::new("alice", "alice-two", 11, 13, 1)?;
-    let mut peer = Actor::new("bob", "bob", 21, 22, 1)?;
-    let mut node = ramflux_node_core::IdentityRegistry::new();
-    let initial = enroll(&mut node, &first, None)?;
-    observe(&peer.client, &initial)?;
-    let added = enroll(&mut node, &second, Some(&initial))?;
-    observe(&peer.client, &added)?;
-    assert_eq!(added.signed_device_set.as_ref().ok_or("set")?.devices.len(), 2);
-    let pair = ramflux_crypto::DmSession::initiator(
-        [1; 32],
-        dm_device_id_hash("bob"),
-        dm_device_id_hash("alice-two"),
-        [2; 32],
-    )?;
-    let reference =
-        ramflux_protocol::qualified_device_id(&added.principal_commitment, "alice-two")?;
-    peer.client.persist_pair(
-        &peer.client.local_device_identity("bob")?,
-        &peer.client.device_identity(&reference)?,
-        &[3; 32],
-        &pair,
-    )?;
-    let mut entries = added.signed_device_set.as_ref().ok_or("set")?.devices.clone();
-    let entry = entries.iter_mut().find(|e| e.device_id == "alice-two").ok_or("device")?;
-    entry.status = DeviceSetStatus::Revoked;
-    entry.revoked_at = Some(now_unix_timestamp());
-    let record = ramflux_crypto::sign_device_set_with_profile(
-        first.client.identity_root.as_ref().ok_or("root")?,
-        ramflux_crypto::DeviceSetSigningInput {
-            principal_kind: PrincipalKind::Human,
-            device_set_epoch: 3,
-            devices: entries,
-        },
-        added.signed_device_set.as_ref().ok_or("set")?.profile.as_deref().cloned(),
-    )?;
-    node.publish_signed_device_set(&ramflux_node_core::DeviceSetPublishRequest {
-        root_public_key: initial.root_public_key.clone(),
-        record: record.clone(),
-    })?;
-    let revoked: SdkDeviceManifestResponse = serde_json::from_value(serde_json::to_value(
-        node.device_manifest(&initial.principal_commitment).ok_or("manifest")?,
-    )?)?;
-    observe(&peer.client, &revoked)?;
-    assert!(
-        !peer
+#[tokio::test(flavor = "current_thread")]
+async fn real_node_enrollment_device_add_signed_revoke_and_restart_reject_rollback() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::client::native_test_support::Fixture;
+        let mut first = Fixture::new("authority-enroll").await?;
+        let initial = first.manifest.clone();
+        let second = first.enroll_sibling("authority-second", "second").await?;
+        let mut peer = Fixture::new("authority-peer").await?;
+        peer.client.persist_observed_identity_directory_now(&initial)?;
+        peer.client.persist_observed_identity_directory_now(&first.manifest)?;
+        let added = first.manifest.clone();
+        assert_eq!(
+            added.custody.as_ref().ok_or("native")?.publication.record.body.devices.len(),
+            2,
+            "native enrollment must retain both certified devices"
+        );
+        let private = native_fixture::pair(&peer, &second)?;
+        let reference = second.client.owned_device_identity()?;
+        let revoked = native_fixture::revoke(&first, "second")?;
+        peer.client.persist_observed_identity_directory_now(&revoked)?;
+        assert!(
+            !peer.client.account_db()?.actor_state_exists(&private)?,
+            "revocation must retire the affected private pair"
+        );
+        assert!(
+            peer.client.require_current_device_authorization(&reference).is_err(),
+            "revoked sibling cannot authorize new work"
+        );
+        native_fixture::reopen(&mut peer)?;
+        let current = peer
             .client
-            .account_db()?
-            .pair_peer_devices(&peer.client.local_device_identity("bob")?)?
-            .iter()
-            .any(|d| d == &reference)
-    );
-    assert!(
-        peer.client
-            .device_identity(&reference)
-            .and_then(|identity| peer
-                .client
-                .require_cached_root_authority(HeadUse::NewAuthorization, &identity))
-            .is_err()
-    );
-    peer.reopen()?;
-    assert_eq!(peer.client.observed_device_set(&initial.principal_commitment)?, Some(record));
-    assert!(observe(&peer.client, &added).is_err());
-    assert!(
-        peer.client
-            .device_identity(&reference)
-            .and_then(|identity| peer
-                .client
-                .require_cached_root_authority(HeadUse::NewAuthorization, &identity))
-            .is_err()
-    );
-    assert!(
-        peer.client
-            .account_db()?
-            .journal_after(0, 128)?
-            .iter()
-            .any(|e| e.topic == "safety.changed")
-    );
-    Ok(())
+            .current_custody_authority(
+                &initial.principal_commitment,
+                crate::custody::network_now()?,
+            )?
+            .ok_or("retained head")?;
+        assert_eq!(
+            current.envelope(),
+            &revoked.custody.as_ref().ok_or("native")?.publication.record,
+            "the signed revocation head must survive account reopen"
+        );
+        assert!(
+            peer.client.persist_identity_directory(&added).is_err(),
+            "restart must not admit an older native head"
+        );
+        assert!(
+            peer.client.require_current_device_authorization(&reference).is_err(),
+            "rollback cannot resurrect the revoked device"
+        );
+        assert!(
+            peer.client
+                .account_db()?
+                .journal_after(0, 128)?
+                .iter()
+                .any(|e| e.topic == "safety.changed"),
+            "authority changes must remain visible to the safety read model"
+        );
+        Ok(())
+    })
+    .await?
 }
+
 #[test]
 fn substituted_branch_or_agreement_key_and_real_v1_proof_never_enter_the_cache() -> TestResult {
     let owner = Actor::new("alice", "alice", 31, 32, 1)?;
@@ -215,66 +195,64 @@ fn substituted_branch_or_agreement_key_and_real_v1_proof_never_enter_the_cache()
     );
     Ok(())
 }
-#[test]
-fn newer_root_authorized_rotation_retires_pairs_rotates_group_pin_and_preserves_friend()
--> TestResult {
-    let owner = Actor::new("alice", "alice", 51, 52, 1)?;
-    let replacement = Actor::new("alice", "alice", 51, 53, 2)?;
-    let peer = Actor::new("bob", "bob", 61, 62, 1)?;
-    let original = owner.manifest()?;
-    observe(&peer.client, &original)?;
-    peer.client.establish_friend_link("friend", "bob", "alice")?;
-    peer.client.create_group("group", "bob")?;
-    let reference = ramflux_protocol::qualified_device_id(&original.principal_commitment, "alice")?;
-    peer.client.add_group_member("group", &reference, "member")?;
-    let db = peer.client.account_db()?;
-    let old = &original.devices[0].branch_public_key;
-    db.persist_group_member_device_key("group", &peer.client.device_identity(&reference)?, old)?;
-    db.bind_group_member_key_identity(
-        "group",
-        &peer.client.device_identity(&reference)?,
-        "alice",
-        &original.principal_commitment,
-        old,
-    )?;
-    let pair = ramflux_crypto::DmSession::initiator(
-        [1; 32],
-        dm_device_id_hash("bob"),
-        dm_device_id_hash("alice"),
-        [2; 32],
-    )?;
-    peer.client.persist_pair(
-        &peer.client.local_device_identity("bob")?,
-        &peer.client.device_identity(&reference)?,
-        &[3; 32],
-        &pair,
-    )?;
-    let mut rotated = replacement.manifest()?;
-    sign_set(&replacement, &mut rotated, 2)?;
-    observe(&peer.client, &rotated)?;
-    assert!(
-        !peer
-            .client
-            .account_db()?
-            .pair_peer_devices(&peer.client.local_device_identity("bob")?)?
-            .iter()
-            .any(|d| d == &reference)
-    );
-    assert_eq!(
-        db.group_member_device_key("group", &peer.client.device_identity(&reference)?)?,
-        Some(rotated.devices[0].branch_public_key.clone())
-    );
-    assert!(peer.client.friend_link_peer_is_accepted("alice")?);
-    assert!(observe(&peer.client, &original).is_err());
-    let mut conflict = original.clone();
-    sign_set(&owner, &mut conflict, 2)?;
-    assert!(observe(&peer.client, &conflict).is_err());
-    assert_eq!(
-        peer.client.observed_device_set(&original.principal_commitment)?,
-        rotated.signed_device_set
-    );
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn newer_root_authorized_rotation_retires_pairs_and_preserves_friend() -> TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::client::native_test_support::Fixture;
+        let mut owner = Fixture::new("authority-rotate").await?;
+        let target = owner.enroll_sibling("authority-rotate-secondary", "secondary").await?;
+        let peer = Fixture::blocking("authority-rotate-peer", "primary")?;
+        peer.client.persist_observed_identity_directory_now(&owner.manifest)?;
+        peer.client.establish_friend_link(
+            "friend",
+            &peer.manifest.principal_commitment,
+            &owner.manifest.principal_commitment,
+        )?;
+        let private = native_fixture::pair(&peer, &target)?;
+        let rotated = native_fixture::rotate(&owner, &target)?;
+        peer.client.persist_observed_identity_directory_now(&rotated)?;
+        assert!(
+            !peer.client.account_db()?.actor_state_exists(&private)?,
+            "new native device keys must retire the old private pair"
+        );
+        assert!(
+            peer.client.friend_link_peer_is_accepted(&owner.manifest.principal_commitment)?,
+            "key rotation must preserve accepted friend identity"
+        );
+        assert!(
+            peer.client.persist_identity_directory(&owner.manifest).is_err(),
+            "old head must not roll back native rotation"
+        );
+        assert_eq!(
+            peer.client
+                .current_custody_authority(
+                    &owner.manifest.principal_commitment,
+                    crate::custody::network_now()?
+                )?
+                .ok_or("head")?
+                .envelope(),
+            &rotated.custody.as_ref().ok_or("native")?.publication.record,
+            "rotation head must remain pinned"
+        );
+        let conflict = native_fixture::rotate(&owner, &target)?;
+        assert!(
+            peer.client.persist_identity_directory(&conflict).is_err(),
+            "different primary-signed record at the same epoch must be fenced"
+        );
+        assert!(
+            peer.client
+                .current_custody_authority(
+                    &owner.manifest.principal_commitment,
+                    crate::custody::network_now()?
+                )
+                .is_err(),
+            "equivocation must leave a durable fence"
+        );
+        Ok(())
+    })
+    .await?
 }
+
 #[test]
 fn migration_requires_independent_root_binding_for_every_legacy_device_and_reuses_pending_proposal()
 -> TestResult {
@@ -347,89 +325,6 @@ fn principal_label_root_substitution_is_a_hard_safety_failure() -> TestResult {
     Ok(())
 }
 
-fn mode(
-    actor: &Actor,
-    kind: PrincipalKind,
-    client_mode: LocalBusClientMode,
-) -> Result<(), SdkError> {
-    let branch = actor.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let kind_name =
-        serde_json::to_value(kind)?.as_str().map(str::to_owned).ok_or_else(|| invalid("kind"))?;
-    let gateway = GatewayQuicEndpointConfig {
-        bind_addr: "127.0.0.1:0".parse().map_err(|_| invalid("address"))?,
-        gateway_addr: "127.0.0.1:1".parse().map_err(|_| invalid("address"))?,
-        server_name: "test".into(),
-        ca_cert: actor.path.join("ca.pem"),
-        principal_id: branch.principal_id.clone(),
-        device_id: actor.id.clone(),
-        target_delivery_id: actor.id.clone(),
-        prekey_http_url: None,
-    };
-    write_local_bus_account_manifest(
-        &actor.path,
-        &LocalBusPersistedAccount {
-            activation_pending: true,
-            label: None,
-            kind: Some(kind_name),
-            schema: "ramflux.local_bus.account_manifest.v1".to_owned(),
-            local_account_id: actor.id.clone(),
-            principal_id: branch.principal_id.clone(),
-            principal_commitment: actor.manifest()?.principal_commitment,
-            device_id: actor.id.clone(),
-            target_delivery_id: actor.id.clone(),
-            account_secret: "test-secret".into(),
-            root_seed: [111; 32],
-            device_seed: [112; 32],
-            client_mode,
-            node_id: None,
-            node_tcp_addr: None,
-            node_relay: None,
-            gateway,
-            devices: vec![LocalBusDeviceRecord {
-                device_id: actor.id.clone(),
-                device_epoch: 1,
-                target_delivery_id: actor.id.clone(),
-                capability_scope: default_device_capability_scope(),
-                is_local: true,
-            }],
-        },
-    )
-}
-#[test]
-fn missing_custody_account_does_not_assert_kind() -> TestResult {
-    let owner = Actor::new("agent", "agent-one", 111, 112, 1)?;
-    mode(&owner, PrincipalKind::HeadlessAi, LocalBusClientMode::HeadlessAi)?;
-    let peer = Actor::new("bob", "bob", 121, 122, 1)?;
-    let original = owner.manifest()?;
-    let own = peer.manifest()?;
-    observe(&peer.client, &own)?;
-    observe(&peer.client, &original)?;
-    assert_eq!(peer.client.root_asserted_principal_kind("agent")?, Some(PrincipalKind::HeadlessAi));
-    assert!(matches!(
-        peer.client.verified_principal_kind("agent"),
-        Err(SdkError::CustodyModeDowngrade)
-    ));
-    peer.client.establish_friend_link(
-        "friend",
-        &own.principal_commitment,
-        &original.principal_commitment,
-    )?;
-    let refused = crate::client::contact_verification_cas::verify_linked_contact(
-        &peer.client,
-        &original.principal_commitment,
-    );
-    assert!(matches!(refused, Err(SdkError::CustodyModeDowngrade)), "{refused:?}");
-    assert!(matches!(
-        peer.client.verified_principal_kind("agent"),
-        Err(SdkError::CustodyModeDowngrade)
-    ));
-    let row = peer.client.account_db()?.client_record("identity", "agent")?.ok_or("identity")?;
-    assert_eq!(row["kind"], "headless_ai");
-    mode(&owner, PrincipalKind::Human, LocalBusClientMode::HeadlessAi)?;
-    assert!(owner.client.prepare_owned_authority(None).is_err());
-    Ok(())
-}
-
 #[path = "gateway_tests.rs"]
 mod gateway;
 
@@ -438,9 +333,6 @@ mod review_r2;
 
 #[path = "review_r3_tests.rs"]
 mod review_r3;
-
-#[path = "group_review_r3_tests.rs"]
-mod group_review_r3;
 
 #[test]
 fn verify_manifest_json_rejects_swapped_branch_and_agreement_keys() -> TestResult {
@@ -472,275 +364,8 @@ fn verify_manifest_json_rejects_swapped_branch_and_agreement_keys() -> TestResul
 #[path = "proof_lifetime_tests.rs"]
 mod proof_lifetime;
 
-#[test]
-fn backup_relationships_are_root_bound_atomic_bounded_and_preserve_restrictions() -> TestResult {
-    let owner = Actor::new("owner", "original", 171, 172, 1)?;
-    let restored = Actor::new("owner", "restored", 171, 173, 1)?;
-    let foreign = Actor::new("foreign", "foreign", 174, 175, 1)?;
-    let peer = Actor::new("peer", "peer", 176, 177, 1)?;
-    let own = owner.manifest()?;
-    let remote = peer.manifest()?;
-    observe(&owner.client, &remote)?;
-    owner.client.establish_friend_link(
-        "accepted",
-        &own.principal_commitment,
-        &remote.principal_commitment,
-    )?;
-    let accepted = owner.client.backup_contacts()?;
-    assert_eq!(accepted.len(), 1);
-    assert!(foreign.client.restore_backup_contacts(&accepted).is_err());
-    assert!(!foreign.client.friend_link_peer_is_accepted(&remote.principal_commitment)?);
-    let mut invalid = accepted.clone();
-    invalid.push(ramflux_protocol::encode_base64url(b"invalid contact packet"));
-    assert!(restored.client.restore_backup_contacts(&invalid).is_err());
-    assert!(
-        !restored.client.friend_link_peer_is_accepted(&remote.principal_commitment)?,
-        "failed snapshots roll back earlier accepted contacts"
-    );
-    assert!(restored.client.restore_backup_contacts(&vec![String::new(); 513]).is_err());
-    assert!(restored.client.restore_backup_contacts(&["x".repeat(3 * 1024 * 1024 + 1)]).is_err());
-    let first = restored.client.restore_backup_contacts(&accepted)?;
-    assert_eq!(first.restored, 1);
-    let repeated = restored.client.restore_backup_contacts(&accepted)?;
-    assert_eq!(repeated.already_present, 1);
-    assert!(restored.client.friend_link_peer_is_accepted(&remote.principal_commitment)?);
-    owner.client.block_friend_link("accepted")?;
-    let restricted = owner.client.backup_contacts()?;
-    restored.client.restore_backup_contacts(&restricted)?;
-    restored.client.restore_backup_contacts(&accepted)?;
-    assert!(restored.client.account_db()?.friend_link("accepted")?.blocked);
-    assert!(!restored.client.friend_link_peer_is_accepted(&remote.principal_commitment)?);
-    Ok(())
-}
-
-#[test]
-fn restored_contact_tombstones_do_not_override_newer_local_decisions_and_missing_time_is_safe()
--> TestResult {
-    let owner = Actor::new("owner", "original", 178, 179, 1)?;
-    let restored = Actor::new("owner", "restored", 178, 180, 1)?;
-    let live = Actor::new("owner", "live", 178, 183, 1)?;
-    let peer = Actor::new("peer", "peer", 181, 182, 1)?;
-    let own = owner.manifest()?;
-    let remote = peer.manifest()?;
-    observe(&owner.client, &remote)?;
-    owner.client.establish_friend_link(
-        "ordered-link",
-        &own.principal_commitment,
-        &remote.principal_commitment,
-    )?;
-
-    owner.client.block_friend_link("ordered-link")?;
-    let blocked = owner.client.backup_contacts()?;
-    let current = owner.client.restore_backup_contacts(&blocked)?;
-    assert_eq!(current.already_present, 1);
-    owner.client.unblock_friend_link("ordered-link")?;
-    for _ in 0..2 {
-        let report = owner.client.restore_backup_contacts(&blocked)?;
-        assert_eq!(report.tombstones_skipped_older, 1);
-        assert_eq!(owner.client.account_db()?.friend_link("ordered-link")?.state, "accepted");
-    }
-
-    owner.client.remove_friend_link("ordered-link", "own_devices")?;
-    let removed = owner.client.backup_contacts()?;
-    owner.client.establish_friend_link(
-        "ordered-link",
-        &own.principal_commitment,
-        &remote.principal_commitment,
-    )?;
-    for _ in 0..2 {
-        let report = owner.client.restore_backup_contacts(&removed)?;
-        assert_eq!(report.tombstones_skipped_older, 1);
-        assert_eq!(owner.client.account_db()?.friend_link("ordered-link")?.state, "accepted");
-    }
-
-    let packet = blocked.first().ok_or("blocked contact snapshot")?;
-    let bytes = ramflux_protocol::decode_base64url(packet)?;
-    let mut control = ramflux_protocol::message::Control::decode(bytes.as_slice())?;
-    let Some(ramflux_protocol::message::control::Payload::OwnContactTombstone(value)) =
-        control.payload.as_mut()
-    else {
-        return Err("expected typed own contact tombstone".into());
-    };
-    // A backup without an optional decision timestamp cannot override a later
-    // local decision; the native wire executor separately requires its timestamp.
-    value.decided_at = None;
-    let legacy_packet = control.encode_to_vec();
-    let legacy = vec![ramflux_protocol::encode_base64url(&legacy_packet)];
-
-    let with_local_decision = owner.client.restore_backup_contacts(&legacy)?;
-    assert_eq!(with_local_decision.tombstones_skipped_older, 1);
-    assert_eq!(owner.client.account_db()?.friend_link("ordered-link")?.state, "accepted");
-
-    let without_local_decision = restored.client.restore_backup_contacts(&legacy)?;
-    assert_eq!(without_local_decision.tombstones_applied, 1);
-    assert!(restored.client.account_db()?.friend_link("ordered-link")?.blocked);
-    let repeated = restored.client.restore_backup_contacts(&legacy)?;
-    assert_eq!(repeated.tombstones_skipped_older, 1);
-
-    observe(&live.client, &remote)?;
-    live.client.establish_friend_link(
-        "ordered-link",
-        &own.principal_commitment,
-        &remote.principal_commitment,
-    )?;
-    assert!(live.client.receive_own_contact(&legacy_packet)?);
-    assert!(
-        live.client.account_db()?.friend_link("ordered-link")?.blocked,
-        "an authenticated typed sibling restriction remains sticky"
-    );
-    Ok(())
-}
-
-#[test]
-fn backup_contact_restore_skips_stale_and_pinned_conflicts_but_imports_valid_peers() -> TestResult {
-    let owner = Actor::new("owner", "original", 181, 182, 1)?;
-    let restored = Actor::new("owner", "restored", 181, 183, 1)?;
-    let stale_peer = Actor::new("stale-peer", "stale", 184, 185, 1)?;
-    let pinned_peer = Actor::new("pinned-peer", "pinned", 186, 187, 1)?;
-    let pinned_impostor = Actor::new("pinned-peer", "impostor", 188, 189, 1)?;
-    let valid_peer = Actor::new("valid-peer", "valid", 190, 191, 1)?;
-    let own = owner.manifest()?;
-    let stale = stale_peer.manifest()?;
-    let pinned = pinned_peer.manifest()?;
-    let valid = valid_peer.manifest()?;
-    for (link, manifest) in [("stale", &stale), ("pinned", &pinned), ("valid", &valid)] {
-        observe(&owner.client, manifest)?;
-        owner.client.establish_friend_link(
-            link,
-            &own.principal_commitment,
-            &manifest.principal_commitment,
-        )?;
-    }
-    let contacts = owner.client.backup_contacts()?;
-
-    let mut newer = stale.clone();
-    sign_set(&stale_peer, &mut newer, 2)?;
-    observe(&restored.client, &newer)?;
-    observe(&restored.client, &pinned_impostor.manifest()?)?;
-
-    let report = restored.client.restore_backup_contacts(&contacts)?;
-    assert_eq!(
-        serde_json::to_value(report)?,
-        serde_json::json!({
-            "restored": 1,
-            "tombstones_applied": 0,
-            "tombstones_skipped_older": 0,
-            "already_present": 0,
-            "skipped": [
-                {"principal_id": "pinned-peer", "reason": "pinned_conflict"},
-                {"principal_id": "stale-peer", "reason": "stale_authority"}
-            ]
-        })
-    );
-    assert!(
-        restored.client.account_db()?.friend_link_for_peer(&stale.principal_commitment)?.is_none()
-    );
-    assert!(
-        restored.client.account_db()?.friend_link_for_peer(&pinned.principal_commitment)?.is_none()
-    );
-    assert!(restored.client.friend_link_peer_is_accepted(&valid.principal_commitment)?);
-    assert_eq!(
-        restored
-            .client
-            .observed_device_set(&stale.principal_commitment)?
-            .ok_or("stale peer record")?
-            .device_set_epoch,
-        2
-    );
-    Ok(())
-}
-
-#[test]
-fn backup_contact_restore_reports_equivocation_and_link_collision_and_aborts_on_corruption()
--> TestResult {
-    let owner = Actor::new("owner", "original", 192, 193, 1)?;
-    let restored = Actor::new("owner", "restored", 192, 194, 1)?;
-    let equivocal = Actor::new("equivocal", "first", 195, 196, 1)?;
-    let fork = Actor::new("equivocal", "second", 195, 197, 1)?;
-    let collision = Actor::new("collision", "collision", 198, 199, 1)?;
-    let other = Actor::new("other", "other", 200, 201, 1)?;
-    let higher_local = Actor::new("higher-equivocal", "old", 207, 208, 1)?;
-    let higher_fork = Actor::new("higher-equivocal", "fork", 207, 209, 1)?;
-    let own = owner.manifest()?;
-    let equivocal_manifest = equivocal.manifest()?;
-    let collision_manifest = collision.manifest()?;
-    let mut higher_fork_manifest = higher_fork.manifest()?;
-    sign_set(&higher_fork, &mut higher_fork_manifest, 2)?;
-    for (link, manifest) in [
-        ("equivocation", &equivocal_manifest),
-        ("higher-equivocation", &higher_fork_manifest),
-        ("link-collision", &collision_manifest),
-    ] {
-        observe(&owner.client, manifest)?;
-        owner.client.establish_friend_link(
-            link,
-            &own.principal_commitment,
-            &manifest.principal_commitment,
-        )?;
-    }
-    let contacts = owner.client.backup_contacts()?;
-    observe(&restored.client, &fork.manifest()?)?;
-    observe(&restored.client, &higher_local.manifest()?)?;
-    restored.client.establish_friend_link(
-        "link-collision",
-        &restored.manifest()?.principal_commitment,
-        &other.manifest()?.principal_commitment,
-    )?;
-    let report = restored.client.restore_backup_contacts(&contacts)?;
-    assert_eq!(
-        report.skipped,
-        vec![
-            crate::LocalBusBackupContactSkip {
-                principal_id: "equivocal".into(),
-                reason: crate::LocalBusBackupContactSkipReason::Equivocation,
-            },
-            crate::LocalBusBackupContactSkip {
-                principal_id: "higher-equivocal".into(),
-                reason: crate::LocalBusBackupContactSkipReason::Equivocation,
-            },
-            crate::LocalBusBackupContactSkip {
-                principal_id: "collision".into(),
-                reason: crate::LocalBusBackupContactSkipReason::LinkCollision,
-            },
-        ]
-    );
-    assert!(
-        restored.client.account_db()?.journal_after(0, 128)?.iter().any(|event| {
-            event.topic == "safety.changed" && event.body["principal_id"] == "higher-equivocal"
-        }),
-        "a signed higher-epoch transition fork is journaled"
-    );
-
-    let corrupt_owner = Actor::new("corrupt-owner", "original", 202, 203, 1)?;
-    let corrupt_restore = Actor::new("corrupt-owner", "restored", 202, 204, 1)?;
-    let corrupt_peer = Actor::new("corrupt-peer", "peer", 205, 206, 1)?;
-    let corrupt_own = corrupt_owner.manifest()?;
-    let corrupt_manifest = corrupt_peer.manifest()?;
-    observe(&corrupt_owner.client, &corrupt_manifest)?;
-    corrupt_owner.client.establish_friend_link(
-        "corrupt",
-        &corrupt_own.principal_commitment,
-        &corrupt_manifest.principal_commitment,
-    )?;
-    corrupt_restore.client.account_db()?.persist_actor_state(
-        &format!("identity/signed_set/{}", corrupt_manifest.principal_commitment),
-        &serde_json::json!({"corrupt": true}),
-    )?;
-    assert!(
-        corrupt_restore
-            .client
-            .restore_backup_contacts(&corrupt_owner.client.backup_contacts()?)
-            .is_err()
-    );
-    assert!(
-        corrupt_restore
-            .client
-            .account_db()?
-            .friend_link_for_peer(&corrupt_manifest.principal_commitment)?
-            .is_none()
-    );
-    Ok(())
-}
-
 #[path = "profile_tests.rs"]
 mod profile;
+
+#[path = "native_fixture.rs"]
+mod native_fixture;

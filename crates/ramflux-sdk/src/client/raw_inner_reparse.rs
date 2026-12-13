@@ -67,7 +67,6 @@ impl RamfluxClient {
                     snapshot.copy.kind,
                     ramflux_storage::RawInnerCopyKind::OuterInner
                         | ramflux_storage::RawInnerCopyKind::SourceEvidence
-                        | ramflux_storage::RawInnerCopyKind::NestedGroup
                 ) && !db
                     .actor_state_exists(&format!("routed/unsupported/{}", snapshot.copy.owner_id))?
                     && db.message_content(&snapshot.copy.owner_id)?.is_some()
@@ -127,18 +126,7 @@ impl RamfluxClient {
             return Ok(false);
         }
         match prepared.content.value.as_ref() {
-            Some(g::content::Value::Message(message)) if message.sealed_group.is_none() => (),
-            Some(g::content::Value::Message(_)) if prepared.identity.group_id.is_some() => {
-                let Some((_, origin)) = prepared.origin.as_ref() else {
-                    return Ok(false);
-                };
-                let nested = &origin.evidence.group_plaintext;
-                if validation::scan_message("Message", nested, g::registry::COMPILED_LAYER)
-                    != Ok(ScanOutcome::Supported)
-                {
-                    return Ok(false);
-                }
-            }
+            Some(g::content::Value::Message(_)) => (),
             Some(g::content::Value::Delete(delete)) if prepared.origin.is_some() => {
                 // A failed peer authorization rolls back only this copy's effects,
                 // preserving its attempted marker and progress for other sources.
@@ -205,25 +193,6 @@ impl RamfluxClient {
         )?;
         if let Some((copy, origin)) = origin.as_ref() {
             self.persist_known_origin(&provenance.message, origin)?;
-            if identity.group_id.is_some() {
-                let message = <g::Message as prost::Message>::decode(
-                    origin.evidence.group_plaintext.as_slice(),
-                )
-                .map_err(|_| {
-                    SdkError::InboundRejected("retained group plaintext changed".into())
-                })?;
-                db.persist_message_actor_state(
-                    &provenance.message,
-                    &format!("routed/group-projection/{}", provenance.message),
-                    &message,
-                )?;
-                db.persist_message_actor_state(
-                    &provenance.message,
-                    &format!("routed/group-content/{}", provenance.message),
-                    &origin.evidence.group_plaintext,
-                )?;
-                db.finish_raw_inner_reparse(&format!("{}/nested-group", snapshot.copy.copy_id))?;
-            }
             db.finish_raw_inner_reparse(&copy.copy_id)?;
         }
         self.remove_generated_unsupported_view(&provenance.message)?;
@@ -321,8 +290,7 @@ impl RamfluxClient {
                 return Ok(None);
             };
             let envelope = &verified.outer;
-            if route.kind
-                != if identity.group_id.is_some() { Kind::GroupMessage } else { Kind::Direct }
+            if route.kind != Kind::Direct
                 || (scanned.kind == 1
                     && envelope.delivery_class != ramflux_protocol::DeliveryClass::Message)
                 || origin.routing != route
@@ -357,24 +325,7 @@ impl RamfluxClient {
         source: &ramflux_crypto::RootQualifiedDeviceRef,
         identity: &g::EventIdentity,
     ) -> Result<bool, SdkError> {
-        let Some(group) = identity.group_id.as_ref() else {
-            return self.raw_reparse_scope_allowed(source, &identity.conversation_id);
-        };
-        let db = self.account_db()?;
-        let Some(state) = db.shared_group_state(group)? else {
-            return Ok(false);
-        };
-        let local = self.owned_device_identity()?;
-        if state.snapshot().genesis.conversation_id != identity.conversation_id
-            || state.view().effective_role(local.root_commitment(), local.device_id()).is_none()
-            || state.view().effective_role(source.root_commitment(), source.device_id()).is_none()
-        {
-            return Ok(false);
-        }
-        let Some(thread) = db.client_record("conversation", &identity.conversation_id)? else {
-            return Ok(false);
-        };
-        Ok(thread["kind"] == "group" && thread["group_id"].as_str() == Some(group.as_str()))
+        self.raw_reparse_scope_allowed(source, &identity.conversation_id)
     }
 
     pub(crate) fn raw_reparse_scope_allowed(

@@ -14,6 +14,9 @@ pub(crate) fn require_network_admission(
     vault: &dyn PrimaryVault,
     now: u64,
 ) -> Result<(), SdkError> {
+    if let Some(reader) = &config.pairing_admission {
+        let _ = reader.read_for(&config.account_root, &config.account_id)?;
+    }
     let installed = install_store::read_installed(&config.account_root, &config.account_id)?;
     let pending = install_store::list_pending(&config.account_root, &config.account_id)?;
     if install_store::pending_blocks_network(&pending, installed.as_ref()) {

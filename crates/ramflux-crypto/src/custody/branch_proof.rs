@@ -5,18 +5,43 @@
 
 use super::{
     VerifiedNodeRecord, VerifiedRecord,
-    validate::{bytes, id, reference, reject, signature, time},
+    validate::{bytes, reject, time},
 };
 use crate::{CryptoError, DeviceBranch};
 use ed25519_dalek::{Signer, SigningKey};
 use ramflux_protocol::{
     custody::{
-        AcceptanceIssuer, AcceptancePurpose, BindingMode, BranchChallenge, BranchProofV3,
-        CLOCK_SKEW_SECONDS, Envelope, RelayAcceptance, object_hash, signing_bytes,
+        AcceptanceIssuer, AcceptancePurpose, BindingMode, BranchChallenge, BranchProofV3, Envelope,
+        RelayAcceptance, object_hash, signing_bytes,
     },
     domain, encode_base64url,
 };
 use sha2::{Digest, Sha256};
+
+mod verification;
+pub use verification::verify_branch_proof_v3_detailed;
+
+/// A fixed diagnostic category alongside the original cryptographic refusal.
+#[derive(Debug, thiserror::Error)]
+#[error("branch proof rejected ({reason})")]
+pub struct BranchProofError {
+    reason: &'static str,
+    #[source]
+    error: CryptoError,
+}
+impl BranchProofError {
+    /// Fixed, value-free predicate name, suitable for a refusal log.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        self.reason
+    }
+    pub(super) const fn new(reason: &'static str, error: CryptoError) -> Self {
+        Self { reason, error }
+    }
+    pub(super) fn into_error(self) -> CryptoError {
+        self.error
+    }
+}
 
 pub const MAX_BRANCH_PROOF_BYTES: usize = 8192;
 
@@ -45,35 +70,17 @@ pub fn branch_exporter_hash(exporter: &[u8; 32]) -> String {
 }
 
 fn lifetime(issued: u64, expires: u64, now: u64) -> Result<(), CryptoError> {
-    time(issued)?;
-    time(expires)?;
-    time(now)?;
-    if issued >= expires
-        || expires - issued > 300
-        || issued > now.saturating_add(CLOCK_SKEW_SECONDS)
-        || now > expires.saturating_add(CLOCK_SKEW_SECONDS)
-    {
-        return Err(reject("branch proof or challenge expired"));
-    }
-    Ok(())
+    verification::lifetime(issued, expires, now, verification::Clock::Proof)
+        .map_err(BranchProofError::into_error)
 }
 fn structure(body: &BranchProofV3) -> Result<(), CryptoError> {
-    if body.schema != domain::BRANCH_PROOF_V3 || body.version != 3 {
-        return Err(reject("unsupported branch proof"));
+    verification::structure(body).map_err(BranchProofError::into_error)
+}
+fn allows(node: &VerifiedNodeRecord, mode: BindingMode) -> Result<(), CryptoError> {
+    if !node.envelope().body.channel_binding_modes.contains(&mode) {
+        return Err(reject("branch binding mode not advertised by receiving node"));
     }
-    reference(&body.device_ref)?;
-    id(&body.audience)?;
-    for value in [
-        &body.certificate_hash,
-        &body.record_hash,
-        &body.proof_id,
-        &body.challenge_nonce,
-        &body.action_hash,
-        &body.transport_binding,
-    ] {
-        bytes(value, 32)?;
-    }
-    lifetime(body.issued_at, body.expires_at, body.issued_at)
+    Ok(())
 }
 
 /// Sign the v3 proof with a branch key, never the offline master or a v1 proof helper.
@@ -99,13 +106,6 @@ pub fn sign_branch_proof_v3(
     Ok(envelope)
 }
 
-fn allows(node: &VerifiedNodeRecord, mode: BindingMode) -> Result<(), CryptoError> {
-    if !node.envelope().body.channel_binding_modes.contains(&mode) {
-        return Err(reject("branch binding mode not advertised by receiving node"));
-    }
-    Ok(())
-}
-
 /// Verify possession and channel evidence against a fully verified current authority.
 /// The caller must require durable authority pins and atomically consume the issued
 /// challenge and proof id after this succeeds. No receipt is a substitute for that.
@@ -119,138 +119,8 @@ pub fn verify_branch_proof_v3(
     channel: ProofChannel<'_>,
     now: u64,
 ) -> Result<(), CryptoError> {
-    if ramflux_protocol::canonical_json_bytes(proof)?.len() > MAX_BRANCH_PROOF_BYTES {
-        return Err(reject("branch proof byte limit"));
-    }
-    let body = &proof.body;
-    structure(body)?;
-    let recipient = match channel {
-        ProofChannel::DirectExporter { receiving_node, .. }
-        | ProofChannel::NoChannelBinding { receiving_node, .. } => receiving_node,
-        ProofChannel::HomeRelayReceipt { current_node, .. } => current_node,
-    };
-    if body.audience != recipient.envelope().body.node_id {
-        return Err(reject("branch proof audience differs from receiving node"));
-    }
-    lifetime(body.issued_at, body.expires_at, now)?;
-    lifetime(challenge.issued_at, challenge.expires_at, now)?;
-    bytes(&challenge.challenge_nonce, 32)?;
-    bytes(&challenge.action_hash, 32)?;
-    id(&challenge.audience)?;
-    if body.action_hash != challenge.action_hash
-        || body.challenge_nonce != challenge.challenge_nonce
-        || body.audience != challenge.audience
-        || body.binding_mode != challenge.binding_mode
-        || body.expires_at > challenge.expires_at
-        || body.issued_at.saturating_add(CLOCK_SKEW_SECONDS) < challenge.issued_at
-        || body.record_hash != object_hash(authority.envelope())?
-    {
-        return Err(reject("branch proof challenge or current head mismatch"));
-    }
-    let certificate = authority.authorize(&body.device_ref, capability, now)?;
-    let signed_certificate = authority
-        .envelope()
-        .body
-        .devices
-        .iter()
-        .find(|d| d.device_id == body.device_ref.device_id)
-        .and_then(|d| d.branch_certificate.as_ref())
-        .ok_or_else(|| reject("branch certificate unavailable"))?;
-    if body.certificate_hash != object_hash(signed_certificate)? {
-        return Err(reject("branch certificate hash mismatch"));
-    }
-    signature(
-        &super::validate::key(&certificate.branch_signing_public_key)?,
-        domain::BRANCH_PROOF_V3,
-        proof,
-    )?;
-    match channel {
-        ProofChannel::DirectExporter { observed_hash, receiving_node } => {
-            allows(receiving_node, BindingMode::DirectExporter)?;
-            bytes(observed_hash, 32)?;
-            if body.binding_mode != BindingMode::DirectExporter
-                || body.transport_binding != observed_hash
-            {
-                return Err(reject("direct TLS exporter mismatch"));
-            }
-        }
-        ProofChannel::HomeRelayReceipt { receipt, historical_node, current_node } => {
-            allows(current_node, BindingMode::HomeRelayReceipt)?;
-            if body.binding_mode != BindingMode::HomeRelayReceipt {
-                return Err(reject("proxy receipt cannot change binding mode"));
-            }
-            verify_proxy_acceptance(proof, receipt, historical_node, current_node, now)?;
-        }
-        ProofChannel::NoChannelBinding { operator_opt_in, receiving_node } => {
-            allows(receiving_node, BindingMode::NoChannelBinding)?;
-            if !operator_opt_in || body.binding_mode != BindingMode::NoChannelBinding {
-                return Err(reject("explicit no-channel-binding opt-in required"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_proxy_acceptance(
-    proof: &Envelope<BranchProofV3>,
-    receipt: &Envelope<RelayAcceptance>,
-    historical: &VerifiedNodeRecord,
-    current: &VerifiedNodeRecord,
-    now: u64,
-) -> Result<(), CryptoError> {
-    if ramflux_protocol::canonical_json_bytes(receipt)?.len() > 8192 {
-        return Err(reject("proxy receipt byte limit"));
-    }
-    allows(historical, BindingMode::HomeRelayReceipt)?;
-    let body = &receipt.body;
-    let p = &proof.body;
-    let history = &historical.envelope().body;
-    let live = &current.envelope().body;
-    if history.node_id != live.node_id
-        || history.node_signing_public_key != live.node_signing_public_key
-        || body.schema != domain::CUSTODY_RELAY_ACCEPTANCE
-        || body.version != 1
-        || body.issuer_kind != AcceptanceIssuer::NodeProxy
-        || body.purpose != AcceptancePurpose::BranchProof
-        || body.node_identity_record_hash != historical.hash()
-        || body.client_exporter_hash.as_deref() != Some(p.transport_binding.as_str())
-        || body.message_hash != object_hash(proof)?
-        || body.audience != p.audience
-        || body.source_device_ref.as_ref() != Some(&p.device_ref)
-        || body.branch_certificate_hash.as_deref() != Some(p.certificate_hash.as_str())
-        || body.target_anchor.is_some()
-        || body.challenge_nonce.as_deref() != Some(p.challenge_nonce.as_str())
-        || live.revoked_proxy_key_ids.contains(&body.relay_key_id)
-    {
-        return Err(reject("proxy acceptance purpose, source or current revocation mismatch"));
-    }
-    bytes(&body.receipt_id, 32)?;
-    bytes(&body.relay_key_id, 32)?;
-    time(body.accepted_at)?;
-    if body.accepted_at > now.saturating_add(CLOCK_SKEW_SECONDS)
-        || body.accepted_at.saturating_add(CLOCK_SKEW_SECONDS) < p.issued_at
-        || body.accepted_at > p.expires_at.saturating_add(CLOCK_SKEW_SECONDS)
-    {
-        return Err(reject("proxy receipt outside proof lifetime"));
-    }
-    let descriptor = history
-        .proxy_keys
-        .iter()
-        .find(|k| k.key_id == body.relay_key_id)
-        .ok_or_else(|| reject("node-authorized proxy key unavailable"))?;
-    if descriptor.proxy_id != body.relay_id
-        || !descriptor.audiences.contains(&body.audience)
-        || body.accepted_at < descriptor.not_before
-        || body.accepted_at > descriptor.sign_until
-        || history.revoked_proxy_key_ids.contains(&descriptor.key_id)
-    {
-        return Err(reject("proxy audience or issuance interval mismatch"));
-    }
-    signature(
-        &super::validate::key(&descriptor.public_key)?,
-        domain::CUSTODY_RELAY_ACCEPTANCE,
-        receipt,
-    )
+    verify_branch_proof_v3_detailed(authority, proof, challenge, capability, channel, now)
+        .map_err(BranchProofError::into_error)
 }
 
 /// Dedicated software proxy signer. Its seed is not a node identity, relay or account key.

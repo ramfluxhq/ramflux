@@ -20,7 +20,6 @@ pub struct ApprovalReceipt {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireReceipt {
     approval_id: String,
     run_id: String,

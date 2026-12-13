@@ -238,6 +238,9 @@ async fn stale_card_with_the_current_roster_never_selects_a_revoked_device() -> 
         let current = manifest_at(&peer, &revoked)?;
         verify_native_card_head(Some(&card), &current)?;
         holder.client.persist_observed_identity_directory_now(&current)?;
+        peer.client.persist_observed_identity_directory_now(&holder.manifest)?;
+        crate::client::native_test_support::mls::ensure_dm(&holder.client, &peer.client, 0)?;
+
         holder.client.establish_friend_link(
             "stale-link",
             &holder.manifest.principal_commitment,

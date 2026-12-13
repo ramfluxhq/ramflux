@@ -379,7 +379,7 @@ async fn quic_refusal_hint_and_slot_reuse() -> Result {
         assert!(
             admit_quic(&mut send, &incoming, &limiter, incoming.remote_address().ip(), std::time::Instant::now()).await?.is_none()
         );
-        let refused: CustodyServerFrame = decode(&read_custody_tcp_frame(&mut rx).await?, 4096)?;
+        let refused: CustodyServerFrame = decode(&ramflux_transport::read_custody_tcp_frame(&mut rx).await?, 4096)?;
         assert!(matches!(refused, CustodyServerFrame::Refused { code: CustodyRefusal::Busy, capacity: None, retry: Some(retry) } if retry.scope == ramflux_protocol::custody::RetryScope::NodeCapacity && (1000..=10_000).contains(&retry.retry_after_ms)));
         assert_eq!(rx.read(&mut [0]).await?, None);
         assert!(!held.is_revoked());

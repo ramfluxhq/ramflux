@@ -88,7 +88,21 @@ def main():
         if name == "contact.verify":
             row.update(cas_fields)
         methods.append(row)
-    data = dict(abi_major=2, policy_version=2, methods=methods)
+    events_match = re.search(r'pub\(super\) fn events\(\).*?serde_json::json!\((\[.*?\])\)', source, re.DOTALL)
+    if events_match is None:
+        raise SystemExit("missing native typed-event list")
+    events = json.loads(events_match[1])
+    dto = (ROOT / "crates/ramflux-sdk/src/prx_history.rs").read_text(encoding="utf-8")
+    for event in events:
+        if f'"{event["name"]}"' not in dto:
+            raise SystemExit("typed event topic drift")
+        fields = set(re.findall(r"pub (\w+):", dto))
+        if fields != set(event["fields"]):
+            raise SystemExit("typed event field drift")
+        for state in event["states"]:
+            if f'"{state}"' not in dto:
+                raise SystemExit("typed event state drift")
+    data = dict(abi_major=2, policy_version=2, methods=methods, events=events)
     encoded = json.dumps(data, indent=2, sort_keys=True) + "\n"
     if args.check:
         if OUTPUT.read_text(encoding="utf-8") != encoded:

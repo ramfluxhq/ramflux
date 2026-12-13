@@ -10,8 +10,8 @@ fn slot(grant: Vec<u8>, capability: Vec<u8>) -> MediaKeySlot {
             device_id: "device".into(),
             device_epoch: 2,
         },
-        encrypted_key: vec![9; 80],
-        format: 1,
+        encrypted_key: Vec::new(),
+        format: 2,
         grant_id: grant,
         read_capability: capability,
     }
@@ -54,16 +54,16 @@ fn manifest(slots: Vec<MediaKeySlot>, shared: Vec<u8>) -> super::MediaManifest {
 fn the_shared_manifest_capability_and_unpaired_slot_counts_are_refused() {
     let one = slot(vec![3; 32], b"capability".to_vec());
     assert!(
-        manifest(vec![one.clone()], Vec::new()).canonical_bytes().is_ok(),
+        manifest(vec![one.clone()], vec![9; 32]).canonical_bytes().is_ok(),
         "one entry is legal"
     );
     assert_eq!(
         manifest(vec![one.clone()], b"shared".to_vec()).canonical_bytes(),
         Err(FormatError("manifest capability")),
-        "a manifest-level capability is the retired shared layout"
+        "the shared MLS file key must be exactly 32 bytes"
     );
     assert_eq!(
-        manifest(Vec::new(), Vec::new()).canonical_bytes(),
+        manifest(Vec::new(), vec![9; 32]).canonical_bytes(),
         Err(FormatError("key slot count")),
         "a manifest without entries is refused"
     );
@@ -74,7 +74,7 @@ fn the_shared_manifest_capability_and_unpaired_slot_counts_are_refused() {
         many.push(entry);
     }
     assert_eq!(
-        manifest(many, Vec::new()).canonical_bytes(),
+        manifest(many, vec![9; 32]).canonical_bytes(),
         Err(FormatError("key slot count")),
         "sixty-five entries are over the count ceiling"
     );
@@ -86,14 +86,14 @@ fn two_entries_for_one_target_key_are_refused() {
     let mut again = one.clone();
     again.grant_id = vec![4; 32];
     assert_eq!(
-        manifest(vec![one.clone(), again], Vec::new()).canonical_bytes(),
+        manifest(vec![one.clone(), again], vec![9; 32]).canonical_bytes(),
         Err(FormatError("duplicate key slot"))
     );
     let mut other_anchor = one.clone();
     other_anchor.recipient.account_anchor = "other".into();
     other_anchor.grant_id = vec![5; 32];
     assert!(
-        manifest(vec![one, other_anchor], Vec::new()).canonical_bytes().is_ok(),
+        manifest(vec![one, other_anchor], vec![9; 32]).canonical_bytes().is_ok(),
         "the same device id under another account anchor is a different device"
     );
 }

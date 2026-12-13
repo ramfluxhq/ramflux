@@ -20,7 +20,7 @@ pub(crate) enum TransferAction {
     Begin {
         #[arg(long)]
         display_name: String,
-        #[arg(long, value_delimiter = ',', default_value = "message,register,sync")]
+        #[arg(long, value_delimiter = ',', default_values = ramflux_protocol::custody::GENESIS_BRANCH_CAPABILITIES)]
         capabilities: Vec<String>,
         #[arg(long)]
         lease_not_before: u64,
@@ -34,12 +34,22 @@ pub(crate) enum TransferAction {
         destination_epoch: Option<u64>,
         #[arg(long, requires = "destination_device", allow_hyphen_values = true)]
         account_anchor: Option<String>,
+        /// OS model name of this device. Set together with `--platform`.
+        #[arg(long, requires = "platform", allow_hyphen_values = true)]
+        device_label: Option<String>,
+        #[arg(long, requires = "device_label", value_parser = ["ios", "android", "macos", "linux", "windows", "cli"])]
+        platform: Option<String>,
     },
     Join {
         #[arg(long)]
         display_name: String,
         #[arg(long)]
         invitation_file: PathBuf,
+        /// OS model name of this device. Set together with `--platform`.
+        #[arg(long, requires = "platform", allow_hyphen_values = true)]
+        device_label: Option<String>,
+        #[arg(long, requires = "device_label", value_parser = ["ios", "android", "macos", "linux", "windows", "cli"])]
+        platform: Option<String>,
     },
     Confirm {
         #[command(flatten)]

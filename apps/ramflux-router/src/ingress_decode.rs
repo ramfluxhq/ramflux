@@ -9,6 +9,7 @@ use std::time::Instant;
 struct Submitted {
     envelope: ramflux_protocol::Envelope,
     verified_source_node_id: Option<String>,
+    send_cost: Option<ramflux_protocol::send_cost::SendCost>,
 }
 
 enum Opened {
@@ -18,13 +19,13 @@ enum Opened {
 }
 
 fn open_submitted(body: &[u8], origin: ramflux_node_core::RouterEnvelopeOrigin) -> Opened {
-    if origin == ramflux_node_core::RouterEnvelopeOrigin::Federation
-        && let Some(opened) = open_verified_source(body)
-    {
+    if let Some(opened) = open_carrier(body, origin) {
         return opened;
     }
     match ramflux_protocol::decode_signed_envelope_ijson(body) {
-        Ok(envelope) => Opened::Envelope(Submitted { envelope, verified_source_node_id: None }),
+        Ok(envelope) => {
+            Opened::Envelope(Submitted { envelope, verified_source_node_id: None, send_cost: None })
+        }
         Err(_) if origin == ramflux_node_core::RouterEnvelopeOrigin::Federation => {
             Opened::Refused(malformed_delivery(body))
         }
@@ -32,27 +33,42 @@ fn open_submitted(body: &[u8], origin: ramflux_node_core::RouterEnvelopeOrigin) 
     }
 }
 
-/// Federation-only wrapper. The peer id is authenticated mesh context, not an envelope field.
-/// Absent keys fall through so a raw envelope still decodes. A present peer without an
-/// envelope, or a reserved peer, is a permanent malformed refusal.
-fn open_verified_source(body: &[u8]) -> Option<Opened> {
+/// Wrapper beside the sealed envelope. A raw envelope has no `envelope` member and falls through.
+/// `verified_source_node_id` is federation mesh context. `send_cost` is sender work.
+fn open_carrier(body: &[u8], origin: ramflux_node_core::RouterEnvelopeOrigin) -> Option<Opened> {
     let value = ramflux_protocol::parse_i_json::<serde_json::Value>(body).ok()?;
     let object = value.as_object()?;
-    if !object.contains_key("verified_source_node_id") {
+    let has_peer = object.contains_key("verified_source_node_id");
+    let has_cost = object.contains_key("send_cost");
+    if !has_peer && !has_cost {
         return None;
     }
-    let peer = object.get("verified_source_node_id").and_then(serde_json::Value::as_str);
-    let Some(peer) = peer.filter(|peer| valid_verified_peer(peer)) else {
+    if has_peer && origin != ramflux_node_core::RouterEnvelopeOrigin::Federation {
         return Some(Opened::Refused(malformed_delivery(body)));
+    }
+    let verified_source_node_id = if has_peer {
+        let peer = object.get("verified_source_node_id").and_then(serde_json::Value::as_str);
+        let Some(peer) = peer.filter(|peer| valid_verified_peer(peer)) else {
+            return Some(Opened::Refused(malformed_delivery(body)));
+        };
+        Some(peer.to_owned())
+    } else {
+        None
+    };
+    let send_cost = match object.get("send_cost") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(cost) => Some(cost),
+            Err(_) => return Some(Opened::Refused(malformed_delivery(body))),
+        },
     };
     let Some(envelope) = object.get("envelope") else {
         return Some(Opened::Refused(malformed_delivery(body)));
     };
     match serde_json::from_value(envelope.clone()) {
-        Ok(envelope) => Some(Opened::Envelope(Submitted {
-            envelope,
-            verified_source_node_id: Some(peer.to_owned()),
-        })),
+        Ok(envelope) => {
+            Some(Opened::Envelope(Submitted { envelope, verified_source_node_id, send_cost }))
+        }
         Err(_) => Some(Opened::Refused(malformed_delivery(body))),
     }
 }
@@ -113,12 +129,16 @@ pub(crate) fn handle_mvp0_envelope_mesh_from(
     if ramflux_protocol::ephemeral::require_durable(&submitted.envelope).is_err() {
         return Ok(crate::durable_mode::rejected_security_mesh(&submitted.envelope));
     }
-    let Submitted { envelope, verified_source_node_id } = submitted;
+    let Submitted { envelope, verified_source_node_id, send_cost } = submitted;
     match verified_source_node_id {
-        Some(peer) => {
-            router.submit_envelope_mesh_from_source(envelope, started, origin, Some(&peer))
-        }
-        None => router.submit_envelope_mesh_from(envelope, started, origin),
+        Some(peer) => router.submit_envelope_mesh_from_source(
+            envelope,
+            started,
+            origin,
+            Some(&peer),
+            send_cost.as_ref(),
+        ),
+        None => router.submit_envelope_mesh_from(envelope, started, origin, send_cost.as_ref()),
     }
 }
 
@@ -139,7 +159,7 @@ pub(crate) fn handle_mvp0_envelope_from(
         return Ok(crate::durable_mode::rejected_security(&submitted.envelope));
     }
     ramflux_node_core::record_router_submit_decode_us(elapsed_us(decode_started));
-    let Submitted { envelope, verified_source_node_id } = submitted;
+    let Submitted { envelope, verified_source_node_id, send_cost: _ } = submitted;
     match verified_source_node_id {
         Some(peer) => {
             router.submit_envelope_from_source(envelope, total_started, origin, Some(&peer))
@@ -164,14 +184,22 @@ pub(crate) async fn handle_mvp0_envelope_async_from(
         return Ok(crate::durable_mode::rejected_security_mesh(&submitted.envelope));
     }
     ramflux_node_core::record_router_submit_decode_us(elapsed_us(decode_started));
-    let Submitted { envelope, verified_source_node_id } = submitted;
+    let Submitted { envelope, verified_source_node_id, send_cost } = submitted;
     match verified_source_node_id {
         Some(peer) => {
             router
-                .submit_envelope_mesh_async_from_source(envelope, total_started, origin, Some(peer))
+                .submit_envelope_mesh_async_from_source(
+                    envelope,
+                    total_started,
+                    origin,
+                    Some(peer),
+                    send_cost,
+                )
                 .await
         }
-        None => router.submit_envelope_mesh_async_from(envelope, total_started, origin).await,
+        None => {
+            router.submit_envelope_mesh_async_from(envelope, total_started, origin, send_cost).await
+        }
     }
 }
 

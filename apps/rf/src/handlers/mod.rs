@@ -7,16 +7,21 @@ pub(crate) mod a2i;
 pub(crate) mod account;
 mod account_backup;
 mod account_ceremony;
+#[cfg(feature = "itest-memory-vault")]
+mod account_itest;
 pub(crate) mod admin;
 pub(crate) mod agent;
 pub(crate) mod attachment;
 pub(crate) mod bot;
 pub(crate) mod call;
+mod call_transport;
 #[cfg(unix)]
 pub(crate) mod centre;
 pub(crate) mod contact;
 pub(crate) mod conversation_ops;
 pub(crate) mod daemon;
+#[cfg(feature = "itest-mls-debug")]
+pub(crate) mod debug;
 pub(crate) mod device;
 pub(crate) mod diag;
 pub(crate) mod dm;
@@ -25,6 +30,7 @@ pub(crate) mod group;
 pub(crate) mod keychain;
 pub(crate) mod mcp;
 pub(crate) mod node;
+mod terminal_provider;
 #[cfg(not(unix))]
 pub(crate) mod centre {
     pub(crate) fn handle(_: &crate::cli::CentreCommand) -> Result<(), crate::RfError> {
@@ -64,7 +70,6 @@ pub(crate) use crate::cli::*;
 pub(crate) use crate::utils::*;
 pub(crate) use ramflux_sdk::{
     GatewayQuicEndpointConfig, LocalBusA2iAcknowledgeRequest, LocalBusA2iAppendRequest,
-    LocalBusAccountBackupExportRequest, LocalBusAccountBackupImportRequest,
     LocalBusAccountCreateRequest, LocalBusAccountPassphraseRotateRequest,
     LocalBusAccountUnlockRequest, LocalBusBotInstallRequest, LocalBusBotRevokeRequest,
     LocalBusBotTrustAddRequest, LocalBusCallAnswerRequest, LocalBusCallHangupRequest,
@@ -73,12 +78,9 @@ pub(crate) use ramflux_sdk::{
     LocalBusContactSafetyRequest, LocalBusConversationDisappearingExpireRequest,
     LocalBusConversationDisappearingSetRequest, LocalBusConversationMuteRequest,
     LocalBusConversationRequest, LocalBusDeviceRevokeRequest, LocalBusFederationRoute,
-    LocalBusGrantRequest, LocalBusGrantRevokeRequest, LocalBusGroupCreateRequest,
-    LocalBusGroupMemberAddRequest, LocalBusGroupMemberKickRequest,
-    LocalBusGroupMemberRemoveRequest, LocalBusGroupNameSetRequest, LocalBusGroupReceiveRequest,
-    LocalBusGroupRequest, LocalBusGroupRoleSetRequest, LocalBusGroupSendRequest,
-    LocalBusMcpApprovalDecisionRequest, LocalBusMcpServerAddRequest, LocalBusMcpToolCallRequest,
-    LocalBusMessageAckRequest, LocalBusMessageAttachmentInput, LocalBusMessageDeleteRequest,
+    LocalBusGrantRequest, LocalBusGrantRevokeRequest, LocalBusMcpApprovalDecisionRequest,
+    LocalBusMcpServerAddRequest, LocalBusMcpToolCallRequest, LocalBusMessageAckRequest,
+    LocalBusMessageAttachmentInput, LocalBusMessageDeleteRequest,
     LocalBusMessageReceiptDeliveredRequest, LocalBusMessageReceiptReadRequest,
     LocalBusMessageSubmitRequest, LocalBusObjectDeleteRequest, LocalBusObjectGetBeginRequest,
     LocalBusObjectGetFinishRequest, LocalBusObjectGetReadRequest, LocalBusObjectGetRequest,

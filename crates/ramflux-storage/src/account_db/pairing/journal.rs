@@ -162,7 +162,8 @@ pub struct FloorRow {
 }
 
 /// In-flight publication head. One per account.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HeadRow {
     pub account_id: String,
     pub operation_id: String,
@@ -197,7 +198,8 @@ pub struct TerminalRow {
 }
 
 /// Durable installed adoption marker.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdoptionRow {
     pub account_id: String,
     pub operation_id: String,
@@ -378,7 +380,12 @@ impl HeadRow {
         require(
             matches!(
                 self.kind.as_str(),
-                "enroll" | "transfer" | "revoke" | "head_update" | "layer_update"
+                "enroll"
+                    | "transfer"
+                    | "revoke"
+                    | "head_update"
+                    | "layer_update"
+                    | "branch_renewal"
             ),
             "kind",
         )?;
@@ -406,7 +413,7 @@ impl HeadRow {
                     "recipient_ref",
                 )?;
             }
-            "head_update" | "layer_update" => {
+            "head_update" | "layer_update" | "branch_renewal" => {
                 require(self.invitation_id.is_none(), "invitation_id")?;
                 require(self.recipient_ref.is_none(), "recipient_ref")?;
                 require(self.revoked_ref.is_none(), "revoked_ref")?;
@@ -973,38 +980,7 @@ impl AccountDb {
     /// # Errors
     /// Returns SQLite errors or a malformed stored row.
     pub fn pairing_head(&self) -> Result<Option<HeadRow>, StorageError> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT account_id,operation_id,invitation_id,generation,kind,base_record_hash,base_epoch,
-                        publisher_ref,candidate,candidate_hash,state,ack,recipient_ref,revoked_ref,created_at
-                 FROM pairing_head WHERE account_id=?1",
-                params![self.local_account_id],
-                |r| {
-                    Ok(HeadRow {
-                        account_id: r.get(0)?,
-                        operation_id: r.get(1)?,
-                        invitation_id: r.get(2)?,
-                        generation: r.get::<_, i64>(3)?.cast_unsigned(),
-                        kind: r.get(4)?,
-                        base_record_hash: r.get(5)?,
-                        base_epoch: r.get::<_, i64>(6)?.cast_unsigned(),
-                        publisher_ref: r.get(7)?,
-                        candidate: r.get(8)?,
-                        candidate_hash: r.get(9)?,
-                        state: r.get(10)?,
-                        ack: r.get(11)?,
-                        recipient_ref: r.get(12)?,
-                        revoked_ref: r.get(13)?,
-                        created_at: r.get::<_, i64>(14)?.cast_unsigned(),
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(row) = &row {
-            row.validate()?;
-        }
-        Ok(row)
+        read_head(&self.connection, &self.local_account_id)
     }
 
     /// Load the adoption marker, if present.
@@ -1036,6 +1012,42 @@ pub(super) fn read_adoption(
                         primary_vault_ref: r.get(7)?,
                         full_generation_nonce: r.get(8)?,
                         full_initial_union_root: r.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+    if let Some(row) = &row {
+        row.validate()?;
+    }
+    Ok(row)
+}
+
+pub(super) fn read_head(
+    connection: &crate::database::Connection,
+    account_id: &str,
+) -> Result<Option<HeadRow>, StorageError> {
+    let row = connection.query_row(
+                "SELECT account_id,operation_id,invitation_id,generation,kind,base_record_hash,base_epoch,
+                        publisher_ref,candidate,candidate_hash,state,ack,recipient_ref,revoked_ref,created_at
+                 FROM pairing_head WHERE account_id=?1",
+                params![account_id],
+                |r| {
+                    Ok(HeadRow {
+                        account_id: r.get(0)?,
+                        operation_id: r.get(1)?,
+                        invitation_id: r.get(2)?,
+                        generation: r.get::<_, i64>(3)?.cast_unsigned(),
+                        kind: r.get(4)?,
+                        base_record_hash: r.get(5)?,
+                        base_epoch: r.get::<_, i64>(6)?.cast_unsigned(),
+                        publisher_ref: r.get(7)?,
+                        candidate: r.get(8)?,
+                        candidate_hash: r.get(9)?,
+                        state: r.get(10)?,
+                        ack: r.get(11)?,
+                        recipient_ref: r.get(12)?,
+                        revoked_ref: r.get(13)?,
+                        created_at: r.get::<_, i64>(14)?.cast_unsigned(),
                     })
                 },
             )

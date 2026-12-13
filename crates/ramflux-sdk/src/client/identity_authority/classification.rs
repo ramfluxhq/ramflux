@@ -10,11 +10,10 @@ use std::path::Path;
 
 /// Account class taken from the accepted signed custody record.
 ///
-/// `person` and `ai_agent` require the device set, its master certificate, and
-/// its profile to name that same kind. A card label, a stored assertion, and a
+/// `true` and `false` require the device set, its master certificate, and its
+/// profile to name that same kind. A card label, a stored assertion, and a
 /// safety-number check do not produce either value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerifiedClassification {
     /// The accepted record names a human principal.
     Person,
@@ -25,18 +24,51 @@ pub enum VerifiedClassification {
 }
 
 impl VerifiedClassification {
-    /// JSON field every identity and contact fact uses for this value.
-    pub const FIELD: &str = "verified_classification";
+    /// JSON field every identity, contact, and person projection uses.
+    pub const FIELD: &str = "ai_flag";
 
-    /// Wire name: `person`, `ai_agent`, or `unknown`.
+    /// `true` is a verified agent, `false` a verified person, `None` unknown.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_flag(self) -> Option<bool> {
         match self {
-            Self::Person => "person",
-            Self::AiAgent => "ai_agent",
-            Self::Unknown => "unknown",
+            Self::AiAgent => Some(true),
+            Self::Person => Some(false),
+            Self::Unknown => None,
         }
     }
+
+    /// One predicate for a device set, its master certificate, and its profile.
+    #[must_use]
+    pub(crate) const fn from_custody_kinds(
+        device: PrincipalKind,
+        certificate: PrincipalKind,
+        profile: PrincipalKind,
+    ) -> Self {
+        if !kind_eq(device, certificate) || !kind_eq(device, profile) {
+            return Self::Unknown;
+        }
+        match device {
+            PrincipalKind::Human => Self::Person,
+            PrincipalKind::HeadlessAi => Self::AiAgent,
+            PrincipalKind::Bot | PrincipalKind::Workflow => Self::Unknown,
+        }
+    }
+}
+
+impl Serialize for VerifiedClassification {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_flag().serialize(serializer)
+    }
+}
+
+const fn kind_eq(left: PrincipalKind, right: PrincipalKind) -> bool {
+    matches!(
+        (left, right),
+        (PrincipalKind::Human, PrincipalKind::Human)
+            | (PrincipalKind::HeadlessAi, PrincipalKind::HeadlessAi)
+            | (PrincipalKind::Bot, PrincipalKind::Bot)
+            | (PrincipalKind::Workflow, PrincipalKind::Workflow)
+    )
 }
 
 impl RamfluxClient {
@@ -61,6 +93,39 @@ impl RamfluxClient {
             return Ok(class);
         }
         self.observed_marker(principal)
+    }
+
+    /// Classify the principal that owns `anchor` from current signed custody.
+    ///
+    /// The anchor is an account commitment, not a display label. A missing or
+    /// unusable publication is [`VerifiedClassification::Unknown`].
+    ///
+    /// # Errors
+    /// Returns storage and I/O errors. Authority that does not verify is
+    /// [`VerifiedClassification::Unknown`].
+    pub fn verified_classification_for_anchor(
+        &self,
+        anchor: &str,
+    ) -> Result<VerifiedClassification, SdkError> {
+        if anchor.is_empty() {
+            return Ok(VerifiedClassification::Unknown);
+        }
+        if let Some(own) = &self.born_v3_account
+            && own.record().body.account_anchor == anchor
+        {
+            let principal = own.record().body.principal_id.clone();
+            return Ok(self.own_marker(&principal)?.unwrap_or(VerifiedClassification::Unknown));
+        }
+        let now = crate::custody::network_now()?;
+        match self.current_custody_authority(anchor, now) {
+            Ok(Some(record)) => {
+                let principal = record.envelope().body.principal_id.clone();
+                Ok(from_verified(&record, &principal))
+            }
+            Ok(None) => Ok(VerifiedClassification::Unknown),
+            Err(error) if authority_unusable(&error) => Ok(VerifiedClassification::Unknown),
+            Err(error) => Err(error),
+        }
     }
 
     fn own_marker(&self, principal: &str) -> Result<Option<VerifiedClassification>, SdkError> {
@@ -111,17 +176,14 @@ fn loaded_class(current: &crate::custody::BornAccount, principal: &str) -> Verif
 fn from_verified(record: &VerifiedRecord, principal: &str) -> VerifiedClassification {
     let body = &record.envelope().body;
     let cert = &body.master_certificate.body;
-    if body.principal_id != principal
-        || body.principal_kind != cert.principal_kind
-        || body.profile.kind != body.principal_kind
-    {
+    if body.principal_id != principal {
         return VerifiedClassification::Unknown;
     }
-    match body.principal_kind {
-        PrincipalKind::Human => VerifiedClassification::Person,
-        PrincipalKind::HeadlessAi => VerifiedClassification::AiAgent,
-        PrincipalKind::Bot | PrincipalKind::Workflow => VerifiedClassification::Unknown,
-    }
+    VerifiedClassification::from_custody_kinds(
+        body.principal_kind,
+        cert.principal_kind,
+        body.profile.kind,
+    )
 }
 
 fn authority_root(client: &RamfluxClient) -> Result<&Path, SdkError> {

@@ -44,6 +44,8 @@ pub(super) struct Client {
     pub closing: AtomicBool,
     pub(super) lifecycle_gate: Mutex<()>,
     pub data_root: std::path::PathBuf,
+    /// Same control the supervisor registered. Absent when media ownership is external.
+    pub(super) media: Option<crate::bus::media::InProcessMediaControl>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,8 +143,13 @@ impl Client {
         close_wait: Duration,
         #[cfg(test)] gate: Option<ShutdownGate>,
     ) -> Result<Arc<Self>, SdkError> {
+        // MLS crypto provider: the daemon does this at start (`bus/daemon.rs`). A host that embeds the
+        // SDK in-process never runs that path, and every MLS-backed send then fails with
+        // "the MLS crypto provider is not initialised". Idempotent; a failed probe refuses the open.
+        crate::mls::init_process_crypto()?;
         let data_root = config.data_root.clone();
         let username_directory = config.username_directory.clone();
+        let media = config.media_control();
         let (commands, receiver) = mpsc::channel(MAX_OPERATIONS);
         let (lifecycle, lifecycle_rx) = mpsc::channel(4);
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -192,6 +199,7 @@ impl Client {
         let observer: Arc<dyn crate::bus::app_lock_fence::Observer> = shared.clone();
         fences.observe(Arc::downgrade(&observer))?;
         let _ = shared.app_fences.set(fences);
+        let _ = shared.commands.set(commands.downgrade());
         Ok(Arc::new(Self {
             diagnostics,
             lifecycle_gate: Mutex::new(()),
@@ -204,6 +212,7 @@ impl Client {
             done: Mutex::new(CloseCompletion { receiver: done, terminal: None }),
             close_wait,
             closing: AtomicBool::new(false),
+            media,
         }))
     }
 
@@ -233,18 +242,27 @@ impl Client {
     }
 
     pub(super) fn drive_lifecycle(&self, resume: bool, wait: Duration) -> Result<(), DriveError> {
-        let (reply, response) = std::sync::mpsc::sync_channel(1);
         let shared = Arc::clone(&self.shared);
-        let request = crate::bus::inprocess::LifecycleRequest {
-            resume,
-            complete: Box::new(move |suspended, succeeded| {
-                if !resume && succeeded {
-                    shared.finish_suspend();
-                }
-                shared.suspended.store(suspended, Ordering::Release);
-            }),
-            reply,
-        };
+        let complete = Box::new(move |background: bool, succeeded: bool| {
+            publish_lifecycle(&shared, resume, background, succeeded);
+        });
+        self.send_lifecycle(resume, false, complete, wait)
+    }
+
+    /// Ask the account writers whether a call is live or pending. Changes nothing.
+    pub(super) fn probe_live_calls(&self, wait: Duration) -> Result<(), DriveError> {
+        self.send_lifecycle(false, true, Box::new(|_, _| {}), wait)
+    }
+
+    fn send_lifecycle(
+        &self,
+        resume: bool,
+        probe: bool,
+        complete: Box<dyn FnOnce(bool, bool) + Send>,
+        wait: Duration,
+    ) -> Result<(), DriveError> {
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        let request = crate::bus::inprocess::LifecycleRequest { resume, probe, complete, reply };
         if self.lifecycle.blocking_send(request).is_err() {
             return Err(DriveError::Unavailable);
         }
@@ -268,6 +286,51 @@ impl Client {
             }
         }
     }
+}
+
+/// Publishes the lifecycle after the actor finishes, including when the caller timed out.
+fn publish_lifecycle(
+    shared: &super::state::Shared,
+    resume: bool,
+    background: bool,
+    succeeded: bool,
+) {
+    if resume {
+        publish_resume(shared, background, succeeded);
+        return;
+    }
+    publish_suspend(shared, background, succeeded);
+}
+
+fn publish_resume(shared: &super::state::Shared, background: bool, succeeded: bool) {
+    if succeeded || !background {
+        shared.mark_active();
+        if succeeded {
+            crate::diag::events::account_event(
+                "account.resume",
+                serde_json::json!({"lifecycle": "active"}),
+            );
+        }
+        return;
+    }
+    // The data root stayed held. Admission remains fenced.
+    shared.mark_suspended();
+}
+
+fn publish_suspend(shared: &super::state::Shared, background: bool, succeeded: bool) {
+    if succeeded {
+        shared.finish_suspend();
+        shared.mark_suspended();
+    } else if background {
+        // Rollback did not reopen the owners. Admission stays fenced.
+        shared.mark_suspended();
+    } else {
+        shared.mark_active();
+    }
+    crate::diag::events::account_event(
+        "account.suspend",
+        serde_json::json!({"lifecycle": shared.lifecycle_label()}),
+    );
 }
 
 impl Drop for Client {
@@ -362,7 +425,7 @@ async fn write_commands(
                 .map_err(|_| SdkError::LocalBus("operation lock poisoned".into()))?;
             if state.result.is_some() || state.slot == super::state::ResultSlot::Frozen {
                 WriteAction::Skip
-            } else if shared.suspended.load(Ordering::Acquire) {
+            } else if shared.stops_admission() {
                 let effects = if state.admitted { "unknown" } else { "none" };
                 state.slot = super::state::ResultSlot::Frozen;
                 state.result = Some(super::state::suspended_bytes(effects));
@@ -526,21 +589,40 @@ fn handle_public(shared: &Shared, bytes: &[u8]) -> Result<bool, SdkError> {
             shared.complete(id, completed);
         }
     } else if !is_credential_request(&frame) {
-        // A prompt that escaped the credential bridge has no subscription generation.
-        // Treating it as an event closes the worker.
-        let generation = generation
-            .ok_or_else(|| SdkError::LocalBus("event missing subscription generation".into()))?;
-        super::native_error::frame(&mut frame);
-        if frame.get("method").and_then(serde_json::Value::as_str)
-            == Some("account.app_lock.changed")
-        {
-            shared.push_control(serde_json::to_vec(&frame)?);
-        } else {
-            shared.push_event(serde_json::to_vec(&frame)?, generation);
-        }
+        handle_event(shared, &mut frame, generation)?;
     }
     crate::bus::inprocess::erase_value(&mut frame);
     Ok(stop_requested)
+}
+
+fn handle_event(
+    shared: &Shared,
+    frame: &mut serde_json::Value,
+    generation: Option<u64>,
+) -> Result<(), SdkError> {
+    let method = frame.get("method").and_then(serde_json::Value::as_str);
+    if method == Some(crate::bus::session_event::METHOD) {
+        super::native_error::frame(frame);
+        shared.push_session(serde_json::to_vec(frame)?);
+        return Ok(());
+    }
+    let app_lock = method == Some("account.app_lock.changed");
+    let terminal = method == Some("stream.lagged")
+        && frame["body"]["terminal"] == true
+        && frame["body"]["reason"] == "app_locked";
+    let generation = generation
+        .ok_or_else(|| SdkError::LocalBus("event missing subscription generation".into()))?;
+    super::native_error::frame(frame);
+    let bytes = serde_json::to_vec(frame)?;
+    if app_lock {
+        shared.push_control(bytes)?;
+    } else if terminal {
+        // A lock has already deactivated native data events; this close still has to arrive.
+        shared.push_subscription_close(bytes, generation)?;
+    } else {
+        shared.push_event(bytes, generation);
+    }
+    Ok(())
 }
 
 fn is_credential_request(frame: &serde_json::Value) -> bool {

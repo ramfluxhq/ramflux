@@ -4,7 +4,11 @@
 pub mod a2i;
 pub mod account;
 pub(crate) mod agent_activity;
+mod agent_approval;
 pub(crate) mod agent_jobs;
+pub(crate) mod agent_manage;
+mod agent_prx;
+pub(crate) mod agent_turn;
 pub(in crate::bus) mod attachment_prepare;
 pub(crate) mod call;
 pub mod call_bot;
@@ -12,14 +16,21 @@ pub(crate) mod card_session;
 pub mod contact;
 pub(in crate::bus) mod contact_resolution;
 pub(crate) mod conversation_delivery;
+pub(crate) mod conversation_flight;
 pub(crate) mod conversation_journal;
 pub(crate) mod conversation_mutation;
+mod conversation_pending;
+pub(crate) mod conversation_security;
 pub(in crate::bus) mod conversation_send;
+pub(in crate::bus) mod conversation_send_pending;
+mod conversation_send_status;
 pub mod daemon;
+pub(crate) mod debug_mls;
 pub(crate) mod deferred_attachment;
 pub mod device;
 pub mod grant_mcp;
-pub mod group;
+pub(crate) mod group;
+mod group_media;
 #[cfg(all(
     feature = "itest-memory-vault",
     ramflux_itest,
@@ -37,6 +48,7 @@ pub(crate) mod itest_migration;
 pub mod message;
 mod message_delete;
 pub mod node;
+pub(crate) mod notification_class;
 pub mod object;
 mod object_erasure;
 mod object_revoke;
@@ -51,7 +63,6 @@ pub(crate) use contact::*;
 pub(crate) use daemon::*;
 pub(crate) use device::*;
 pub(crate) use grant_mcp::*;
-pub(crate) use group::*;
 pub(crate) use message::*;
 pub(crate) use object::*;
 
@@ -61,5 +72,4 @@ pub(crate) mod surface_transport;
 pub(crate) mod task;
 pub(crate) mod task_approval;
 pub(in crate::bus) mod task_approval_transport;
-mod task_group;
 pub(crate) mod task_transport;

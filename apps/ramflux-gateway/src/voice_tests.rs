@@ -42,6 +42,8 @@ fn identity(
         root_public_key: public.clone(),
         agent_lifecycle: None,
         hosted_agents: Vec::new(),
+        send_cost: None,
+        reach: None,
         devices: vec![DeviceManifestEntry {
             principal_id: name.into(),
             principal_commitment: commitment,
@@ -184,6 +186,8 @@ fn native_identity_with(
         devices: Vec::new(),
         agent_lifecycle: None,
         hosted_agents: Vec::new(),
+        send_cost: None,
+        reach: None,
     };
     Ok((
         CallEndpoint {

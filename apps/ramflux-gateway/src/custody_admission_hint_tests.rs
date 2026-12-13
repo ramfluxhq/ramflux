@@ -19,7 +19,10 @@ async fn refusal_frames_carry_hint_over_tcp_and_quic() -> Result {
     let pools = Pools { tcp: Arc::clone(&limiter), quic: Arc::clone(&limiter) };
     let (mut client, mut server) = tcp_pair(&fixture).await?;
     assert!(admit_tcp(&mut server, "127.0.0.1".parse()?, Some(&pools)).await?.is_none());
-    assert_node_hint(&decode(&read_custody_tcp_frame(&mut client).await?, 4096)?, 10_000);
+    assert_node_hint(
+        &decode(&ramflux_transport::read_custody_tcp_frame(&mut client).await?, 4096)?,
+        10_000,
+    );
     assert!(!occupied.is_revoked());
     drop(occupied);
 
@@ -95,7 +98,7 @@ async fn refusal_frames_carry_hint_over_tcp_and_quic() -> Result {
         .await?;
     write_custody_tcp_frame(&mut incoming.observed, &serde_json::to_vec(&response)?).await?;
     let received: CustodyServerFrame =
-        decode(&read_custody_tcp_frame(&mut incoming.tls).await?, 4096)?;
+        decode(&ramflux_transport::read_custody_tcp_frame(&mut incoming.tls).await?, 4096)?;
     assert_node_hint(&received, 30_000);
     assert!(!incoming.proxy.authenticated);
     assert!(!occupied.is_revoked());

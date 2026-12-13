@@ -121,6 +121,8 @@ pub struct AgentConfig {
     pub limits: Option<AgentLimits>,
     /// How long PRX waits for an approval, in seconds. `1..=86400`. The pin's default is 600.
     pub approval_wait_secs: u64,
+    /// PRX name of the parent. `None` is top-level. Sent only when `agent_hierarchy_v1` is advertised.
+    pub parent_name: Option<String>,
 }
 
 impl AgentConfig {
@@ -145,7 +147,7 @@ impl AgentConfig {
     /// The `PUT` body: a full replacement, `prompt` only when present, `limits` only when a bound
     /// is set. `approval_wait_secs` is sent only when `send_approval_wait` is set (the daemon
     /// advertises `run_approvals_v1`). An unset inner limit is JSON null, which is what PRX stores.
-    fn to_body(&self, send_approval_wait: bool) -> Value {
+    fn to_body(&self, send_approval_wait: bool, send_parent: bool) -> Value {
         let mut body = Map::new();
         body.insert("provider".to_owned(), json!(self.provider));
         body.insert("model".to_owned(), json!(self.model));
@@ -167,6 +169,15 @@ impl AgentConfig {
                 }),
             );
         }
+        if send_parent {
+            body.insert(
+                "parent".to_owned(),
+                match &self.parent_name {
+                    Some(name) => json!(name),
+                    None => Value::Null,
+                },
+            );
+        }
         Value::Object(body)
     }
 }
@@ -180,7 +191,6 @@ fn autonomy_wire(level: Autonomy) -> &'static str {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireConfig {
     provider: String,
     model: String,
@@ -199,10 +209,12 @@ struct WireConfig {
     /// Absent on older readbacks. An explicit JSON null fails closed. Inner nulls are unset.
     #[serde(default, deserialize_with = "present")]
     limits: Option<WireLimits>,
+    /// Absent or null is top-level. `"main"` and any name outside the grammar are dropped.
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireLimits {
     #[serde(default)]
     max_concurrent_turns: Option<u32>,
@@ -239,6 +251,9 @@ impl WireConfig {
             enabled: self.enabled,
             limits: limits_from_wire(self.limits)?,
             approval_wait_secs: self.approval_wait_secs,
+            parent_name: self.parent.and_then(|name| {
+                AgentName::parse(&name).ok().map(|parsed| parsed.as_str().to_owned())
+            }),
         })
     }
 }
@@ -264,7 +279,6 @@ pub struct AgentReadback {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireReadback {
     name: AgentName,
     config: WireConfig,
@@ -303,7 +317,6 @@ pub struct AgentList {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireList {
     revision: ConfigRevision,
     agents: Vec<WireReadback>,
@@ -323,7 +336,6 @@ pub struct MainReadback {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireMainConfig {
     provider: String,
     model: String,
@@ -337,7 +349,6 @@ struct WireMainConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireMain {
     name: String,
     config: WireMainConfig,
@@ -367,7 +378,6 @@ pub struct Retired {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireRetired {
     name: AgentName,
     status: String,
@@ -478,11 +488,12 @@ impl PrxClient {
         if !send_approval_wait && config.approval_wait_secs != DEFAULT_APPROVAL_WAIT_SECS {
             require(caps, RUN_APPROVALS_V1)?;
         }
+        let send_parent = caps.has(crate::capabilities::AGENT_HIERARCHY_V1);
         let mut path = format!("/api/agents/{}", name.as_str());
         if confirm_high_risk {
             path.push_str("?confirm_high_risk=true");
         }
-        let body = config.to_body(send_approval_wait);
+        let body = config.to_body(send_approval_wait, send_parent);
         let raw =
             self.transport.call(Method::PUT, &path, Some(revision.as_str()), Some(&body)).await?;
         let kind = match raw.status {
@@ -571,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_status_and_strict_fields() {
+    fn retired_status_and_known_fields_are_validated_but_unknown_fields_are_ignored() {
         let retired = readback(
             r#"{"provider":"p","model":"m","autonomy":"full","tools":["*"],"enabled":false}"#,
             "retired",
@@ -597,7 +608,20 @@ mod tests {
             "active",
         )
         .replace(r#""status""#, r#""enabled":true,"status""#);
-        for bad in [bad_status, bad_autonomy, string_bool, top_enabled] {
+        let extended = top_enabled.replace(
+            r#""enabled":true}"#,
+            r#""enabled":true,"parent":"main","profile":{"display_name":"Worker","avatar":null,"description":"Helper"},"skills":["read"],"skills_unavailable":[],"credential_ref":"primary","credential_legacy_inline":false,"tool_approvals":{},"approval_wait_secs":30,"limits":{"max_concurrent_turns":1,"future_limit":2}}"#,
+        );
+        let parsed = AgentReadback::from_body(extended.as_bytes(), &name())
+            .expect("test: unknown readback, config and limit fields are ignored");
+        assert_eq!(parsed.status, AgentStatus::Active, "unknown fields preserve agent status");
+        assert_eq!(parsed.config.approval_wait_secs, 30, "known approval wait is still decoded");
+        assert_eq!(
+            parsed.config.limits,
+            Some(AgentLimits { max_concurrent_turns: Some(1), max_cost_per_day_cents: None }),
+            "unknown limits preserve known admission bounds"
+        );
+        for bad in [bad_status, bad_autonomy, string_bool] {
             assert!(
                 matches!(
                     AgentReadback::from_body(bad.as_bytes(), &name()),
@@ -634,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn main_readback_has_no_enabled_or_prompt() {
+    fn main_readback_ignores_unknown_fields_and_validates_known_fields() {
         let body = format!(
             r#"{{"name":"main","config":{{"provider":"kimi-code","model":"k3","autonomy":"full","tools":["*"]}},"revision":"{HEX}","incarnation":"{UUID}"}}"#
         );
@@ -643,12 +667,23 @@ mod tests {
         assert_eq!(main.autonomy, Autonomy::Full);
         assert_eq!(main.tools, Tools::All);
         assert_eq!(main.approval_wait_secs, DEFAULT_APPROVAL_WAIT_SECS, "an absent wait is 600");
-        let with_enabled = body.replace(r#""tools":["*"]}"#, r#""tools":["*"],"enabled":true}"#);
+        let extended = body
+            .replace(
+                r#""tools":["*"]}"#,
+                r#""tools":["*"],"enabled":true,"profile":{"display_name":"Main"},"tool_approvals":{}}"#,
+            )
+            .replace(r#""name":"main""#, r#""extra":true,"name":"main""#);
+        assert_eq!(
+            MainReadback::from_body(extended.as_bytes())
+                .expect("test: unknown Main fields ignored"),
+            main,
+            "unknown Main fields preserve its known configuration"
+        );
         let wait_zero =
             body.replace(r#""tools":["*"]}"#, r#""tools":["*"],"approval_wait_secs":0}"#);
         let wait_high =
             body.replace(r#""tools":["*"]}"#, r#""tools":["*"],"approval_wait_secs":86401}"#);
-        for bad in [with_enabled, wait_zero, wait_high] {
+        for bad in [wait_zero, wait_high] {
             assert!(
                 matches!(MainReadback::from_body(bad.as_bytes()), Err(PrxError::Protocol { .. })),
                 "Main readback must fail closed: {bad}"
@@ -658,11 +693,12 @@ mod tests {
 
     #[test]
     fn list_and_retire_decode_their_documented_shapes() {
-        let list = format!(r#"{{"revision":"{HEX}","agents":[]}}"#);
+        let list = format!(r#"{{"revision":"{HEX}","agents":[],"future":{{}}}}"#);
         let parsed = AgentList::from_body(list.as_bytes())
             .expect("test: empty list still carries the revision");
         assert_eq!(parsed.agents, Vec::new(), "an empty list has no agents");
-        let retire = format!(r#"{{"name":"{NAME}","status":"retired","revision":"{HEX}"}}"#);
+        let retire =
+            format!(r#"{{"name":"{NAME}","status":"retired","revision":"{HEX}","future":{{}}}}"#);
         let retired = Retired::from_body(retire.as_bytes(), &name())
             .expect("test: documented retire decodes");
         assert_eq!(retired.revision.as_str(), HEX);
@@ -684,8 +720,9 @@ mod tests {
             enabled: true,
             limits: None,
             approval_wait_secs: DEFAULT_APPROVAL_WAIT_SECS,
+            parent_name: None,
         };
-        let body = config.to_body(true);
+        let body = config.to_body(true, false);
         assert!(body.get("prompt").is_none(), "absent prompt is not sent");
         assert_eq!(body.get("tools"), Some(&json!(["*"])));
         assert_eq!(
@@ -694,12 +731,12 @@ mod tests {
             "the wait is sent when run_approvals_v1 is advertised"
         );
         assert!(
-            config.to_body(false).get("approval_wait_secs").is_none(),
+            config.to_body(false, false).get("approval_wait_secs").is_none(),
             "the default wait is omitted when the token is absent"
         );
         assert!(body.get("limits").is_none(), "unset limits are not sent");
         let waited = AgentConfig { approval_wait_secs: 30, ..config.clone() };
-        assert_eq!(waited.to_body(true).get("approval_wait_secs"), Some(&json!(30)));
+        assert_eq!(waited.to_body(true, false).get("approval_wait_secs"), Some(&json!(30)));
         let bounded = AgentConfig {
             limits: Some(AgentLimits {
                 max_concurrent_turns: Some(1),
@@ -707,22 +744,25 @@ mod tests {
             }),
             ..config.clone()
         };
-        let sent = bounded.to_body(true);
+        let sent = bounded.to_body(true, false);
         assert_eq!(
             sent.get("limits"),
             Some(&json!({"max_concurrent_turns": 1, "max_cost_per_day_cents": null})),
             "a set bound sends both fields"
         );
         let both_unset = AgentConfig { limits: Some(AgentLimits::default()), ..config.clone() };
-        assert!(both_unset.to_body(true).get("limits").is_none(), "both-unset limits are omitted");
+        assert!(
+            both_unset.to_body(true, false).get("limits").is_none(),
+            "both-unset limits are omitted"
+        );
         let empty =
             AgentConfig { prompt: Some(String::new()), tools: Tools::List(Vec::new()), ..config };
         assert_eq!(
-            empty.to_body(true).get("prompt"),
+            empty.to_body(true, false).get("prompt"),
             Some(&json!("")),
             "empty prompt is sent as empty"
         );
-        assert_eq!(empty.to_body(true).get("tools"), Some(&json!([])));
+        assert_eq!(empty.to_body(true, false).get("tools"), Some(&json!([])));
     }
 
     #[test]
@@ -802,6 +842,7 @@ mod tests {
             enabled: true,
             limits: None,
             approval_wait_secs: DEFAULT_APPROVAL_WAIT_SECS,
+            parent_name: None,
         };
         let oversized =
             AgentConfig { prompt: Some("x".repeat(PROMPT_MAX_BYTES + 1)), ..base.clone() };

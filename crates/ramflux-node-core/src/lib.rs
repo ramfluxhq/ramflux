@@ -9,12 +9,24 @@ compile_error!("durability-test-hooks must not be enabled in a production build"
 #[cfg(all(feature = "itest-http", any(ramflux_production, ramflux_release_profile)))]
 compile_error!("itest-http must not be enabled in release or production builds");
 
+mod attachment_reader;
 mod attachment_wire;
+pub use attachment_reader::*;
 mod authority_refusal;
+pub mod call_signal_trace;
 mod config;
 mod log_path;
 pub use log_path::log_path;
+mod node_directory_config;
+mod node_push_config;
 mod node_report_config;
+pub use node_directory_config::{
+    NodeDirectoryConfig, NodeDirectorySanctionMode, NodeDirectoryVerifyKey,
+    load_node_directory_config, load_node_directory_config_file,
+};
+pub use node_push_config::{NodePushConfig, load_node_push_config, load_node_push_config_file};
+pub mod push_handoff;
+pub mod push_policy_stats;
 pub use node_report_config::{
     NodeReportCentreConfig, NodeReportConfig, NodeReportRegionConfig, load_node_report_config,
     load_node_report_config_file,
@@ -82,8 +94,13 @@ pub use entry_fetch::{EntryFetchError, EntryGoneReason, InboxEntryResponse};
 pub use inbox_page::{
     KnownLoss, PAGE_BYTE_CAP, PageEntryRecord, PageError, PageReason, ResumePage,
 };
+mod dm_order;
+mod group_dispatch;
+mod group_wire;
+pub mod large_group;
 mod lifecycle;
 mod mesh_identity;
+mod mls_header;
 mod mvp1_registry;
 mod registration_receipts;
 mod router_identity_authority;
@@ -95,6 +112,7 @@ pub use push_registration::*;
 mod forwarded_delivery;
 mod notify;
 mod notify_wal;
+pub mod open_account;
 pub mod pairing_relay;
 mod perf_metrics;
 mod redb_store;
@@ -116,12 +134,17 @@ mod voice;
 pub use voice::*;
 
 pub use config::*;
+pub use dm_order::{
+    DmCaller, DmCommitEntry, DmGroupKind, DmOrderOp, DmOrderReply, DmOrderService, DmRefusal,
+    DmSince, DmStatus, DmSubmit, DmSubmitFlag,
+};
 pub use error::NodeCoreError;
 pub use federation_crypto::{
-    FederatedEnvelopeForwardVerifyTimings, sign_federated_envelope_forward,
-    sign_federation_key_rotation, sign_federation_server_record,
-    sign_federation_server_record_with_seed, verify_federated_envelope_forward,
-    verify_federated_envelope_forward_with_timings, verify_federation_server_record,
+    FederatedEnvelopeForwardVerifyTimings, sign_federated_dm_order,
+    sign_federated_envelope_forward, sign_federation_key_rotation, sign_federation_server_record,
+    sign_federation_server_record_with_seed, verify_federated_dm_order,
+    verify_federated_envelope_forward, verify_federated_envelope_forward_with_timings,
+    verify_federation_server_record,
 };
 pub(crate) use federation_crypto::{
     choose_srv_record, has_overlap, is_bootstrap_ip_literal, verify_federation_handshake,
@@ -130,8 +153,8 @@ pub(crate) use federation_crypto::{
 pub use federation_state::{BadNodeAdvisory, FederationTrustState};
 pub use federation_store::{
     AuthorityHistory, FederationInboundForwardSeenRecord, FederationInboundForwardSeenState,
-    FederationOutboundDeadLetter, FederationOutboundSpoolEntry, FederationRedbStore,
-    MAX_AUTHORITY_NODES,
+    FederationIngressLimits, FederationOutboundDeadLetter, FederationOutboundSpoolEntry,
+    FederationRedbStore, MAX_AUTHORITY_NODES,
 };
 pub use federation_types::*;
 pub use franking::*;
@@ -141,6 +164,13 @@ pub use gateway_auth::{
 };
 pub use gateway_frames::*;
 pub use gateway_state::*;
+pub use group_dispatch::{dispatch as run_group_op, refusal_reply as group_refusal_reply};
+pub use group_wire::{
+    BlobPutHead, CREATE_SCOPE as GROUP_CREATE_SCOPE, GROUP_BODY_B64_MAX, GROUP_BODY_MAX_BYTES,
+    GROUP_HOST_ROUTER_PATH, GroupDirectKind, GroupHostCall, GroupHostReply, UploadCap,
+    blob_put_head as group_blob_put_head, decode_b64 as group_decode_b64,
+    decode_body as group_decode_body, frame_op_allowed as group_frame_op_allowed,
+};
 pub use home_node_migration::*;
 pub use http_support::*;
 pub use inbox::*;
@@ -193,11 +223,14 @@ pub(crate) use redb_store::{
 pub use relay::*;
 pub use replay_guard::*;
 pub use report_receipt::{
-    GroupReportEvidence, NodeReportReceipt, append_node_report_receipt,
-    verify_bound_node_report_receipt, verify_group_report_evidence,
+    NodeReportReceipt, append_node_report_receipt, verify_bound_node_report_receipt,
 };
 pub use retention::*;
 pub use router::*;
+pub use router_store::key_packages::{
+    FetchedKeyPackage, KeyPackageFetchLimits, KeyPackageFetchResponse, KeyPackagePublishOutcome,
+    KeyPackagePublishRequest, KeyPackageRefusal, KeyPackageStatusResponse,
+};
 pub use router_store::publication;
 pub use router_store::{
     CustodyPublicationBudgetRow, IdentityJournalDiscardReport, RouterRedbStore, SubmissionLease,

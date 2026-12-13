@@ -19,7 +19,6 @@ struct Intent {
     sequence: u64,
     id: String,
     conversation: String,
-    group: Option<String>,
     body: String,
     created_at: i64,
     expires_at: i64,
@@ -64,6 +63,9 @@ pub(crate) fn copy_id(client: &RamfluxClient, id: &str) -> Result<String, SdkErr
         id,
     )
 }
+pub(crate) fn send_key(client: &RamfluxClient, id: &str) -> Result<String, SdkError> {
+    Ok(format!("{PREFIX}{}", copy_id(client, id)?))
+}
 pub(crate) fn status(client: &RamfluxClient, id: &str) -> Result<String, SdkError> {
     Ok(client
         .account_db()?
@@ -80,6 +82,43 @@ pub(crate) fn stage(
     owner_record: Option<(&str, &str)>,
 ) -> Result<(), SdkError> {
     stage_inner(client, input, owner_record, false, None)
+}
+
+/// Queues `input`, replacing any older unsealed broadcast in the same conversation.
+/// A sealed or single-device copy stays queued so an in-flight packet is not rewritten.
+/// # Errors
+/// Same as [`stage`].
+pub(crate) fn stage_coalesced(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+    owner_record: Option<(&str, &str)>,
+) -> Result<(), SdkError> {
+    let encoded = ramflux_protocol::encode_base64url(input.body);
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    let mut current = false;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            if work.intent.conversation != input.conversation
+                || work.audience.is_some()
+                || sealed(&work)
+            {
+                continue;
+            }
+            if work.intent.body == encoded {
+                current = true;
+                continue;
+            }
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })?;
+    if current {
+        return Ok(());
+    }
+    stage(client, input, owner_record)
 }
 pub(crate) fn stage_to(
     client: &RamfluxClient,
@@ -140,7 +179,6 @@ fn stage_inner(
             sequence: 0,
             id: input.id.into(),
             conversation: input.conversation.into(),
-            group: input.group.map(str::to_owned),
             body: ramflux_protocol::encode_base64url(input.body),
             created_at: input.created_at,
             expires_at: input.created_at.saturating_add(i64::from(client.content_ttl()?)),
@@ -367,7 +405,7 @@ mod retention_compatibility_tests {
     #[test]
     fn own_copy_intent_without_payload_kind_is_refused() -> Result<(), SdkError> {
         let old = json!({"copy_id":"copy","sequence":1,"id":"message","conversation":"thread",
-            "group":null,"body":"","created_at":100,"expires_at":900,"owner_record":null});
+            "body":"","created_at":100,"expires_at":900,"owner_record":null});
         let error = serde_json::from_value::<Intent>(old).err().ok_or_else(|| {
             SdkError::LocalBus("old intent row without payload_kind parsed".into())
         })?;
@@ -380,13 +418,13 @@ mod retention_compatibility_tests {
     #[test]
     fn own_copy_intent_requires_expiry() -> Result<(), SdkError> {
         let missing = json!({"payload_kind":"RawInner","copy_id":"copy","sequence":1,"id":"message",
-            "conversation":"thread","group":null,"body":"","created_at":100,"owner_record":null});
+            "conversation":"thread","body":"","created_at":100,"owner_record":null});
         assert!(
             serde_json::from_value::<Intent>(missing).is_err(),
             "an intent row without expires_at must be refused"
         );
         let stored = json!({"payload_kind":"RawInner","copy_id":"copy","sequence":1,"id":"message",
-            "conversation":"thread","group":null,"body":"","created_at":100,"expires_at":900,
+            "conversation":"thread","body":"","created_at":100,"expires_at":900,
             "owner_record":null});
         let intent: Intent = serde_json::from_value(stored.clone())?;
         assert_eq!(intent.expiry(), 900, "the stored expiry is the only lifetime");

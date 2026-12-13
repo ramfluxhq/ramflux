@@ -16,6 +16,11 @@ impl RamfluxClient {
         let reference = self.inbound_device_reference(entry)?;
         let (root, _) = ramflux_protocol::parse_qualified_device_id(&reference)?
             .ok_or_else(|| invalid("sender root address required"))?;
+        // Consent can arrive through own-device sync before the sender's device directory.
+        // A cold device cache needs normal authenticated refresh, not request-body decoding.
+        if self.friend_link_peer_is_accepted(&root)? {
+            return Ok(false);
+        }
         let cached = self.device_identity(&reference).and_then(|identity| {
             self.require_cached_root_authority(HeadUse::NewAuthorization, &identity)
         });
@@ -36,8 +41,16 @@ impl RamfluxClient {
                 // authorized group traffic. Inspect the authenticated typed body
                 // in the existing rollback-only decrypt preview.
                 let local = self.owned_device_identity()?;
-                let Some((route, body)) = self.preview_inbound_route(entry, local.device_id())?
-                else {
+                let preview = match self.preview_inbound_route(entry, local.device_id()) {
+                    // No local group opens it (block/decline deleted the scope): it is not
+                    // group traffic, so it takes the closed-request refusal below. Every other
+                    // open failure keeps its own classification.
+                    Err(SdkError::Mls { code: "no_group" | "not_found", .. }) => {
+                        return Ok(true);
+                    }
+                    preview => preview?,
+                };
+                let Some((route, body)) = preview else {
                     return Ok(false);
                 };
                 if route.kind != crate::client::routed::Kind::Control {
@@ -50,11 +63,7 @@ impl RamfluxClient {
             Err(error @ SdkError::Storage(_)) => return Err(error),
             Err(_) => {}
         }
-        Ok(!self.inbound_relationship_names_root(
-            &entry.envelope.source_principal_id,
-            &root,
-            &entry.envelope.source_device_id,
-        )?)
+        Ok(!self.inbound_relationship_names_root(&entry.envelope.source_principal_id, &root)?)
     }
 
     pub(crate) async fn contact_request_candidate(
@@ -66,7 +75,17 @@ impl RamfluxClient {
         let origin = self.sender_manifest_origin(&entry.envelope, &root)?;
         let manifest =
             crate::client::foreign_manifest::fetch_sender_manifest(gateway, origin, &root).await?;
-        let own = self.accept_contact_candidate_manifest(entry, &manifest)?;
+        let conversation =
+            ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
+                .map_err(|_| {
+                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
+                })?;
+        let own = if self.open_direct_allowed(&root, &conversation)? {
+            self.confirm_contact_candidate_manifest(entry, &manifest)?;
+            self.own_account_anchor()?
+        } else {
+            self.accept_contact_candidate_manifest(entry, &manifest)?
+        };
         self.cache_verified_device_manifest(gateway, &own, "contact-request-self").await?;
         Ok(manifest)
     }
@@ -76,6 +95,14 @@ impl RamfluxClient {
         entry: &GatewayInboxEntry,
     ) -> Result<String, SdkError> {
         let root = self.contact_candidate_root(entry)?;
+        let conversation =
+            ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
+                .map_err(|_| {
+                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
+                })?;
+        if self.open_direct_allowed(&root, &conversation)? {
+            return Ok(root);
+        }
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         for (bucket, limit) in [(format!("bootstrap:{root}"), 32), (format!("inbound:{root}"), 4)] {
@@ -88,8 +115,10 @@ impl RamfluxClient {
 
     fn contact_candidate_root(&self, entry: &GatewayInboxEntry) -> Result<String, SdkError> {
         self.maintain_contact_requests()?;
-        if entry.envelope.encrypted_payload.len() > 262_144 {
-            return Err(invalid("contact envelope exceeds its byte budget"));
+        if entry.envelope.encrypted_payload.len()
+            > ramflux_protocol::send_cost::SEND_COST_MAX_ENVELOPE_BYTES
+        {
+            return Err(SdkError::PayloadTooLarge);
         }
         let packet = crate::client::routed::decode(&entry.envelope)?;
         let root = packet
@@ -100,11 +129,28 @@ impl RamfluxClient {
         }) {
             return Err(invalid("contact requester root is malformed"));
         }
+        let conversation =
+            ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
+                .map_err(|_| {
+                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
+                })?;
+        let open = self.open_direct_allowed(&root, &conversation)?;
+        if !open && entry.envelope.encrypted_payload.len() > 262_144 {
+            return Err(invalid("contact envelope exceeds its byte budget"));
+        }
         let db = self.account_db()?;
-        if db.contact_request_fence(&root, now_unix_timestamp())?.is_some()
+        // A restored device refuses strangers until a sibling has sent the block set (or the
+        // bounded window ended): a stale archive must not admit a blocked requester.
+        if db.block_sync_pending(now_unix_timestamp())? {
+            return Err(SdkError::InboundPending("block_sync".into()));
+        }
+        if db
+            .contact_request_fence(&root, now_unix_timestamp())?
+            .is_some_and(|(state, _)| state == "blocked" || !open)
             || db.contact_request(&root, "inbound")?.is_some_and(|record| {
                 record.state == "blocked"
-                    || (record.state == "declined"
+                    || (!open
+                        && record.state == "declined"
                         && now_unix_timestamp()
                             < record.updated_at.saturating_add(super::DECLINE_COOLDOWN_SECONDS))
             })
@@ -121,6 +167,14 @@ impl RamfluxClient {
     ) -> Result<String, SdkError> {
         let root = self.contact_candidate_manifest_request(entry)?;
         self.confirm_contact_candidate_manifest(entry, manifest)?;
+        let conversation =
+            ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
+                .map_err(|_| {
+                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
+                })?;
+        if self.open_direct_allowed(&root, &conversation)? {
+            return self.own_account_anchor();
+        }
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         // Global and account pressure defer before any charge, so redriving a held request never
@@ -193,6 +247,57 @@ impl RamfluxClient {
         }
         Ok(db.contact_request_inbound_capacity(&buckets, root, now)?)
     }
+    /// Whether a stranger's DM Welcome may install its group now, before any consent.
+    ///
+    /// A contact request travels inside the sender's MLS group, so the device that decides
+    /// consent has to hold that group to read the request at all. Membership grants nothing:
+    /// direct traffic from an unconsented root stays deferred and every request is still
+    /// admitted or refused by the contact rules. Only the account's primary device joins early
+    /// (siblings wait for the primary's consent), a fenced, blocked or declined root never
+    /// does, and the join is charged against bounded per-root and per-account buckets.
+    ///
+    /// # Errors
+    /// Returns an error when the account state cannot be read or the bucket cannot be charged.
+    pub(crate) fn admit_stranger_welcome(&self, peer: &str) -> Result<bool, SdkError> {
+        if !self.stranger_welcome_admissible(peer)? {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        let now = now_unix_timestamp();
+        Ok(db.charge_contact_request(&format!("welcome:{peer}"), 4, 3600, now)?
+            && db.charge_contact_request("welcome-account", 64, 3600, now)?)
+    }
+
+    /// Read-only half of [`Self::admit_stranger_welcome`]: whether a join would be admitted now
+    /// (primary device, no fence or closed request, capacity and both buckets available). A
+    /// parked Welcome is replayed when this turns true after the buckets refill.
+    ///
+    /// # Errors
+    /// Returns an error when the account state cannot be read.
+    pub(crate) fn stranger_welcome_admissible(&self, peer: &str) -> Result<bool, SdkError> {
+        let Some(born) = self.born_v3_account.as_deref() else { return Ok(false) };
+        if born.record().body.master_certificate.body.primary_device_ref.device_id
+            != born.local_device_id()?
+        {
+            return Ok(false);
+        }
+        if self.contact_request_rejection_reason(peer)?.is_some() {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        let now = now_unix_timestamp();
+        if db.contact_request_fence(peer, now)?.is_some()
+            || db
+                .contact_request(peer, "inbound")?
+                .is_some_and(|row| matches!(row.state.as_str(), "blocked" | "declined"))
+            || !self.contact_admission_capacity(Some(peer), now)?
+        {
+            return Ok(false);
+        }
+        Ok(db.contact_request_budget_available(&format!("welcome:{peer}"), 4, now)?
+            && db.contact_request_budget_available("welcome-account", 64, now)?)
+    }
+
     pub(crate) fn contact_route_gate(
         &self,
         entry: &GatewayInboxEntry,
@@ -200,47 +305,18 @@ impl RamfluxClient {
         body: &[u8],
     ) -> Result<(), SdkError> {
         use crate::client::routed::Kind;
-        if matches!(route.kind, Kind::GroupControl | Kind::GroupMessage) {
-            let group = route.group_id.as_deref().ok_or_else(|| invalid("group id missing"))?;
-            self.check_group_decline_fence(group)?;
-            let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
-            if self.friend_rejection_reason(source.root_commitment())?.as_deref()
-                == Some("friend.blocked")
-                || self.friend_rejection_reason(&entry.envelope.source_principal_id)?.as_deref()
-                    == Some("friend.blocked")
-            {
-                return Err(invalid("group sender is blocked"));
-            }
-            if route.kind == Kind::GroupControl
-                && !crate::client::shared_group::is_shared_group_packet(body)
-            {
-                let group = route.group_id.as_deref().ok_or_else(|| invalid("group id missing"))?;
-                // A legacy bootstrap cannot prove a creator-bound invitation.
-                // Already joined legacy groups remain readable during upgrade.
-                if self.account_db()?.group_snapshot_epoch(group)?.is_none() {
-                    return Err(invalid(
-                        "legacy stranger group bootstrap requires a v2 invitation",
-                    ));
-                }
-            }
-            if route.kind == Kind::GroupMessage {
-                let group = route.group_id.as_deref().ok_or_else(|| invalid("group id missing"))?;
-                if !self
-                    .local_is_group_member(group)
-                    .map_err(|error| SdkError::InboundPending(error.to_string()))?
-                {
-                    if self.account_db()?.shared_group_state(group)?.is_some() {
-                        return Err(invalid("group membership has ended"));
-                    }
-                    return Err(SdkError::InboundPending(
-                        "group consent or membership is pending".into(),
-                    ));
-                }
-            }
-            return Ok(());
-        }
         if !matches!(route.kind, Kind::Direct | Kind::Control) {
             return Ok(());
+        }
+        let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        if route.kind == Kind::Direct
+            && self.open_direct_allowed(source.root_commitment(), &route.conversation_id)?
+        {
+            let (_, content) = Self::decode_generated_inner(body)?;
+            if matches!(content.value, Some(ramflux_protocol::message::content::Value::Message(_)))
+            {
+                return Ok(());
+            }
         }
         if let Err(rejection) = self.contact_request_admission(entry) {
             // A decline still fences every payload except the authenticated response to our
@@ -267,7 +343,27 @@ impl RamfluxClient {
             && !self.friend_link_peer_is_accepted(source.root_commitment())?
             && route.kind != Kind::Direct
         {
+            // A sibling may not have received the primary's consent yet. A non-consent control
+            // from this root is held for the receive retry instead of being dead-lettered; once
+            // own-device sync lands the accepted link the retry passes the gate.
+            if super::native::decode(body)?.is_none() {
+                return Err(SdkError::InboundPending(
+                    "contact consent has not reached this device".into(),
+                ));
+            }
             self.verify_contact_control(entry, route, body)?;
+        }
+        // A stranger that holds our MLS group (joined before consent) may deliver nothing but
+        // its contact request: any other Control from an unconsented root with no pending
+        // inbound request is refused, not held.
+        let root = source.root_commitment();
+        if route.kind == Kind::Control
+            && root != self.own_account_anchor()?
+            && !self.friend_link_peer_is_accepted(root)?
+            && !self.pending_contact_root(root)?
+            && super::native::decode(body)?.is_none()
+        {
+            return Err(invalid("control from an unconsented root without a contact request"));
         }
 
         Ok(())

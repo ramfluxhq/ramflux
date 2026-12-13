@@ -13,6 +13,48 @@ enum Class {
 
 const DURABLE_INGRESS: &[(&str, Class)] = &[
     (
+        "large_group/authority.rs:admin",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/authority.rs:advance_authority",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/authority.rs:check_prefix",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/authority.rs:lifecycle_replay",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/authority.rs:save_lifecycle",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/ban.rs:policy_replay",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "large_group/wakes.rs:enqueue_post_wakes",
+        Class::NonIngress(
+            "typed MLS-group Envelope; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
         "federation_store.rs:inbound_forward_committed",
         Class::NonIngress("read-only committed replay lookup; no envelope delivery or persistence"),
     ),
@@ -155,10 +197,6 @@ const DURABLE_INGRESS: &[(&str, Class)] = &[
         Class::NonIngress("pure candidate receipt signature and binding verification"),
     ),
     (
-        "report_receipt.rs:verify_group_report_evidence",
-        Class::NonIngress("pure candidate group opening and native author evidence verification"),
-    ),
-    (
         "replay_guard.rs:envelope_replay_tuple_key",
         Class::NonIngress("pure replay-key construction"),
     ),
@@ -197,6 +235,12 @@ const DURABLE_INGRESS: &[(&str, Class)] = &[
     ),
     ("router/committed_forward.rs:prepare_committed_home_forward", Class::Ingress),
     ("router/sender_fanout.rs:prepare_sender_fanout", Class::Ingress),
+    (
+        "router.rs:open_account_refusal",
+        Class::NonIngress(
+            "read-only recipient policy and sender-work check; no envelope persistence",
+        ),
+    ),
     ("router_store/custody.rs:custody_node_history", Class::NonIngress("custody history read")),
     ("router_store/sender_retry.rs:content_digest", Class::NonIngress("pure content digest")),
     ("router_store/sender_retry.rs:sender_assignment", Class::NonIngress("retry assignment read")),
@@ -235,7 +279,7 @@ fn durable_ingress_registry_refuses_marked_envelopes() -> Result<(), Box<dyn std
         DURABLE_INGRESS.iter().filter(|(_, class)| matches!(class, Class::NonIngress(_))).count();
     assert_eq!(
         (ingress_count, sink_count, non_ingress_count),
-        (20, 7, 46),
+        (20, 7, 53),
         "registry counts match the classified live functions"
     );
     for (entry, class) in DURABLE_INGRESS {
@@ -473,6 +517,7 @@ fn exercise_custody_ingress(
             source: &source,
         },
         control,
+        None,
         1_760_000_000,
     );
     assert_eq!(
@@ -496,6 +541,7 @@ fn exercise_custody_ingress(
             source: &source,
         },
         valid,
+        None,
         1_760_000_000,
     );
     assert_eq!(result, Err(ramflux_protocol::custody::CustodyRefusal::InvalidInput));
@@ -601,6 +647,7 @@ fn exercise_forwarded_ingress(
         peer_node_id: "peer".into(),
         envelope: envelope.clone(),
         migration_evidence: None,
+        send_cost: None,
     };
     match entry {
         "forwarded_delivery.rs:submit_forwarded_envelope" => {
@@ -641,6 +688,7 @@ fn exercise_forwarded_control(
         peer_node_id: "peer".into(),
         envelope: envelope.clone(),
         migration_evidence: None,
+        send_cost: None,
     };
     match entry {
         "forwarded_delivery.rs:submit_forwarded_envelope" => assert_admitted(

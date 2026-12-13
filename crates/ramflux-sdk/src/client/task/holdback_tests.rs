@@ -26,8 +26,8 @@ fn four_colluding_peers_cannot_exclude_an_honest_peer_or_the_local_requesters_re
     let mut peers = Vec::new();
     for index in 0..4u8 {
         let id = format!("peer-{index}");
-        let peer = client(&f.root.join(&id), &id, 90 + index * 2)?;
-        f.human.persist_identity_directory(&super::own::manifest(&peer)?)?;
+        let peer = client(f.root.child(&id), &id, 90 + index * 2)?;
+        f.human.persist_observed_identity_directory_now(&super::own::manifest(&peer)?)?;
         f.human.account_db()?.persist_client_record(
             "conversation",
             &id,

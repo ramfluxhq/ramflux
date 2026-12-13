@@ -228,6 +228,7 @@ fn spawn_gateway_session_worker(
             store: context.store,
             hub: context.hub,
             remote_addr,
+            frame_budget: context.frame_budget,
         };
         let sink = CompioGatewayChannelSink { sender: write_sender };
         let source = CompioGatewayChannelSource { receiver: read_receiver };

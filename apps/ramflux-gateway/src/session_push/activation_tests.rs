@@ -743,6 +743,9 @@ async fn capture_account_baseline(
     assert_eq!(rebound.incarnation_id.as_deref(), Some(incarnation));
     sender.host.warm_transport().await?;
     receiver.host.warm_transport().await?;
+    // The 5 s own-contact refresh is a maintenance timestamp, not ephemeral content.
+    sender.host.defer_own_contact_refresh()?;
+    receiver.host.defer_own_contact_refresh()?;
     let before_journal = (sender.host.snapshot()?, receiver.host.snapshot()?);
     let before_client = files(client_root)?;
     let before_writes = (

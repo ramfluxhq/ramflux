@@ -210,15 +210,17 @@ pub(crate) fn begin_merge(db: &Connection) -> Result<(), StorageError> {
         return Err(StorageError::FootprintMigrationIncomplete);
     }
     end_merge_tracking(db)?;
+    // A relationship UPSERT can reach these triggers more than once for the same key.
+    // Use an explicit UPSERT here: the invoking statement can override OR IGNORE.
     db.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS footprint_merge_imported(
             row_key TEXT NOT NULL UNIQUE);
          DELETE FROM temp.footprint_merge_imported;
          CREATE TEMP TRIGGER footprint_merge_track_insert AFTER INSERT ON main.runtime_actor_state
-         BEGIN INSERT OR IGNORE INTO footprint_merge_imported VALUES(NEW.state_kind); END;
+         BEGIN INSERT INTO footprint_merge_imported VALUES(NEW.state_kind) ON CONFLICT(row_key) DO NOTHING; END;
          CREATE TEMP TRIGGER footprint_merge_track_update
          AFTER UPDATE OF state_json ON main.runtime_actor_state
-         BEGIN INSERT OR IGNORE INTO footprint_merge_imported VALUES(NEW.state_kind); END;",
+         BEGIN INSERT INTO footprint_merge_imported VALUES(NEW.state_kind) ON CONFLICT(row_key) DO NOTHING; END;",
     )?;
     Ok(())
 }

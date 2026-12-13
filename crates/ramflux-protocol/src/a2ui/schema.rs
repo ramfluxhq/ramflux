@@ -96,6 +96,9 @@ pub(super) fn component(value: &Value) -> Result<(), Reject> {
     if name == "Table" {
         validate_table(value)?;
     }
+    if name == "Chart" {
+        validate_chart(value)?;
+    }
     expressions(value, false, 0)
 }
 fn reject_locale_checks(value: &Value, depth: usize) -> Result<(), Reject> {
@@ -347,6 +350,22 @@ pub(super) fn function(value: &Value) -> Result<(), Reject> {
     })
 }
 
+/// Pie and donut charts draw one series of non-negative shares.
+fn validate_chart(value: &Value) -> Result<(), Reject> {
+    if !matches!(value.get("kind").and_then(Value::as_str), Some("pie" | "donut")) {
+        return Ok(());
+    }
+    let series = value.get("series").and_then(Value::as_array).ok_or(Reject::Encoding)?;
+    let shares = match series.as_slice() {
+        [only] => only.get("points").and_then(Value::as_array).ok_or(Reject::Encoding)?,
+        _ => return Err(Reject::Validation("Chart pie or donut needs exactly one series".into())),
+    };
+    if shares.iter().any(|point| point.get("value").and_then(Value::as_f64).is_none_or(|v| v < 0.0))
+    {
+        return Err(Reject::Validation("Chart pie or donut values must not be negative".into()));
+    }
+    Ok(())
+}
 fn validate_table(value: &Value) -> Result<(), Reject> {
     let columns = value.get("columns").and_then(Value::as_array).ok_or(Reject::Encoding)?;
     let rows = value.get("rows").and_then(Value::as_array).ok_or(Reject::Encoding)?;

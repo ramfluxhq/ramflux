@@ -1,89 +1,67 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! Federation keeps the existing pair authority and candidate rules across a cancellable lookup.
+//! Federation seals through the same MLS channel as a local send.
 
 use super::{
     Duration, GatewayDirectMessage, GatewaySessionAccess, LocalBusFederationRoute, RamfluxClient,
-    Route, SdkError, SealPair, invalid,
+    Route, SdkError, SealPair,
 };
 
 pub(crate) struct SealForward<'a> {
     pub message: &'a GatewayDirectMessage,
     pub plaintext: &'a [u8],
-    pub federation: &'a LocalBusFederationRoute,
     pub route: Route,
-    pub timeout: Duration,
 }
 impl RamfluxClient {
-    pub(crate) async fn seal_federated_message_async(
+    /// The pre-seal lifecycle of a send to a recipient on another node: the group's first
+    /// `KeyPackage` fetch from a foreign node, then the common DM lifecycle (D5), which creates
+    /// the group and queues its Welcome. Every federated send runs this before it seals.
+    pub(crate) async fn prepare_federated_dm_async(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        message: &GatewayDirectMessage,
+        federation: &LocalBusFederationRoute,
+        timeout: Duration,
+    ) -> Result<(), SdkError> {
+        let Some(anchor) = message.recipient_principal_commitment.as_deref() else {
+            return Ok(());
+        };
+        if !federation.target_node_id.is_empty()
+            && let Err(error) =
+                crate::bus::dispatch::conversation_security::cache_foreign_key_packages(
+                    self, anchor, timeout,
+                )
+                .await
+        {
+            tracing::debug!(%error, "foreign key package fetch");
+        }
+        crate::bus::dispatch::conversation_security::ensure_dm(
+            self,
+            engine,
+            anchor,
+            &message.message_id,
+        )
+        .await
+    }
+
+    /// Seal for a recipient on another node. The one `PrivateMessage` of the conversation group
+    /// does not depend on the recipient's node.
+    pub(crate) fn seal_federated_message(
         &self,
         engine: &impl GatewaySessionAccess,
         request: SealForward<'_>,
     ) -> Result<super::SealedRouted, SdkError> {
-        let SealForward { message, plaintext, federation, route, timeout } = request;
+        let SealForward { message, plaintext, route } = request;
         let local = self.local_device_identity(&engine.config().device_id)?;
         self.require_pair_device_active(&local)?;
         let recipient = Self::qualified_recipient(message)?;
-        // Match send_pair_session_from_url, including revocation and unconfirmed-candidate
-        // handling before any remote lookup. No stale authority is admitted by the transport.
-        let pair = if let Ok(remote) = self.device_identity(&recipient) {
-            self.sendable_pair(&local, &remote)?
-        } else {
-            None
-        };
-        let (mut session, header, bundle) = if let Some(pair) = pair {
-            pair
-        } else {
-            let commitment = message.recipient_principal_commitment.as_deref().unwrap_or("");
-            let pinned = crate::client::recipient_home::pin_choice(
-                self,
-                commitment,
-                Some(federation.target_node_id.as_str()),
-            )?;
-            let fingerprint = match &pinned {
-                Some(_) => {
-                    Some(crate::client::recipient_home::pinned_node_fingerprint(self, commitment)?)
-                }
-                None => None,
-            };
-            let url = match crate::client::recipient_home::fetch_base(
-                pinned,
-                fingerprint.as_deref(),
-                true,
-            )
-            .await?
-            {
-                Some(base) => base,
-                None => engine
-                    .config()
-                    .prekey_http_url
-                    .clone()
-                    .ok_or_else(|| invalid("prekey url missing"))?,
-            };
-            let lookup = self.root_qualified_device_lookup(&recipient)?;
-            let bundle = crate::prekey::http_async::get::<crate::prekey::SdkPrekeyResponse>(
-                &url,
-                &format!("/mvp1/prekey/{lookup}"),
-                timeout,
-            )
-            .await?
-            .bundle
-            .ok_or_else(|| invalid("recipient prekey missing"))?;
-            self.new_send_pair(&local, message, bundle)?
-        };
         self.bind_outgoing_delivery(&local, message, &route.kind)?;
         self.seal_routed_with_route(
             message,
             plaintext,
             route,
-            SealPair {
-                local: &engine.config().device_id,
-                remote: &recipient,
-                session: &mut session,
-                header,
-                bundle,
-            },
+            SealPair { local: &engine.config().device_id, remote: &recipient },
         )
     }
 }

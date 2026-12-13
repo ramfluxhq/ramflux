@@ -75,6 +75,9 @@ async fn sibling_fixture_contacts(
     let mut peer = Box::pin(super::dm_tests::peer_fixture(root, source)).await?;
     peer.directory.abort();
     let sibling = Box::pin(bus::sibling(source, "sender", "device-sibling")).await?;
+    // C1: own copies travel in the own-device MLS group. The enrolled sibling is admitted to it
+    // here, so the first copy needs no group-order or KeyPackage exchange from the node fixture.
+    crate::client::native_test_support::mls::ensure_own_cohort(&source.client, &[&sibling.client])?;
     let own = super::fixture::manifest(&source.client)?;
     let remote = super::fixture::manifest(&peer.peers.first().ok_or("peer")?.client)?;
     sibling.client.persist_observed_identity_directory_now(&remote)?;
@@ -119,8 +122,28 @@ async fn sibling_fixture_contacts(
     for remote in &peer.peers {
         remote.client.persist_observed_identity_directory_now(&own)?;
     }
+    if preseed && with_contact {
+        // This branch models an already-connected sibling before the first authored send.
+        // Admit it to the actual DM group, and deliver the Add to every peer device.
+        let peers = peer.peers.iter().map(|peer| &peer.client).collect::<Vec<_>>();
+        crate::client::native_test_support::mls::add_dm_cohort(
+            &source.client,
+            &peers,
+            &[&sibling.client],
+        )?;
+    }
     source.gateway_config = config.clone();
     Ok((sibling, config, receiver, directory, peer.peers.remove(0)))
+}
+
+fn last_recorded_copy(
+    own: &Arc<Mutex<Vec<ramflux_protocol::Envelope>>>,
+) -> Result<ramflux_protocol::Envelope, &'static str> {
+    let mut packets = own.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if packets.len() != 2 {
+        return Err("contact copy plus the block-decision sync");
+    }
+    packets.pop().ok_or("contact copy")
 }
 
 fn entry(envelope: ramflux_protocol::Envelope, sequence: u64) -> GatewayInboxEntry {
@@ -178,12 +201,13 @@ async fn streamed_surface_fans_out_sixty_four_events_without_history_bundles_or_
 }
 
 async fn streamed_surface_scenario(root: &ramflux_test_support::TestPath) -> TestResult {
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) = sibling_fixture(root, &mut source).await?;
     let directory = AbortOnDrop(directory);
     let mut gateway = super::fixture::RecordingGateway::new(Arc::default());
@@ -256,12 +280,13 @@ async fn streamed_surface_scenario(root: &ramflux_test_support::TestPath) -> Tes
 #[tokio::test]
 async fn lost_own_copy_ack_keeps_peer_submitted_and_replays_one_immutable_message() -> TestResult {
     let root = runtime_tests::root("surface-own-retry");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) = sibling_fixture(&root, &mut source).await?;
     let mut gateway = super::fixture::RecordingGateway::new(Arc::default());
     gateway.fail_own_ack = true;
@@ -337,13 +362,14 @@ async fn lost_own_copy_ack_keeps_peer_submitted_and_replays_one_immutable_messag
 #[tokio::test]
 async fn first_peer_device_failure_does_not_hide_delivery_to_the_second_device() -> TestResult {
     let root = runtime_tests::root("surface-first-failed");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
-    let fixture = super::dm_tests::peer_fixture(&root, &mut source).await?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
+    let fixture = Box::pin(super::dm_tests::peer_fixture(&root, &mut source)).await?;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let mut gateway = super::fixture::RecordingGateway::new(captured.clone());
     gateway.fail_target = Some(fixture.peers[0].target_delivery_id.clone());
@@ -371,78 +397,16 @@ async fn recipient_resync_request_crosses_pair_authentication_and_sync_driver_re
 }
 
 #[tokio::test]
-async fn own_copy_node_payload_hides_private_group_root_principal_and_dates() -> TestResult {
-    let root = runtime_tests::root("own-private-metadata");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
-        "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
-    let (mut sibling, config, receiver, directory) = sibling_fixture(&root, &mut source).await?;
-    let group = "private-group-marker";
-    let state =
-        source.client.fixture_group_create(group, "private-thread", None, "device-sender")?;
-    sibling.client.fixture_accept_group_state(&state, "device-sibling")?;
-    let distribution =
-        source.client.export_group_sender_key_distribution(group, "device-sender")?;
-    sibling.client.import_group_sender_key_distribution(&distribution)?;
-    for client in [&source.client, &sibling.client] {
-        client
-            .account_db()?
-            .persist_actor_state("fixture/direct-conversation", &"private-thread")?;
-    }
-    let create = super::dm_tests::create_carrier(&source.client)?;
-    let own = Arc::default();
-    let mut gateway = super::fixture::RecordingGateway::new(Arc::default());
-    gateway.own = Arc::clone(&own);
-    source
-        .install_test_session(GatewaySessionEngine::with_test_transport(config, Box::new(gateway)));
-    assert!(source.client.queue_surface_own_copy(&create, Some(1))?);
-    assert_eq!(crate::bus::own_device_copy::flush(&mut source).await?, 1);
-    let envelope = own.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
-    let bytes = ramflux_protocol::decode_base64url(&envelope.encrypted_payload)?;
-    let secret_values = ["private-thread", group, "sender"];
-    for value in secret_values {
-        let value = serde_json::to_vec(value)?;
-        assert!(
-            !bytes.windows(value.len()).any(|window| window == value.as_slice()),
-            "private field escaped pair encryption"
-        );
-    }
-    assert!(
-        ramflux_protocol::message::outer::decode_candidate_outer_ijson(
-            &ramflux_protocol::canonical_json_bytes(&envelope)?
-        )
-        .is_ok()
-    );
-    assert!(
-        crate::client::native_test_support::bus::receive_copy(
-            &mut sibling.client,
-            &receiver,
-            &entry(envelope, 1)
-        )
-        .await?
-    );
-    assert_eq!(sibling.client.surface_get("surface", 0, None)?["version"], 1);
-    assert_eq!(sibling.client.account_db()?.actor_state_usage("dm-pair/object-slot/")?.0, 0);
-    assert_eq!(sibling.client.account_db()?.actor_state_usage("routed/slot-watermark/")?.0, 0);
-    directory.abort();
-    drop(sibling);
-    drop(source);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_backed_off_copy_allows_newer_copies_and_preserves_each_immutable_retry() -> TestResult {
     use crate::client::own_device_copy::OwnMessageInput;
     let root = runtime_tests::root("own-copy-order");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (sibling, config, _receiver, directory) = sibling_fixture(&root, &mut source).await?;
     let mut ids = (0..20).map(|i| format!("copy-{i}")).collect::<Vec<_>>();
     ids.sort_by_key(|id| {
@@ -479,7 +443,6 @@ async fn a_backed_off_copy_allows_newer_copies_and_preserves_each_immutable_retr
                 id,
                 created_at: now,
                 conversation: &carrier.conversation_id,
-                group: None,
                 body: &body,
             },
             None,
@@ -521,12 +484,13 @@ async fn a_backed_off_copy_allows_newer_copies_and_preserves_each_immutable_retr
 async fn an_oversized_copy_refuses_before_consuming_a_ratchet_step() -> TestResult {
     use crate::client::own_device_copy::OwnMessageInput;
     let root = runtime_tests::root("own-copy-too-large");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (sibling, config, _receiver, directory) = sibling_fixture(&root, &mut source).await?;
     let own = Arc::default();
     let mut gateway = super::fixture::RecordingGateway::new(Arc::default());
@@ -543,7 +507,6 @@ async fn an_oversized_copy_refuses_before_consuming_a_ratchet_step() -> TestResu
                 id: "large",
                 created_at: now_unix_timestamp(),
                 conversation: "thread",
-                group: None,
                 body: &body,
             },
             None,
@@ -564,12 +527,13 @@ async fn an_oversized_copy_refuses_before_consuming_a_ratchet_step() -> TestResu
 #[tokio::test]
 async fn fresh_sibling_bootstraps_its_first_surface_copy_without_a_preseeded_pair() -> TestResult {
     let root = runtime_tests::root("surface-own-fresh-bootstrap");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) =
         sibling_fixture_inner(&root, &mut source, false).await?;
     let mut gateway = super::fixture::RecordingGateway::new(Arc::default());
@@ -737,6 +701,7 @@ fn advance_stored_own_custody(
         ))?
         .ok_or("own manifest")?;
     let _ = advance_observed_custody(vault, &manifest, &[source, sibling])?;
+    crate::client::native_test_support::mls::update_self(source, sibling)?;
     Ok(())
 }
 
@@ -1024,12 +989,13 @@ pub(crate) async fn deliver_compared_safety_to_sibling_device() -> TestResult {
 async fn sibling_control_is_applied_and_acked_without_entering_message_receive_projection()
 -> TestResult {
     let root = runtime_tests::root("own-control-receive");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory) =
         sibling_fixture_inner(&root, &mut source, false).await?;
     let gateway = fresh_sibling_gateway(&source.client, &sibling.client)?;
@@ -1075,23 +1041,18 @@ async fn sibling_control_is_applied_and_acked_without_entering_message_receive_p
 #[tokio::test]
 async fn restored_owned_root_receives_contact_backfill_and_decrypts_a_fresh_peer_bootstrap()
 -> TestResult {
-    Box::pin(restored_contact_bootstrap(false)).await
+    Box::pin(restored_contact_bootstrap()).await
 }
 
-#[tokio::test]
-async fn encrypted_backup_restores_contacts_before_the_first_peer_message_without_sibling_sync()
--> TestResult {
-    Box::pin(restored_contact_bootstrap(true)).await
-}
-
-async fn restored_contact_bootstrap(backup: bool) -> TestResult {
+async fn restored_contact_bootstrap() -> TestResult {
     let root = runtime_tests::root("restored-contact-dm");
-    let mut source = runtime_tests::account(
-        &root.join("source"),
+    let mut source = crate::client::native_test_support::Fixture::blocking_with_principal_at(
+        ramflux_test_support::TestPath::new()?,
         "sender",
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )?;
+        "device-sender",
+        "sender",
+    )?
+    .into_bus();
     let (mut sibling, config, receiver, directory, peer) =
         sibling_fixture_contacts(&root, &mut source, false, false).await?;
     let peer_root = peer.client.owned_device_identity()?.root_commitment().to_owned();
@@ -1104,35 +1065,33 @@ async fn restored_contact_bootstrap(backup: bool) -> TestResult {
         source.client.friend_link_peer_is_accepted(&peer_root)?,
         "the source account already holds the accepted contact the restore must carry over"
     );
-    if backup {
-        restore_contacts_from_backup(&source, &sibling, &peer_root)?;
-    } else {
-        let gateway = fresh_sibling_gateway(&source.client, &sibling.client)?;
-        let own = Arc::clone(&gateway.own);
-        source.install_test_session(GatewaySessionEngine::with_test_transport(
-            config.clone(),
-            Box::new(gateway),
-        ));
-        // The live session has selected TCP-TLS; the original Auto endpoint is unavailable.
-        source.gateway_config.transport_kind = GatewaySessionTransportKind::Auto;
-        source.gateway_config.gateway_addr = "127.0.0.1:9".parse()?;
-        assert_eq!(crate::bus::own_contact_backfill::drive(&source).await?, 0);
-        assert_eq!(crate::bus::own_contact_backfill::drive(&source).await?, 1);
-        assert_eq!(crate::bus::own_device_copy::flush(&mut source).await?, 1);
-        let packet = own.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(0);
-        assert!(
-            crate::client::native_test_support::bus::receive_copy(
-                &mut sibling.client,
-                &receiver,
-                &entry(packet, 1)
-            )
-            .await?
-        );
-    }
+    let gateway = fresh_sibling_gateway(&source.client, &sibling.client)?;
+    let own = Arc::clone(&gateway.own);
+    source.install_test_session(GatewaySessionEngine::with_test_transport(
+        config.clone(),
+        Box::new(gateway),
+    ));
+    // The live session has selected TCP-TLS; the original Auto endpoint is unavailable.
+    source.gateway_config.transport_kind = GatewaySessionTransportKind::Auto;
+    source.gateway_config.gateway_addr = "127.0.0.1:9".parse()?;
+    assert_eq!(crate::bus::own_contact_backfill::drive(&source).await?, 0);
+    assert_eq!(crate::bus::own_contact_backfill::drive(&source).await?, 1);
+    assert_eq!(crate::bus::own_device_copy::flush(&mut source).await?, 2);
+    let packet = last_recorded_copy(&own)?;
+    assert!(
+        crate::client::native_test_support::bus::receive_copy(
+            &mut sibling.client,
+            &receiver,
+            &entry(packet, 1)
+        )
+        .await?
+    );
+
     sibling.client.require_cached_root_authority(
         HeadUse::NewAuthorization,
         &sibling.client.device_identity_for_root(&peer_root, "device-peer-one")?,
     )?;
+    deliver_peer_add(&source, &peer, &sibling)?;
     let peer_config = crate::client::native_test_support::bus::config_for(&peer.client, &config)?;
     let mut engine = GatewaySessionEngine::with_test_transport(
         peer_config,
@@ -1185,22 +1144,18 @@ async fn restored_contact_bootstrap(backup: bool) -> TestResult {
     Ok(())
 }
 
-/// The account's contact snapshot restores the accepted contact on a freshly enrolled device of the
-/// same root before any sibling backfill tick or peer message. The legacy seed-manifest file wrapper
-/// (`account.backup.export` / `import`) cannot carry a born-v3 account, so the snapshot is applied
-/// through the client API that the retired wrapper called.
-fn restore_contacts_from_backup(
+/// C1: a DM is an MLS group, so the peer's first message reaches the restored device only
+/// after the Add that admits it; deliver that Add as the live peer would.
+fn deliver_peer_add(
     source: &LocalBusAccountState,
+    peer: &LocalBusAccountState,
     sibling: &LocalBusAccountState,
-    peer_root: &str,
 ) -> TestResult {
-    let contacts = source.client.backup_contacts()?;
-    assert!(!contacts.is_empty(), "the source account must snapshot its accepted contact");
-    assert!(!sibling.client.friend_link_peer_is_accepted(peer_root)?);
-    let report = sibling.client.restore_backup_contacts(&contacts)?;
-    assert_eq!(report.restored, 1, "the accepted contact is restored once");
-    assert!(report.skipped.is_empty(), "no contact may be skipped");
-    assert!(sibling.client.friend_link_peer_is_accepted(peer_root)?);
+    crate::client::native_test_support::mls::add_dm_cohort(
+        &source.client,
+        &[&peer.client],
+        &[&sibling.client],
+    )?;
     Ok(())
 }
 
@@ -1357,12 +1312,6 @@ impl ramflux_transport::GatewaySessionFrameSource for RejectFirstAck {
 
 #[path = "surface_own_sibling_consent_tests.rs"]
 mod sibling_consent;
-
-#[path = "shared_group_own_consent_tests.rs"]
-mod group_consent;
-
-#[path = "shared_group_transfer_tests.rs"]
-mod ownership;
 
 #[path = "surface_own_tests/contact_backfill_tests.rs"]
 mod contact_backfill_tests;

@@ -8,14 +8,12 @@ use ramflux_crypto::RootQualifiedDeviceRef;
 #[derive(Clone, Copy)]
 pub(crate) enum NativeOperation {
     Call,
-    Group,
     Sync,
 }
 impl NativeOperation {
     const fn scope(self) -> &'static str {
         match self {
             Self::Call => "call",
-            Self::Group => "group",
             Self::Sync => "sync",
         }
     }
@@ -35,6 +33,35 @@ impl RamfluxClient {
         }
         Ok(())
     }
+    /// This account's own authority advanced (device added or removed) and the directory cache
+    /// has not caught up yet. A running device keeps its native authority only if the newer
+    /// durable record still authorizes it; a removed device fails closed.
+    fn native_authority_for(
+        &self,
+        device: &RootQualifiedDeviceRef,
+        cached: ramflux_crypto::custody::VerifiedRecord,
+        now: u64,
+    ) -> Result<ramflux_crypto::custody::VerifiedRecord, SdkError> {
+        let Some(durable) =
+            self.owned_custody_floor_mismatch(device.root_commitment(), &cached, now)?
+        else {
+            self.require_cached_root_authority(HeadUse::NewAuthorization, device)?;
+            return Ok(cached);
+        };
+        if durable.envelope().body.device_set_epoch <= cached.envelope().body.device_set_epoch {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
+        }
+        if self
+            .account_db()?
+            .load_actor_state::<bool>(&Self::device_revocation_key(device))?
+            .unwrap_or(false)
+        {
+            return Err(super::invalid("device is locally fenced by a pending root revocation"));
+        }
+        Ok(durable)
+    }
     pub(crate) fn require_native_operation(
         &self,
         device: &RootQualifiedDeviceRef,
@@ -42,14 +69,9 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let now = crate::custody::network_now()?;
         let Some(current) = self.current_custody_authority(device.root_commitment(), now)? else {
-            if self.custody_mode_observed(device.root_commitment())? {
-                return Err(SdkError::InboundPending(
-                    "native operation authority unavailable".into(),
-                ));
-            }
-            return Ok(());
+            return Err(SdkError::InboundPending("native operation authority unavailable".into()));
         };
-        self.require_cached_root_authority(HeadUse::NewAuthorization, device)?;
+        let current = self.native_authority_for(device, current, now)?;
         let entry = current
             .envelope()
             .body
@@ -91,7 +113,7 @@ mod tests {
                 .body
                 .self_signing_public_key,
         )?;
-        for operation in [NativeOperation::Call, NativeOperation::Group, NativeOperation::Sync] {
+        for operation in [NativeOperation::Call, NativeOperation::Sync] {
             fixture.client.require_native_operation(&identity, operation)?;
             let native = manifest.custody.as_mut().ok_or("native")?;
             let mut body = native.publication.record.body.clone();
@@ -110,15 +132,6 @@ mod tests {
             assert!(fixture.client.require_native_operation(&identity, operation).is_err());
             match operation {
                 NativeOperation::Call => assert!(fixture.client.call_local_endpoint().is_err()),
-                NativeOperation::Group => {
-                    assert!(
-                        fixture
-                            .client
-                            .create_group("denied-group", identity.storage_key())
-                            .is_err()
-                    );
-                    assert!(fixture.client.group_state("denied-group").is_err());
-                }
                 NativeOperation::Sync => {}
             }
         }

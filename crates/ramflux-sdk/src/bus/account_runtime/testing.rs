@@ -164,10 +164,13 @@ impl AccountSessionHarness {
                 let _ = batch.accepted.send(());
             }
         });
-        let (connection_sender, connection_work) = mpsc::channel(2);
-        let (head_completion_sender, head_rx) = mpsc::channel(1);
+        let (connection_sender, connection_work) =
+            crate::bus::connection_manager::WorkSender::channel(2);
+        let (head_completion_sender, head_rx) =
+            crate::bus::connection_manager::WorkSender::channel(1);
         let mut runtime = AccountRuntime {
             attachment_sends: super::attachment_sends::AttachmentSends::default(),
+            send_flights: super::send_flights::Flights::default(),
             timeouts,
             id,
             state,
@@ -192,9 +195,11 @@ impl AccountSessionHarness {
             publications: std::collections::VecDeque::new(),
             ready_commands: crate::bus::account_runtime::ready_commands::Queue::default(),
             resume_receive_until: None,
+            groups: None,
             transient: crate::bus::account_runtime::TransientHost::default(),
             pairing: crate::bus::account_runtime::pairing_calls::Calls::default(),
             username: crate::bus::account_runtime::username_calls::Calls::default(),
+            open_cost: crate::bus::account_runtime::open_cost_calls::Calls::default(),
             #[cfg(test)]
             receive_gate_hook: None,
             #[cfg(test)]
@@ -216,7 +221,10 @@ impl AccountSessionHarness {
                 })
                 .await
                 .map_err(|_| {
-                    SdkError::GatewaySessionRejected("fixture initial catch-up deadline".into())
+                    SdkError::GatewaySessionRejected(format!(
+                        "fixture initial catch-up deadline: {:?}",
+                        handle.snapshot()
+                    ))
                 })
             })
             .await?;
@@ -303,6 +311,7 @@ impl AccountSessionHarness {
                 thread,
                 account.client.call_local_endpoint()?,
                 vec![peer.clone()],
+                false,
                 crate::time::now_unix_timestamp(),
             )?;
             call.pin_peer(peer.clone(), device.branch_public_key.clone())?;
@@ -558,13 +567,37 @@ impl AccountSessionHarness {
         self.drive(client.take_ephemeral_consumer()).await
     }
 
-    /// Exercise this live gateway transport after a router restart, before measurement.
+    /// Exercise the live transport and await startup publication bookkeeping before measurement.
     /// # Errors
     /// Returns the actual session or router failure.
     pub async fn warm_transport(&mut self) -> Result<(), SdkError> {
         let mut client = self.session()?;
         self.drive(client.cursor()).await?;
-        Ok(())
+        // A live transport does not imply that the startup publication's writer result
+        // has applied. Keep that durable setup work before any persistence baseline.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let account = self
+                    .runtime
+                    .state
+                    .accounts
+                    .get(&self.runtime.id)
+                    .ok_or(SdkError::AccountDbNotUnlocked)?;
+                if account.layer_publish.initial_pass_completed {
+                    return Ok(());
+                }
+                let work = self
+                    .runtime
+                    .recv_connection_work()
+                    .await
+                    .ok_or(SdkError::GatewaySessionNotEstablished)?;
+                Box::pin(self.runtime.apply_connection_work(work)).await?;
+            }
+        })
+        .await
+        .map_err(|_| {
+            SdkError::GatewaySessionRejected("fixture startup publication deadline".into())
+        })?
     }
 
     /// Pump the account writer while waiting for authenticated ciphertext handoff.
@@ -576,6 +609,26 @@ impl AccountSessionHarness {
         resolve: impl FnMut(&ramflux_protocol::Envelope) -> Option<crate::EphemeralSource>,
     ) -> Result<Option<(Vec<u8>, u64)>, SdkError> {
         self.drive(async { Ok(consumer.next(resolve).await) }).await
+    }
+
+    /// Push the periodic own-contact directory refresh timestamp ten minutes ahead, as the SDK
+    /// tests that need a quiet account do. The refresh is maintenance, not account content.
+    /// # Errors
+    /// Returns storage failures.
+    pub fn defer_own_contact_refresh(&self) -> Result<(), SdkError> {
+        let db = self
+            .runtime
+            .state
+            .accounts
+            .get(&self.runtime.id)
+            .ok_or(SdkError::AccountDbNotUnlocked)?
+            .client
+            .account_db()?;
+        db.persist_actor_state(
+            "own-contact/last-refresh",
+            &(crate::time::now_unix_timestamp() + 600),
+        )?;
+        Ok(())
     }
 
     /// Snapshot the actual owned account's durable journal/outbox/actor state.

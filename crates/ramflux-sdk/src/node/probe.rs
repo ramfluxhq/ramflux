@@ -4,8 +4,8 @@
 //! Read-only discovery, transport, application, and account-session diagnostics.
 use super::{
     Duration, LocalBusDaemonState, LocalBusDispatchResult, LocalBusFrame, NodeProfile, Path,
-    SdkError, Serialize, SocketAddr, fetch_client_record, local_bus_ok, node_error,
-    now_unix_timestamp, read_local_bus_account_manifest, resolve_node_addr,
+    SdkError, Serialize, SocketAddr, fetch_builtin_key_rotation, fetch_client_record, local_bus_ok,
+    node_error, now_unix_timestamp, resolve_node_addr,
 };
 use crate::bus::io::local_bus_error_body;
 use ramflux_transport::{GatewaySessionFrameSink, GatewaySessionFrameSource};
@@ -54,6 +54,23 @@ pub(crate) async fn dispatch_probe(
     let now = now_unix_timestamp().unsigned_abs();
     let url = if profile.discovery_url.is_empty() { id } else { &profile.discovery_url };
     let fetched = fetch_client_record(url).await;
+    if let Ok(record) = &fetched
+        && record.node_id == id
+        && record.node_public_key != profile.node_public_key
+    {
+        let rotation = if profile.builtin
+            && !state.nodes.shipped_builtin_key_matches(id, &record.node_public_key)
+        {
+            fetch_builtin_key_rotation(url).await
+        } else {
+            None
+        };
+        if state.nodes.apply_presented_key(record, rotation.as_ref(), now) {
+            state.nodes.save(&state.config.data_root)?;
+        }
+    }
+    let profile =
+        state.nodes.selected(Some(id), true)?.ok_or_else(|| node_error("unknown node"))?;
     let status = match &fetched {
         Ok(record) if record.node_id != id || record.node_public_key != profile.node_public_key => {
             "key_changed"
@@ -82,14 +99,7 @@ pub(crate) async fn dispatch_probe(
     let node_version = record.version.clone();
     let fresh = NodeProfile::from_record(record, now);
     let ca = fresh.write_ca(&state.config.data_root)?;
-    let mut gateway = probe_gateway(&fresh, &ca).await;
-    gateway.session = match probe_bound_session(state, id) {
-        Ok(session) => session,
-        Err(error) => {
-            gateway.errors["session"] = serde_json::json!(local_bus_error_body(&error));
-            "failed"
-        }
-    };
+    let gateway = probe_gateway(&fresh, &ca).await;
     let relay = probe_relay(&fresh, &ca).await;
     let prekey = tokio::time::timeout(PROBE_TIMEOUT, probe_prekey_tls(&fresh)).await;
     let prekey_ok = matches!(prekey, Ok(Ok(())));
@@ -105,29 +115,6 @@ pub(crate) async fn dispatch_probe(
         "discovery": {"status": status, "expires_at": expires_at, "version": node_version}, "gateway": gateway,
         "relay": {"status": if relay_ok {"ok"} else {"failed"}, "error": relay_error},
         "prekey": {"status": if prekey_ok {"ok"} else {"failed"}, "error": prekey_error}, "checked_at": now})))
-}
-
-pub(super) fn probe_bound_session(
-    state: &LocalBusDaemonState,
-    id: &str,
-) -> Result<&'static str, SdkError> {
-    let dir = crate::bus::daemon::local_bus_accounts_dir(&state.config.data_root);
-    if dir.exists() {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
-                continue;
-            }
-            let manifest = read_local_bus_account_manifest(&path)?;
-            if manifest.node_id.as_deref() != Some(id) {
-                continue;
-            }
-            // An authenticated Open would replace the account actor's live registration.
-            // Transport/application health is already checked with the non-registering probe.
-            return Ok("not_probed");
-        }
-    }
-    Ok("requires_account")
 }
 
 async fn probe_relay(profile: &NodeProfile, ca: &Path) -> Result<bool, SdkError> {
@@ -252,7 +239,7 @@ fn prekey_http_error(error: reqwest::Error) -> SdkError {
 /// Any HTTP response means the handshake finished. The node CA authenticates
 /// gateway and relay only; it is not a prekey issuer.
 async fn probe_prekey_tls(profile: &NodeProfile) -> Result<(), SdkError> {
-    let url = reqwest::Url::parse(&profile.prekey_http_url)
+    let url = reqwest::Url::parse(&profile.key_package_http_url)
         .map_err(|error| node_error(&error.to_string()))?;
     if url.scheme() != "https" {
         return Err(node_error("prekey probe requires HTTPS"));

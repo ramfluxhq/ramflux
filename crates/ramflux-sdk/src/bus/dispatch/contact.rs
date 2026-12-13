@@ -3,9 +3,72 @@
 
 #![allow(clippy::missing_errors_doc)]
 #![allow(clippy::wildcard_imports)]
+use super::conversation_security::accept_trust;
 use crate::prelude::*;
 
 pub(crate) async fn dispatch_contact_bus_request(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let account_id = request_account_id(request)?;
+    let pin = match state.config.username_directory.clone() {
+        Some(pin) => {
+            crate::username_directory::validate_center(&pin)?;
+            local_bus_account(state, account_id)?
+                .client
+                .account_db()?
+                .persist_actor_state("reach/center", &pin)?;
+            Some(pin)
+        }
+        None => local_bus_account(state, account_id)?
+            .client
+            .account_db()?
+            .load_actor_state::<ramflux_protocol::username_directory::NativeDirectoryPin>(
+            "reach/center",
+        )?,
+    };
+
+    let result = dispatch_contact_recorded(request, state).await;
+    if matches!(
+        request.method.as_str(),
+        "contact.accept"
+            | "contact.add"
+            | "contact.card.import"
+            | "contact.remove"
+            | "contact.reject"
+            | "contact.block"
+            | "contact.unblock"
+            | "contact.decline"
+            | "contact.requests.decline"
+    ) && (result.is_ok() || matches!(result, Err(SdkError::NetworkingPending)))
+        && let Some(pin) = pin.as_ref()
+        && let Err(error) = crate::bus::username_directory::relationship::report(
+            local_bus_account(state, account_id)?,
+            pin,
+        )
+        .await
+    {
+        if matches!(
+            request.method.as_str(),
+            "contact.remove"
+                | "contact.reject"
+                | "contact.block"
+                | "contact.decline"
+                | "contact.requests.decline"
+        ) && result.is_ok()
+        {
+            return Err(error);
+        }
+        tracing::warn!(
+            method = request.method.as_str(),
+            %error,
+            "foreground relationship report deferred; background replay will retry"
+        );
+    }
+    result
+}
+
+async fn dispatch_contact_recorded(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
@@ -41,6 +104,9 @@ pub(crate) async fn dispatch_contact_bus_request(
                 account.apply_session_metadata(engine);
                 let link = link?;
                 let response = response?;
+                if crate::bus::avatar::reopen_fanout(&account.client).is_ok() {
+                    crate::bus::avatar::deliver_current(account).await;
+                }
                 Ok(local_bus_ok(serde_json::json!({
                     "link": link,
                     "delivery": response,
@@ -70,21 +136,12 @@ pub(crate) async fn dispatch_contact_bus_request(
         "contact.list" => contact_list(state, account_id),
         "contact.safety_number" => dispatch_contact_safety_number(request, state, account_id).await,
         "contact.verify" => dispatch_contact_verify(request, state, account_id),
+        "contact.trust.accept_change" => accept_trust(request, state, account_id),
         "contact.verification.status" => {
             dispatch_contact_verification_status(request, state, account_id).await
         }
-        "contact.remove" => {
-            let account = local_bus_account(state, account_id)?;
-            let body: LocalBusContactRemoveRequest = serde_json::from_value(request.body.clone())?;
-            let link = account.client.remove_friend_link(&body.link_id, &body.scope)?;
-            Ok(local_bus_ok(serde_json::to_value(link)?))
-        }
-        "contact.block" => {
-            let account = local_bus_account(state, account_id)?;
-            let body: LocalBusContactLinkRequest = serde_json::from_value(request.body.clone())?;
-            let link = account.client.block_friend_link(&body.link_id)?;
-            Ok(local_bus_ok(serde_json::to_value(link)?))
-        }
+        "contact.remove" => fence_avatar(request, state, account_id, true).await,
+        "contact.block" => fence_avatar(request, state, account_id, false).await,
         "contact.unblock" => {
             let account = local_bus_account(state, account_id)?;
             let body: LocalBusContactLinkRequest = serde_json::from_value(request.body.clone())?;
@@ -105,6 +162,29 @@ pub(crate) async fn dispatch_contact_bus_request(
         }
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
+}
+
+async fn fence_avatar(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+    account_id: &str,
+    remove: bool,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let vault = crate::bus::custody_setup::primary_provider(&state.config);
+    let account = local_bus_account_mut(state, account_id)?;
+    let link = if remove {
+        let body: LocalBusContactRemoveRequest = serde_json::from_value(request.body.clone())?;
+        account.client.remove_friend_link(&body.link_id, &body.scope)?
+    } else {
+        let body: LocalBusContactLinkRequest = serde_json::from_value(request.body.clone())?;
+        account.client.block_friend_link(&body.link_id)?
+    };
+    if let Some(peer) =
+        crate::bus::avatar::peer_of(&account.client, &link.requester_id, &link.target_id)
+    {
+        crate::bus::avatar::fence_peer(account, vault.as_ref(), &peer).await;
+    }
+    Ok(local_bus_ok(serde_json::to_value(link)?))
 }
 
 fn contact_safety_request(
@@ -192,6 +272,9 @@ fn verification_body(
     if let Some(expected) = safety.get("expected") {
         value["expected"] = expected.clone();
     }
+    let verified =
+        status.as_ref().is_some_and(|record| record.verification_state.as_str() == "verified");
+    crate::client::trust_pins::apply_identity(&mut value, client, Some(commitment), verified)?;
     Ok(value)
 }
 

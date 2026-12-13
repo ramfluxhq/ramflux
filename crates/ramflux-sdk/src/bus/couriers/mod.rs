@@ -5,6 +5,7 @@
 
 pub(crate) mod directory;
 
+pub(crate) mod mls_lifecycle;
 pub(crate) mod pair_material;
 
 pub(crate) mod writer;
@@ -23,7 +24,6 @@ pub(crate) mod surface;
 pub(crate) mod reset;
 pub(crate) mod self_sync;
 
-pub(crate) mod authored_history;
 pub(crate) mod history;
 
 #[cfg(test)]

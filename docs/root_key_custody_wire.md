@@ -95,12 +95,13 @@ namespace shown below.
 | `CUSTODY_PAIRING_CONTEXT_COMMITMENT_V2` | `ramflux.identity.pairing.context_commitment.v2` | SHA-256: complete role context |
 | `CUSTODY_PAIRING_TRANSCRIPT` | `ramflux.identity.pairing_transcript.v1` | schema and SHA-256: pairing transcript; one shared spelling |
 | `CUSTODY_PAIRING_COMMITMENT` | `ramflux.identity.pairing.commitment.v1` | SHA-256: SAS key commitment |
-| `CUSTODY_PAIRING_SAS` | `ramflux.identity.pairing.sas.v1` | HKDF info: SAS bytes |
-| `CUSTODY_PAIRING_CONFIRM_INITIATOR` | `ramflux.identity.pairing.confirm.initiator.v1` | HKDF info: initiator confirmation |
-| `CUSTODY_PAIRING_CONFIRM_RESPONDER` | `ramflux.identity.pairing.confirm.responder.v1` | HKDF info: responder confirmation |
-| `CUSTODY_PAIRING_CHANNEL_INITIATOR` | `ramflux.identity.pairing.channel.initiator.v1` | HKDF info: initiator channel |
-| `CUSTODY_PAIRING_CHANNEL_RESPONDER` | `ramflux.identity.pairing.channel.responder.v1` | HKDF info: responder channel |
+| `CUSTODY_PAIRING_SAS` | `ramflux.identity.pairing.sas.v2` | HKDF info: SAS bytes |
+| `CUSTODY_PAIRING_CONFIRM_INITIATOR` | `ramflux.identity.pairing.confirm.initiator.v2` | HKDF info: initiator confirmation |
+| `CUSTODY_PAIRING_CONFIRM_RESPONDER` | `ramflux.identity.pairing.confirm.responder.v2` | HKDF info: responder confirmation |
+| `CUSTODY_PAIRING_CHANNEL_INITIATOR` | `ramflux.identity.pairing.channel.initiator.v2` | HKDF info: initiator channel |
+| `CUSTODY_PAIRING_CHANNEL_RESPONDER` | `ramflux.identity.pairing.channel.responder.v2` | HKDF info: responder channel |
 | `CUSTODY_PAIRING_EMOJI_SUITE` | `ramflux.identity.pairing.sas_emoji.v1` | suite tag: Matrix emoji SAS mapping |
+| `CUSTODY_PAIRING_TRANSFER_PSK` | `ramflux.identity.pairing.transfer_psk.v1` | HKDF info and AuthPSK `psk_id`: 32-byte hybrid transfer PSK |
 | `CUSTODY_TRANSFER_HPKE_INFO` | `ramflux.identity.transfer.hpke_info.v1` | HPKE info label |
 | `CUSTODY_TRANSFER_AAD` | `ramflux.identity.transfer.aad.v1` | schema: HPKE associated data |
 | `CUSTODY_TRANSFER_HPKE` | `ramflux.identity.transfer.hpke.v1` | schema: HPKE transfer envelope |
@@ -870,7 +871,8 @@ into v2.
 The simultaneous maximum fixture uses role-prefixed device IDs and measures:
 selection entry
 290/384 bytes (94 slack), Common 10513/15872 (5359 slack), RoleContext
-11477/20480 (9003 slack), and Transcript 23034/41472 (18438 slack).
+13098/20480 initiator and 12963/20480 responder (with the ML-KEM shares), and
+Transcript 26141/41472 (15331 slack).
 Field-valid objects cannot fill these larger defensive caps; the decoder also
 rejects raw input beyond each cap before parsing. SAS keys differ between roles;
 transfer HPKE keys differ from each role's SAS key and from the peer HPKE key.
@@ -879,16 +881,25 @@ Independent synthetic fixtures and source pins live in
 `crates/ramflux-protocol/fixtures/pairing_v2/`; `scripts/check-pairing-oracle.py --check`
 uses OpenSSL SHA-256 and the official portable BLAKE3 C implementation.
 
-HKDF-SHA256 uses the X25519 shared secret as IKM, transcript hash as salt and
-`"ramflux.identity.pairing.sas.v1"` as info, producing six bytes. Take the first
+The SAS key agreement is hybrid ML-KEM-768 ‖ X25519. The initiator sends its
+1184-byte ML-KEM-768 encapsulation key in clear in the ContextOffer and inside its
+committed RoleContext (`kem.ml_kem_768_encapsulation_key`); the responder checks the
+key (FIPS 203 §7.2), encapsulates to it and commits the 1088-byte ciphertext in its
+own RoleContext (`kem.ml_kem_768_ciphertext`) before any reveal. After the reveal the
+responder refuses an initiator context whose key differs from the offered key. Both
+fields are required; there is no classical-only form.
+
+HKDF-SHA256 uses the 64-byte IKM `ML-KEM shared secret ‖ X25519 shared secret`
+(RFC 10024 X25519MLKEM768 order), transcript hash as salt and
+`"ramflux.identity.pairing.sas.v2"` as info, producing six bytes. Take the first
 42 bits in network bit order as seven 6-bit Matrix emoji indices; discard the
 remaining six bits. Separate 32-byte HKDF outputs use info
-`"ramflux.identity.pairing.confirm.initiator.v1"` and
-`"ramflux.identity.pairing.confirm.responder.v1"`; HMAC-SHA256 of transcript hash
+`"ramflux.identity.pairing.confirm.initiator.v2"` and
+`"ramflux.identity.pairing.confirm.responder.v2"`; HMAC-SHA256 of transcript hash
 proves each role's key possession only after its local human confirmation.
 All labels are UTF-8 without NUL. Derive distinct direction channel keys using
-`"ramflux.identity.pairing.channel.initiator.v1"` and
-`"ramflux.identity.pairing.channel.responder.v1"` (32 bytes each), with
+`"ramflux.identity.pairing.channel.initiator.v2"` and
+`"ramflux.identity.pairing.channel.responder.v2"` (32 bytes each), with
 ChaCha20-Poly1305, 96-bit big-endian message counters starting at zero per
 direction, transcript hash as AAD. Reject replay/out-of-order counters; destroy
 keys at invitation expiry/cancellation. Only after both MACs and human confirmations
@@ -896,8 +907,9 @@ may this channel carry the exact enrollment proposal and approval. Stage-1 revie
 must validate this adaptation and provider pin before any implementation activation.
 
 For primary transfer choose [RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html)
-Auth mode `0x02`, KEM `0x0020` (DHKEM(X25519, HKDF-SHA256)), KDF `0x0001`
-(HKDF-SHA256), AEAD `0x0002` (AES-256-GCM), no PSK. `skS` is the old primary's
+AuthPSK mode `0x03`, KEM `0x0020` (DHKEM(X25519, HKDF-SHA256)), KDF `0x0001`
+(HKDF-SHA256), AEAD `0x0002` (AES-256-GCM), with the 32-byte PSK expanded from the hybrid SAS IKM under `ramflux.identity.pairing.transfer_psk.v1`
+(released only after both confirmations; an all-zero PSK is refused). `skS` is the old primary's
 fresh transfer-only sender key from the SAS transcript; `pkR` is the destination's
 fresh HPKE key from that same transcript. This authenticates the sender without
 reusing Ed25519 as X25519 or leaving Base-mode ciphertexts unauthenticated.

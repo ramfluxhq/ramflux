@@ -7,8 +7,9 @@ use super::super::*;
 
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CallActionInvite {
-    #[prost(string, tag = "1")]
-    pub base_key: ::prost::alloc::string::String,
+    /// Layer 6 (video calls): absent on voice-only invites. Call media keys are not on the wire.
+    #[prost(message, optional, tag = "2")]
+    pub video_offer: ::core::option::Option<CallVideoOffer>,
 }
 impl serde::Serialize for CallActionInvite {
     #[allow(deprecated)]
@@ -18,13 +19,13 @@ impl serde::Serialize for CallActionInvite {
     {
         use serde::ser::SerializeStruct;
         let mut len = 0;
-        if !self.base_key.is_empty() {
+        if self.video_offer.is_some() {
             len += 1;
         }
         let mut struct_ser =
             serializer.serialize_struct("ramflux.message.v1.CallActionInvite", len)?;
-        if !self.base_key.is_empty() {
-            struct_ser.serialize_field("baseKey", &self.base_key)?;
+        if let Some(v) = self.video_offer.as_ref() {
+            struct_ser.serialize_field("videoOffer", v)?;
         }
         struct_ser.end()
     }
@@ -35,10 +36,10 @@ impl<'de> serde::Deserialize<'de> for CallActionInvite {
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] = &["base_key", "baseKey"];
+        const FIELDS: &[&str] = &["video_offer", "videoOffer"];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
-            BaseKey,
+            VideoOffer,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -60,7 +61,7 @@ impl<'de> serde::Deserialize<'de> for CallActionInvite {
                         E: serde::de::Error,
                     {
                         match value {
-                            "baseKey" | "base_key" => Ok(GeneratedField::BaseKey),
+                            "videoOffer" | "video_offer" => Ok(GeneratedField::VideoOffer),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -78,22 +79,22 @@ impl<'de> serde::Deserialize<'de> for CallActionInvite {
             where
                 V: serde::de::MapAccess<'de>,
             {
-                let mut base_key__ = None;
+                let mut video_offer__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
                         return Err(serde::de::Error::custom("duplicate ProtoJSON field or alias"));
                     }
                     match k {
-                        GeneratedField::BaseKey => {
-                            if base_key__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("baseKey"));
+                        GeneratedField::VideoOffer => {
+                            if video_offer__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("videoOffer"));
                             }
-                            base_key__ = Some(map_.next_value()?);
+                            video_offer__ = map_.next_value()?;
                         }
                     }
                 }
-                Ok(CallActionInvite { base_key: base_key__.unwrap_or_default() })
+                Ok(CallActionInvite { video_offer: video_offer__ })
             }
         }
         deserializer.deserialize_struct(

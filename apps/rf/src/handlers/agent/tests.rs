@@ -240,5 +240,6 @@ fn sample_plan() -> ramflux_protocol::custody::RegisterPlan {
         previous_agent_head_hash: None,
         previous_master_certificate_hash: None,
         next_range: 1,
+        parent: None,
     }
 }

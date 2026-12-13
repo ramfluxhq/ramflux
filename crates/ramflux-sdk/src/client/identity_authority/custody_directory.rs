@@ -167,8 +167,19 @@ impl RamfluxClient {
         db.persist_actor_state(&state_key, &state)?;
         if !matches!(outcome, PinOutcome::Fenced(_)) {
             self.apply_custody_retirements(verified, &previous_devices)?;
+            if !self.local_revoked_by(verified)? {
+                crate::bus::dispatch::conversation_security::schedule_observed_devices(
+                    self, verified, false,
+                )?;
+            }
         }
         Ok(outcome)
+    }
+
+    fn local_revoked_by(&self, verified: &VerifiedRecord) -> Result<bool, SdkError> {
+        let Some(own) = &self.born_v3_account else { return Ok(false) };
+        Ok(own.record().body.account_anchor == verified.envelope().body.account_anchor
+            && verified.revoked_ids().contains(own.local_device_id()?))
     }
 
     fn record_custody_observation(
@@ -266,6 +277,7 @@ impl RamfluxClient {
             let manifest_key = format!("identity/manifest-root/{expected}");
             if !manifest.devices.is_empty() || !db.actor_state_exists(&manifest_key)? {
                 let sdk = crate::prekey::SdkDeviceManifestResponse::from_native(manifest.clone())?;
+                self.record_contact_directory_change(&sdk)?;
                 db.persist_actor_state(&manifest_key, &sdk)?;
             }
             for device in &manifest.devices {
@@ -307,7 +319,7 @@ impl RamfluxClient {
             };
             if own.pairing_adoption_required() {
                 if let Some(vault) = &self.born_v3_vault {
-                    crate::custody::pairing::refresh_authority(
+                    crate::custody::pairing::refresh_owner::observe(
                         root,
                         self.account_db()?,
                         vault.as_ref(),
@@ -483,28 +495,47 @@ impl RamfluxClient {
         cached: &VerifiedRecord,
         now: u64,
     ) -> Result<(), SdkError> {
-        if let Some(owned) = &self.born_v3_account
-            && owned.record().body.account_anchor == anchor
-        {
-            let root = match &self.reader_account_root {
-                Some(root) => root.as_path(),
-                None => self.account_index()?.root(),
-            };
-            let current = crate::custody::load_account_with_cache(
-                root,
-                owned.local_account_id(),
-                now,
-                &mut self.verified_durable_authority.borrow_mut(),
-            )?;
-            if ramflux_protocol::custody::object_hash(current.record())?
-                != ramflux_protocol::custody::object_hash(cached.envelope())?
-            {
-                return Err(SdkError::InboundPending(
-                    "own custody cache is behind the durable authority floor".into(),
-                ));
-            }
+        if self.owned_custody_floor_mismatch(anchor, cached, now)?.is_some() {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
         }
         Ok(())
+    }
+
+    /// For this account's own root, returns the durable authority when it differs from the
+    /// cached directory authority. The same mismatch asks the head refresh for an immediate
+    /// network observation (rate limited), so the cache follows the floor without waiting
+    /// for the periodic sweep.
+    pub(crate) fn owned_custody_floor_mismatch(
+        &self,
+        anchor: &str,
+        cached: &VerifiedRecord,
+        now: u64,
+    ) -> Result<Option<VerifiedRecord>, SdkError> {
+        let Some(owned) = &self.born_v3_account else {
+            return Ok(None);
+        };
+        if owned.record().body.account_anchor != anchor {
+            return Ok(None);
+        }
+        let root = match &self.reader_account_root {
+            Some(root) => root.as_path(),
+            None => self.account_index()?.root(),
+        };
+        let current = crate::custody::load_account_with_cache(
+            root,
+            owned.local_account_id(),
+            now,
+            &mut self.verified_durable_authority.borrow_mut(),
+        )?;
+        if ramflux_protocol::custody::object_hash(current.record())?
+            == ramflux_protocol::custody::object_hash(cached.envelope())?
+        {
+            return Ok(None);
+        }
+        self.manifest_demand.request_throttled(anchor);
+        Ok(Some(current.verified().clone()))
     }
 
     pub(super) fn require_custody_device(

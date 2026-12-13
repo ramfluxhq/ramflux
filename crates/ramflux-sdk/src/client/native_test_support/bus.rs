@@ -96,28 +96,6 @@ pub(crate) async fn receive_copy(
     Ok(received.routing.is_some())
 }
 
-/// Run the actual generated prepare/decrypt path with the caller's W1 persistence cut.
-pub(crate) async fn receive_copy_joining(
-    client: &mut RamfluxClient,
-    config: &GatewaySessionConfig,
-    entry: &crate::GatewayInboxEntry,
-    persist: impl FnOnce(
-        &RamfluxClient,
-        crate::client::routed::JoinedW1<'_>,
-    ) -> Result<(Option<Vec<u8>>, Vec<usize>), crate::SdkError>,
-) -> Result<(), crate::SdkError> {
-    let mut engine = crate::GatewaySessionEngine::with_test_transport(
-        config.clone(),
-        Box::new(super::sibling::NoNetwork),
-    );
-    let pool = ramflux_transport::RelayQuicPool::new(
-        ramflux_transport::RelayQuicPoolConfig::functional_default()
-            .map_err(|error| crate::SdkError::LocalBus(error.to_string()))?,
-    );
-    Box::pin(client.apply_routed_entry_joining(&mut engine, &pool, entry, None, persist)).await?;
-    Ok(())
-}
-
 pub(crate) fn seed_pair(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), crate::SdkError> {
     let own = a.owned_device_identity()?;
     let peer = b.owned_device_identity()?;
@@ -137,94 +115,7 @@ pub(crate) fn seed_pair(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), crat
     .with_collapse_key_from_x3dh_sk(&[17; 32], &[4; 32])?;
     a.persist_pair(&own, &peer, &[4; 32], &send)?;
     b.persist_pair(&peer, &own, &[4; 32], &receive)?;
-    Ok(())
-}
-
-impl RamfluxClient {
-    fn fixture_group_target(&self, target: &str) -> Result<String, crate::SdkError> {
-        if self.native_bus_fixture.is_none() || target.starts_with("root~") {
-            return Ok(target.into());
-        }
-        let branch = self.device_branch.as_ref().ok_or(crate::SdkError::IdentityRootMissing)?;
-        if target != branch.principal_id
-            && target != branch.device_id
-            && target != self.owned_device_identity()?.storage_key()
-        {
-            return Err(crate::SdkError::LocalBus(
-                "test: fixture selector is not the owned device".into(),
-            ));
-        }
-        Ok(self.owned_device_identity()?.storage_key().into())
-    }
-
-    pub(crate) fn fixture_group_actor(
-        &self,
-        target: &str,
-    ) -> Result<ramflux_protocol::group_state::GroupStateActor, crate::SdkError> {
-        self.owned_group_actor(&self.fixture_group_target(target)?)
-    }
-
-    pub(crate) fn fixture_accept_group_state(
-        &self,
-        state: &ramflux_crypto::VerifiedGroupState,
-        target: &str,
-    ) -> Result<bool, crate::SdkError> {
-        let target = self.fixture_group_target(target)?;
-        let accepted = self.accept_shared_group_state(state, &target)?;
-        // A creator-fork repair is deferred until the primary is available; the fixture holds it.
-        if !self.has_pending_creator_repairs()? {
-            return Ok(accepted);
-        }
-        let primary = self.fixture_primary()?;
-        Ok(accepted || self.redrive_creator_repairs(primary.as_ref())? > 0)
-    }
-
-    pub(crate) fn fixture_primary(
-        &self,
-    ) -> Result<Option<ramflux_crypto::custody::SelfSigningKey>, crate::SdkError> {
-        self.native_bus_fixture
-            .as_ref()
-            .map(|material| {
-                let account =
-                    self.born_v3_account.as_ref().ok_or(crate::SdkError::CustodySetupInvalid)?;
-                material.primary_vault.primary_for_public_key(
-                    &account.record().body.master_certificate.body.self_signing_public_key,
-                )
-            })
-            .transpose()
-    }
-
-    pub(crate) fn fixture_group_create(
-        &self,
-        group: &str,
-        conversation: &str,
-        name: Option<String>,
-        target: &str,
-    ) -> Result<ramflux_crypto::VerifiedGroupState, crate::SdkError> {
-        let primary = self.fixture_primary()?;
-        self.shared_group_create_with_primary(
-            group,
-            conversation,
-            name,
-            &self.fixture_group_target(target)?,
-            primary.as_ref(),
-        )
-    }
-
-    pub(crate) fn fixture_group_change(
-        &self,
-        group: &str,
-        target: &str,
-        change: ramflux_protocol::group_state::GroupStateChange,
-    ) -> Result<ramflux_crypto::VerifiedGroupState, crate::SdkError> {
-        let primary = self.fixture_primary()?;
-        self.shared_group_change_with_primary(
-            group,
-            &self.fixture_group_target(target)?,
-            change,
-            primary.as_ref(),
-        )
-    }
+    super::mls::install_dm(a, b)
 }
 
 /// Retain each account's actual vault and branch while sharing a loopback directory endpoint.
@@ -250,43 +141,6 @@ pub(crate) fn config_for(
     config.device_branch = Some(Arc::new(branch.clone()));
     config.source_identity = Some(client.owned_device_identity()?);
     Ok(config)
-}
-
-/// Apply an actual primary-signed revocation and reload the still-active local branch.
-pub(crate) fn revoke_device(account: &mut LocalBusAccountState, device: &str) -> TestResult {
-    let mut fixture = Fixture::take_bus(account)?;
-    let mut native = fixture.manifest.custody.clone().ok_or("native manifest")?;
-    let now = crate::custody::network_now()?.max(native.publication.record.body.issued_at);
-    let current = fixture
-        .client
-        .current_custody_authority(&fixture.manifest.principal_commitment, now)?
-        .ok_or("native authority")?;
-    let primary = fixture.vault.primary_for_public_key(
-        &native.publication.record.body.master_certificate.body.self_signing_public_key,
-    )?;
-    native.publication.record = primary.revoke_device(&current, device, now)?;
-    native.devices.retain(|entry| entry.device_ref.device_id != device);
-    fixture.manifest.devices.retain(|entry| entry.device_id != device);
-    fixture.manifest.custody = Some(native.clone());
-    let id = fixture.client.account_db()?.local_account_id.clone();
-    crate::custody::accept_publication(
-        &fixture.root.0,
-        &id,
-        &ramflux_protocol::custody::CustodyAuthority {
-            publication: native.publication,
-            custodian_publication: native.custodian_publication,
-        },
-        now,
-    )?;
-    fixture
-        .client
-        .initialize_born_v3_branch_for_fixture(&fixture.config.device_id, fixture.vault.as_ref())?;
-    fixture.client.persist_observed_identity_directory_now(&fixture.manifest)?;
-    let updated = fixture.into_bus();
-    account.client = updated.client;
-    account.native_setup = updated.native_setup;
-    account.gateway_config = updated.gateway_config;
-    Ok(())
 }
 
 /// Reopen account storage and load the actual native branch from its retained test vault.

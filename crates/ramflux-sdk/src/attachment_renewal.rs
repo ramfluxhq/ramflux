@@ -99,6 +99,45 @@ fn sign_with_branch(
     let signature = key.sign(&proof.signing_bytes()?).to_bytes();
     Ok(SignedRenewalPop { proof, signature })
 }
+
+/// Sign one exact opaque-key read without a device/home attestation.
+/// `expires_at` is the already verified source receipt's ceiling; this does not renew a lease.
+/// # Errors
+/// Refuses a different registered audience/object, expired receipt, or invalid operation.
+pub fn sign_opaque_reader(
+    key: &ed25519_dalek::SigningKey,
+    operation: &ramflux_protocol::large_attachment::ReaderOperation<'_>,
+    expires_at: u64,
+    now: u64,
+) -> Result<SignedRenewalPop, FormatError> {
+    use ramflux_protocol::large_attachment::{AttachmentAudience, AttachmentRegistrationReceipt};
+    let grant = AttachmentRegistrationReceipt::signed_grant(operation.capability)?;
+    let grant = grant.grant();
+    if grant.audience != AttachmentAudience::OpaqueKey(key.verifying_key().to_bytes())
+        || &grant.object_id != operation.object_id
+        || &grant.manifest_hash != operation.manifest_hash
+        || grant.rights & operation.right == 0
+    {
+        return Err(FormatError("opaque reader audience"));
+    }
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|_| FormatError("reader nonce unavailable"))?;
+    let proof = RequesterPop {
+        operation_hash: operation.hash()?,
+        requester_digest: grant.audience.requester_digest()?,
+        forward_digest: operation.capability_hash()?,
+        nonce,
+        issued_at: now,
+        expires_at: now
+            .checked_add(30)
+            .ok_or(FormatError("reader time"))?
+            .min(expires_at)
+            .min(grant.expires_at),
+    };
+    let signature = key.sign(&proof.signing_bytes()?).to_bytes();
+    operation.verify(&grant.audience, &proof, &signature, now, expires_at)?;
+    Ok(SignedRenewalPop { proof, signature })
+}
 #[cfg(test)]
 #[path = "attachment_renewal_tests.rs"]
 mod tests;

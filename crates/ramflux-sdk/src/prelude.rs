@@ -13,16 +13,14 @@ pub(crate) use ramflux_storage::{
     ConversationListState, ConversationProjection, ConversationSummaryRecord,
     DeliveryReceiptRecord, DeviceDirectoryRecord, DirectMessageRecord, DirectMessageWrite,
     DisappearingPolicyRecord, EventStore, FileVaultSecretSource, FrankingReportMetadata,
-    FriendLinkRecord, GroupInviteAcceptWrite, GroupInviteWrite, GroupMemberBanWrite,
-    GroupMemberJoinWrite, GroupMemberKickWrite, GroupMessageDeleteWrite, GroupRoleChangeWrite,
-    GroupSenderKeyCounterRecord, GroupState, GuardianRecoveryShareRecord,
-    GuardianRecoveryShareWrite, HistoryBundle, IdentityLifecycleRecord, IdentityLifecycleTiming,
-    McpAuditWrite, McpGrantWrite, McpStandingApprovalWrite, McpToolWrite, MessageMetadata,
-    MessageReceiptState, MessageTombstoneRecord, ObjectOperationRecord, ObjectOperationWrite,
-    ObjectShareGrantRecord, ObjectShareGrantWrite, ObjectTransferRecord, ObjectTransferWrite,
-    ObjectWrite, PendingRecoveryApprovalWrite, PendingRecoveryRecord, PendingRecoveryWrite,
-    ProjectionStore, ReceiptEventWrite, StorageError, StoredBotInstallRecord, TypingStateRecord,
-    VaultSecretSource, WrappedAccountDbKey, unwrap_with_vault_secret, wrap_with_vault_secret,
+    FriendLinkRecord, GuardianRecoveryShareRecord, GuardianRecoveryShareWrite, HistoryBundle,
+    IdentityLifecycleRecord, IdentityLifecycleTiming, McpAuditWrite, McpGrantWrite,
+    McpStandingApprovalWrite, McpToolWrite, MessageMetadata, MessageReceiptState,
+    MessageTombstoneRecord, ObjectOperationRecord, ObjectOperationWrite, ObjectShareGrantRecord,
+    ObjectShareGrantWrite, ObjectTransferRecord, ObjectTransferWrite, ObjectWrite,
+    PendingRecoveryApprovalWrite, PendingRecoveryRecord, PendingRecoveryWrite, ProjectionStore,
+    ReceiptEventWrite, StorageError, StoredBotInstallRecord, TypingStateRecord, VaultSecretSource,
+    WrappedAccountDbKey, unwrap_with_vault_secret, wrap_with_vault_secret,
 };
 pub(crate) use ramflux_sync::{
     A2iControlEvent, ChunkManifest, ChunkPayload, EncryptedObject, FederationMesh,
@@ -47,19 +45,14 @@ pub(crate) use tokio::sync::{Mutex, mpsc, watch};
 pub(crate) use tokio::task::LocalSet;
 
 pub(crate) use crate::bus::daemon::{
-    LocalBusDispatchResult, dispatch_local_bus_request, local_bus_account_manifest_path,
-    read_local_bus_account_manifest, restore_local_bus_account_offline,
-    restore_local_bus_account_with_passphrase, set_owner_only_dir_permissions,
-    set_owner_only_file_permissions, write_local_bus_account_manifest,
+    LocalBusDispatchResult, dispatch_local_bus_request, set_owner_only_dir_permissions,
+    set_owner_only_file_permissions,
 };
 pub(crate) use crate::bus::dispatch::*;
 pub(crate) use crate::bus::io::{
     local_bus_error, local_bus_error_code, local_bus_event, local_bus_response, local_bus_trace,
     read_local_bus_frame, request_account_id, write_local_bus_frame,
 };
-pub(crate) use crate::bus::protocol::LocalBusPersistedAccount;
-#[cfg(test)]
-pub(crate) use crate::bus::protocol::default_device_capability_scope;
 pub(crate) use crate::bus::state::{
     LocalBusAccountState, LocalBusConnectionState, LocalBusDaemonState, LocalBusSubscriber,
 };
@@ -73,7 +66,6 @@ pub(crate) use crate::gateway::{
     gateway_auth_frame, gateway_fresh_open_frame, gateway_heartbeat_now, gateway_session_state,
     gateway_session_timeout, gateway_stream_nonce, sdk_device_signed_fields, sdk_signed_fields,
 };
-pub(crate) use crate::group::*;
 pub(crate) use crate::object::{
     OBJECT_OPERATION_COMMITTED, OBJECT_OPERATION_FAILED, OBJECT_OPERATION_LOCAL_COMMITTED,
     OBJECT_OPERATION_PENDING, OBJECT_OPERATION_UNKNOWN, OBJECT_PUT_PROTOCOL_VERSION,
@@ -88,9 +80,6 @@ pub(crate) use crate::object::{
     verify_recipient_object_access_grant,
 };
 
-pub(crate) use crate::own_device_sync::{
-    SdkOwnDeviceGroupMemberSnapshot, SdkOwnDeviceGroupSnapshot,
-};
 pub(crate) use crate::prekey::{
     SdkDeviceManifestResponse, identity_root_public_key_commitment, sdk_fetch_prekey_bundle,
     sdk_gateway_get_json, sdk_gateway_post_json, sdk_http_get_json, sdk_http_host_port,

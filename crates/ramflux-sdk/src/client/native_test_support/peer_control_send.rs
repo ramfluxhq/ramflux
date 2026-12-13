@@ -100,6 +100,9 @@ pub(crate) fn engine_capture(
     target: &Fixture,
     nack: bool,
 ) -> TestResult<(GatewaySessionEngine, Captured)> {
+    // This recording wire exercises feature delivery on an established conversation.
+    // It deliberately has no orderer; use the shared real Add/Welcome fixture first.
+    super::mls::ensure_dm(&source.client, &target.client, 0)?;
     let bundle =
         target.client.load_x3dh_private_state(&target.client.owned_device_identity()?)?.bundle;
     let captured = Captured::default();
@@ -467,149 +470,16 @@ async fn native_conversation_mutations_use_generated_carrier_and_update_source_a
             let peer_bytes =
                 peer.client.account_db()?.message_content(&id)?.ok_or("peer content")?;
             assert_eq!(source_bytes, peer_bytes, "accepted edit must update both projections");
-            assert!(
-                source
-                    .client
-                    .account_db()?
-                    .actor_state_exists(&format!("own-history/capture/{id}"))?,
-                "edit retirement must precede capturing the accepted revision"
-            );
+            let exported = source
+                .client
+                .export_generated_history_item(&ramflux_protocol::decode_base64url(&id)?);
+            assert!(exported.is_ok(), "an accepted authored Edit reaches enrollment history");
         }
     }
     assert!(source.client.account_db()?.message_is_deleted(&id)?);
     assert!(peer.client.account_db()?.message_is_deleted(&id)?);
     assert!(source.client.account_db()?.message_content(&id)?.is_none());
     assert!(peer.client.account_db()?.message_content(&id)?.is_none());
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn native_conversation_group_reply_keeps_reference_inside_sender_key_wrapper() -> TestResult {
-    use crate::client::routed::ConversationEvent;
-    use ramflux_protocol::message as g;
-    let source = Fixture::new("conversation-group-source").await?;
-    let mut peer = Fixture::with_device("conversation-group-peer", "peer").await?;
-    source.client.persist_observed_identity_directory_now(&peer.manifest)?;
-    peer.client.persist_observed_identity_directory_now(&source.manifest)?;
-    prepare_conversation_group(&source, &peer)?;
-    let state =
-        source.client.account_db()?.shared_group_state("conversation-group")?.ok_or("group")?;
-    let distribution = ramflux_protocol::parse_i_json(
-        &source
-            .client
-            .export_group_sender_key_distribution("conversation-group", &source.config.device_id)?,
-    )?;
-    let key = source.client.generated_group_key_inner(
-        "thread",
-        state.view().epoch,
-        &distribution,
-        &peer.client.owned_device_identity()?,
-    )?;
-    peer.receive(source.seal_inner_to(&peer, &key)?, 1)
-        .await
-        .map_err(|error| format!("key receive: {error}"))?;
-    let mut identity = source.client.allocate_generated_identity("thread", 1000, false)?;
-    identity.group_id = Some("conversation-group".into());
-    identity.group_epoch = Some(state.view().epoch);
-    let id = ramflux_protocol::encode_base64url(&identity.id);
-    let exact = RamfluxClient::encode_generated_inner(
-        identity.clone(),
-        &g::Content {
-            value: Some(g::content::Value::Message(g::Message {
-                text: "group original".into(),
-                ..Default::default()
-            })),
-        },
-    )?;
-    let wire = source.client.wrap_conversation_group_reply(&identity, &exact)?;
-    let recipients = vec![peer.client.owned_device_identity()?.storage_key().to_owned()];
-    let mut transport = engine(&source, &peer, false)?;
-    let mut outbound = message(&source, &peer)?;
-    outbound.conversation_id = "thread".into();
-    let accepted = source
-        .client
-        .submit_conversation_event(
-            &mut transport,
-            ConversationEvent {
-                reconcile: None,
-                message: outbound,
-                exact: &exact,
-                wire: &wire,
-                recipients: &recipients,
-            },
-        )
-        .await?;
-    peer.receive(accepted.envelope, 2)
-        .await
-        .map_err(|error| format!("original group receive: {error}"))?;
-    let mut request = crate::LocalBusFrame::request(
-        "group-reply",
-        Some("source".into()),
-        "conversation",
-        "conversation.reply",
-        serde_json::json!({"conversation_id":"thread","message_id":id,"text":"group reply"}),
-    );
-    request.operation_id = Some("group-reply".into());
-    let prepared = crate::bus::dispatch::conversation_mutation::prepare(&source.client, &request)?;
-    let retry = crate::bus::dispatch::conversation_mutation::prepare(&source.client, &request)?;
-    assert_eq!(
-        prepared.wire, retry.wire,
-        "retry cannot advance a sender-key counter or rewrap content"
-    );
-    let mut outbound = message(&source, &peer)?;
-    outbound.conversation_id = "thread".into();
-    let accepted = source
-        .client
-        .submit_conversation_event(
-            &mut transport,
-            ConversationEvent {
-                reconcile: None,
-                message: outbound,
-                exact: &prepared.exact,
-                wire: &prepared.wire,
-                recipients: &recipients,
-            },
-        )
-        .await?;
-    peer.receive(accepted.envelope, 3)
-        .await
-        .map_err(|error| format!("group reply receive: {error}"))?;
-    let reply_id = ramflux_protocol::encode_base64url(&prepared.identity.id);
-    let projection = peer
-        .client
-        .account_db()?
-        .load_actor_state::<g::Message>(&format!("routed/group-projection/{reply_id}"))?
-        .ok_or("group projection")?;
-    assert_eq!(projection.text, "group reply");
-    assert_eq!(projection.reply_to.ok_or("reply reference")?.id, identity.id);
-    Ok(())
-}
-
-fn prepare_conversation_group(source: &Fixture, peer: &Fixture) -> TestResult {
-    let primary = source
-        .client
-        .born_v3_account
-        .as_ref()
-        .ok_or("account")?
-        .group_primary(source.vault.as_ref())?;
-    source.client.shared_group_create_with_primary(
-        "conversation-group",
-        "thread",
-        None,
-        &source.config.target_delivery_id,
-        Some(&primary),
-    )?;
-    let actor = peer.client.owned_group_actor(&peer.config.target_delivery_id)?;
-    let state = source.client.shared_group_change_with_primary(
-        "conversation-group",
-        &source.config.target_delivery_id,
-        ramflux_protocol::group_state::GroupStateChange::Add {
-            member: actor.identity,
-            role: ramflux_protocol::SharedGroupRole::Member,
-        },
-        Some(&primary),
-    )?;
-    peer.client.accept_shared_group_state(&state, &peer.config.target_delivery_id)?;
     Ok(())
 }
 
@@ -668,6 +538,7 @@ async fn durable_edit_retry() -> TestResult {
     for peer in [&first, &second] {
         peer.client.establish_friend_link("durable-source", &own, &remote)?;
     }
+    super::mls::ensure_dm_cohort(&source.client, &[&first.client, &second.client])?;
     let conversation = g::dm_scope::derive(&own, &remote)?;
     let (target, recipients) =
         Box::pin(seed_durable_edit(&mut source, &mut first, &mut second, &conversation))
@@ -754,15 +625,20 @@ async fn seed_durable_edit(
         first.client.owned_device_identity()?.storage_key().to_owned(),
         second.client.owned_device_identity()?.storage_key().to_owned(),
     ];
+    // One original owns one signed header: every device receives it with the same issue time,
+    // even when sealing straddles a clock second.
+    let created_at = crate::time::now_unix_timestamp();
     for peer in [first, second] {
         let mut wire = engine(source, peer, false)?;
+        let mut sealed_message = message(source, peer)?;
+        sealed_message.created_at = created_at;
         let entry = source
             .client
             .submit_conversation_event(
                 &mut wire,
                 ConversationEvent {
                     reconcile: None,
-                    message: message(source, peer)?,
+                    message: sealed_message,
                     exact: &original,
                     wire: &original,
                     recipients: &recipients,

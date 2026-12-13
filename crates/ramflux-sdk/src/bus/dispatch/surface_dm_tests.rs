@@ -20,7 +20,7 @@ async fn conversation_send_derives_routes_and_seals_for_every_verified_peer_devi
             Arc::new(AtomicBool::new(false)),
         )?;
         let PeerFixture { peers, config, directory, .. } =
-            peer_fixture(root.path(), &mut source).await?;
+            Box::pin(peer_fixture(root.path(), &mut source)).await?;
         let captured = Arc::new(Mutex::new(Vec::new()));
         source.install_test_session(GatewaySessionEngine::with_test_transport(
             config,
@@ -36,16 +36,7 @@ async fn conversation_send_derives_routes_and_seals_for_every_verified_peer_devi
         request.operation_id = Some("host-send-1".into());
         // Admission number 1,025 must recycle terminal metadata and reach the real send path.
         let now = now_unix_timestamp();
-        source.client.account_db()?.write_transaction(|| {
-            for n in 0..super::conversation_journal::LIMIT {
-                source.client.account_db()?.persist_actor_state(
-                    &format!("conversation-send/seed-{n:04}"),
-                    &json!({"fingerprint":n.to_string(),"expires_at":now+3600,
-                        "completed":n != 1023,"completed_at":now-1024+i64::from(n)}),
-                )?;
-            }
-            Ok::<_, SdkError>(())
-        })?;
+        seed_send_capacity(&source, &request.body, now)?;
 
         let response =
             crate::bus::dispatch::conversation_send::send_account(&request, &mut source).await?;
@@ -119,7 +110,7 @@ async fn two_device_peer_retries_keep_one_logical_timeline_and_safe_failed_fallb
         Arc::new(AtomicBool::new(false)),
     )?;
     let PeerFixture { mut peers, config, address, directory } =
-        peer_fixture(&root, &mut source).await?;
+        Box::pin(peer_fixture(&root, &mut source)).await?;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let mut gateway = super::fixture::RecordingGateway::new(captured.clone());
     gateway.fail_after = Some(1);
@@ -174,6 +165,35 @@ async fn two_device_peer_retries_keep_one_logical_timeline_and_safe_failed_fallb
     Ok(())
 }
 
+fn seed_send_capacity(
+    source: &LocalBusAccountState,
+    body: &Value,
+    now: i64,
+) -> Result<(), SdkError> {
+    let db = source.client.account_db()?;
+    db.write_transaction(|| {
+        for n in 0..super::conversation_journal::LIMIT {
+            let mut record = crate::attachment_send::send_journal::SendRecord::admitted(
+                n.to_string(),
+                now + 3600,
+            );
+            crate::attachment_send::send_reconcile::initialize(
+                &source.client,
+                &format!("seed-{n:04}"),
+                body,
+                &mut record,
+            )?;
+            record.completed = n != 1023;
+            if record.completed {
+                record.completed_at = Some(now - 1024 + i64::from(n));
+                record.phase = crate::attachment_send::send_journal::SendPhase::Sent;
+            }
+            db.persist_actor_state(&format!("conversation-send/seed-{n:04}"), &record)?;
+        }
+        Ok(())
+    })
+}
+
 pub(super) struct PeerFixture {
     pub(super) peers: Vec<LocalBusAccountState>,
     pub(super) config: GatewaySessionConfig,
@@ -184,7 +204,7 @@ pub(super) async fn peer_fixture(
     root: &Path,
     source: &mut LocalBusAccountState,
 ) -> Result<PeerFixture, Box<dyn std::error::Error>> {
-    peer_fixture_devices(root, source, &["device-peer-one", "device-peer-two"]).await
+    Box::pin(peer_fixture_devices(root, source, &["device-peer-one", "device-peer-two"])).await
 }
 pub(super) async fn peer_fixture_devices(
     root: &Path,
@@ -239,6 +259,8 @@ pub(super) async fn peer_fixture_devices(
             &json!({"contact_identity_commitment":own.principal_commitment}),
         )?;
     }
+    let clients = peers.iter().map(|peer| &peer.client).collect::<Vec<_>>();
+    crate::client::native_test_support::mls::ensure_dm_cohort(&source.client, &clients)?;
     for peer in &peers {
         bus::seed_pair(&source.client, &peer.client)?;
     }

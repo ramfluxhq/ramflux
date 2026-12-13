@@ -41,17 +41,49 @@ pub(super) async fn public_lookup(
     };
     assert_eq!(request.method, "GET");
     assert!(request.path.starts_with("/mvp1/device-manifest/"));
-    let body = script
-        .lock()
-        .map_err(|_| "script lock")?
-        .ordinary
-        .as_ref()
-        .and_then(|session| {
-            session.manifests.get(request.path.trim_start_matches("/mvp1/device-manifest/"))
-        })
-        .map(serde_json::to_value)
-        .transpose()?
-        .unwrap_or(serde_json::Value::Null);
+    let root = request.path.trim_start_matches("/mvp1/device-manifest/");
+    let (manifest, live) = {
+        let script = script.lock().map_err(|_| "script lock")?;
+        let session = script.ordinary.as_ref();
+        (
+            session.and_then(|session| session.manifests.get(root)).cloned(),
+            session.and_then(|session| session.live_head.clone()),
+        )
+    };
+    let manifest = match (manifest, live) {
+        (Some(mut manifest), Some((account_root, account_id))) if manifest.custody.is_some() => {
+            let account = crate::custody::load_account(
+                &account_root,
+                &account_id,
+                crate::custody::network_now()?,
+            )?;
+            if account.record().body.account_anchor == manifest.principal_commitment
+                && let Some(custody) = manifest.custody.as_mut()
+            {
+                // The projection carries the layer declarations the current head endorses.
+                let endorsed = |id: &str, epoch: u64| {
+                    account
+                        .record()
+                        .body
+                        .devices
+                        .iter()
+                        .find(|entry| entry.device_id == id && entry.device_epoch == epoch)
+                        .and_then(|entry| entry.message_layer.clone())
+                };
+                for device in &mut custody.devices {
+                    device.message_layer =
+                        endorsed(&device.device_ref.device_id, device.device_ref.device_epoch);
+                }
+                for device in &mut manifest.devices {
+                    device.message_layer = endorsed(&device.device_id, device.device_epoch);
+                }
+                custody.publication = account.publication();
+            }
+            Some(manifest)
+        }
+        (manifest, _) => manifest,
+    };
+    let body = manifest.map(serde_json::to_value).transpose()?.unwrap_or(serde_json::Value::Null);
     ramflux_transport::write_gateway_session_json(
         stream,
         &ramflux_transport::GatewayQuicResponse { status: 200, body },
@@ -123,8 +155,9 @@ pub(super) fn dispatch(
 pub(super) async fn ordinary(
     stream: &mut ramflux_transport::GatewayTcpTlsStream,
     session: &str,
-    script: &Arc<Mutex<Script>>,
+    context: &Context,
 ) -> Result {
+    let script = &context.script;
     let open: GatewayClientFrame = ramflux_transport::read_gateway_session_json(stream).await?;
     let GatewayClientFrame::Open { open } = open else { return Err("ordinary open".into()) };
     assert_eq!(open.device_id, "primary");
@@ -146,7 +179,7 @@ pub(super) async fn ordinary(
         // is the negotiated push session this server then speaks.
         ramflux_transport::write_gateway_session_json(stream, &negotiated_established(session))
             .await?;
-        serve_session(stream, script, &open.target_delivery_id).await?;
+        serve_session(stream, context, &open.target_delivery_id).await?;
     } else {
         ramflux_transport::write_gateway_session_json(
             stream,
@@ -172,7 +205,11 @@ pub(super) struct SessionScript {
     pub manifests: std::collections::BTreeMap<String, crate::prekey::SdkDeviceManifestResponse>,
     pub resumes: usize,
     pub acknowledgements: usize,
+    pub acked_sequences: std::collections::BTreeMap<u64, usize>,
     pub held_ack: Option<Arc<HeldAck>>,
+    /// The account whose directory head the node serves as the account currently holds it. A
+    /// node follows the heads its account publishes, so a scripted manifest must not freeze one.
+    pub live_head: Option<(std::path::PathBuf, String)>,
 }
 pub(super) struct HeldAck {
     pub id: String,
@@ -289,12 +326,24 @@ async fn write_push(
 
 async fn serve_session(
     stream: &mut ramflux_transport::GatewayTcpTlsStream,
-    script: &Arc<Mutex<Script>>,
+    context: &Context,
     target: &str,
 ) -> Result {
+    let script = &context.script;
     loop {
         let Some(frame) = next_frame(stream).await? else { return Ok(()) };
         let kind = frame.get("frame_type").and_then(serde_json::Value::as_str).unwrap_or("");
+        if matches!(
+            kind,
+            "key_package_status" | "key_package_publish" | "key_package_fetch" | "dm_order"
+        ) {
+            let (anchor, device) = ramflux_protocol::parse_qualified_device_id(target)?
+                .ok_or("MLS frame requires a native qualified session owner")?;
+            let request = serde_json::from_value(frame.clone())?;
+            let response = context.mls.answer(&anchor, &device, &request)?.ok_or("MLS reply")?;
+            ramflux_transport::write_gateway_session_json(stream, &response).await?;
+            continue;
+        }
         let hold = {
             let locked = script.lock().map_err(|_| "script lock")?;
             let envelope = frame
@@ -316,6 +365,32 @@ async fn serve_session(
     }
 }
 
+fn note_ack_sequences(
+    session: &mut SessionScript,
+    kind: &str,
+    frame: &serde_json::Value,
+) -> Result {
+    let sequences = match kind {
+        "ack_batch" => frame
+            .get("inbox_seqs")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("ack batch")?
+            .iter()
+            .map(|value| value.as_u64().ok_or("ack sequence"))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        "ack" => vec![number_at(frame, "inbox_seq")?],
+        _ => Vec::new(),
+    };
+    if sequences.len() > 64 || session.acked_sequences.len() >= 64 {
+        return Err("fixture ACK observation capacity".into());
+    }
+    for sequence in sequences {
+        let count = session.acked_sequences.entry(sequence).or_default();
+        *count = count.saturating_add(1);
+    }
+    Ok(())
+}
+
 async fn reply_frame(
     stream: &mut ramflux_transport::GatewayTcpTlsStream,
     script: &Arc<Mutex<Script>>,
@@ -327,6 +402,7 @@ async fn reply_frame(
         let mut locked = script.lock().map_err(|_| "script lock")?;
         let session = locked.ordinary.as_mut().ok_or("session script")?;
         note_frame(session, kind);
+        note_ack_sequences(session, kind, frame)?;
         session.inbox.clone()
     };
     match kind {

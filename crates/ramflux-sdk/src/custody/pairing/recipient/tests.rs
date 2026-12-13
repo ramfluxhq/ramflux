@@ -404,19 +404,23 @@ fn stage_sample(
 fn closed_unlock_leg(root: &Path, account: &str) -> TestResult {
     let expected = reopen_unlock(root, account)?;
     let mut state = daemon(root);
+    state.config.custody_vault = Some(Arc::new(DiskVault::open(root.join("disk-vault"))?));
     let Err(error) =
         unlock_from_provider(&mut state, account, &expected, &Phrase::setup(PHRASE), None)
     else {
         return Err("expected PublicationPending".into());
     };
-    assert!(matches!(error, SdkError::PairingCode("PublicationPending")));
+    assert!(
+        matches!(error, SdkError::PairingCode("PublicationPending")),
+        "staged native bus unlock returned {error:?} instead of its publication fence"
+    );
     assert!(state.accounts.is_empty());
     Ok(())
 }
 
 async fn existing_open_leg() -> TestResult {
     let dest = tempfile::tempdir()?;
-    let vault = crate::custody::tests::TestVault::default();
+    let vault = DiskVault::open(dest.path().join("disk-vault"))?;
     let now = crate::custody::network_now()?;
     let native = crate::custody::tests::create_with_device(
         dest.path(),
@@ -427,6 +431,12 @@ async fn existing_open_leg() -> TestResult {
     )?;
     let mut client = crate::RamfluxClient::new();
     client.open_account_index(dest.path())?;
+    client.bind_device_unlock(
+        dest.path(),
+        &vault,
+        "acct-open",
+        crate::client::device_unlock::DeviceSecret::Create,
+    )?;
     client.seal_new_account_data("acct-open", &native.record().body.account_anchor, PHRASE)?;
     drop(client);
     let data_ref = FileVaultSecretSource::owner_ref("acct-open");
@@ -453,6 +463,12 @@ async fn existing_open_leg() -> TestResult {
     install_store::remove_pending(dest.path(), "acct-open", &staged.install.operation_id)?;
     let mut client = crate::RamfluxClient::new();
     client.open_account_index(dest.path())?;
+    client.bind_device_unlock(
+        dest.path(),
+        &vault,
+        "acct-open",
+        crate::client::device_unlock::DeviceSecret::Load,
+    )?;
     client.unlock_account("acct-open", PHRASE)?;
     crate::custody::pairing::refresh_authority(
         dest.path(),
@@ -468,6 +484,7 @@ async fn existing_open_leg() -> TestResult {
     drop(client);
     let expected = reopen_unlock(dest.path(), "acct-open")?;
     let mut state = daemon(dest.path());
+    state.config.custody_vault = Some(Arc::new(DiskVault::open(dest.path().join("disk-vault"))?));
     unlock_from_provider(&mut state, "acct-open", &expected, &Phrase::setup(PHRASE), None)?;
     let account = state.accounts.get_mut("acct-open").ok_or("unlocked")?;
     assert!(account.activation_pending);
@@ -566,9 +583,12 @@ fn pairing_local_data_credential_survives_restart() -> TestResult {
     let expected = reopen_unlock(root.path(), RESTART)?;
     let Err(error) = unlock_with_provider(&mut client, RESTART, &expected, &Phrase::refuse())
     else {
-        return Err("expected VaultUnavailable".into());
+        return Err("expected credential input refusal".into());
     };
-    assert!(matches!(error, SdkError::PairingCode("VaultUnavailable")));
+    assert!(
+        matches!(error, SdkError::PairingCode("credential_input_refused")),
+        "provider refusal is distinct from vault failure"
+    );
     assert!(client.account_db().is_err());
     assert!(!ordinary_networking_allowed(root.path(), RESTART)?);
     let mut client = crate::RamfluxClient::new();
@@ -623,7 +643,10 @@ fn existing_target_leg(root: &Path, _staged: &super::StagedRecipient) -> TestRes
         branch_vault_ref: native.branch_vault_ref(),
         data_vault_ref: &data_ref,
     });
-    assert!(matches!(refused, Err(SdkError::PairingCode("VaultUnavailable"))));
+    assert!(
+        matches!(refused, Err(SdkError::PairingCode("credential_input_refused"))),
+        "refused setup reports its input refusal while preserving cleanup"
+    );
     assert_eq!(install_store::list_pending(dest_root.path(), "acct-exist")?.len(), 0);
     assert!(
         load_reservation(dest_root.path(), "acct-exist")?.is_none(),

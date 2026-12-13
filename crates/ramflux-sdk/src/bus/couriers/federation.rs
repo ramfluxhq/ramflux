@@ -52,22 +52,14 @@ pub(crate) async fn material(
     } else {
         None
     };
-    let bundle = if let Some(lookup) = request.prekey {
-        Some(
-            crate::prekey::http_async::get::<crate::prekey::SdkPrekeyResponse>(
-                base,
-                &format!("/mvp1/prekey/{lookup}"),
-                context.network_wait(),
-            )
-            .await?
-            .bundle
-            .ok_or_else(|| SdkError::InboundPending("recipient prekey unavailable".into()))?,
-        )
-    } else {
-        None
-    };
-    Ok(SendMaterial { manifest, bundle })
+    if let Some((anchor, operation)) = request.dm {
+        context
+            .ensure_dm(anchor, operation, manifest.as_ref().map(|(_, value)| value.clone()), class)
+            .await?;
+    }
+    Ok(SendMaterial { manifest, bundle: None })
 }
+
 /// Maps a certain gateway refusal back to the error the unclassified callers always saw.
 fn unclassified(outcome: Result<Result<(), SubmitRefusal>, SdkError>) -> Result<(), SdkError> {
     match outcome? {
@@ -76,30 +68,19 @@ fn unclassified(outcome: Result<Result<(), SubmitRefusal>, SdkError>) -> Result<
     }
 }
 
-/// The unclassified form; production sites use [`submit_classified`], tests keep this one.
+/// The unclassified form, kept for tests; production sites use [`submit_classified_until`].
 #[cfg(test)]
 pub(crate) async fn submit(
     context: &SessionContext,
     envelope: ramflux_protocol::Envelope,
     route: Option<LocalBusFederationRoute>,
 ) -> Result<(), SdkError> {
-    unclassified(submit_classified(context, envelope, route).await)
-}
-
-/// Like [`submit`], but a gateway refusal that is certain to be a refusal (decoded from a
-/// legacy `nack` with an exact outcome reason) is returned in the inner `Err`. Every other
-/// failure, including all federation-routed failures, is uncertain and stays in the outer one.
-pub(crate) async fn submit_classified(
-    context: &SessionContext,
-    envelope: ramflux_protocol::Envelope,
-    route: Option<LocalBusFederationRoute>,
-) -> Result<Result<(), SubmitRefusal>, SdkError> {
     let deadline = if route.is_some() {
         tokio::time::Instant::now() + context.network_wait()
     } else {
         context.call_deadline()
     };
-    submit_inner(context, envelope, route, deadline, false, false).await
+    unclassified(submit_inner(context, envelope, route, deadline, false, false).await)
 }
 
 /// Submit one envelope on the local gateway, optionally with a caller-signed call intent.
@@ -244,8 +225,34 @@ pub(crate) async fn manifest_for_route(
     root: &str,
     route: Option<&LocalBusFederationRoute>,
 ) -> Result<crate::SdkDeviceManifestResponse, SdkError> {
-    let base = route_base(writer, root, route).await?;
-    manifest(context, config, root, base.as_deref()).await
+    use crate::client::foreign_manifest::SenderManifestOrigin;
+    let pin = route_pin(writer, root, route).await?;
+    let origin = match &pin {
+        (Some(home), Some(fingerprint)) => {
+            SenderManifestOrigin::Remote { home: home.clone(), fingerprint: fingerprint.clone() }
+        }
+        _ => SenderManifestOrigin::Local,
+    };
+    let (key, lookup) = (root.to_owned(), origin.clone());
+    let kept = writer
+        .apply(move |account| Ok(account.client.reusable_device_manifest(&key, &lookup)))
+        .await?;
+    if let Some(manifest) = kept {
+        return Ok(manifest);
+    }
+    let base = match route {
+        Some(_) => crate::client::recipient_home::fetch_base(pin.0, pin.1.as_deref(), true).await?,
+        None => None,
+    };
+    let fetched = manifest(context, config, root, base.as_deref()).await?;
+    let (key, keep) = (root.to_owned(), fetched.clone());
+    writer
+        .apply(move |account| {
+            account.client.keep_verified_manifest(&key, origin, &keep);
+            Ok(())
+        })
+        .await?;
+    Ok(fetched)
 }
 
 /// Pin lookup for one stored route. A caller URL is not an origin.
@@ -290,10 +297,23 @@ async fn route_base(
     commitment: &str,
     route: Option<&LocalBusFederationRoute>,
 ) -> Result<Option<String>, SdkError> {
-    let Some(route) = route else { return Ok(None) };
+    if route.is_none() {
+        return Ok(None);
+    }
+    let (home, fingerprint) = route_pin(writer, commitment, route).await?;
+    crate::client::recipient_home::fetch_base(home, fingerprint.as_deref(), true).await
+}
+
+/// The pinned home and its key fingerprint for a stored route; none without a route.
+async fn route_pin(
+    writer: &super::writer::Writer,
+    commitment: &str,
+    route: Option<&LocalBusFederationRoute>,
+) -> Result<(Option<String>, Option<String>), SdkError> {
+    let Some(route) = route else { return Ok((None, None)) };
     let commitment = commitment.to_owned();
     let caller = route.target_node_id.clone();
-    let (home, fingerprint) = writer
+    writer
         .apply(move |account| {
             let home = crate::client::recipient_home::pin_choice(
                 &account.client,
@@ -309,6 +329,5 @@ async fn route_base(
             };
             Ok((home, fingerprint))
         })
-        .await?;
-    crate::client::recipient_home::fetch_base(home, fingerprint.as_deref(), true).await
+        .await
 }

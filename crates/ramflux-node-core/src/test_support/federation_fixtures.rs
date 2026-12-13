@@ -219,6 +219,7 @@ pub fn federation_forward_request(
         delivery_class: "opaque_event".to_owned(),
         required_capability: "opaque_delivery".to_owned(),
         envelope: envelope(envelope_id, target_delivery_id, DeliveryClass::Message),
+        send_cost: None,
     }
 }
 

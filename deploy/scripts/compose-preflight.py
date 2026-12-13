@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import demo_node_centre_edge
 
 MAPPING = json.loads((Path(__file__).resolve().parents[1] / "compose-inputs.json").read_text())
 PUBLIC_SECRET = "ramflux-local-admin-token"
@@ -28,6 +29,9 @@ REQUIRED_SECURITY_INPUTS = {
     "RAMFLUX_RELAY_TRUST_SNAPSHOT_CACHE_FILE",
     "RAMFLUX_ROUTER_ADMIN_TOKEN",
     "RAMFLUX_ROUTER_FEDERATION_FORWARD_TOKEN",
+    "RAMFLUX_SIGNALING_TURN_CONTROL_ENDPOINT",
+    "RAMFLUX_TURN_SECRET_FILE",
+    "RAMFLUX_TURN_URLS",
 }
 PODMAN_OPTIONS = (
     "--podman-path",
@@ -482,6 +486,12 @@ def validate_podman_arguments(arguments):
 def validate_rendered(environments):
     invalid = set()
     for environment in environments:
+        if environment.get("RAMFLUX_USERNAME_ROLE") == "home":
+            required = ("CENTER_URL", "CENTER_ID", "CENTER_PUBLIC_KEY", "CENTER_TLS_SERVER_NAME",
+                        "CENTER_CA_FILE", "TRUST_GENERATION", "HOME_DB", "HOME_URL",
+                        "HOME_TLS_SERVER_NAME", "LISTEN_ADDR")
+            invalid.update("RAMFLUX_USERNAME_" + suffix for suffix in required
+                           if not environment.get("RAMFLUX_USERNAME_" + suffix, "").strip())
         for key, value in environment.items():
             if value.strip() == PUBLIC_SECRET or RENDERED_EXPRESSION.search(value):
                 invalid.add(key)
@@ -496,6 +506,11 @@ def main(argv=None):
     options, compose_arguments = parser.parse_known_args(argv)
     try:
         validate_compose_file_sources(compose_arguments)
+        files = compose_files(compose_arguments)
+        if files:
+            state = project_directory(files, None, os.environ, Path.cwd())
+            if (state / "centre-edge.json").exists():
+                demo_node_centre_edge.validate_material(state)
         if options.provider != "docker":
             validate_podman_arguments(compose_arguments)
         invalid = validate_legacy_inputs(compose_arguments)

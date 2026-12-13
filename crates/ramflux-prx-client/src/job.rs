@@ -60,7 +60,6 @@ pub struct JobStatus {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireJob {
     job_id: String,
     kind: String,
@@ -142,10 +141,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_status_and_unknown_field_fail_closed() {
+    fn unknown_status_is_refused_and_unknown_field_is_ignored() {
         assert!(JobState::from_wire("cancelling").is_err(), "not in the token document");
         let extra = BODY.replace(r#""run_id":"r-1""#, r#""run_id":"r-1","extra":1"#);
-        assert!(decode(&extra).is_err());
+        let wire = decode(&extra).expect("test: unknown job fields ignored");
+        assert_eq!(wire.run_id.as_deref(), Some("r-1"), "unknown fields preserve run identity");
     }
 
     #[test]

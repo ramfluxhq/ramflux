@@ -54,6 +54,66 @@ pub struct GatewayConfig {
     pub public_listen_addr: String,
     #[serde(default)]
     pub pre_auth: Option<crate::gateway_frames::GatewayPreAuthConfig>,
+    #[serde(default)]
+    pub tcp_tls: GatewayTcpTlsLimits,
+    #[serde(default)]
+    pub quic: GatewayQuicLimits,
+    /// Bytes of partly read inbound frames held at once across every public connection and
+    /// carrier. A connection whose next frame cannot be charged is closed.
+    #[serde(default = "default_inbound_frame_budget_bytes")]
+    pub inbound_frame_budget_bytes: u64,
+    /// The part of the inbound frame budget one source (IPv4 address or IPv6 /64) may hold.
+    #[serde(default = "default_inbound_frame_budget_per_source_bytes")]
+    pub inbound_frame_budget_per_source_bytes: u64,
+}
+
+/// Default inbound frame budget: 32 MiB, sized for a node with about 1 GiB of memory.
+pub const DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+/// Default per-source share: 5 MiB, the largest single frame (at least 7 sources fill the
+/// default budget).
+pub const DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES: u64 = 5 * 1024 * 1024;
+
+const fn default_inbound_frame_budget_bytes() -> u64 {
+    DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_BYTES
+}
+
+const fn default_inbound_frame_budget_per_source_bytes() -> u64 {
+    DEFAULT_GATEWAY_INBOUND_FRAME_BUDGET_PER_SOURCE_BYTES
+}
+
+/// Connection caps of the public gateway TCP-TLS listener. A connection over either cap is closed
+/// before its TLS handshake; connections already admitted are not affected.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GatewayTcpTlsLimits {
+    /// Connections held at once from all sources.
+    pub max_connections: u32,
+    /// Connections held at once from one source (IPv4 address or IPv6 /64).
+    pub max_connections_per_source: u32,
+}
+
+impl Default for GatewayTcpTlsLimits {
+    fn default() -> Self {
+        Self { max_connections: 4_096, max_connections_per_source: 128 }
+    }
+}
+
+/// Connection caps of the public gateway QUIC endpoint, separate from the TCP-TLS caps so that
+/// filling one carrier leaves the other open. A connection over either cap is refused before its
+/// handshake; connections already admitted are not affected.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GatewayQuicLimits {
+    /// Connections, including handshakes in progress, held at once from all sources.
+    pub max_connections: u32,
+    /// Connections held at once from one source (IPv4 address or IPv6 /64).
+    pub max_connections_per_source: u32,
+}
+
+impl Default for GatewayQuicLimits {
+    fn default() -> Self {
+        Self { max_connections: 1_024, max_connections_per_source: 64 }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]

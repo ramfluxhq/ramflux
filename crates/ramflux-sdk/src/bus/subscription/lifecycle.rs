@@ -14,17 +14,28 @@ use std::time::Duration;
 pub(in crate::bus) struct StreamReaders {
     actor: AccountActor,
     background: Arc<AtomicBool>,
+    backup_access: bool,
 }
 
 impl StreamReaders {
     pub(in crate::bus) fn new(actor: AccountActor, background: Arc<AtomicBool>) -> Self {
-        Self { actor, background }
+        Self { actor, background, backup_access: false }
+    }
+
+    pub(in crate::bus) fn with_backup_access(mut self, allowed: bool) -> Self {
+        self.backup_access = allowed;
+        self
     }
 
     pub(super) async fn request(
         &self,
-        request: LocalBusFrame,
+        mut request: LocalBusFrame,
     ) -> Result<serde_json::Value, SdkError> {
+        // This is an internal reader query. Public stream.read requests overwrite this field
+        // from the authenticated connection before dispatch, never from caller-supplied JSON.
+        if let Some(fields) = request.body.as_object_mut() {
+            fields.insert("backup_jobs_authorized".into(), serde_json::json!(self.backup_access));
+        }
         loop {
             if self.background.load(Ordering::Acquire) {
                 // Use the existing tail cadence without touching any parked descriptor.

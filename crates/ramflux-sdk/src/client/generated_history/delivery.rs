@@ -229,6 +229,7 @@ impl RamfluxClient {
                 material,
             )?;
             let envelope = crate::dm::gateway_generated_envelope_from_sealed(
+                self,
                 config,
                 &mut plan.message,
                 sealed,

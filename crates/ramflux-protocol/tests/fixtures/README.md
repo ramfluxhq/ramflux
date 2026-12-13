@@ -14,3 +14,8 @@ included in full. Every seed and key is public test material.
 These are codec fixtures: placeholder wrapped key slots and absent registration
 receipts confer no production authority. Plaintext digests and full inner
 manifests are encrypted message metadata, never relay-visible fields.
+
+The native grant fields use the mandatory RFG2/RFC2 format with a tagged device
+audience. Grant signatures and dependent renewal attestations were regenerated
+with OpenSSL Ed25519 and Python BLAKE3 after the audience cutover. Media protobuf,
+segment AEAD and content-manifest formats retain their existing version and vectors.

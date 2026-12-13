@@ -208,9 +208,16 @@ impl RamfluxClient {
                 .await
                 .map_err(manifest_failure)?;
         let db = self.account_db()?;
-        // These safety observations must survive a later ownership/data transaction rejection.
-        db.write_transaction(|| self.record_pinned_group_key_changes(&own_manifest))?;
-        db.write_transaction(|| self.record_pinned_group_key_changes(&manifest))?;
+        if self.contact_request_rejection_reason(&manifest.principal_commitment)?.is_some() {
+            return Err(SdkError::InboundRejected("contact peer is blocked".into()));
+        }
+        let live = db.friend_link_for_peer(&manifest.principal_commitment)?.filter(|link| {
+            link.state == "accepted" && !link.blocked && link.capability_revoked_at.is_none()
+        });
+        let link_id = live.as_ref().map_or_else(
+            || self.fresh_contact_link_id(&link_id),
+            |link| Ok(link.link_id.clone()),
+        )?;
         let replacement = self.contact_replacement(
             &old,
             principal,
@@ -233,7 +240,9 @@ impl RamfluxClient {
             } else {
                 (&own_commitment, &manifest.principal_commitment)
             };
-            self.establish_friend_link(&link_id, requester, target)?;
+            if live.is_none() {
+                self.establish_friend_link(&link_id, requester, target)?;
+            }
             self.resolve_contact_safety(
                 &mut identity,
                 &own_manifest,
@@ -340,6 +349,7 @@ impl RamfluxClient {
         let mut entry = json!({"principal_id":principal,"kind_verified":profile.is_some(),"display_name_confusable_with":warnings["display_name_confusable_with"],"mixed_script":warnings["mixed_script"],"display_name":display_name,"reachable":reachable,"verified":verified,"kind_asserted":asserted,"root_commitment":commitment,"root_source":self.contact_root_source(&identity)?,"node":identity["node"],"request_state":request_state,"request_id":request_id});
         entry[crate::VerifiedClassification::FIELD] =
             json!(self.verified_classification(principal)?);
+        super::trust_pins::apply_identity(&mut entry, self, commitment, verified)?;
         Ok(entry)
     }
 }

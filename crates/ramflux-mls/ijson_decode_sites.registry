@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# path | enclosing fn | ordinal | class | admission provenance or exclusion reason
+crates/ramflux-mls/src/storage/kv.rs | decode_json | 1 | E | excluded=local account-DB MLS row (MlsGroupJoinConfig only) written by this crate; value size bounded to 64 MiB before parsing; never peer input and no Envelope/Ack/Nack is admitted

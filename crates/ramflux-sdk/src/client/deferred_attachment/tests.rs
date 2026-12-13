@@ -35,6 +35,7 @@ impl Fixture {
         let source = Native::with_principal("owner-account", "owner-device", "owner").await?;
         source.accept_peer(&authority)?;
         authority.accept_peer(&source)?;
+        crate::client::mls_test_fixture::ensure_dm(&source.client, &authority.client, 0)?;
         let mut donor = RamfluxClient::new();
         let object = donor.put_encrypted_object("remote-object", b"received attachment")?;
         let key = donor.object_store.object_key(&object.object_id)?;
@@ -101,123 +102,147 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
-async fn reference_and_key_slot_survive_encrypted_account_reopen() -> Result<(), SdkError> {
-    let mut f = Fixture::new().await?;
-    let db_path = f.client.account_db()?.path.clone();
-    let old = std::mem::replace(&mut f.client, RamfluxClient::new());
-    drop(old);
-    f.client = f.reopen().await?;
-    let stored: ReceivedAttachment = f
-        .client
-        .account_db()?
-        .load_actor_state(&reference_key("remote-object"))?
-        .ok_or_else(|| SdkError::LocalBus("reference missing".to_owned()))?;
-    assert_eq!(stored.reference.manifest_hash, f.reference.manifest_hash);
-    assert!(
-        stored.prepared_slot.is_some(),
-        "content key and original slot reference must be durable"
-    );
-    assert!(f.client.received_attachment_prepared_slot(&stored.reference)?.is_some());
-    let key = f.client.decrypt_object_key_slot(&stored.reference.key_slot)?;
-    assert!(key.object_key.iter().any(|byte| *byte != 0));
-    assert_eq!(
-        f.client.account_db()?.client_directory_ids("object", "", 10)?,
-        vec!["remote-object"]
-    );
-    assert_eq!(
-        f.client.account_db()?.client_object_metadata("remote-object")?["transfer_state"],
-        "not_fetched"
-    );
-    let bytes = std::fs::read(db_path)?;
-    assert!(!bytes.starts_with(b"SQLite format 3"));
-    assert!(!bytes.windows(b"remote-object".len()).any(|part| part == b"remote-object"));
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn reference_and_key_slot_survive_encrypted_account_reopen()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        use std::io::Read as _;
+        const MAX_DATABASE_BYTES: u64 = 32 * 1024 * 1024;
+        let mut f = Current::new().await?;
+        let exact =
+            f.account.client.account_db()?.message_content(&f.message)?.ok_or("W1 reference")?;
+        f.cache()?;
+        let before = f.saved()?.ok_or("verified recovery media")?;
+        let path = f.account.client.account_db()?.path.clone();
+        f.reopen()?;
+        let after = f.saved()?.ok_or("durable file key/reference")?;
+        assert_eq!(
+            after.key, before.key,
+            "reopen must retain the exact already-authorized MLS file key"
+        );
+        assert_eq!(
+            after.media, before.media,
+            "reopen must retain the exact current media reference"
+        );
+        assert_eq!(
+            f.account.client.account_db()?.message_content(&f.message)?,
+            Some(exact),
+            "reopen must preserve the exact W1 owning content"
+        );
+        f.offline();
+        let handle = f.ready("reopened-key").await?;
+        let read = f.read(&handle).await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+            BODY,
+            "the persisted key must actually verify/decrypt cached ciphertext"
+        );
+        f.finish(&handle).await?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(MAX_DATABASE_BYTES + 1).read_to_end(&mut bytes)?;
+        assert!(
+            u64::try_from(bytes.len())? <= MAX_DATABASE_BYTES,
+            "fixture database exceeded the bounded inspection limit"
+        );
+        assert!(
+            !bytes.starts_with(b"SQLite format 3"),
+            "private media state must stay SQLCipher encrypted"
+        );
+        assert!(
+            !bytes.windows(after.object_id.len()).any(|part| part == after.object_id.as_bytes()),
+            "the stored object selector must not appear in plaintext database bytes"
+        );
+        Ok(())
+    })
+    .await?
 }
 
-#[tokio::test]
-async fn failed_fetch_preserves_message_then_same_operation_retries_and_replays()
--> Result<(), SdkError> {
-    let mut f = Fixture::new().await?;
-    f.client.account_db()?.import_direct_message_projection(DirectMessageWrite {
-        conversation_id: "conversation",
-        message_id: "message",
-        sender_id: "owner",
-        encrypted_body: b"still visible",
-        metadata: &MessageMetadata::default(),
-        created_at: 1,
-    })?;
-    let before = serde_json::to_value(f.client.account_db()?.direct_messages("conversation")?)?;
-    let failed = f
-        .client
-        .fetch_received_with(
-            "remote-object",
-            "operation",
-            FETCH_TIMEOUT,
-            async |_client, _reference| {
-                Err(SdkError::LocalBus("secret grant and key must never escape".to_owned()))
-            },
-        )
-        .await?;
-    assert_eq!(failed["transfer_state"], "failed");
-    assert_eq!(
-        serde_json::to_value(f.client.account_db()?.direct_messages("conversation")?)?,
-        before
-    );
-    assert!(!failed.to_string().contains("secret grant"));
-    let old = std::mem::replace(&mut f.client, RamfluxClient::new());
-    drop(old);
-    f.client = f.reopen().await?;
-    let package = f.package.clone();
-    let success = f
-        .client
-        .fetch_received_with(
-            "remote-object",
-            "operation",
-            FETCH_TIMEOUT,
-            async |client, _reference| {
-                assert_eq!(
-                    client
-                        .received_attachment_status("remote-object")?
-                        .ok_or(SdkError::AccountDbNotUnlocked)?["transfer_state"],
-                    "retrying"
+#[tokio::test(flavor = "current_thread")]
+async fn failed_fetch_preserves_message_then_new_operation_retries_and_replays()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        let mut f = Current::new().await?;
+        f.cache()?;
+        let saved = f.saved()?.ok_or("verified media")?;
+        let segment = saved.segment_key(0)?;
+        let original = f
+            .account
+            .client
+            .account_db()?
+            .backup_media_state::<ramflux_storage::BackupMediaSegment>(&segment)?
+            .ok_or("verified encrypted segment")?;
+        let before =
+            f.account.client.account_db()?.message_content(&f.message)?.ok_or("owning message")?;
+        f.corrupt()?;
+        let error =
+            f.ready("retry-current").await.err().ok_or("corrupt import unexpectedly succeeded")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("seal_failed"),
+            "failed fetch must retain a stable safe refusal"
+        );
+        assert_eq!(
+            f.account.client.account_db()?.message_content(&f.message)?,
+            Some(before.clone()),
+            "a failed import must preserve its owning message"
+        );
+        // Repair only the originally authenticated encrypted bytes; retain their exact digest/key.
+        f.account.client.account_db()?.persist_actor_state(&segment, &original)?;
+        f.reopen()?;
+        f.offline();
+        let reads = f.reads();
+        let success = f.ready("retry-repaired").await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(
+                f.read(&success).await?["bytes"].as_str().ok_or("bytes")?
+            )?,
+            BODY,
+            "a fresh operation must read the repaired authenticated cache after terminal failure"
+        );
+        let replay = f.ready("retry-repaired").await?;
+        assert_eq!(
+            success, replay,
+            "a completed available import must replay the same live handle without refetch"
+        );
+        assert_eq!(f.reads(), reads, "cached retry/replay must not fetch relay bytes");
+        let collision = f
+            .call(
+                "attachment.import.begin",
+                json!({"message_id":"different-message","index":0,"operation_id":"retry-repaired"}),
+            )
+            .await
+            .err()
+            .ok_or("selector collision accepted")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(collision.as_ref()),
+            Some("duplicate_operation"),
+            "one operation id cannot authorize another message selector"
+        );
+        assert_eq!(
+            f.account.client.account_db()?.message_content(&f.message)?,
+            Some(before),
+            "retry must preserve exact owning content"
+        );
+        for view in [&success, &replay] {
+            for private in
+                ["key_slot", "access_grant", "ciphertext", "plaintext_base64", "object_key"]
+            {
+                assert!(
+                    !view.to_string().contains(private),
+                    "public import status must not expose key/grant material"
                 );
-                client.import_shared_object(&package)?;
-                Ok(())
-            },
-        )
-        .await?;
-    assert_eq!(success["transfer_state"], "available");
-    assert_eq!(f.client.decrypt_object("remote-object")?, b"received attachment");
-    let replay = f
-        .client
-        .fetch_received_with(
-            "remote-object",
-            "operation",
-            FETCH_TIMEOUT,
-            async |_client, _reference| {
-                Err(SdkError::LocalBus("must not run after success".to_owned()))
-            },
-        )
-        .await?;
-    assert_eq!(success, replay);
-    let collision = f
-        .client
-        .fetch_received_with(
-            "other-object",
-            "operation",
-            FETCH_TIMEOUT,
-            async |_client, _reference| Ok(()),
-        )
-        .await;
-    assert!(collision.is_err());
-    for value in [failed, success, replay] {
-        for private in ["key_slot", "access_grant", "ciphertext", "plaintext_base64", "object_key"]
-        {
-            assert!(!value.to_string().contains(private));
+            }
         }
-    }
-    Ok(())
+        assert!(
+            !error.to_string().contains("object_key"),
+            "failure diagnostics must not expose a file key"
+        );
+        f.finish(&success).await?;
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -291,24 +316,24 @@ async fn deadline_and_invalid_reference_are_recorded_without_touching_messages()
     Ok(())
 }
 
-#[tokio::test]
-async fn committed_slot_checkpoint_recovers_a_lost_success_receipt() -> Result<(), SdkError> {
-    let mut f = Fixture::new().await?;
-    f.client.import_shared_object(&f.package)?;
-    let result = f
-        .client
-        .fetch_received_with(
-            "remote-object",
-            "recovered",
-            FETCH_TIMEOUT,
-            async |_client, _reference| {
-                Err(SdkError::LocalBus("offline; must recover locally".to_owned()))
-            },
-        )
-        .await?;
-    assert_eq!(result["transfer_state"], "available");
-    assert_eq!(f.client.received_attachment_receipt("remote-object", "recovered")?, Some(result));
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn committed_slot_checkpoint_recovers_a_lost_success_receipt()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{Fixture as Current, BODY};
+        let mut f=Current::new().await?;
+        f.cache()?;
+        let handle=f.ready("lost-completion").await?;
+        let read=f.read(&handle).await?;
+        assert_eq!(ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,BODY,"completion requires verified plaintext");
+        let committed=f.finish(&handle).await?;
+        f.reopen()?;
+        f.offline();
+        // Begin starts a fresh read after Finished; retry Finish to recover its receipt.
+        let replay=f.finish(&handle).await?;
+        assert_eq!(replay,committed,"a lost completion response must recover its committed result after reopen without a relay read");
+        Ok(())
+    }).await?
 }
 
 #[tokio::test]
@@ -339,41 +364,72 @@ async fn interrupted_fetch_becomes_retryable_after_restart() -> Result<(), SdkEr
     Ok(())
 }
 
-#[tokio::test]
-async fn received_attachment_reference_contains_no_live_ratchet_snapshot() -> Result<(), SdkError> {
-    let f = Fixture::new().await?;
-    let value: serde_json::Value = f
-        .client
-        .account_db()?
-        .load_actor_state(&reference_key("remote-object"))?
-        .ok_or_else(|| SdkError::LocalBus("missing reference".to_owned()))?;
-    assert!(value["prepared_slot"].get("session").is_none());
-    assert!(value["prepared_slot"].get("object_key").is_some());
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn received_attachment_reference_contains_no_live_ratchet_snapshot()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{Fixture as Current,BODY};
+        let mut f=Current::new().await?;
+        f.cache()?;
+        let saved=f.saved()?.ok_or("current durable media")?;
+        let reference=saved.reference()?;
+        assert_eq!(reference.large_manifest.read_capability.as_slice(),saved.key.as_slice(),"W1/recovery must retain the actual MLS-protected common file key");
+        assert_eq!(saved.key.len(),32,"the durable value must be one file key, not a live session snapshot");
+        assert!(reference.key_slots.iter().all(|slot|slot.format==2 && slot.encrypted_key.is_empty()),"current recipient entries carry only registered access grants, never a pair-ratchet snapshot");
+        let value=serde_json::to_value(&saved)?;
+        for field in ["session","send_chain_key","receive_chain_key","ratchet"] {
+            assert!(value.get(field).is_none(),"a media reference must not persist live transport ratchet state");
+        }
+        let handle=f.ready("no-ratchet-snapshot").await?;
+        assert_eq!(ramflux_protocol::decode_base64url(f.read(&handle).await?["bytes"].as_str().ok_or("bytes")?)?,BODY,"the reference must remain usable without serializing a live session");
+        f.finish(&handle).await?;
+        Ok(())
+    }).await?
 }
 
-#[tokio::test]
-async fn a_received_object_selector_resolves_only_its_expected_manifest() -> Result<(), SdkError> {
-    let mut f = Fixture::new().await?;
-    f.client.persist_received_reference_prepared_at(
-        &f.reference,
-        "received:collision",
-        ReferenceContext { owner: "owner", conversation: "conversation", message: "message" },
-        None,
-    )?;
-    f.client.import_shared_object(&f.package)?;
-    assert_eq!(f.client.decrypt_object("received:collision")?, b"received attachment");
-    assert!(f.client.object_store_object("received:collision")?.is_some());
-    let mut wrong = f.reference.clone();
-    wrong.manifest_hash = "unrelated".to_owned();
-    f.client.persist_received_reference_prepared_at(
-        &wrong,
-        "received:wrong",
-        ReferenceContext { owner: "other", conversation: "other", message: "other" },
-        None,
-    )?;
-    assert!(f.client.decrypt_object("received:wrong").is_err());
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn a_received_object_selector_resolves_only_its_expected_manifest()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        let mut f = Current::new().await?;
+        f.cache()?;
+        let before = f.saved()?.ok_or("cached exact media")?;
+        let handle = f.ready("exact-selector").await?;
+        let read = f.read(&handle).await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+            BODY,
+            "exact message/index selector must resolve its own authenticated manifest"
+        );
+        let mut unrelated = f.media.clone();
+        unrelated.object_id = ramflux_protocol::encode_base64url([42; 32]);
+        assert!(
+            crate::attachment_send::contract_fixture::cached_for(&f, &unrelated)?.is_none(),
+            "another media reference must not select this cached key or bytes"
+        );
+        let error = f
+            .call(
+                "attachment.import.begin",
+                json!({"message_id":f.message,"index":1,"operation_id":"other-selector"}),
+            )
+            .await
+            .err()
+            .ok_or("unexpected second entry")?;
+        assert_eq!(
+            crate::attachment_send::contract_fixture::code(error.as_ref()),
+            Some("layout_invalid"),
+            "unknown entry cannot alias entry zero"
+        );
+        assert_eq!(
+            f.saved()?.ok_or("unchanged cache")?.media,
+            before.media,
+            "wrong selector cannot replace the legitimate manifest"
+        );
+        f.finish(&handle).await?;
+        Ok(())
+    })
+    .await?
 }
 
 #[path = "tests/ack_progress.rs"]
@@ -422,60 +478,44 @@ async fn attachment_ack_completion_after_deletion_returns_object_erased_without_
 }
 
 // Mutation: skip the owner registration in prepare_legacy_attachment_imports before import.
-#[tokio::test]
-async fn legacy_attachment_half_import_survives_reopen_and_receive_retry() -> Result<(), SdkError> {
-    let mut f = Fixture::without_owner().await?;
-    f.client.prepare_legacy_attachment_imports(
-        std::slice::from_ref(&f.reference),
-        "owner",
-        "conversation",
-        "message",
-    )?;
-    let slot = f.client.decrypt_object_key_slot(&f.reference.key_slot)?;
-    let db = f.client.account_db()?;
-    db.retain_object(
-        &f.reference.object_id,
-        &f.reference.manifest_hash,
-        ramflux_storage::ObjectRetention::Imported,
-    )?;
-    let object = &f.package.object;
-    db.upsert_object(&ramflux_storage::ObjectWrite {
-        object_id: &object.object_id,
-        manifest_hash: &object.manifest_hash,
-        nonce: &object.nonce,
-        ciphertext: &object.ciphertext,
-        plaintext_hash: &object.plaintext_hash,
-        tombstoned: false,
-        backup_excluded: false,
-        content_key: Some(&slot.object_key),
-        object,
-        updated_at: 1,
-    })?;
-    // Simulate death after payload commit, before message projection, receive ratchet or cursor.
-    assert!(f.client.direct_message_by_id("message")?.is_none());
-    drop(std::mem::replace(&mut f.client, RamfluxClient::new()));
-    f.client = f.reopen().await?;
-    assert_eq!(
-        f.client.decrypt_object("remote-object").ok().as_deref(),
-        Some(b"received attachment".as_slice()),
-        "reopen fenced the half-imported attachment"
-    );
-    f.client.prepare_legacy_attachment_imports(
-        std::slice::from_ref(&f.reference),
-        "owner",
-        "conversation",
-        "message",
-    )?;
-    let package = f.package.clone();
-    let retry = f
-        .client
-        .fetch_received_with("remote-object", "receive-retry", FETCH_TIMEOUT, async |client, _| {
-            client.import_shared_object(&package)?;
-            Ok(())
-        })
-        .await?;
-    assert_eq!(retry["transfer_state"], "available");
-    Ok(())
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_attachment_half_import_survives_reopen_and_receive_retry()
+-> crate::client::native_test_support::TestResult {
+    crate::client::native_test_support::watchdog::within(async {
+        use crate::attachment_send::contract_fixture::{BODY, Fixture as Current};
+        let mut f = Current::new().await?;
+        let exact = f
+            .account
+            .client
+            .account_db()?
+            .message_content(&f.message)?
+            .ok_or("W1 Message.media")?;
+        f.cache()?;
+        let cached = f.saved()?.ok_or("current key/reference cut")?;
+        f.reopen()?;
+        f.replay().await?;
+        assert_eq!(
+            f.account.client.account_db()?.message_content(&f.message)?,
+            Some(exact),
+            "receive retry must preserve the exact W1-committed media and owner"
+        );
+        assert_eq!(
+            f.saved()?.ok_or("cached after replay")?.media,
+            cached.media,
+            "receive retry cannot replace the durable key/reference"
+        );
+        f.offline();
+        let handle = f.ready("post-crash-completion").await?;
+        let read = f.read(&handle).await?;
+        assert_eq!(
+            ramflux_protocol::decode_base64url(read["bytes"].as_str().ok_or("bytes")?)?,
+            BODY,
+            "reopen must complete verified cached media after W1 but before job completion"
+        );
+        f.finish(&handle).await?;
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]

@@ -197,6 +197,16 @@ impl AccountDb {
             .optional()?
             .unwrap_or(true))
     }
+    /// Reads at most 64 due admission keys without loading retained ciphertext.
+    /// # Errors
+    /// Returns SQLite errors.
+    pub fn due_inbox_retry_keys(&self, at: i64) -> Result<Vec<String>, StorageError> {
+        let mut query = self.connection.prepare(
+            "SELECT envelope_key FROM runtime_inbox_retry \
+             WHERE next_at<=?1 ORDER BY created_at,envelope_key LIMIT 64",
+        )?;
+        Ok(query.query_map(params![at], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
     /// Reads a bounded due retry page.
     /// # Errors
     /// Returns SQLite errors.

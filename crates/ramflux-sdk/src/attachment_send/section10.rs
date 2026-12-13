@@ -16,7 +16,7 @@ use super::budget;
 use super::codes::Refusal;
 use super::codes::{
     CODE_DIGEST_MISMATCH, CODE_EXPIRED, CODE_LAYOUT_INVALID, CODE_MANIFEST_TOO_LARGE,
-    CODE_NOT_GRANTEE, CODE_PEER_UPGRADE, CODE_RECIPIENT_EMPTY, CODE_RECIPIENT_LIMIT,
+    CODE_NOT_GRANTEE, CODE_RECIPIENT_EMPTY, CODE_RECIPIENT_LIMIT,
 };
 use super::import_job::{self, Importer, SourcePin};
 use super::listener::{Listener, NOW};
@@ -36,7 +36,14 @@ pub(super) fn import_all(
 ) -> Result<Vec<u8>, Refusal> {
     let opened = import_job::open_entry(media, importer, pin)?;
     let mut sink = Vec::new();
-    import_job::stream_remote(plane, &opened, &mut sink, &|| false, &budget::Meter::default())?;
+    import_job::stream_remote(
+        plane,
+        &opened,
+        &mut sink,
+        &|| false,
+        &budget::Meter::default(),
+        None,
+    )?;
     Ok(sink)
 }
 
@@ -141,6 +148,7 @@ fn sixty_five_targets_do_not_reserve() {
     let key = SigningKey::from_bytes(&ramflux_node_core::fixture::owner_signing_seed());
     let error = publish::publish_all(
         &PublishInput {
+            media_audience: ramflux_protocol::large_attachment::MediaAudience::Device,
             journal: &crate::attachment_send::upload::TEST_JOURNAL,
             store: &store,
             plane: &listener,
@@ -178,6 +186,7 @@ fn repeated_target_key_is_layout_invalid_and_does_not_reserve() {
     let key = SigningKey::from_bytes(&ramflux_node_core::fixture::owner_signing_seed());
     let error = publish::publish_all(
         &PublishInput {
+            media_audience: ramflux_protocol::large_attachment::MediaAudience::Device,
             journal: &crate::attachment_send::upload::TEST_JOURNAL,
             store: &store,
             plane: &listener,
@@ -198,20 +207,17 @@ fn repeated_target_key_is_layout_invalid_and_does_not_reserve() {
 }
 
 #[test]
-fn roster_rules_refuse_empty_group_downgrade_and_direct_upgrade() {
+fn roster_rules_refuse_empty_and_direct_upgrade() {
     assert_eq!(
         targets::choose_targets(MediaScope::Dm, &[]).unwrap_err().code,
         CODE_RECIPIENT_EMPTY
     );
     let low = device("peer-anchor", "old", 1, 3, 5);
     let high = device("peer-anchor", "new", 1, 4, 6);
-    assert_eq!(
-        targets::choose_targets(MediaScope::Group, &[low.clone(), high.clone()]).unwrap_err().code,
-        CODE_PEER_UPGRADE
-    );
     assert_eq!(targets::choose_targets(MediaScope::Dm, &[low, high]).unwrap().len(), 1);
     assert!(preflight::manifest_capability(&[1]).is_err());
-    assert!(preflight::manifest_capability(&[]).is_ok());
+    assert!(preflight::manifest_capability(&[]).is_err(), "an absent shared file key is refused");
+    assert!(preflight::manifest_capability(&[7; 32]).is_ok(), "a 32-byte shared file key is valid");
 }
 
 #[test]
@@ -323,6 +329,7 @@ fn cancel_after_commit_admits_nothing_and_a_bound_row_keeps_its_upload() {
     store.mark(committed.clone(), Phase::Committed).unwrap();
     store.cancel(&committed.prepare_id, committed.generation).unwrap();
     let input = PublishInput {
+        media_audience: ramflux_protocol::large_attachment::MediaAudience::Device,
         journal: &crate::attachment_send::upload::TEST_JOURNAL,
         store: &store,
         plane: &listener,
@@ -377,6 +384,7 @@ fn one_entry_imports_only_its_grantee_and_a_copy_sends_no_get() {
     let row = accept(&store, "send", body);
     let wrapped = publish::publish_all(
         &PublishInput {
+            media_audience: ramflux_protocol::large_attachment::MediaAudience::Device,
             journal: &crate::attachment_send::upload::TEST_JOURNAL,
             store: &store,
             plane: &listener,
@@ -433,6 +441,8 @@ fn one_entry_imports_only_its_grantee_and_a_copy_sends_no_get() {
     listener.set_reader(owner);
     let copied = listener
         .read(&ReadCall {
+            operation: ramflux_protocol::attachment_wire::AttachmentReadOperation::Get,
+            reader: None,
             capability: &slot.read_capability,
             object_id: &object,
             manifest_hash: &hash,
@@ -498,6 +508,7 @@ pub(super) fn publish_input<'a>(
     source: &'a str,
 ) -> PublishInput<'a> {
     PublishInput {
+        media_audience: ramflux_protocol::large_attachment::MediaAudience::Device,
         journal: &crate::attachment_send::upload::TEST_JOURNAL,
         store,
         plane: listener,

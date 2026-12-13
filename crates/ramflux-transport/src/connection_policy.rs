@@ -22,9 +22,9 @@ pub const PATH_MEMORY_TTL: Duration = Duration::from_secs(600);
 /// Upper bound on remembered networks; the oldest entry is evicted first.
 pub const PATH_MEMORY_MAX_NETWORKS: usize = 32;
 /// QUIC idle timeout advertised by the client for a gateway session.
-pub const SESSION_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub const SESSION_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// QUIC transport keep-alive while a session is open.
-pub const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(25);
+pub const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
 const _: () = assert!(SESSION_KEEP_ALIVE_INTERVAL.as_secs() < SESSION_MAX_IDLE_TIMEOUT.as_secs());
 // The keep-alive must also hold a path whose peer still runs the 30 s transport default.

@@ -82,15 +82,24 @@ pub(crate) async fn post(
     router: &RouterMeshClient,
     decision: Route<'_>,
     envelope: &ramflux_protocol::Envelope,
+    send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
 ) -> Result<serde_json::Value, ramflux_transport::TransportError> {
     match decision {
         Route::Local | Route::Refused(_) => {
-            router_post_json_async(router, "/mvp0/envelope", envelope).await
+            let body = match send_cost {
+                Some(send_cost) => {
+                    serde_json::json!({"envelope": envelope, "send_cost": send_cost})
+                }
+                None => serde_json::to_value(envelope)
+                    .map_err(ramflux_transport::TransportError::from)?,
+            };
+            router_post_json_async(router, "/mvp0/envelope", &body).await
         }
         Route::Remote(target_node) => {
             let body = ramflux_node_core::HomeSubmitForward {
                 target_node: target_node.to_owned(),
                 envelope: envelope.clone(),
+                send_cost: send_cost.cloned(),
             };
             router_post_json_async(router, "/internal/cross-node/submit", &body).await
         }

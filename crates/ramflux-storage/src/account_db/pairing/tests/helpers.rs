@@ -97,6 +97,15 @@ pub(super) fn role(role: &str, id: &str) -> RoleContext {
         sas_key: h(12),
         hpke_key: None,
         display_name: "alice".into(),
+        kem: if role == "initiator" {
+            ramflux_protocol::custody::pairing::KemShare::EncapsulationKey(
+                ramflux_protocol::encode_base64url([14; 1184]),
+            )
+        } else {
+            ramflux_protocol::custody::pairing::KemShare::Ciphertext(
+                ramflux_protocol::encode_base64url([15; 1088]),
+            )
+        },
     }
 }
 

@@ -36,6 +36,17 @@ impl Life {
         json!({"approval_id": self.scoped})
     }
 
+    /// `RunShell` is authority, so `grant.approve` needs a fresh single-use presence proof.
+    async fn decide(&self, run: &Run, method: &str) -> Result<Value, SdkError> {
+        let mut body = self.body();
+        if method == "grant.approve" {
+            let note = run.call("account.presence.note", json!({"reference": self.scoped})).await?;
+            body["presence_proof"] =
+                note.get("presence_proof").cloned().expect("test: presence proof");
+        }
+        run.call(method, body).await
+    }
+
     /// Envelopes the task courier submitted, without the own-device copies the same account's
     /// copy courier sends through the same gateway.
     fn wire(&self) -> usize {
@@ -132,7 +143,7 @@ async fn to_conflict(life: &mut Life) -> Case<Vec<u8>> {
     life.arm(Some(CONFLICT));
     let mut original = Vec::new();
     life.run(async |run, me| {
-        let decided = run.call(me.method(), me.body()).await?;
+        let decided = me.decide(run, me.method()).await?;
         assert_eq!(decided["delivery_state"], "pending");
         assert_eq!(decided["reason_code"], Value::Null);
         assert_eq!(decided["status"], if me.approved { "approved" } else { "denied" });
@@ -220,7 +231,7 @@ async fn retry_success(approved: bool) -> Case {
             job_of(&run.reader, &me.key)?.attempts,
             job_of(&run.reader, &me.key)?.packet.bytes()?,
         );
-        let refused = run.call(me.opposite(), me.body()).await;
+        let refused = me.decide(run, me.opposite()).await;
         assert!(
             matches!(
                 &refused,
@@ -237,7 +248,7 @@ async fn retry_success(approved: bool) -> Case {
         assert_eq!(me.wire(), 1);
         // (a3c) the same choice re-enqueues once: one revision bump, `attempts = 0` written once
         // (a rewrite after the clock moved would carry the later `next_at`), no wire send.
-        let first = run.call(me.method(), me.body()).await?;
+        let first = me.decide(run, me.method()).await?;
         assert_eq!(first["delivery_state"], "pending");
         assert_eq!(first["reason_code"], Value::Null);
         let queued = receipt_of(&run.reader)?;
@@ -246,7 +257,7 @@ async fn retry_success(approved: bool) -> Case {
         assert_eq!((job.attempts, job.next_at), (0, start));
         assert_eq!(job.packet.bytes()?, original, "the unchanged signed packet");
         crate::time::FixedClock::advance_to(start + 5);
-        let second = run.call(me.method(), me.body()).await?;
+        let second = me.decide(run, me.method()).await?;
         assert_eq!(second, first);
         assert_eq!(receipt_of(&run.reader)?, queued, "the duplicate wrote no receipt");
         let job = job_of(&run.reader, &me.key)?;
@@ -302,7 +313,7 @@ async fn repeat_conflict() -> Case {
     for retries in 1..=2_usize {
         reopen(&mut life.account)?;
         life.run(async |run, me| {
-            let decided = run.call(me.method(), me.body()).await?;
+            let decided = me.decide(run, me.method()).await?;
             assert_eq!(decided["delivery_state"], "pending");
             assert_eq!(job_of(&run.reader, &me.key)?.attempts, 0);
             assert_eq!(me.wire(), retries);

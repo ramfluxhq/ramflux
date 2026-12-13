@@ -12,12 +12,12 @@ pub(crate) async fn get<R: DeserializeOwned>(
     path: &str,
     budget: Duration,
 ) -> Result<R, SdkError> {
-    request(base, path, None, budget).await
+    request(base, path, budget).await
 }
+
 async fn request<R: DeserializeOwned>(
     base: &str,
     path: &str,
-    body: Option<Vec<u8>>,
     budget: Duration,
 ) -> Result<R, SdkError> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -28,15 +28,7 @@ async fn request<R: DeserializeOwned>(
     let host = super::sdk_http_host_port(base)?;
     tokio::time::timeout(budget, async {
         let url = format!("http://{host}{path}");
-        let request = body.map_or_else(
-            || client.get(&url),
-            |body| {
-                client
-                    .post(&url)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body)
-            },
-        );
+        let request = client.get(&url);
         let response = request
             .header(reqwest::header::CONNECTION, "close")
             .send()
@@ -93,6 +85,8 @@ fn body_limit() -> SdkError {
 ///
 /// Roots are reqwest's default public roots. The node CA is not added.
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    // reqwest reads the process-default rustls provider when the client is built.
+    ramflux_transport::ensure_tls_crypto_provider_installed();
     let builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

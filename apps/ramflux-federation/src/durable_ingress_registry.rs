@@ -13,14 +13,8 @@ enum Class {
 
 const DURABLE_INGRESS: &[(&str, Class)] = &[
     (
-        "inbound_trust.rs:precheck",
-        Class::NonIngress("pure signed request policy check; no delivery or durable effects"),
-    ),
-    (
-        "inbound_trust.rs:authenticate",
-        Class::NonIngress(
-            "signed node authentication; durable delivery guarded in flow before this call",
-        ),
+        "attachment_renewal.rs:peer_post",
+        Class::NonIngress("bounded attachment-renewal HTTP client; no inbox envelope admission"),
     ),
     (
         "source_home.rs:apply",
@@ -69,7 +63,7 @@ fn durable_ingress_registry_refuses_marked_envelopes() -> Result<(), Box<dyn std
         DURABLE_INGRESS.iter().filter(|(_, class)| *class == Class::Ingress).count();
     let non_ingress_count =
         DURABLE_INGRESS.iter().filter(|(_, class)| matches!(class, Class::NonIngress(_))).count();
-    assert_eq!((ingress_count, non_ingress_count), (4, 9));
+    assert_eq!((ingress_count, non_ingress_count), (4, 8));
     for (entry, class) in DURABLE_INGRESS {
         if let Class::NonIngress(reason) = class {
             assert!(!reason.is_empty(), "{entry} needs a NonIngress reason");

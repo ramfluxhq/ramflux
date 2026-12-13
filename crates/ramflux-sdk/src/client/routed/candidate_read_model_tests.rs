@@ -86,9 +86,10 @@ async fn read_model_serves_page_changes_and_detail_from_the_durable_store() -> R
         ("content", "message", Some("edited one"), 1, true)
     );
     assert_eq!(
-        edited.reactions,
-        vec![crate::typed_read_model::ReactionView { token: "👍".into(), count: 1 }]
+        (edited.reactions.len(), edited.reactions[0].token.as_str(), edited.reactions[0].count),
+        (1, "👍", 1)
     );
+    assert_eq!(edited.reactions[0].actors.len(), 1, "a reaction names its signed author");
     assert!(!edited.is_own && edited.erasure.is_none() && edited.unsupported.is_none());
     let placeholder = view(&page.messages, &unknown_id)?;
     assert_eq!((placeholder.state, placeholder.kind), ("unsupported", "unsupported"));
@@ -121,7 +122,6 @@ async fn read_model_serves_page_changes_and_detail_from_the_durable_store() -> R
             targets: vec![target.clone()],
             scope: g::DeleteScope::Everyone as i32,
             tombstone_id: Vec::new(),
-            native_group_authorization: Vec::new(),
         }),
     )
     .await?;

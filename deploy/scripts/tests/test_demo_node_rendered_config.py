@@ -28,6 +28,35 @@ def unresolved_paths(value, path="config"):
 
 @unittest.skipUnless(COMPOSE_CLI, "set DEMO_TEST_PODMAN_COMPOSE to run the actual CLI config regression")
 class DemoRenderedConfigTests(unittest.TestCase):
+    def test_external_username_provider_renders_home_without_authority_containers(self):
+        import yaml
+        fixture = lifecycle.PodmanComposeDemoNodeTests("test_requires_env_and_refuses_unowned_data")
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.enable_prebuilt_images()
+        fixture.run_script("up")
+        fixture.enable_external_username()
+        fixture.run_script("up")
+        forbidden = fixture.root / "external-forbidden-runtime"
+        runtime = fixture.executable("external-config-podman", '#!/bin/sh\n'
+            'if [ "$1" = --version ]; then echo "podman version 5.4.2"; exit 0; fi\n'
+            + f"touch {shlex.quote(str(forbidden))}\nexit 91\n")
+        result = subprocess.run(shlex.split(COMPOSE_CLI) + ["--podman-path", str(runtime),
+            "--env-file", str(fixture.state / "runtime.env"), "-p", "demo-test",
+            "-f", str(fixture.state / "compose.yml"),
+            "-f", str(fixture.state / "demo-override.json"), "config"], cwd=fixture.state,
+            env={"PATH": os.environ["PATH"], "HOME": str(fixture.home)},
+            capture_output=True, text=True, check=True, timeout=30)
+        config = yaml.safe_load(result.stdout)
+        self.assertFalse(forbidden.exists(), "config must not start containers")
+        self.assertEqual(unresolved_paths(config), [])
+        self.assertEqual(len(config["services"]), 7, "external form must add no authority containers")
+        for name in ("ramflux-router", "ramflux-federation"):
+            env = config["services"][name]["environment"]
+            self.assertEqual(env["RAMFLUX_USERNAME_ROLE"], "home")
+            self.assertEqual(env["RAMFLUX_USERNAME_CENTER_URL"], "https://directory.example.org:59484")
+            self.assertEqual(env["RAMFLUX_USERNAME_CENTER_CA_FILE"], "/etc/ramflux/username-center-ca.pem")
+
     def test_generated_project_has_no_unresolved_substitutions(self):
         import yaml  # Only required for the actual-provider regression.
 

@@ -53,6 +53,28 @@ pub(crate) fn remember_verified(ip: IpAddr) {
     }
 }
 
+/// Concurrency caps of one pool: `(total, per /24 or /64 group, headroom, per source address)`.
+/// Repeat groups cannot take the last `headroom` slots, so new groups always find room.
+///
+/// Unestablished sources are held to a few slots per address. A source verified in the last
+/// hour gets room for one healthy peer node: its mesh QUIC client keeps up to 8 pooled
+/// connections (each serves its requests one at a time, so it holds at most one connection,
+/// one request and, while connecting, one handshake slot), and the same node also opens TCP-TLS
+/// connections for the fallback path and for signed peer calls while closed QUIC connections
+/// are still being released. The per-source cap is therefore 16 (8 pooled plus 8 for that
+/// overlap); a group holds two such sources. Each established pool admits at most
+/// 8 peers x 16 + 16 headroom = 144 concurrent handshakes, connections or requests, and the
+/// whole service at most 16 + 16 + 8 unestablished plus 3 x 144 established = 472 permits.
+const fn caps(pool: Pool) -> (usize, usize, usize, usize) {
+    match pool {
+        Pool::Handshake | Pool::Connection => (16, 2, 4, 2),
+        Pool::Request => (8, 2, 2, 2),
+        Pool::EstablishedHandshake | Pool::EstablishedConnection | Pool::EstablishedRequest => {
+            (144, 32, 16, 16)
+        }
+    }
+}
+
 pub(crate) struct IngressPermit {
     ip: IpAddr,
     pool: Pool,
@@ -76,12 +98,7 @@ impl IngressPermit {
         } else {
             kind
         };
-        let (total, per_group, headroom) = match pool {
-            Pool::Handshake | Pool::Connection => (16, 2, 4),
-            Pool::Request => (8, 2, 2),
-            Pool::EstablishedHandshake | Pool::EstablishedConnection => (16, 4, 4),
-            Pool::EstablishedRequest => (32, 4, 4),
-        };
+        let (total, per_group, headroom, per_source) = caps(pool);
         let mut count = 0;
         let mut source_count = 0;
         for ((row_pool, source), active) in &limits.active {
@@ -96,7 +113,7 @@ impl IngressPermit {
         if count >= total
             || source_count >= per_group
             || (source_count > 0 && count >= total - headroom)
-            || limits.active.get(&(pool, ip)).copied().unwrap_or(0) >= 2
+            || limits.active.get(&(pool, ip)).copied().unwrap_or(0) >= per_source
         {
             return Err(NodeCoreError::Capacity { resource: "federation ingress" });
         }

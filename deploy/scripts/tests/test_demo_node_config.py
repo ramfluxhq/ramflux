@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Crash-safety tests for the demo snapshot transaction helper."""
 
+import base64
 import contextlib
 import importlib.util
 import io
@@ -82,6 +83,87 @@ class DemoNodeConfigTests(unittest.TestCase):
         self.assertFalse((self.state / "transaction.pending").exists())
         self.assertFalse((self.state / "owner.json.pending").exists())
 
+    def external_settings(self):
+        ca = Path(self.temp.name) / "ca.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                        "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=test-ca",
+                        "-keyout", str(Path(self.temp.name) / "ca.key"), "-out", str(ca)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        return {**self.settings, "DEMO_USERNAME_EXTERNAL_CENTER": "1",
+                "DEMO_USERNAME_CENTER_URL": "https://directory.example.org:59484",
+                "DEMO_USERNAME_CENTER_ID": "directory.example.org",
+                "DEMO_USERNAME_CENTER_PUBLIC_KEY": base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("="),
+                "DEMO_USERNAME_CENTER_TLS_SERVER_NAME": "directory.example.org",
+                "DEMO_USERNAME_TRUST_GENERATION": "1", "DEMO_USERNAME_CENTER_CA_FILE": str(ca)}
+
+    def test_external_username_renders_only_home_and_snapshots_the_ca(self):
+        values = self.external_settings()
+        with mock.patch.dict(os.environ, values, clear=True):
+            selected = CONFIG.demo_node_username.settings()
+            self.assertTrue(CONFIG.demo_node_username.enable_only(self.settings, {**self.settings, **selected}))
+            self.assertFalse(CONFIG.demo_node_username.enable_only(
+                {**self.settings, "DEMO_USERNAME_DIRECTORY": "1"}, {**self.settings, **selected}))
+            override = {"services": {"ramflux-" + name: {"volumes": []}
+                                     for name in ("router", "federation")}, "volumes": {}}
+            CONFIG.demo_node_username.render(self.state, override, {"owner": "test"}, b"record")
+            self.assertEqual(set(override["services"]), {"ramflux-router", "ramflux-federation"})
+            self.assertEqual(set(override["volumes"]), {"username-home"})
+            for service in override["services"].values():
+                env = service["environment"]
+                self.assertEqual(env["RAMFLUX_USERNAME_ROLE"], "home")
+                self.assertEqual(env["RAMFLUX_USERNAME_CENTER_ID"], values["DEMO_USERNAME_CENTER_ID"])
+                self.assertEqual(env["RAMFLUX_USERNAME_CENTER_CA_FILE"], "/etc/ramflux/username-center-ca.pem")
+                self.assertNotIn("RAMFLUX_USERNAME_WITNESS_SOCKET", env)
+            (self.state / "identity.env").write_text("DEMO_EXPECTED_NODE_PUBLIC_KEY=own-public-key\n")
+            CONFIG.demo_node_username.material(self.state, CONFIG.atomic_bytes)
+            expected = Path(values["DEMO_USERNAME_CENTER_CA_FILE"]).read_bytes()
+            owner = json.loads((self.state / "owner.json").read_text())
+            owner["settings"].update(selected)
+            (self.state / "owner.json").write_text(json.dumps(owner))
+            CONFIG.capture_snapshot(self.state, "demo-v1/external")
+            snapshot = self.state / "version-snapshots/demo-v1/external"
+            self.assertIn("username-center-ca.pem", json.loads((snapshot / "manifest.json").read_text())["files"])
+            CONFIG.demo_node_username.validate_snapshot(snapshot)
+            Path(values["DEMO_USERNAME_CENTER_CA_FILE"]).unlink()
+            CONFIG.demo_node_username.validate_snapshot(snapshot)
+            (self.state / "username-center-ca.pem").write_bytes(b"changed")
+            CONFIG.restore_snapshot(self.state, "demo-v1/external")
+            self.assertEqual((self.state / "username-center-ca.pem").read_bytes(), expected)
+            self.assertNotIn("username-init.sh", json.loads((snapshot / "manifest.json").read_text())["files"])
+            with mock.patch.dict(os.environ, {"DEMO_USERNAME_EXTERNAL_CENTER": "0"}):
+                with self.assertRaisesRegex(SystemExit, "selection differs"):
+                    CONFIG.demo_node_username.validate_snapshot(snapshot)
+
+    def test_external_username_refuses_noncanonical_missing_and_conflicting_inputs(self):
+        values = self.external_settings()
+        invalid = {
+            "DEMO_USERNAME_DIRECTORY": ("1",), "DEMO_USERNAME_EXTERNAL_CENTER": ("yes",),
+            "DEMO_USERNAME_CENTER_URL": ("", "http://directory.example.org:59484",
+                "https://directory.example.org", "https://directory.example.org:059484",
+                "https://directory.example.org:59484/", "https://DIRECTORY.example.org:59484",
+                "https://user@directory.example.org:59484", "https://directory.example.org:59484?x"),
+            "DEMO_USERNAME_CENTER_ID": ("", "Directory.example.org", "127.0.0.1"),
+            "DEMO_USERNAME_CENTER_TLS_SERVER_NAME": ("", "bad_name"),
+            "DEMO_USERNAME_CENTER_PUBLIC_KEY": ("", "A" * 42, "A" * 43 + "=", "A" * 42 + "B"),
+            "DEMO_USERNAME_TRUST_GENERATION": ("", "0", "01", "9007199254740992"),
+            "DEMO_USERNAME_CENTER_CA_FILE": ("", "relative.pem", "/a/../b", "/a//b"),
+            "DEMO_USERNAME_HOME_PORT": ("059485", "59443"),
+        }
+        for key, candidates in invalid.items():
+            for value in candidates:
+                with self.subTest(key=key, candidate=value), mock.patch.dict(
+                        os.environ, {**values, key: value}, clear=True):
+                    with self.assertRaises(SystemExit):
+                        CONFIG.demo_node_username.settings()
+        ca = Path(values["DEMO_USERNAME_CENTER_CA_FILE"])
+        for content in (b"", b"not a certificate", b"x" * 16385):
+            ca.write_bytes(content)
+            with self.assertRaisesRegex(SystemExit, "readable non-empty CA PEM"):
+                CONFIG.demo_node_username.ca_bytes(ca)
+        ca.unlink()
+        with self.assertRaisesRegex(SystemExit, "readable non-empty CA PEM"):
+            CONFIG.demo_node_username.ca_bytes(ca)
+
     def test_symlinked_snapshot_root_is_refused_without_writing_outside_state(self):
         outside = Path(self.temp.name) / "outside"
         outside.mkdir()
@@ -105,6 +187,68 @@ class DemoNodeConfigTests(unittest.TestCase):
             for snapshot in version.iterdir()
         }
         self.assertEqual(retained, set(history[-4:]))
+
+    def test_centre_edge_resolves_once_and_snapshot_checks_saved_material_without_dns(self):
+        values = self.external_settings()
+        key = values["DEMO_USERNAME_CENTER_PUBLIC_KEY"]
+        bundle = {"kind": "rfc-centre-pin-1", "centre_id": "centre.example.org",
+                  "edge": {"host": "edge.example.org", "port": 443, "transport": "quic",
+                           "alpn": ["rfc-node-1", "rfc-push-1", "rfc-dir-1"],
+                           "ca_pem": Path(values["DEMO_USERNAME_CENTER_CA_FILE"]).read_text()},
+                  "push_keyset_verify": [{"key_id": "push", "public_key": key}],
+                  "directory_verify": [{"key_id": "dir", "public_key": key}]}
+        pin = Path(self.temp.name) / "pin.json"
+        pin.write_text(json.dumps(bundle))
+        (self.state / "demo-override.json").write_text(json.dumps({
+            "services": {"ramflux-" + service: {} for service in CONFIG.SERVICES}}))
+        env = {**self.settings, "DEMO_CENTRE_EDGE": "1", "DEMO_CENTRE_PIN_BUNDLE": str(pin)}
+        edge = CONFIG.demo_node_centre_edge
+        resolved = subprocess.CompletedProcess([], 0, '["2001:db8::1", "192.0.2.2", "192.0.2.1"]', '')
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                edge.subprocess, "run", return_value=resolved) as lookup:
+            edge.material(self.state, CONFIG.atomic_bytes)
+            self.assertEqual(lookup.call_count, 1, "only the render may resolve the edge host")
+            self.assertEqual(json.loads((self.state / "centre-edge.json").read_text())["addr"], "192.0.2.1:443")
+            owner = json.loads((self.state / "owner.json").read_text())
+            owner["settings"].update(edge.settings())
+            (self.state / "owner.json").write_text(json.dumps(owner))
+            CONFIG.capture_snapshot(self.state, "demo-v1/centre-edge")
+            pin.unlink()
+            lookup.reset_mock()
+            source = self.state / "version-snapshots/demo-v1/centre-edge"
+            edge.validate_snapshot(source)
+            self.assertFalse(lookup.called, "snapshot validation must not resolve DNS")
+            CONFIG.restore_snapshot(self.state, "demo-v1/centre-edge")
+            config = self.state / "config/router.toml"
+            config.write_text(config.read_text().replace("enabled = true", "enabled = false"))
+            with self.assertRaisesRegex(SystemExit, "inconsistent"):
+                edge.validate_material(self.state)
+
+    def test_centre_edge_refuses_ambiguous_bundle_shapes(self):
+        values = self.external_settings()
+        key = values["DEMO_USERNAME_CENTER_PUBLIC_KEY"]
+        ca = Path(values["DEMO_USERNAME_CENTER_CA_FILE"]).read_text()
+        valid = {"kind": "rfc-centre-pin-1", "centre_id": "centre.example.org",
+                 "edge": {"host": "::1", "port": 443, "transport": "quic",
+                          "alpn": ["rfc-node-1", "rfc-push-1", "rfc-dir-1"], "ca_pem": ca},
+                 "push_keyset_verify": [{"key_id": "push", "public_key": key}],
+                 "directory_verify": [{"key_id": "dir", "public_key": key}]}
+        edge = CONFIG.demo_node_centre_edge
+        self.assertEqual(edge.resolve(valid["edge"]), "[::1]:443")
+        for change in (lambda v: v["edge"].update(ca_pem=ca + ca),
+                       lambda v: v["edge"].update(alpn=["rfc-node-1"] * 3),
+                       lambda v: v.update(push_keyset_verify=[]),
+                       lambda v: v.update(push_keyset_verify=v["push_keyset_verify"] * 3),
+                       lambda v: v["edge"].update(port="443"),
+                       lambda v: v.update(directory_verify=[{"key_id": "dir", "public_key": key + "="}])):
+            value = json.loads(json.dumps(valid))
+            change(value)
+            with self.assertRaises(SystemExit):
+                edge.validate_bundle(value)
+        pin = Path(self.temp.name) / "duplicate.json"
+        pin.write_text('{"kind":"one","kind":"two"}')
+        with self.assertRaisesRegex(SystemExit, "duplicate"):
+            edge.read_json(pin)
 
     def test_product_identity_comes_from_the_build_input(self):
         repo = Path(__file__).resolve().parents[3]

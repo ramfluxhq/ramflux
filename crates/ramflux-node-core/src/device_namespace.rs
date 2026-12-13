@@ -200,6 +200,8 @@ impl IdentityRegistry {
             devices,
             agent_lifecycle: None,
             hosted_agents: Vec::new(),
+            send_cost: None,
+            reach: None,
         })
     }
     pub(crate) fn record_is_revoked(&self, device: &IdentityDeviceRecord) -> bool {

@@ -35,16 +35,20 @@ pub(crate) type DurableIngressSnapshot = (u64, [u8; 32], u64, (u64, u64), usize)
 mod agent_publish;
 mod custody;
 mod custody_accounts;
+mod open_account_policy;
 pub(crate) use agent_publish::{AgentPublicationWrite, StoredAgentPublish, agent_host};
 pub(crate) mod direct_write;
 pub(crate) use custody_accounts::CustodyAccountWrite;
 mod custody_budget_policy;
 pub use custody_accounts::CustodyPublicationBudgetRow;
 mod custody_history;
+pub(crate) mod dm_order;
 pub(crate) mod expiry_index;
 mod identity_registry;
 pub(crate) mod incarnation;
 pub(crate) mod incarnation_state;
+pub mod key_packages;
+pub(crate) mod lg_store;
 mod migration_barrier;
 pub mod publication;
 mod retention;
@@ -78,6 +82,7 @@ pub struct RouterRedbStore {
     commit_writer: Option<RouterCommitWriter>,
     pub(crate) submission_wal: Option<RouterWalStore>,
     submission_gates: submission_barrier::TargetGates,
+    open_account_gate: std::sync::RwLock<()>,
     submission_admission: Arc<tokio::sync::Semaphore>,
     migration_root_gates: submission_barrier::TargetGates,
     pub(crate) inactive_migration_roots:
@@ -637,6 +642,7 @@ impl RouterRedbStore {
             commit_writer,
             submission_wal,
             submission_gates: submission_barrier::TargetGates::default(),
+            open_account_gate: std::sync::RwLock::new(()),
             submission_admission: Arc::new(tokio::sync::Semaphore::new(
                 router_usize_env("RAMFLUX_ROUTER_WAL_QUEUE_CAPACITY", 65_536).max(1).min(
                     router_usize_env(
@@ -720,6 +726,9 @@ impl RouterRedbStore {
                 .open_table(ROUTER_ABUSE_REPORT_TABLE)
                 .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
         }
+        dm_order::initialize(&write_txn)?;
+        key_packages::initialize(&write_txn)?;
+        lg_store::initialize(&write_txn)?;
         mailbox_keys::initialize(&write_txn)?;
         migration_barrier::initialize_snapshot_index(&write_txn)?;
         expiry_index::upgrade(&write_txn)?;

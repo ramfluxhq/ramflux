@@ -4,9 +4,9 @@
 //! Typed client for the PRX management API.
 //!
 //! The client talks to a PRX daemon on loopback with a bearer token. It knows
-//! nothing about ramflux accounts, custody or the bus. Every route is
+//! nothing about custody or the bus; bridge account identifiers are opaque strings. Every route is
 //! documented in PRX's token document (`docs/rf-contract/capability-tokens.md`
-//! at the pinned commit); unknown 2xx fields and malformed bodies fail closed.
+//! at the pinned commit). Unknown response fields are ignored; malformed known fields fail closed.
 
 #![allow(clippy::module_name_repetitions)]
 
@@ -15,6 +15,7 @@ mod apply;
 mod approvals;
 mod automation;
 mod autonomy;
+mod binding;
 mod capabilities;
 mod catalog;
 mod client;
@@ -26,7 +27,6 @@ mod job;
 mod message;
 mod name;
 mod owner;
-mod publish;
 mod purge;
 mod revision;
 mod run;
@@ -45,8 +45,9 @@ pub use apply::ApplyOutcome;
 pub use approvals::ApprovalReceipt;
 pub use automation::{AutomationItem, AutomationKind};
 pub use autonomy::Autonomy;
+pub use binding::AgentBinding;
 pub use capabilities::{
-    AGENT_CATALOG_V1, AGENT_CRUD_V1, AGENT_LIMITS_V1, AGENT_MAIN_READBACK_V1,
+    AGENT_CATALOG_V1, AGENT_CRUD_V1, AGENT_HIERARCHY_V1, AGENT_LIMITS_V1, AGENT_MAIN_READBACK_V1,
     AGENT_MEMORY_PURGE_V1, BuildCommit, CAPABILITIES_V1, Capabilities, HISTORY_ERASE_V1,
     HOST_BOOTSTRAP_V1, LimitsFacts, MESSAGE_CONTEXT_DELIVERY_V1, MESSAGE_DELETE_V1,
     MESSAGE_FORGET_WRITES_V1, MESSAGE_IDEMPOTENCY_V1, MESSAGE_TARGET_V1, OWNER_ID_STABLE_V1,
@@ -60,7 +61,7 @@ pub use delete::{
     Forgotten, MessageDeleted, ReplyDeleted,
 };
 pub use erase::{EraseHistory, HistoryErased, HistoryForgotten, HistoryScope};
-pub use error::{ApiCode, NotReadyReason, PrxError, limit_or_rate};
+pub use error::{ApiCode, ApiDetail, NotReadyReason, PrxError, limit_or_rate};
 pub use history::{HistoryRow, RowBody};
 pub use job::{JobState, JobStatus};
 pub use message::{
@@ -68,7 +69,6 @@ pub use message::{
 };
 pub use name::AgentName;
 pub use owner::OwnerId;
-pub use publish::{NamedLimits, publish_named_limits};
 pub use purge::{PURGE_STORES, PurgeReceipt};
 pub use revision::{CatalogRevision, ConfigRevision};
 pub use run::{JobCancel, RunCancel, RunCode, RunState};
@@ -76,7 +76,7 @@ pub use session::SessionCreated;
 pub use sync::{
     ApprovalCopy, EraseCopy, JournalEvent, LiveBody, LiveNotice, MirrorOp, PONG_FRAME,
     SNAPSHOT_MAX_BODY, SNAPSHOT_PAGE_LIMIT, ServerFrame, SnapshotPage, SnapshotRow, SyncCursor,
-    SyncDial, TurnBody, TurnCopy, ack_frame, decode_server, format_cursor, hello_frame,
+    SyncDial, TurnBody, TurnCopy, TurnOrigin, ack_frame, decode_server, format_cursor, hello_frame,
     parse_cursor,
 };
 pub use targeted::{ReloadReport, ReloadStatus, TargetedAgents};

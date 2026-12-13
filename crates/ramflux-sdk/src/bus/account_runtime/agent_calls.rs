@@ -84,6 +84,15 @@ impl AccountRuntime {
                     self.state.accounts.get(&self.id).ok_or(SdkError::AccountDbNotUnlocked)?;
                 account.client.agent_rebind_commit(vault.as_ref(), &request_id, &capabilities, now)
             }
+            AgentStep::Expire { request_id, now } => {
+                let vault = super::super::custody_setup::primary_provider(&self.state.config);
+                crate::custody::agent_creation::resume_request(
+                    &store,
+                    vault.as_ref(),
+                    &request_id,
+                    now,
+                )
+            }
             AgentStep::Complete { request_id } => {
                 crate::custody::agent_creation::complete_with_receipt(&store, &request_id)
             }
@@ -165,6 +174,9 @@ impl AccountRuntime {
             AgentCall::Create(body) => {
                 custody(account.client.agent_create(vault.as_ref(), &body, now)?)
             }
+            AgentCall::AbandonCreate(request_id) => {
+                custody(account.client.agent_create_abandon(vault.as_ref(), &request_id, now)?)
+            }
             AgentCall::Decide(body) => {
                 custody(account.client.agent_creation_decide(vault.as_ref(), &body, now)?)
             }
@@ -177,7 +189,7 @@ impl AccountRuntime {
                 let head = account.client.agent_record_head()?;
                 g::AgentConfigResult {
                     value: Some(g::agent_config_result::Value::Page(g::AgentPage {
-                        records: records.iter().map(crate::agent_record::to_wire).collect(),
+                        records: records.iter().map(crate::agent_record::to_wire_listed).collect(),
                         next,
                         journal_cursor: head.to_string(),
                     })),
@@ -292,32 +304,19 @@ impl AccountRuntime {
     /// # Errors
     /// Storage or installation errors leave the marker for a retry.
     fn settle_primary_admission(&mut self) -> Result<(), SdkError> {
-        let Some(account) = self.state.accounts.get(&self.id) else {
-            return Err(SdkError::AccountDbNotUnlocked);
-        };
-        let Some(custody) = account.gateway_config.custody.as_ref() else {
-            return Ok(());
-        };
-        let root = custody.account_root.clone();
-        let id = custody.account_id.clone();
-        let vault = std::sync::Arc::clone(&custody.vault);
-        let now = crate::custody::network_now()?;
         let account =
             self.state.accounts.get_mut(&self.id).ok_or(SdkError::AccountDbNotUnlocked)?;
-        let repaired = {
-            let db = account.client.account_db()?;
-            crate::custody::pairing::activate::settle_interrupted_refresh(
-                &root,
-                db,
-                vault.as_ref(),
-                &id,
-                now,
+        let Some(custody) = account.gateway_config.custody.as_ref() else { return Ok(()) };
+        if account.client.account_db()?.authority_refresh_pending()?
+            || crate::custody::pairing::install_store::list_pending(
+                &custody.account_root,
+                &custody.account_id,
             )?
-        };
-        if repaired {
-            let index_root = account.client.account_index()?.root().to_path_buf();
-            account.client.born_v3_account =
-                Some(Box::new(crate::custody::load_account(&index_root, &id, now)?));
+            .iter()
+            .any(|row| row.install_purpose == "authority_refresh")
+        {
+            account.branch_lease.wake();
+            return Err(SdkError::PairingCode("PublicationPending"));
         }
         Ok(())
     }
@@ -379,6 +378,8 @@ fn node_only_retired(
         access: None,
         role: String::new(),
         base: None,
+        parent: None,
+        children: Vec::new(),
     };
     Ok(g::AgentConfigResult { value: Some(g::agent_config_result::Value::Record(record)) })
 }

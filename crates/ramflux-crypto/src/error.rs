@@ -5,16 +5,14 @@ use ramflux_protocol::ProtocolError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
-    #[error("native group actor lease unavailable; refresh branch authority and retry")]
-    GroupLeaseUnavailable,
     #[error("voice rebind rejected: {0}")]
     VoiceRebind(&'static str),
     #[error("identity authority rejected: {0}")]
     IdentityAuthority(&'static str),
-    #[error("SFrame rejected: {0}")]
-    SFrame(&'static str),
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
+    #[error("send cost solver stopped: {0}")]
+    SendCost(&'static str),
     #[error("base64url decode failed: {0}")]
     Base64(#[from] base64::DecodeError),
     #[error("node enrolment message: {0}")]
@@ -45,10 +43,6 @@ pub enum CryptoError {
     MaxSkipExceeded,
     #[error("unsupported dm session snapshot")]
     UnsupportedDmSessionSnapshot,
-    #[error("group sender key is missing or revoked")]
-    GroupSenderKeyUnavailable,
-    #[error("group membership commitment mismatch")]
-    MembershipCommitmentMismatch,
     #[error("recovery quorum has invalid parameters")]
     RecoveryQuorumInvalidParameters,
     #[error("recovery quorum does not contain enough unique shares")]
@@ -61,6 +55,10 @@ pub enum CryptoError {
     TransparencyProofFailed,
     #[error("invalid home node migration proof: {0}")]
     InvalidHomeNodeMigrationProof(&'static str),
+    #[error("push token seal rejected: {0}")]
+    PushToken(&'static str),
+    #[error("push key set rejected: {0}")]
+    PushKeyset(&'static str),
     #[error("pairing rejected: {0}")]
     Pairing(&'static str),
     #[error("report opening inner exceeds u32 length")]
@@ -83,10 +81,6 @@ pub enum CryptoError {
     NodeReportReceiptTooLarge,
     #[error("node report receipt mismatch")]
     NodeReportReceiptMismatch,
-    #[error("group report requires per-message opening")]
-    GroupReportOpeningMissing,
-    #[error("group report requires native author proof")]
-    GroupReportAuthorMissing,
 }
 
 impl From<ramflux_protocol::custody::pairing::WireError> for CryptoError {

@@ -8,14 +8,14 @@ use crate::client::agent_activity::{self, approval_expired};
 use crate::prelude::*;
 use serde_json::{Value, json};
 
-pub(crate) fn dispatch(
+pub(crate) async fn dispatch(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     match request.method.as_str() {
         "agent.progress" => progress(request, state),
         "agent.approval.publish" => publish(request, state),
-        "agent.approval.decide" => decide(request, state),
+        "agent.approval.decide" => decide(request, state).await,
         "agent.approval.list" => list(request, state),
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
@@ -35,14 +35,17 @@ fn progress(
     let account_id = request_account_id(request)?.to_owned();
     let body = &request.body;
     let kind = required(body, "kind")?;
-    if !matches!(kind, "typing" | "delta" | "tool" | "gap" | "final") {
+    if !matches!(kind, "typing" | "delta" | "tool" | "gap" | "final" | "attachment") {
         return Err(field_invalid("kind"));
     }
     if kind == "delta" && body.get("child_run_id").and_then(Value::as_str).is_some() {
         return Ok(local_bus_ok(json!({"ignored": true})));
     }
+    let activity = body.get("state").and_then(Value::as_str);
+    let terminal = matches!(activity, Some("cancelled" | "interrupted"));
     if kind == "typing"
-        && body.get("state").and_then(Value::as_str).is_some_and(|state| state != "thinking")
+        && activity.is_some_and(|state| !matches!(state, "thinking" | "provider_waiting"))
+        && !terminal
     {
         return Ok(local_bus_ok(json!({"ignored": true})));
     }
@@ -63,12 +66,37 @@ fn progress(
         "source": "prx",
     });
     copy_text(&mut record, body, "text", 4096)?;
-    copy_label(&mut record, body, "tool");
+    if let Some(tool) = body
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control))
+    {
+        record["tool"] = json!(tool);
+    }
     copy_label(&mut record, body, "phase");
     copy_label(&mut record, body, "cause");
     copy_label(&mut record, body, "child_run_id");
-    if kind == "typing" {
+    copy_label(&mut record, body, "reason");
+    copy_reference(&mut record, body, "tool_call_id")?;
+    copy_reference(&mut record, body, "task_id")?;
+    copy_reference(&mut record, body, "turn_id")?;
+    copy_reference(&mut record, body, "input_message_id")?;
+    copy_label(&mut record, body, "error_code");
+    copy_text(&mut record, body, "error_message", 4096)?;
+    if kind == "attachment" {
+        attachment_activity(&mut record, body, activity)?;
+    }
+    if kind == "typing" && !terminal {
         record["state"] = json!("thinking");
+        if activity == Some("provider_waiting") {
+            provider_wait_activity(&mut record, body)?;
+        }
+    }
+    if let Some(activity) = activity.filter(|state| matches!(*state, "cancelled" | "interrupted")) {
+        record["state"] = json!(activity);
+    }
+    if matches!(kind, "tool" | "final") && matches!(activity, Some("done" | "failed")) {
+        record["state"] = json!(activity);
     }
     let slot = idx % u64::from(MAX_SLOTS);
     let state_kind = format!("agent-progress/{run_id}/{kind}/{slot}");
@@ -81,18 +109,70 @@ fn progress(
     )
 }
 
+fn attachment_activity(
+    record: &mut Value,
+    body: &Value,
+    activity: Option<&str>,
+) -> Result<(), SdkError> {
+    let code = required(body, "code")?;
+    if activity != Some("refused")
+        || !matches!(
+            code,
+            "attachment_size_mismatch"
+                | "attachment_digest_mismatch"
+                | "attachment_name_invalid"
+                | "attachment_file_refused"
+        )
+    {
+        return Err(field_invalid("code"));
+    }
+    record["state"] = json!("refused");
+    let object = body
+        .get("object_id")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+        })
+        .ok_or_else(|| field_invalid("object_id"))?;
+    record["object_id"] = json!(object);
+    record["code"] = json!(code);
+    if let Some(index) = body.get("attachment_index") {
+        record["attachment_index"] =
+            json!(index.as_u64().ok_or_else(|| field_invalid("attachment_index"))?);
+    }
+    Ok(())
+}
+
+fn provider_wait_activity(record: &mut Value, body: &Value) -> Result<(), SdkError> {
+    let wait_ms =
+        body.get("wait_ms").and_then(Value::as_u64).ok_or_else(|| field_invalid("wait_ms"))?;
+    let retry_at =
+        body.get("retry_at").and_then(Value::as_str).ok_or_else(|| field_invalid("retry_at"))?;
+    let instant =
+        ::time::OffsetDateTime::parse(retry_at, &::time::format_description::well_known::Rfc3339)
+            .map_err(|_| field_invalid("retry_at"))?;
+    if instant.offset() != ::time::UtcOffset::UTC {
+        return Err(field_invalid("retry_at"));
+    }
+    record["state"] = json!("provider_waiting");
+    record["wait_ms"] = json!(wait_ms);
+    record["retry_at"] = json!(retry_at);
+    Ok(())
+}
+
 fn publish(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?.to_owned();
     let record = approval_record(&request.body, "prx")?;
+    let record = super::agent_approval::prepare(request, state, record)?;
     let id = required(&record, "approval_id")?;
     let state_kind = format!("agent-approval/{id}");
     finish(state, &account_id, &state_kind, record.clone(), record)
 }
 
-fn decide(
+async fn decide(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
@@ -134,6 +214,17 @@ fn decide(
         ));
     }
     let mut record = existing;
+    if super::agent_approval::decide_bound(request, state, &account_id, &mut record).await? {
+        return finish(state, &account_id, &state_kind, record.clone(), record);
+    }
+    if decision == "approved" {
+        super::notification_class::require_approved_proof(
+            &local_bus_account(state, &account_id)?.client,
+            &account_id,
+            id,
+            &request.body,
+        )?;
+    }
     record["status"] = json!("decided");
     record["decision"] = json!(decision);
     record["source"] = json!("owner");
@@ -146,6 +237,16 @@ fn list(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let client = client(request, state)?;
+    if request.body.get("approval_id").is_some() {
+        let id = required(&request.body, "approval_id")?;
+        let row =
+            client.account_db()?.load_actor_state::<Value>(&format!("agent-approval/{id}"))?;
+        return Ok(local_bus_ok(json!({"approvals":row.into_iter().collect::<Vec<_>>()})));
+    }
+    let include_decided = match request.body.get("include_decided") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| field_invalid("include_decided"))?,
+    };
     let mut approvals = Vec::new();
     for key in client.account_db()?.actor_state_keys("agent-approval/")? {
         if approvals.len() >= 256 {
@@ -154,7 +255,7 @@ fn list(
         let Some(row) = client.account_db()?.load_actor_state::<Value>(&key)? else {
             continue;
         };
-        if row.get("status").and_then(Value::as_str) == Some("pending") {
+        if include_decided || row.get("status").and_then(Value::as_str) == Some("pending") {
             approvals.push(row);
         }
     }
@@ -286,7 +387,8 @@ fn approval_record(body: &Value, source: &str) -> Result<Value, SdkError> {
         return Err(field_invalid("status"));
     }
     let decision = optional(body, "decision");
-    if status == "decided" && !decision.is_some_and(decision_token) {
+    if status == "decided" && !decision.is_some_and(decision_token) && body.get("outcome").is_none()
+    {
         return Err(field_invalid("decision"));
     }
     let approval_id = required(body, "approval_id")?;
@@ -340,7 +442,18 @@ fn copy_label(record: &mut Value, body: &Value, key: &str) {
     }
 }
 
-fn preview_text(body: &Value, key: &str, max: usize) -> Result<String, SdkError> {
+fn copy_reference(record: &mut Value, body: &Value, key: &str) -> Result<(), SdkError> {
+    if let Some(value) = body.get(key) {
+        let id = value
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
+            .ok_or_else(|| field_invalid(key))?;
+        record[key] = json!(id);
+    }
+    Ok(())
+}
+
+pub(super) fn preview_text(body: &Value, key: &str, max: usize) -> Result<String, SdkError> {
     let Some(text) = body.get(key).and_then(Value::as_str) else {
         return Ok(String::new());
     };
@@ -404,7 +517,12 @@ fn field_invalid(key: &str) -> SdkError {
     }
 }
 
-fn refused(code: &str, approval_id: &str, decision: Option<&str>, cause: Option<&str>) -> SdkError {
+pub(super) fn refused(
+    code: &str,
+    approval_id: &str,
+    decision: Option<&str>,
+    cause: Option<&str>,
+) -> SdkError {
     SdkError::LocalBusRefused {
         code: code.into(),
         message: code.into(),

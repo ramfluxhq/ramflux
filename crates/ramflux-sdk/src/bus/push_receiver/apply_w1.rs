@@ -12,7 +12,9 @@ use crate::bus::state::LocalBusAccountState;
 use crate::bus::sync_driver::source::PreparedSource;
 use crate::bus::sync_driver::source::failure::SourceFailure;
 use crate::client::application_outbox::{Admit, AdmitRequest, ApplicationOutbox};
-use crate::client::inbox_failure::{deterministic, verified_failure_policy, wire_signature_error};
+use crate::client::inbox_failure::{
+    MlsDisposition, deterministic, verified_failure_policy, wire_signature_error,
+};
 use crate::client::reply_outbox::{MARKER, ReplyOutbox};
 use crate::prelude::*;
 use ramflux_protocol::Envelope;
@@ -24,6 +26,8 @@ use ramflux_storage::{
 
 /// Bounded redrive of `LegacyBindingChanged` before a typed give-up.
 const BINDING_ATTEMPTS: u32 = 3;
+/// Reopen a conflicted preview before later entries can advance the sender ratchet.
+const RECEIVE_SNAPSHOT_ATTEMPTS: u32 = 3;
 const BINDING_GIVE_UP: &str = "legacy binding changed after 3 attempts";
 const COVERED_BELOW: &str = "receive page covered below sequence";
 
@@ -92,14 +96,25 @@ pub(crate) async fn apply_page(
     account: &mut LocalBusAccountState,
     turn: &ReceiveTurn,
     handle_generation: &dyn Fn() -> u64,
-    prepared: ReceiveEntry,
+    mut prepared: ReceiveEntry,
     source: PreparedSource,
     mut backpressure: Box<Backpressure>,
 ) -> Result<ReceiveApplied, SdkError> {
     let mut turn = turn.clone();
     turn.compat = account.bound_session_mode().is_some_and(|mode| !mode.is_push());
     refresh_cursor(account.client.account_db()?, &mut turn)?;
-    let source = match source.map(|prepared| *prepared).transpose() {
+    let mut source = source.map(|prepared| *prepared).transpose();
+    if source.is_err() {
+        // Preparation happens before W0. Failure settlement needs the same
+        // staged receipt as ordinary W1; it cannot cover an unstaged sequence.
+        let opened = admit_open(account, &mut turn, handle_generation(), &mut prepared)?;
+        if !opened.cover || opened.retained {
+            // A covered or retained input is owned by its durable receipt. The
+            // captured error described the network copy, so re-prepare locally.
+            source = Ok(None);
+        }
+    }
+    let source = match source {
         Ok(source) => source,
         Err(error) if crate::bus::contact_backpressure::deferred(&prepared.entry, &error) => {
             hold_contact_capacity(account, &turn, handle_generation, &prepared, &mut backpressure)?;
@@ -245,6 +260,10 @@ async fn apply_once(
         if crate::bus::couriers::head_refresh::inbound::head_waiting(account, &key) {
             return Ok(None);
         }
+        // A trusted entry held to its wire expiry is retried at most once per interval.
+        if long_hold::resting(&key, now_unix_timestamp()) {
+            return Ok(None);
+        }
     }
     let entry = &prepared.entry;
     #[cfg(test)]
@@ -269,9 +288,17 @@ async fn apply_once(
             ))
             .await
         }
-        Kind::PolicyFailure(kind, code) => {
+        Kind::PolicyFailure(kind, code, hold) => {
             let key = account.client.inbox_admission_key(entry)?;
-            admit_failure(account, turn, handle_generation, entry, sequence, &key, (kind, code))?;
+            admit_failure(
+                account,
+                turn,
+                handle_generation,
+                entry,
+                sequence,
+                &key,
+                (kind, code, hold),
+            )?;
             if code == "head_changed" {
                 crate::bus::couriers::head_refresh::inbound::arm(account, &key);
             }
@@ -300,7 +327,7 @@ fn classified_kind(
                 Ok((Kind::Routed, Some(error)))
             } else {
                 match failure_of(account, &error, entry)? {
-                    Some((kind, code)) => Ok((Kind::PolicyFailure(kind, code), None)),
+                    Some((kind, code, hold)) => Ok((Kind::PolicyFailure(kind, code, hold), None)),
                     None => Err(error),
                 }
             }
@@ -335,7 +362,12 @@ async fn apply_routed_or_defer(
             SdkError::InboundRejected("deferred contact root capacity exhausted".into()),
         );
     }
-    if account.client.contact_bootstrap_required(&prepared.entry)? {
+    // The check previews the entry; its failure is this entry's, not the pass's.
+    let bootstrap = match account.client.contact_bootstrap_required(&prepared.entry) {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => return admit_mapped(account, turn, handle_generation, prepared, error),
+    };
+    if bootstrap {
         // W0 `source::request` quarantines `contact_candidate_manifest_request`
         // errors (sender rate-limit, closed root, malformed) before any fetch.
         // Global/account pressure still identifies the requester (one fetch) so
@@ -344,7 +376,15 @@ async fn apply_routed_or_defer(
             return admit_mapped(account, turn, handle_generation, prepared, error);
         }
     }
-    match Box::pin(apply_routed_w1(account, turn, handle_generation, prepared, source, cover)).await
+    match Box::pin(apply_routed_with_snapshot_retry(
+        account,
+        turn,
+        handle_generation,
+        prepared,
+        source,
+        cover,
+    ))
+    .await
     {
         Ok(reply) => {
             backpressure.completed(&account.client, &prepared.entry)?;
@@ -384,6 +424,38 @@ async fn apply_routed_or_defer(
         ),
         Err(error) => admit_mapped(account, turn, handle_generation, prepared, error),
     }
+}
+
+async fn apply_routed_with_snapshot_retry(
+    account: &mut LocalBusAccountState,
+    turn: &ReceiveTurn,
+    handle_generation: &dyn Fn() -> u64,
+    prepared: &ReceiveEntry,
+    mut source: Option<crate::client::routed::PreparedInbound>,
+    cover: bool,
+) -> Result<Option<Envelope>, SdkError> {
+    for attempt in 0..RECEIVE_SNAPSHOT_ATTEMPTS {
+        match Box::pin(apply_routed_w1(
+            account,
+            turn,
+            handle_generation,
+            prepared,
+            source.take(),
+            cover,
+        ))
+        .await
+        {
+            Err(SdkError::ReceiveSnapshotChanged) => {
+                tracing::debug!(
+                    inbox_seq = prepared.entry.inbox_seq,
+                    attempt,
+                    "MLS receive preview conflicted; repeating authenticated preparation"
+                );
+            }
+            outcome => return outcome,
+        }
+    }
+    Err(SdkError::InboundPending("MLS receive snapshot retry budget exhausted".into()))
 }
 
 /// First envelope of a deferred contact root: record the durable floor and held-cover
@@ -427,10 +499,11 @@ fn admit_mapped(
     prepared: &ReceiveEntry,
     error: SdkError,
 ) -> Result<Option<Envelope>, SdkError> {
+    tracing::debug!(inbox_seq = prepared.entry.inbox_seq, %error, "receive refusal classified");
     match failure_of(account, &error, &prepared.entry)? {
-        Some(pair) => {
+        Some((kind, code, hold)) => {
             let key = account.client.inbox_admission_key(&prepared.entry)?;
-            let refresh = pair.1 == "head_changed";
+            let refresh = code == "head_changed";
             admit_failure(
                 account,
                 turn,
@@ -438,11 +511,19 @@ fn admit_mapped(
                 &prepared.entry,
                 prepared.entry.inbox_seq,
                 &key,
-                pair,
+                (kind, code, hold),
             )?;
             if refresh {
                 crate::bus::couriers::head_refresh::inbound::arm(account, &key);
             }
+            // Source preparation can miss a fresh own/sender head before routed W1 runs.
+            // Retain its exact dependency too, so a verified refresh grants a replay attempt.
+            crate::bus::couriers::head_refresh::inbound::retain(
+                account,
+                &prepared.entry,
+                &key,
+                &error,
+            )?;
             Ok(None)
         }
         None => Err(error),
@@ -472,6 +553,7 @@ fn directory_pending(error: &SdkError) -> bool {
         error,
         SdkError::DirectoryAuthorityUnavailable { .. }
             | SdkError::InboundPending(_)
+            | SdkError::ReceiveSnapshotChanged
             | SdkError::SenderManifestRequired { .. }
             | SdkError::FreshHeadRequired { .. }
     )
@@ -484,15 +566,36 @@ fn defer_routed_pending(
     entry: &GatewayInboxEntry,
     error: SdkError,
 ) -> Result<(), SdkError> {
-    let (kind, code) = match failure_of(account, &error, entry)? {
-        Some(pair) => pair,
-        None if directory_pending(&error) => (ReceiveFailureKind::Retryable, "inbound_pending"),
+    tracing::debug!(inbox_seq = entry.inbox_seq, %error, "receive dependency retained");
+    let (kind, code, hold) = match failure_of(account, &error, entry)? {
+        Some(failure) => failure,
+        None if directory_pending(&error) => {
+            (ReceiveFailureKind::Retryable, "inbound_pending", Hold::Bounded)
+        }
         None => return Err(error),
     };
     let computed = account.client.inbox_admission_key(entry)?;
     let key = staged_admission_key(account, turn, handle_generation(), entry.inbox_seq, &computed)?;
     let already = account.client.account_db()?.has_inbox_retry(&key)?;
-    admit_failure(account, turn, handle_generation, entry, entry.inbox_seq, &key, (kind, code))?;
+    admit_failure(
+        account,
+        turn,
+        handle_generation,
+        entry,
+        entry.inbox_seq,
+        &key,
+        (kind, code, hold),
+    )?;
+    if crate::client::generated_history_not_ready(&error) {
+        // A history page waits for its prerequisite up to the envelope's own expiry; the page
+        // level age check refuses it visibly first. Idempotent and run on every pass, so a
+        // crash after the admission cannot leave the generic 600 s hold.
+        let wire_expiry = entry.envelope.created_at.saturating_add(i64::from(entry.envelope.ttl));
+        let db = account.client.account_db()?;
+        db.write_transaction(|| {
+            db.extend_trusted_inbox_hold(&key, wire_expiry).map_err(SdkError::from)
+        })?;
+    }
     // Leftover persist-without-cover re-opens W1. Skip only while the first
     // root is still blocking; a granted/cancelled attempt must re-retain so
     // group.receive waits again if the head is stale.
@@ -595,6 +698,14 @@ async fn join_routed_w1(
                     cover_or_retire_retry(tx, sequence, false, turn, cover)?;
                     Ok((None, Vec::new()))
                 }
+                crate::client::routed::JoinedW1::Welcome { bytes, from_own, peers } => {
+                    tx.require_open_input(sequence)?;
+                    crate::bus::dispatch::conversation_security::commit_welcome(
+                        client, bytes, from_own, peers,
+                    )?;
+                    cover_or_retire_retry(tx, sequence, false, turn, cover)?;
+                    Ok((None, Vec::new()))
+                }
                 crate::client::routed::JoinedW1::ContactBootstrap { entry, manifest, local } => {
                     tx.require_open_input(sequence)?;
                     client.commit_contact_request_bootstrap_in(entry, manifest, local)?;
@@ -617,10 +728,32 @@ fn cover_or_retire_retry(
     if cover {
         return cover_w1_outcome(tx, sequence, held, &[], turn.compat);
     }
-    if !held && let Some(key) = tx.work_admission_key(sequence)? {
-        tx.account().remove_inbox_retry(&key)?;
+    if held {
+        return Ok(());
     }
-    Ok(())
+    let Some(key) = tx.work_admission_key(sequence)? else {
+        return Ok(());
+    };
+    tx.account().remove_inbox_retry(&key)?;
+    if turn.compat {
+        return Ok(());
+    }
+    // The entry was covered as held earlier (sequence at or below C) and its retained
+    // dependency now succeeded. Terminal settlement is what creates the ACK intent and
+    // releases the retained work: without it the gateway never learns the entry was applied.
+    match tx.settle(ramflux_storage::ReceiveSettle {
+        sequence,
+        kind: ramflux_storage::ReceiveSettleKind::Terminal,
+    })? {
+        ramflux_storage::ReceiveSettleResult::Settled => {
+            ReplyOutbox::prune_marker_in(tx, &key)?;
+            Ok(())
+        }
+        ramflux_storage::ReceiveSettleResult::Held => Ok(()),
+        ramflux_storage::ReceiveSettleResult::Paused => {
+            Err(StorageError::Integrity("retained retry settle paused").into())
+        }
+    }
 }
 
 /// `AlreadyCovered` of a held contact floor still runs W1 once admission is
@@ -684,55 +817,73 @@ fn admit_failure(
     entry: &GatewayInboxEntry,
     sequence: u64,
     computed: &str,
-    (kind, error_code): (ReceiveFailureKind, &'static str),
+    (kind, error_code, hold): (ReceiveFailureKind, &'static str, Hold),
 ) -> Result<(), SdkError> {
     let json = serde_json::to_vec(entry)?;
     let at = now_unix_timestamp();
     // The verified sender policy, exactly as live retry admission builds it.
     let policy =
         verified_failure_policy(&account.client, &account.gateway_config.device_id, entry, at)?;
-    run_fenced(account.client.account_db()?, handle_generation(), turn, |tx, expected| {
-        let _ = expected;
-        let key = match tx.work_admission_key(sequence)? {
-            Some(existing) => existing,
-            None => computed.to_owned(),
-        };
-        // Leftover persist-without-cover re-opens held W1; a still-retryable
-        // outcome must keep the original backoff. Re-deferring from wall-clock
-        // `now` would make the row due immediately on the next group.receive.
-        if tx.account().has_inbox_retry(&key)? {
-            return Ok(true);
-        }
-        account.client.commit_generated_refusal_pair(
-            entry,
-            &account.gateway_config.device_id,
-            error_code,
-        )?;
-        match SourceFailure::admit_in(
-            tx,
-            ReceiveFailure {
-                sequence,
-                admission_key: &key,
-                entry: &json,
-                kind,
-                error_code,
-                at,
-                policy: policy.policy(),
-            },
-        )? {
-            ramflux_storage::ReceiveFailureResult::Held => {}
-            ramflux_storage::ReceiveFailureResult::Rejected => {
-                ReplyOutbox::prune_marker_in(tx, &key)?;
+    // A trusted source's parked entry waits up to the envelope's own expiry, as a history page
+    // does; an untrusted source keeps the generic bound.
+    let to_expiry = matches!(kind, ReceiveFailureKind::Retryable)
+        && matches!(hold, Hold::ToExpiry)
+        && policy.trusted();
+    let wire_expiry = entry.envelope.created_at.saturating_add(i64::from(entry.envelope.ttl));
+    let resting =
+        run_fenced(account.client.account_db()?, handle_generation(), turn, |tx, expected| {
+            let _ = expected;
+            let key = match tx.work_admission_key(sequence)? {
+                Some(existing) => existing,
+                None => computed.to_owned(),
+            };
+            // Leftover persist-without-cover re-opens held W1; a still-retryable
+            // outcome must keep the original backoff. Re-deferring from wall-clock
+            // `now` would make the row due immediately on the next group.receive.
+            if !tx.account().has_inbox_retry(&key)? {
+                account.client.commit_generated_refusal_pair(
+                    entry,
+                    &account.gateway_config.device_id,
+                    error_code,
+                )?;
+                match SourceFailure::admit_in(
+                    tx,
+                    ReceiveFailure {
+                        sequence,
+                        admission_key: &key,
+                        entry: &json,
+                        kind,
+                        error_code,
+                        at,
+                        policy: policy.policy(),
+                    },
+                )? {
+                    ramflux_storage::ReceiveFailureResult::Held => {}
+                    ramflux_storage::ReceiveFailureResult::Rejected => {
+                        ReplyOutbox::prune_marker_in(tx, &key)?;
+                        return Ok(None);
+                    }
+                }
             }
-        }
-        Ok(true)
-    })?;
+            // Idempotent and repeated on every failed attempt, in the admission transaction, so a
+            // crash cannot leave the generic 600 s hold behind.
+            if to_expiry {
+                tx.account().extend_trusted_inbox_hold(&key, wire_expiry)?;
+                if tx.account().has_inbox_retry(&key)? {
+                    return Ok(Some(key));
+                }
+            }
+            Ok(None)
+        })?;
+    if let Some(key) = resting {
+        long_hold::rest(&key, at);
+    }
     Ok(())
 }
 
 enum Kind {
     Routed,
-    PolicyFailure(ReceiveFailureKind, &'static str),
+    PolicyFailure(ReceiveFailureKind, &'static str, Hold),
     Projection,
     TerminalReply,
 }
@@ -778,6 +929,16 @@ fn settled_routed_kind(
     retry_key: Option<&str>,
 ) -> Result<Option<Kind>, SdkError> {
     account.client.validate_routed_receipt_or_ciphertext(entry)?;
+    // A recovery Welcome can name a new device absent from the cached sender roster.
+    // Its routed preparation fetches and authenticates fresh authority before joining;
+    // deriving an application receipt here would reject it against that stale roster.
+    if crate::bus::dispatch::conversation_security::stranger_welcome_bytes(
+        &entry.envelope.encrypted_payload,
+    )
+    .is_some()
+    {
+        return Ok(None);
+    }
     let auth_key = match account.client.retained_committed_receipt_key(entry)? {
         Some(key) => key,
         None => {
@@ -811,18 +972,31 @@ fn settled_routed_kind(
     Ok(None)
 }
 
-/// Maps a classification or W1-apply error to a failure-policy admission. Shares live
-/// `quarantine_failure`'s wire-signature, `deterministic()` and oversized-retry
-/// mapping. Identity-absence stays a typed miss. Other `InboundRejected` admits as
-/// `routing_rejected` so one bad envelope cannot abort the receive pass. Directory
-/// lookup and `InboundPending` stay retryable. Session, storage, contact-capacity
-/// and every other local refusal keep W0 staged and propagate — a dummy signature
-/// must not rewrite `GatewaySessionNotEstablished`.
+/// How long a parked entry may wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// The generic failure-policy bound.
+    Bounded,
+    /// Up to the envelope's wire expiry when the source is trusted (accepted contact, own
+    /// device); an untrusted source keeps the generic bound.
+    ToExpiry,
+}
+
+type Failure = (ReceiveFailureKind, &'static str, Hold);
+
+/// Maps a classification or W1-apply error to a failure-policy admission; `None` holds the
+/// pass. Only a local condition holds it (session, storage, lock, writer, network
+/// registration; a dummy signature must not rewrite `GatewaySessionNotEstablished`).
+/// Shares live `quarantine_failure`'s wire-signature, `deterministic()` and oversized-retry
+/// mapping. A sender authority the directory cannot establish (`identity authority:`) and
+/// an unclassified error park, held to the wire expiry for a trusted source. Other
+/// `InboundRejected` admits as `routing_rejected`; `InboundPending` and parking MLS codes
+/// stay retryable under the generic bound; MLS codes that can never open settle.
 fn failure_of(
     account: &LocalBusAccountState,
     error: &SdkError,
     entry: &GatewayInboxEntry,
-) -> Result<Option<(ReceiveFailureKind, &'static str)>, SdkError> {
+) -> Result<Option<Failure>, SdkError> {
     if let Some(code) = crate::client::recipient_home::pinned_receive_code(error) {
         tracing::warn!(
             reason_code = code,
@@ -830,10 +1004,15 @@ fn failure_of(
             %error,
             "pinned home blocked this entry; the receive pass continues"
         );
-        return Ok(Some((ReceiveFailureKind::Retryable, code)));
+        return Ok(Some((ReceiveFailureKind::Retryable, code, Hold::Bounded)));
     }
-    if identity_absence(error) || local_refusal(error) {
+    if matches!(error, SdkError::IdentityRootMissing) || local_refusal(error) {
         return Ok(None);
+    }
+    // A sender authority the directory cannot establish stays typed (never dead-lettered as a
+    // wire-signature fault) but no longer holds the pass: it waits under the retry policy.
+    if identity_absence(error) {
+        return parked(entry, Hold::ToExpiry);
     }
     // Immutable malformed signature bytes cannot become valid after a directory refresh.
     let wire = wire_signature_error(entry);
@@ -841,25 +1020,169 @@ fn failure_of(
     if matches!(error, SdkError::PairingCode("HeadChanged")) {
         let key = account.client.inbox_admission_key(entry)?;
         if crate::bus::couriers::head_refresh::inbound::head_changed_final(account, &key, entry)? {
-            return Ok(Some((ReceiveFailureKind::Exhausted, "retry_exhausted")));
+            return Ok(Some((ReceiveFailureKind::Exhausted, "retry_exhausted", Hold::Bounded)));
         }
         tracing::warn!(
             reason_code = "head_changed",
             inbox_seq = entry.inbox_seq,
             "stale observation parked; the receive pass continues"
         );
-        return Ok(Some((ReceiveFailureKind::Retryable, "head_changed")));
+        return Ok(Some((ReceiveFailureKind::Retryable, "head_changed", Hold::Bounded)));
     }
     if let Some(code) = deterministic(error) {
-        return Ok(Some((ReceiveFailureKind::Deterministic, code)));
+        return Ok(Some((ReceiveFailureKind::Deterministic, code, Hold::Bounded)));
     }
     if crate::bus::sync_driver::inbound_failure_kind(error) == "InboundPending" {
-        if serde_json::to_vec(entry)?.len() > 1024 * 1024 {
-            return Ok(Some((ReceiveFailureKind::Deterministic, "oversized_retry")));
-        }
-        return Ok(Some((ReceiveFailureKind::Retryable, "inbound_pending")));
+        return parked(entry, Hold::Bounded);
     }
-    Ok(None)
+    if let SdkError::Mls { code, .. } = error.directory_source() {
+        return match crate::client::inbox_failure::mls_disposition(code) {
+            MlsDisposition::Local => Ok(None),
+            MlsDisposition::Settle => Ok(Some(settled_mls(code, entry, "mls entry settled"))),
+            MlsDisposition::Park if *code == "no_group" && closed_sender(account, entry)? => {
+                // The same refusal the closed-request check gives this sender's entries.
+                Ok(Some(settled_mls(code, entry, "mls entry from a closed sender settled")))
+            }
+            MlsDisposition::Park => parked(entry, Hold::Bounded),
+        };
+    }
+    // Only a local condition may hold the pass. Anything else came with the entry: park it
+    // so the entries behind it still apply.
+    if local_condition(error) {
+        return Ok(None);
+    }
+    tracing::warn!(
+        inbox_seq = entry.inbox_seq,
+        %error,
+        "unclassified receive failure parked; the receive pass continues"
+    );
+    parked(entry, Hold::ToExpiry)
+}
+
+fn parked(entry: &GatewayInboxEntry, hold: Hold) -> Result<Option<Failure>, SdkError> {
+    if serde_json::to_vec(entry)?.len() > 1024 * 1024 {
+        return Ok(Some((ReceiveFailureKind::Deterministic, "oversized_retry", Hold::Bounded)));
+    }
+    Ok(Some((ReceiveFailureKind::Retryable, "inbound_pending", hold)))
+}
+
+fn settled_mls(code: &str, entry: &GatewayInboxEntry, what: &'static str) -> Failure {
+    tracing::info!(
+        reason_code = "routing_rejected",
+        mls_code = code,
+        inbox_seq = entry.inbox_seq,
+        "{what}"
+    );
+    (ReceiveFailureKind::Deterministic, "routing_rejected", Hold::Bounded)
+}
+
+/// Blocked, declined or fenced sender: its entries are refused, never parked. A local
+/// failure while reading the sender is returned so the pass holds; only a sender reference
+/// that cannot be parsed settles.
+fn closed_sender(
+    account: &LocalBusAccountState,
+    entry: &GatewayInboxEntry,
+) -> Result<bool, SdkError> {
+    let client = &account.client;
+    let root = match client
+        .inbound_device_reference(entry)
+        .and_then(|reference| Ok(ramflux_protocol::parse_qualified_device_id(&reference)?))
+    {
+        Ok(Some((root, _))) => root,
+        Ok(None) => return Ok(false),
+        Err(error @ (SdkError::InboundRejected(_) | SdkError::Protocol(_))) => {
+            tracing::debug!(inbox_seq = entry.inbox_seq, %error, "unparseable sender reference");
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    if client.friend_rejection_reason(&root)?.is_some() {
+        return Ok(true);
+    }
+    match client.contact_request_admission(entry) {
+        Ok(()) | Err(SdkError::InboundPending(_)) => Ok(false),
+        Err(SdkError::InboundRejected(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// The device itself is not ready (session, store, lock, writer, network registration,
+/// custody, local bus, local worker capacity). Every other variant comes with the entry.
+fn local_condition(error: &SdkError) -> bool {
+    match error {
+        SdkError::LifecycleShared(inner) => local_condition(inner),
+        SdkError::DirectoryAuthorityUnavailable { source, .. } => {
+            local_condition(source) || local_refusal(source)
+        }
+        SdkError::Crypto(ramflux_crypto::CryptoError::RandomUnavailable(_)) => true,
+        _ => matches!(
+            error,
+            SdkError::Io(_)
+                | SdkError::Sync(_)
+                | SdkError::WriterPause
+                | SdkError::PriorityWriterAccess
+                | SdkError::AccountCommandBackpressure
+                | SdkError::GatewayWriterBusy
+                | SdkError::ReceiveEpochReconcile(_)
+                | SdkError::OperationReconciliationRequired(_)
+                | SdkError::DataRootInUse
+                // The erase fence refused a commit that raced a local privacy erasure.
+                | SdkError::ObjectErased
+                | SdkError::AccountIndexNotOpen
+                | SdkError::AccountNotOpen(_)
+                | SdkError::AccountRestorePending(_)
+                | SdkError::RestoreSetupRequired
+                | SdkError::NetworkingPending
+                | SdkError::NetworkingPendingContext { .. }
+                | SdkError::NoNodeSelected
+                | SdkError::NodeUnreachable { .. }
+                | SdkError::NodeTimeout { .. }
+                | SdkError::GatewaySessionRejected(_)
+                | SdkError::InvalidGatewayCursor(_)
+                | SdkError::PushRouteRefused(_)
+                | SdkError::OwnDeviceAuthorizationRefreshFailed(_)
+                | SdkError::CustodyNetwork(_)
+                | SdkError::CustodyCapacity { .. }
+                | SdkError::CustodyAdmission { .. }
+                | SdkError::CustodyForkFenced
+                | SdkError::CustodyVaultUnavailable
+                | SdkError::CustodyVault(_)
+                | SdkError::CustodyRandomUnavailable
+                | SdkError::LocalBusRefused { .. }
+                | SdkError::LocalBusPermissionDenied
+                | SdkError::PrxCall(_)
+                | SdkError::TaskManifestWorkerCapacity
+                | SdkError::TaskDeliveryTimeout
+                | SdkError::TaskForwardWorkerCapacity
+        ),
+    }
+}
+
+/// Retry cadence for a trusted entry held to its wire expiry. The durable backoff stops
+/// moving once a held row is re-attempted, so without this a long hold would be retried on
+/// every receive pass. Process memory only: a restart allows one early attempt.
+mod long_hold {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// Seconds between attempts; the longest durable backoff step.
+    const INTERVAL: i64 = 64;
+    /// Rows tracked at once (the store keeps at most 64 live retry rows).
+    const TRACKED: usize = 256;
+
+    static NEXT: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn rest(key: &str, at: i64) {
+        let Ok(mut next) = NEXT.lock() else { return };
+        next.retain(|_, until| *until > at);
+        if next.len() < TRACKED || next.contains_key(key) {
+            next.insert(key.to_owned(), at.saturating_add(INTERVAL));
+        }
+    }
+
+    pub(super) fn resting(key: &str, at: i64) -> bool {
+        NEXT.lock().ok().and_then(|next| next.get(key).copied()).is_some_and(|until| at < until)
+    }
 }
 
 /// Whether W1 should run, and whether the admitted work row replaced the network copy.
@@ -1265,7 +1588,7 @@ fn settle_pair_recovery(
             &prepared.entry,
             prepared.entry.inbox_seq,
             &key,
-            (ReceiveFailureKind::Deterministic, "pair_recovery_unavailable"),
+            (ReceiveFailureKind::Deterministic, "pair_recovery_unavailable", Hold::Bounded),
         )?;
     }
     stash_pair_reply(None);

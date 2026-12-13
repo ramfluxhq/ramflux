@@ -54,6 +54,13 @@ async fn fresh_import_without_local_passphrase_refuses_before_verifying_archive(
     assert!(stderr.contains("--new-passphrase-env"), "{stderr}");
     assert!(!stderr.contains("networking_pending"), "{stderr}");
     let mut bus = ramflux_sdk::LocalBusClient::connect(&socket).await?;
+    bus.request(
+        None,
+        "stream",
+        "subscription.open",
+        serde_json::json!({"topics":["account.backup.job.changed"],"attended_frontend":true}),
+    )
+    .await?;
     let jobs = bus.request(None, "account", "account.backup.jobs", serde_json::json!({})).await?;
     assert_eq!(jobs["jobs"], serde_json::json!([]));
     drop(bus);

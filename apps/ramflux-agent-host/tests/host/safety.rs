@@ -45,7 +45,7 @@ async fn human_account_cannot_start_even_with_forged_headless_identity_kind() ->
     Ok(())
 }
 #[tokio::test]
-async fn removed_group_absent_conversation_and_self_message_do_not_trigger_replies() -> TestResult {
+async fn removed_absent_conversation_and_self_message_do_not_trigger_replies() -> TestResult {
     for scenario in [Fault::Removed, Fault::Absent, Fault::SelfSender] {
         let f = Fixture::new()?;
         let mut bus = Fake::with(scenario);
@@ -78,13 +78,17 @@ async fn lagged_foreign_and_revoked_events_fail_closed() -> TestResult {
 }
 #[test]
 fn configuration_checkpoint_lock_and_corruption_are_bounded() -> TestResult {
+    const OVERSIZED_REPLY_BYTES: usize = ramflux_protocol::message::validation::MAX_TEXT_BYTES + 1;
     let f = Fixture::new()?;
     let mut config = f.config.clone();
-    config.rules[0].reply = "x".repeat(16385);
-    assert!(config.validate().is_err());
+    config.rules[0].reply = "x".repeat(OVERSIZED_REPLY_BYTES);
+    assert!(
+        config.validate().is_err(),
+        "rule replies above the protocol text limit must be refused"
+    );
     let locked_host = AgentHost::new(f.config.clone(), RuleEngine::new(&f.config)?)?;
     assert!(AgentHost::new(f.config.clone(), RuleEngine::new(&f.config)?).is_err());
-    let bad = f.root.join("bad.json");
+    let bad = f.root.path().join("bad.json");
     std::fs::write(&bad, b"{\"unknown\":true}")?;
     assert!(Config::load(&bad).is_err());
     drop(locked_host);

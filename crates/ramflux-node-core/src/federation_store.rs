@@ -28,8 +28,10 @@ pub use attachment_authority::{AuthorityHistory, MAX_AUTHORITY_NODES};
 pub(crate) type DurableIngressSnapshot = (u64, [u8; 32], u64, u64, u64, u64);
 
 mod dead_letters;
+mod ingress_limits;
 mod retention;
 pub use dead_letters::FederationOutboundDeadLetter;
+pub use ingress_limits::FederationIngressLimits;
 
 pub struct FederationRedbStore {
     db: redb::Database,

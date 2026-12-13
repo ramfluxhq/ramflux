@@ -19,6 +19,10 @@ mod gateway_dial;
 mod gateway_frame_reader;
 #[cfg(all(feature = "http-connect-proxy", not(windows)))]
 mod http_connect_proxy;
+mod inbound_frame_budget;
+pub use inbound_frame_budget::{
+    InboundFrameBudget, IngressCharge, read_ingress_quic_frame, read_ingress_stream_frame,
+};
 mod loopback;
 mod mesh_authority;
 mod mesh_http;
@@ -39,9 +43,12 @@ mod quic_gateway;
 pub mod rawq_budget;
 #[cfg(test)]
 mod rawq_budget_tests;
+mod relay_carrier;
 mod relay_quic_pool;
+mod tcp_tls_server;
 mod test_node_endpoints;
 mod tls_config;
+mod tls_provider;
 mod types;
 
 pub use admitted_mesh_request::{
@@ -128,19 +135,25 @@ pub use policy::{
 pub use quic_gateway::encode_gateway_session_frame_for_test;
 pub use quic_gateway::{
     GatewaySessionFrameFuture, GatewaySessionFrameSink, GatewaySessionFrameSource,
-    GatewaySessionTransport, GatewayTcpTlsStream, QuicConnectPhase, QuicGatewayBidiStream,
-    QuicGatewayClient, QuicRequestPhase, RelayClientQuicConfig, TcpTlsGatewayBidiStream,
-    TcpTlsGatewayClient, drain_abandoned_quic, read_gateway_session_json, read_quic_json_frame,
-    relay_client_quic_health, write_gateway_session_json, write_quic_json_frame,
-    write_quic_json_message,
+    GatewaySessionTransport, GatewayTcpTlsStream, IngressFrameSource, QuicConnectPhase,
+    QuicGatewayBidiStream, QuicGatewayClient, QuicRequestPhase, RelayClientQuicConfig,
+    TcpTlsGatewayBidiStream, TcpTlsGatewayClient, drain_abandoned_quic, read_gateway_session_json,
+    read_quic_json_frame, relay_client_quic_health, write_gateway_session_json,
+    write_quic_json_frame, write_quic_json_message,
 };
+pub use relay_carrier::{RelayCarrierHint, RelayCarrierHintSource};
 pub use relay_quic_pool::{
     RelayQuicBindFamily, RelayQuicCapacity, RelayQuicPool, RelayQuicPoolConfig, RelayQuicPoolKey,
     RelayQuicPoolMetricsSnapshot, RelayQuicRequestError, RelayQuicTimeouts,
 };
+pub use tcp_tls_server::{TcpTlsFrameHandshake, TcpTlsFrameIncoming, TcpTlsFrameListener};
 pub use tls_config::{
     mesh_server_config, quic_gateway_client_config, quic_gateway_server_config,
     quic_gateway_session_client_config, tcp_gateway_client_config, tcp_gateway_server_config,
+};
+pub use tls_provider::{
+    TLS_KX_LOG_TARGET, ensure_tls_crypto_provider_installed, tls_client_config_builder,
+    tls_crypto_provider, tls_server_config_builder,
 };
 pub use types::{
     AckFrame, AuthRequest, BackendKind, BackendProductionStatus, CursorFrame, DeliveryFrame,
@@ -166,12 +179,12 @@ const _: () =
 mod tests {
     use rustls::{ClientConfig, ServerConfig};
 
-    use crate::tls_config::ensure_ring_crypto_provider_installed;
+    use crate::tls_provider::ensure_tls_crypto_provider_installed;
     use crate::{BackendKind, BackendProductionStatus};
 
     #[test]
-    fn rustls_ring_provider_allows_mesh_config_builders() {
-        ensure_ring_crypto_provider_installed();
+    fn installed_tls_provider_allows_mesh_config_builders() {
+        ensure_tls_crypto_provider_installed();
         drop(ServerConfig::builder());
         drop(ClientConfig::builder());
     }

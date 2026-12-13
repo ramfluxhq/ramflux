@@ -20,8 +20,10 @@ struct Plan {
 }
 pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool, SdkError> {
     let Some(mut plan) = writer.apply(prepare).await? else { return Ok(false) };
-    let request =
-        std::mem::replace(&mut plan.request, SendMaterialRequest { root: None, prekey: None });
+    let request = std::mem::replace(
+        &mut plan.request,
+        SendMaterialRequest { root: None, prekey: None, dm: None },
+    );
     let material = tokio::time::timeout(
         context.network_wait(),
         pair_material::fetch(
@@ -93,16 +95,22 @@ fn seal(
 #[cfg(test)]
 pub(crate) async fn drive_once(account: &mut LocalBusAccountState) -> Result<bool, SdkError> {
     let _ = account.session_client().await?;
-    let context = account.connection.as_ref().ok_or(SdkError::NetworkingPending)?.test_context();
-    let (sender, mut work) = mpsc::channel(2);
+    let (sender, mut work) = crate::bus::connection_manager::WorkSender::channel(2);
+    let context = account
+        .connection
+        .as_ref()
+        .ok_or(SdkError::NetworkingPending)?
+        .test_context_with_work(sender.clone());
     let pass = pass(context.clone(), Writer::new(sender, context.generation));
     tokio::pin!(pass);
     loop {
         tokio::select! {
             result = &mut pass => return result,
             checkpoint = work.recv() => {
-                if let Some(crate::bus::connection_manager::AccountWork::Courier(checkpoint)) = checkpoint {
-                    checkpoint.apply(account);
+                match checkpoint {
+                    Some(crate::bus::connection_manager::AccountWork::Courier(checkpoint)) => checkpoint.apply(account),
+                    Some(work) => crate::bus::connection_manager::test_work::apply(account, work).await?,
+                    None => return Err(SdkError::GatewaySessionNotEstablished),
                 }
             }
         }

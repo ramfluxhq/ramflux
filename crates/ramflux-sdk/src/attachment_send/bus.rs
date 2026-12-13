@@ -17,7 +17,7 @@ use super::codes::{
     CODE_SEAL_FAILED, Refusal,
 };
 use super::handles;
-use super::meta::{CHUNK, Intent, Phase, Recipient, Row};
+use super::meta::{CHUNK, Intent, Phase, Recipient, Row, SnapshotKind};
 use super::owner_wire::decode_hex;
 use super::store::Store;
 use super::upload::{self, AckRecord, journal_key};
@@ -30,34 +30,54 @@ pub(crate) async fn dispatch(
     state: &mut crate::bus::state::LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account = local_bus_account_mut(state, request_account_id(request)?)?;
+    if request.method.starts_with("attachment.prepare.")
+        && request.method != "attachment.prepare.begin"
+        && let Some(id) = request.body.get("prepare_id").and_then(Value::as_str)
+    {
+        let store = open_store(&account.client, request_account_id(request)?)?;
+        let row = store.load(id)?;
+        if row.snapshot_kind != SnapshotKind::File {
+            return Err(Refusal::new(super::codes::CODE_NOT_OWNER).into());
+        }
+        if request.method != "attachment.prepare.cancel"
+            && let Recipient::Group { group_id } = &row.recipient
+        {
+            authorize_group_prepare(account, group_id).await?;
+        }
+    }
     match request.method.as_str() {
-        "attachment.prepare.begin" => begin(account, request),
+        "attachment.prepare.begin" => begin(account, request).await,
         "attachment.prepare.chunk" => chunk(account, request),
         "attachment.prepare.finish" => finish(account, request),
         "attachment.prepare.status" => status(account, request),
         "attachment.prepare.cancel" => cancel(account, request).await,
         "attachment.prepare.renew" => renew(account, request),
-        "attachment.import.begin" => handles::begin(account, request),
-        "attachment.import.status" => handles::status(account, request),
-        "attachment.import.read" => handles::read(account, request),
-        "attachment.import.finish" => handles::finish(account, request),
+        "attachment.import.begin" => handles::begin(account, request).await,
+        "attachment.import.status" => handles::status(account, request).await,
+        "attachment.import.read" => handles::read(account, request).await,
+        "attachment.import.finish" => handles::finish(account, request).await,
         "attachment.import.cancel" => handles::cancel(account, request),
+        "attachment.import.export" => handles::export(&account.client, request, &|| Ok(())),
         "attachment.revoke" => revoke(account, request).await,
         "attachment.enable" => enable(account, request).await,
         _ => Err(SdkError::LocalBus(format!("unsupported local bus method: {}", request.method))),
     }
 }
 
-fn begin(
+async fn begin(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: BeginBody = serde_json::from_value(request.body.clone())?;
     let id = request_account_id(request)?;
+    let recipient = recipient(&body)?;
+    if let Recipient::Group { group_id } = &recipient {
+        authority(&account.client)?;
+        authorize_group_prepare(account, group_id).await?;
+    }
     let store = open_store(&account.client, id)?;
     let enabled = flag(&account.client)?;
     let now = unix_now()?;
-    let recipient = recipient(&body)?;
     let intent = Intent {
         account: id,
         operation_id: &body.operation_id,
@@ -124,21 +144,59 @@ fn status(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: IdBody = serde_json::from_value(request.body.clone())?;
     let store = open_store(&account.client, request_account_id(request)?)?;
-    Ok(local_bus_ok(progress(&store.status(&body.prepare_id)?)))
+    let row = store.status(&body.prepare_id)?;
+    let mut response = progress(&row);
+    response["message_id"] = json!(
+        super::send_reconcile::message_for_prepare(&account.client, &body.prepare_id,)?
+            .or(row.message_id)
+    );
+    response["retirement_state"] = if matches!(row.phase, Phase::Cleaning | Phase::Fenced) {
+        let now = unix_now()?;
+        match super::retire::with_ctx(account, |ctx| {
+            super::retire::cancelled::state(ctx, &body.prepare_id, now)
+        }) {
+            Ok(state) => json!(state),
+            Err(SdkError::NetworkingPending) => json!("retirement_pending"),
+            Err(error) => return Err(error),
+        }
+    } else {
+        Value::Null
+    };
+    Ok(local_bus_ok(response))
 }
 
 async fn cancel(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let body: GenerationBody = serde_json::from_value(request.body.clone())?;
+    let body: CancelBody = serde_json::from_value(request.body.clone())?;
     let store = open_store(&account.client, request_account_id(request)?)?;
     let before = store.load(&body.prepare_id)?;
+    phase_guard(&before.phase, body.expected_phase.as_deref())?;
+    if let Recipient::Group { group_id } = &before.recipient {
+        if before.generation != body.generation {
+            return Err(Refusal::new(CODE_DUPLICATE).into());
+        }
+        super::group_journal::cancel_prepare(&account.client, group_id, &body.prepare_id)?;
+        let row = store.cancel(&body.prepare_id, body.generation)?;
+        if let Err(error) = super::group_cleanup::sweep(account).await {
+            tracing::warn!(%error, "group attachment cleanup deferred");
+        }
+        return Ok(local_bus_ok(progress(&row)));
+    }
+    super::retire::cancelled::request(&account.client, &before, body.generation)?;
     let row = store.cancel(&body.prepare_id, body.generation)?;
-    // A cancel after commit retires every grant it registered, off the actor.
-    if matches!(before.phase, Phase::Committed | Phase::Granted)
-        && let Ok(pin) = authority(&account.client)
-    {
+    let operation = row.operation_id.clone();
+    super::send_journal::retire_intent(&account.client, &operation, |prepare| {
+        match store.load(prepare) {
+            Ok(row) => Ok(row.retired || matches!(row.phase, Phase::Fenced | Phase::Cleaning)),
+            Err(error) => Err(error.into()),
+        }
+    })?;
+    let mut retirement_state = "retirement_pending";
+    // Every phase, including Admitted and a repeated Cleaning cancellation, resumes the
+    // durable intent. A missing authority never loses that intent or implies remote erasure.
+    if let Ok(pin) = authority(&account.client) {
         {
             let source = super::retire::Source {
                 authority: &pin.source,
@@ -152,9 +210,18 @@ async fn cancel(
             if let Ok(plane) = plane_for(account) {
                 let _ = super::hooks::deliver_pending(account, plane, &pin).await;
             }
+            retirement_state = super::retire::with_ctx(account, |ctx| {
+                super::retire::cancelled::state(ctx, &body.prepare_id, now)
+            })?;
         }
     }
-    Ok(local_bus_ok(progress(&row)))
+    let mut response = progress(&row);
+    response["retirement_state"] = json!(retirement_state);
+    response["message_id"] = json!(
+        super::send_reconcile::message_for_prepare(&account.client, &body.prepare_id)?
+            .or(row.message_id)
+    );
+    Ok(local_bus_ok(response))
 }
 
 async fn revoke(
@@ -344,12 +411,31 @@ pub(crate) fn unix_now() -> Result<u64, SdkError> {
 
 fn recipient(body: &BeginBody) -> Result<Recipient, Refusal> {
     match body.kind.as_str() {
-        "dm" if !body.peer.is_empty() => Ok(Recipient::Dm { peer: body.peer.clone() }),
-        "group" if !body.group_id.is_empty() => {
-            Ok(Recipient::Group { group_id: body.group_id.clone() })
+        "dm" if !body.peer.is_empty() && body.group_id.is_none() => {
+            Ok(Recipient::Dm { peer: body.peer.clone() })
+        }
+        "group" if body.peer.is_empty() => {
+            let text = body.group_id.as_deref().ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+            let id =
+                crate::mls::group::parse_id(text).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+            Ok(Recipient::Group { group_id: crate::mls::group::b64_id(&id) })
         }
         _ => Err(Refusal::new(CODE_LAYOUT_INVALID)),
     }
+}
+
+async fn authorize_group_prepare(
+    account: &crate::bus::state::LocalBusAccountState,
+    group_id: &str,
+) -> Result<(), SdkError> {
+    let id = crate::mls::group::parse_id(group_id)?;
+    let now_ms = crate::push_keyset::unix_millis_now().ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+    let mut slot = None;
+    let runtime = account.client.mls_runtime(&mut slot)?;
+    let engine = crate::mls::group::GroupEngine::new(&account.client, runtime);
+    let admitted = engine.require_media_member(&id, now_ms).await;
+    crate::mls::group::journal_events(&account.client, &engine.take_events())?;
+    admitted.map(|_| ()).map_err(crate::bus::dispatch::group::bus_error)
 }
 
 fn progress(row: &Row) -> Value {
@@ -363,7 +449,7 @@ fn progress(row: &Row) -> Value {
     })
 }
 
-fn phase_name(phase: &super::meta::Phase) -> &'static str {
+pub(crate) fn phase_name(phase: &super::meta::Phase) -> &'static str {
     use super::meta::Phase::{
         Accepted, Accepting, Admitted, Bound, Cleaning, Committed, Fenced, Granted, Reserved,
         Sealing, Uploading,
@@ -404,7 +490,7 @@ struct BeginBody {
     #[serde(default)]
     peer: String,
     #[serde(default)]
-    group_id: String,
+    group_id: Option<String>,
     file_name: String,
     mime: String,
     #[serde(default)]
@@ -445,13 +531,43 @@ struct GenerationBody {
 }
 
 #[derive(Deserialize)]
+struct CancelBody {
+    prepare_id: String,
+    generation: u64,
+    #[serde(default)]
+    expected_phase: Option<String>,
+}
+
+/// Refuses when `expected_phase` is set and the row is in another phase.
+/// A mismatch writes nothing. Absent means the caller did not ask for the check.
+fn phase_guard(phase: &Phase, expected: Option<&str>) -> Result<(), SdkError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let current = phase_name(phase);
+    if expected == current {
+        return Ok(());
+    }
+    Err(SdkError::LocalBusRefused {
+        code: "phase_changed".into(),
+        message: "prepare phase changed".into(),
+        body: Box::new(json!({"code":"phase_changed","current": current})),
+    })
+}
+
+#[derive(Deserialize)]
 struct MessageBody {
     message_id: String,
 }
 
+/// Page size of the download part of `attachment.transfer.list`: default 64, at most 128.
+const LIST_DEFAULT: u32 = 64;
+const LIST_MAX: u32 = 128;
+
 /// `attachment.transfer.list` as a reader: running uploads in this process, merged with the
-/// pending sends that the durable rows and the encrypted account-DB ACK journal still hold.
-/// Readers run beside the account actor, so the list answers while an upload is in flight.
+/// pending sends that the durable rows and the encrypted account-DB ACK journal still hold, and
+/// one bounded page of the durable download records. Readers run beside the account actor, so
+/// the list answers while a transfer is in flight.
 /// # Errors
 /// Returns a local-bus error when the request is malformed or the account store cannot open.
 pub(crate) fn transfer_list(
@@ -459,12 +575,23 @@ pub(crate) fn transfer_list(
     request: &LocalBusFrame,
 ) -> Result<Value, SdkError> {
     let account = request_account_id(request)?;
+    let limit = request
+        .body
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(LIST_DEFAULT)
+        .clamp(1, LIST_MAX);
+    let cursor = request.body.get("cursor").and_then(Value::as_str).unwrap_or("");
     let root = account_dir(client)?;
     // The reader thread has no vault secret; the listing never unseals, so it reads without one.
     let store = Store::open_reader(&root, account)?;
     let db = client.account_db()?;
     let mut durable = Vec::new();
     for mut row in store.pending_rows()? {
+        if row.snapshot_kind != SnapshotKind::File {
+            continue;
+        }
         let Some(upload) = row.upload_id else { continue };
         let acks = db
             .load_actor_state::<AckRecord>(&journal_key(&row.prepare_id, upload))
@@ -477,28 +604,100 @@ pub(crate) fn transfer_list(
             unique_bytes: upload::ack_unique(&row)?,
         });
     }
-    let transfers: Vec<Value> = super::transfer::listed(account, durable)
+    let mut transfers: Vec<Value> = super::transfer::listed(account, durable)
         .into_iter()
+        .filter(|row| {
+            store.load(&row.prepare_id).is_ok_and(|row| row.snapshot_kind == SnapshotKind::File)
+        })
         .map(|row| {
             json!({
+                "transfer_id": row.prepare_id,
                 "prepare_id": row.prepare_id,
+                "direction": "upload",
                 "paused": row.paused,
                 "total_bytes": row.total_bytes,
                 "unique_bytes": row.unique_bytes,
             })
         })
         .collect();
-    Ok(json!({ "transfers": transfers }))
+    let (downloads, next_cursor) = download_page(db, cursor, limit)?;
+    transfers.extend(downloads);
+    Ok(json!({ "transfers": transfers, "next_cursor": next_cursor }))
+}
+
+/// One page of the durable download records, in key order, after `cursor`. Finished records are
+/// released and not listed. `next_cursor` is set when the page is full.
+fn download_page(
+    db: &ramflux_storage::AccountDb,
+    cursor: &str,
+    limit: u32,
+) -> Result<(Vec<Value>, Option<String>), SdkError> {
+    if !cursor.is_empty() && !cursor.starts_with(super::import_journal::RECORD_PREFIX) {
+        return Err(SdkError::LocalBus("cursor is not a transfer list cursor".into()));
+    }
+    let keys = db
+        .actor_state_key_page_after(super::import_journal::RECORD_PREFIX, cursor, limit)
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    let full = u32::try_from(keys.len()).is_ok_and(|len| len == limit);
+    let next = full.then(|| keys.last().cloned()).flatten();
+    let mut rows = Vec::new();
+    for key in keys {
+        let stored =
+            db.load_actor_state::<AckRecord>(&key).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let Some(stored) = stored else { continue };
+        let record = super::import_journal::decode(&stored.acks)?;
+        if record.phase == super::import_journal::ImportPhase::Finished {
+            continue;
+        }
+        let total = super::import_journal::ciphertext_total(&record);
+        let verified = super::import_journal::verified_bytes(&record);
+        rows.push(json!({
+            "transfer_id": record.import_id,
+            "import_id": record.import_id,
+            "message_id": record.message_id,
+            "index": record.index,
+            "operation_id": record.operation_id,
+            "direction": "download",
+            "generation": record.generation,
+            "phase": record.phase.wire(),
+            "paused": super::handles::download_paused(&record.import_id),
+            "total_bytes": total,
+            "unique_bytes": verified,
+            "verified_bytes": verified,
+            "plaintext_length": record.plaintext_length,
+            "expires_at": record.expires_at,
+        }));
+    }
+    Ok((rows, next))
 }
 
 /// Transfer control of this process's running uploads. Served beside the account actor, so it
 /// answers while an upload holds that actor; it never waits on the upload itself.
 /// # Errors
-/// Returns a local-bus error for a missing or oversized `prepare_id`, and `not_ready` when the
-/// prepare has no running upload.
+/// Returns a local-bus error for a missing or oversized `prepare_id`. A resume whose worker has
+/// already left is success; the account actor starts that operation again.
 pub(crate) fn transfer_body(request: &LocalBusFrame) -> Result<Value, SdkError> {
     let account = request_account_id(request)?;
     match request.method.as_str() {
+        "attachment.transfer.pause" | "attachment.transfer.resume"
+            if request.body.get("import_id").is_some() =>
+        {
+            // A download is named by its import id and generation; the worker holds its relay reads.
+            let import_id = request
+                .body
+                .get("import_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+                .ok_or_else(|| {
+                    SdkError::LocalBus("import_id must contain 1 to 256 bytes".into())
+                })?;
+            let generation =
+                request.body.get("generation").and_then(Value::as_u64).ok_or_else(|| {
+                    SdkError::LocalBus("generation must be an unsigned integer".into())
+                })?;
+            let paused = request.method == "attachment.transfer.pause";
+            super::handles::set_download_paused(account, import_id, generation, paused)
+        }
         "attachment.transfer.pause" | "attachment.transfer.resume" => {
             let prepare = request
                 .body
@@ -513,5 +712,61 @@ pub(crate) fn transfer_body(request: &LocalBusFrame) -> Result<Value, SdkError> 
             Ok(json!({ "prepare_id": prepare, "paused": paused }))
         }
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod cancel_phase_tests {
+    use super::*;
+
+    fn committed_store() -> (tempfile::TempDir, Store, Row) {
+        let root = tempfile::tempdir().expect("test: dir");
+        let store = Store::open(root.path(), "acct", [4_u8; 32]).expect("test: open");
+        let intent = Intent {
+            account: "acct",
+            operation_id: "op",
+            recipient: Recipient::Dm { peer: "peer".into() },
+            file_name: "note.bin",
+            mime: "application/octet-stream",
+        };
+        let mut row = Row::fresh_with_kind(
+            intent,
+            "prep-1".into(),
+            1,
+            crate::attachment_send::SnapshotKind::File,
+        );
+        row.phase = Phase::Committed;
+        std::fs::create_dir_all(store.dir(&row.prepare_id)).expect("test: prepare dir");
+        store.save(&row).expect("test: save");
+        (root, store, row)
+    }
+
+    fn meta_bytes(store: &Store, prepare_id: &str) -> Vec<u8> {
+        std::fs::read(store.dir(prepare_id).join("meta.json")).expect("test: read meta")
+    }
+
+    #[test]
+    fn expected_phase_mismatch_refuses_and_writes_nothing() {
+        let (_root, store, row) = committed_store();
+        let before = meta_bytes(&store, &row.prepare_id);
+        let error = phase_guard(&row.phase, Some("granted")).expect_err("test: mismatch");
+        let SdkError::LocalBusRefused { code, body, .. } = error else {
+            panic!("test: phase_changed refusal");
+        };
+        assert_eq!(code, "phase_changed");
+        assert_eq!(body["current"], "committed");
+        assert_eq!(meta_bytes(&store, &row.prepare_id), before, "mismatch must not write");
+        assert_eq!(store.load(&row.prepare_id).expect("test: load").phase, Phase::Committed);
+    }
+
+    #[test]
+    fn expected_phase_match_cancels_and_keeps_cleaning() {
+        let (_root, store, mut row) = committed_store();
+        row.phase = Phase::Cleaning;
+        store.save(&row).expect("test: save cleaning");
+        phase_guard(&row.phase, Some("cleaning")).expect("test: matching phase");
+        let cancelled = store.cancel(&row.prepare_id, row.generation).expect("test: cancel");
+        assert_eq!(cancelled.phase, Phase::Cleaning);
+        assert_eq!(store.load(&row.prepare_id).expect("test: reload").phase, Phase::Cleaning);
     }
 }

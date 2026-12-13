@@ -14,10 +14,13 @@ use crate::gateway::session_push::CapableEvent;
 use crate::{GatewayInboxEntry, time::now_unix_timestamp};
 use ramflux_storage::ReceiveStage;
 use std::collections::BTreeMap;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 /// Wait until Live (the worker replaces the hub in `announce_live`), then subscribe.
-pub(crate) async fn run(handle: ConnectionHandle, work: mpsc::Sender<AccountWork>) {
+pub(crate) async fn run(
+    handle: ConnectionHandle,
+    work: crate::bus::connection_manager::WorkSender,
+) {
     let mut stop = handle.stopping();
     while wait_live(&handle, &mut stop).await {
         Box::pin(run_session(&handle, &work, &mut stop)).await;
@@ -47,12 +50,13 @@ async fn wait_live(handle: &ConnectionHandle, stop: &mut watch::Receiver<bool>) 
 
 async fn run_session(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     stop: &mut watch::Receiver<bool>,
 ) {
     let generation = handle.generation();
     let mut changed = handle.snapshot_watch();
-    let mut events = handle.subscribe([FrameKind::Deliver, FrameKind::Resync]);
+    let mut events =
+        handle.subscribe([FrameKind::Deliver, FrameKind::Resync, FrameKind::NotificationsCleared]);
     let mut pending = BTreeMap::new();
     loop {
         tokio::select! {
@@ -90,7 +94,7 @@ async fn run_session(
 
 async fn drain_ready(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     pending: &mut BTreeMap<u64, GatewayInboxEntry>,
 ) -> Result<(), SdkError> {
     // Intake cannot add rows while this drain is running; each page removes at least one.
@@ -128,7 +132,7 @@ async fn drain_ready(
 
 async fn handle_event(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     pending: &mut BTreeMap<u64, GatewayInboxEntry>,
     event: SessionEvent,
 ) -> Result<(), SdkError> {
@@ -138,6 +142,21 @@ async fn handle_event(
                 return Ok(());
             }
             Box::pin(apply_capable(handle, work, pending, event)).await
+        }
+        SessionEvent::Frame { frame, generation }
+            if matches!(*frame, crate::GatewayServerFrame::NotificationsCleared {}) =>
+        {
+            // The read fan-out reached this session (K12): publish the account event once.
+            if generation != handle.generation() {
+                return Ok(());
+            }
+            crate::bus::couriers::writer::Writer::new(work.clone(), generation)
+                .apply(|account| {
+                    account.notifications_cleared_pending =
+                        account.notifications_cleared_pending.saturating_add(1);
+                    Ok(())
+                })
+                .await
         }
         SessionEvent::Lagged { generation, .. } => {
             if generation == handle.generation() {
@@ -152,7 +171,7 @@ async fn handle_event(
 
 async fn apply_capable(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     pending: &mut BTreeMap<u64, GatewayInboxEntry>,
     event: std::sync::Arc<CapableEvent>,
 ) -> Result<(), SdkError> {
@@ -179,7 +198,7 @@ async fn apply_capable(
 
 async fn stage_and_admit(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     pending: &mut BTreeMap<u64, GatewayInboxEntry>,
     entry: GatewayInboxEntry,
     incarnation: &str,
@@ -220,7 +239,7 @@ async fn stage_and_admit(
 
 async fn request_stage(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     entry: GatewayInboxEntry,
     incarnation: &str,
     retain_until: i64,
@@ -240,7 +259,7 @@ async fn request_stage(
 
 async fn apply_ready(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     pending: &mut BTreeMap<u64, GatewayInboxEntry>,
     mut turn: ReceiveTurn,
     seq: u64,
@@ -268,7 +287,7 @@ async fn apply_ready(
 
 async fn apply_one(
     handle: &ConnectionHandle,
-    work: &mpsc::Sender<AccountWork>,
+    work: &crate::bus::connection_manager::WorkSender,
     pending: &mut BTreeMap<u64, GatewayInboxEntry>,
     turn: &ReceiveTurn,
     seq: u64,

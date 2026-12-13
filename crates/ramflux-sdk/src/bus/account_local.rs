@@ -6,7 +6,7 @@
 use crate::prelude::*;
 use std::path::Path;
 
-type Listed = (serde_json::Value, bool);
+type Listed = serde_json::Value;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,21 +14,15 @@ struct RemoveLocal {
     confirmation: String,
 }
 
-/// Index rows that are not custody accounts, then every custody account.
+/// Every custody account. Index rows of other (pre-native) accounts are not listed.
 ///
 /// # Errors
-/// Returns index, custody, or filesystem errors. A removed index row is omitted.
+/// Returns index, custody, or filesystem errors.
 pub(super) fn known_rows(
     index: &AccountIndex,
     root: &Path,
 ) -> Result<(Option<String>, Vec<Listed>), SdkError> {
     let mut known = Vec::new();
-    for id in index.known_account_ids()? {
-        if removed(index, &id) || crate::custody::account_exists(root, &id)? {
-            continue;
-        }
-        known.push(manifest_row(root, &id));
-    }
     append_custody(root, &mut known)?;
     Ok((index.active_account()?, known))
 }
@@ -36,8 +30,8 @@ pub(super) fn known_rows(
 /// Adds open sessions that have no on-disk row yet.
 pub(super) fn include_open(known: &mut Vec<Listed>, open: &[String]) {
     for id in open {
-        if !known.iter().any(|(row, _)| row_id(row) == id) {
-            known.push((serde_json::json!({"id": id}), false));
+        if !known.iter().any(|row| row_id(row) == id) {
+            known.push(serde_json::json!({"id": id}));
         }
     }
 }
@@ -54,20 +48,27 @@ pub(super) fn attach_from_state(row: &mut serde_json::Value) {
     attach_picker_fields(row, locked);
 }
 
-/// `{id, display_name, locked}` for every detail row. No secret fields.
+/// `{id, display_name, locked}` for every detail row. An app-locked source row also
+/// copies `engaged`. No secret fields.
 #[must_use]
 pub(super) fn picker(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
     rows.iter()
         .filter(|row| !row_id(row).is_empty())
         .map(|row| {
-            serde_json::json!({
+            let mut account = serde_json::json!({
                 "id": row_id(row),
                 "display_name": row
                     .get("display_name")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(""),
                 "locked": row.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(true),
-            })
+            });
+            if let Some(engaged) = row.get("engaged").and_then(serde_json::Value::as_bool)
+                && let Some(map) = account.as_object_mut()
+            {
+                map.insert("engaged".to_owned(), serde_json::Value::Bool(engaged));
+            }
+            account
         })
         .collect()
 }
@@ -86,7 +87,7 @@ pub(super) fn daemon_list(
     };
     include_open(&mut known, &open);
     let mut rows = Vec::with_capacity(known.len());
-    for (mut row, _) in known {
+    for mut row in known {
         let id = row_id(&row).to_owned();
         attach_picker_fields(&mut row, !open.iter().any(|open_id| open_id == &id));
         rows.push(row);
@@ -151,8 +152,11 @@ pub(super) fn erase(
     vault: &dyn crate::custody::PrimaryVault,
     id: &str,
 ) -> Result<(), SdkError> {
+    crate::mls::group::erase_avatar_cache(root, id);
     delete_secrets(root, vault, id)?;
     forget_database(index, id)?;
+    crate::mls::group::remove_forget_open_grants(root, id)?;
+    // The stopped managed host's object and pending directories are owned by this tree.
     crate::custody::remove_custody_tree(root, id)?;
     index.release_active_account(id)?;
     Ok(())
@@ -162,10 +166,6 @@ pub(super) fn erase(
 #[must_use]
 pub(super) fn missing() -> SdkError {
     refused("AccountNotFound", "account_not_found")
-}
-
-fn removed(index: &AccountIndex, id: &str) -> bool {
-    index.account(id).is_ok_and(|record| record.account_state == "removed")
 }
 
 fn custody_rows(root: &Path) -> Result<Vec<Listed>, SdkError> {
@@ -186,48 +186,28 @@ fn append_custody(root: &Path, known: &mut Vec<Listed>) -> Result<(), SdkError> 
         if let Some(map) = account.as_object_mut() {
             map.insert("id".to_owned(), serde_json::Value::String(id));
         }
-        known.push((account, false));
+        known.push(account);
     }
     Ok(())
 }
 
-fn manifest_row(root: &Path, id: &str) -> (serde_json::Value, bool) {
-    let path = super::daemon::local_bus_account_manifest_path(root, id);
-    let (manifest, unreadable) = if super::daemon::account_manifest_available(&path) {
-        if let Ok(manifest) = super::daemon::read_local_bus_account_manifest(&path) {
-            (Some(manifest), false)
-        } else {
-            tracing::warn!(
-                account_id = %id,
-                reason_code = "manifest_unreadable",
-                "account list omitted unreadable manifest metadata"
-            );
-            (None, true)
-        }
-    } else {
-        (None, false)
-    };
-    let row = serde_json::json!({
-        "id": id,
-        "label": manifest.as_ref().and_then(|item| item.label.clone()),
-        "kind": manifest.as_ref().and_then(|item| item.kind.clone()),
-        "principal_id": manifest.as_ref().map(|item| item.principal_id.clone()),
-    });
-    (row, unreadable)
-}
-
 fn attach_picker_fields(row: &mut serde_json::Value, locked: bool) {
-    let display = row
-        .get("display_name")
-        .and_then(serde_json::Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .or_else(|| row.get("label").and_then(serde_json::Value::as_str).map(str::to_owned))
-        .unwrap_or_default();
+    let display = picker_display_name(row);
     if let Some(map) = row.as_object_mut() {
         map.insert("display_name".to_owned(), serde_json::Value::String(display));
         map.insert("locked".to_owned(), serde_json::Value::Bool(locked));
     }
+}
+
+/// Picker name: a non-empty `display_name`, otherwise `label`. Empty when neither is set.
+#[must_use]
+pub(super) fn picker_display_name(row: &serde_json::Value) -> String {
+    row.get("display_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| row.get("label").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn delete_secrets(
@@ -235,7 +215,26 @@ fn delete_secrets(
     vault: &dyn crate::custody::PrimaryVault,
     id: &str,
 ) -> Result<(), SdkError> {
-    crate::client::device_unlock::delete_device_secret(vault, id)?;
+    match crate::client::device_unlock::delete_device_secret(vault, id) {
+        Ok(()) | Err(SdkError::CustodyVault(crate::custody::CustodyVaultReason::Missing)) => {}
+        Err(error) => return Err(error),
+    }
+    // An account stuck mid-recovery still owns the refs the recovery replaces; only its journal
+    // records them. A malformed journal must not block the erase.
+    match crate::custody::previous_vault_refs(root, id) {
+        Ok(Some((primary, branch))) => {
+            // The recovery may already have deleted these; a stale ref never aborts the erase.
+            for stale in [&primary, &branch] {
+                if let Err(error) = delete_ref(vault, stale) {
+                    tracing::warn!(%error, account_id = %id, "previous vault ref not deleted during erase");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, account_id = %id, "recovery journal unreadable during erase");
+        }
+    }
     let Ok(account) = crate::custody::load_data_account(root, id, super::custody_setup::now()?)
     else {
         return Ok(());
@@ -252,7 +251,11 @@ fn delete_ref(vault: &dyn crate::custody::PrimaryVault, reference: &str) -> Resu
     if reference.is_empty() {
         return Ok(());
     }
-    vault.delete(reference)
+    match vault.delete(reference) {
+        // A missing item is already deleted.
+        Err(SdkError::CustodyVault(crate::custody::CustodyVaultReason::Missing)) => Ok(()),
+        other => other,
+    }
 }
 
 fn forget_database(index: &AccountIndex, id: &str) -> Result<(), SdkError> {

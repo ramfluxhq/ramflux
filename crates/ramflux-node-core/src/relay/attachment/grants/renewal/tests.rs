@@ -62,8 +62,20 @@ impl Env {
     }
     pub fn verdict(&self, at: u64) -> HomeVerdict {
         HomeVerdict {
-            account_anchor: self.g().grantee.account_anchor.clone(),
-            home_node: self.g().grantee.home_node_id.clone(),
+            account_anchor: self
+                .g()
+                .audience
+                .device()
+                .expect("test: device grant audience")
+                .account_anchor
+                .clone(),
+            home_node: self
+                .g()
+                .audience
+                .device()
+                .expect("test: device grant audience")
+                .home_node_id
+                .clone(),
             home_node_key: SigningKey::from_bytes(&[0x40; 32]).verifying_key().to_bytes(),
             home_epoch: 1,
             home_record_hash: [3; 32],
@@ -79,9 +91,19 @@ impl Env {
         ChallengeMint {
             capability: cap,
             target_operation: op,
-            requester: &self.g().grantee,
-            home_node: &self.g().grantee.home_node_id,
-            peer_node: &self.g().grantee.home_node_id,
+            requester: self.g().audience.device().expect("test: device grant audience"),
+            home_node: &self
+                .g()
+                .audience
+                .device()
+                .expect("test: device grant audience")
+                .home_node_id,
+            peer_node: &self
+                .g()
+                .audience
+                .device()
+                .expect("test: device grant audience")
+                .home_node_id,
             verdict,
         }
     }
@@ -112,8 +134,13 @@ impl Env {
             grant: &self.f.grant,
             challenge: [challenge; 32],
             target_hash: op.hash().unwrap(),
-            requester: &self.g().grantee,
-            home_node: &self.g().grantee.home_node_id,
+            requester: self.g().audience.device().expect("test: device grant audience"),
+            home_node: &self
+                .g()
+                .audience
+                .device()
+                .expect("test: device grant audience")
+                .home_node_id,
             home_epoch: 1,
             payload_generation: op.payload_generation,
             authority_generation: 4,
@@ -203,8 +230,13 @@ fn large_renewal_challenge_single_use_and_atomic_with_nonce() {
                 grant: &grant,
                 challenge: [3; 32],
                 target_hash: target.hash().unwrap(),
-                requester: &grant.grant().grantee,
-                home_node: &grant.grant().grantee.home_node_id,
+                requester: grant.grant().audience.device().expect("test: device grant audience"),
+                home_node: &grant
+                    .grant()
+                    .audience
+                    .device()
+                    .expect("test: device grant audience")
+                    .home_node_id,
                 home_epoch: 1,
                 payload_generation: 1,
                 authority_generation: 4,
@@ -249,8 +281,17 @@ fn renewal_challenge_state_survives_restart() {
                     grant: &grant,
                     challenge: [c; 32],
                     target_hash: t.hash().unwrap(),
-                    requester: &grant.grant().grantee,
-                    home_node: &grant.grant().grantee.home_node_id,
+                    requester: grant
+                        .grant()
+                        .audience
+                        .device()
+                        .expect("test: device grant audience"),
+                    home_node: &grant
+                        .grant()
+                        .audience
+                        .device()
+                        .expect("test: device grant audience")
+                        .home_node_id,
                     home_epoch: 1,
                     payload_generation: 1,
                     authority_generation: 4,
@@ -290,7 +331,10 @@ fn renewal_challenge_delayed_positive_expiry_and_substitutions() {
     let mut head = operation(e.g(), 2, 0);
     head.operation_id = t.operation_id;
     assert_eq!(refusal(e.admit(5, &head, 5, now + 1)), RenewalRefusal::ChallengeMismatch);
-    let stranger = QualifiedOwner { device_id: "other".into(), ..e.g().grantee.clone() };
+    let stranger = QualifiedOwner {
+        device_id: "other".into(),
+        ..e.g().audience.device().expect("test: device grant audience").clone()
+    };
     let mut adm = e.admission(5, &t, &proof, now + 30);
     adm.requester = &stranger;
     assert_eq!(
@@ -364,5 +408,11 @@ fn challenge_consumed(registry: &ScopedGrantRegistry, byte: u8) -> bool {
 }
 fn nonce_consumed(e: &Env, byte: u8) -> bool {
     let tx = e.f.registry.ledger.db.begin_write().unwrap();
-    replay::nonce_consumed(&tx, "node-a", &e.g().grantee, &[byte; 32]).unwrap()
+    replay::nonce_consumed(
+        &tx,
+        "node-a",
+        e.g().audience.device().expect("test: device grant audience"),
+        &[byte; 32],
+    )
+    .unwrap()
 }
