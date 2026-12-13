@@ -4,7 +4,7 @@ set -eu
 umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-usage() { fail 'usage: demo-node.sh {up|upgrade|rollback|recover|down|status|logs} ENV_FILE [--purge|--remote] [--voice-udp-port PORT] [--reset-service relay]'; }
+usage() { fail 'usage: demo-node.sh {up|upgrade|rollback|recover|rotate-custody|down|status|logs} ENV_FILE [--purge|--remote] [--voice-udp-port PORT] [--reset-service relay] [--fragment FILE]'; }
 [ "$#" -ge 2 ] || usage
 command=$1
 env_file=$2
@@ -12,6 +12,7 @@ shift 2
 flag=
 voice_cli=
 reset_cli=
+fragment=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --purge|--remote) [ -z "$flag" ] || usage; flag=$1; shift ;;
@@ -19,13 +20,17 @@ while [ "$#" -gt 0 ]; do
       if [ "$#" -lt 2 ] || [ -n "$reset_cli" ]; then usage; fi
       if [ "$2" != relay ] || [ "$command" != upgrade ]; then usage; fi
       reset_cli=$2; shift 2 ;;
+    --fragment)
+      [ "$#" -ge 2 ] && [ -z "$fragment" ] && [ "$command" = rotate-custody ] || usage
+      case "$2" in /*) fragment=$2 ;; *) usage ;; esac
+      shift 2 ;;
     --voice-udp-port)
       [ "$#" -ge 2 ] && [ -z "$voice_cli" ] && [ -n "$2" ] || usage
       voice_cli=$2; shift 2 ;;
     *) usage ;;
   esac
 done
-case "$command:$flag" in up:|upgrade:|rollback:|recover:|down:|down:--purge|status:|status:--remote|logs:) ;; *) usage ;; esac
+case "$command:$flag" in up:|upgrade:|rollback:|recover:|down:|down:--purge|status:|status:--remote|logs:) ;; rotate-custody:) [ -n "$fragment" ] || usage ;; *) usage ;; esac
 case "$env_file" in /*) ;; *) env_file="$PWD/$env_file" ;; esac
 [ -f "$env_file" ] || fail 'an existing operator env file is required'
 # The operator file is trusted shell configuration, never downloaded or committed.
@@ -41,7 +46,7 @@ repo=$(CDPATH='' cd -- "$script_dir/../.." && pwd)
 : "${DEMO_DATA_DIR:?absolute private data directory required}"
 case "$command" in
   recover|rollback) ;;
-  *) python3 "$script_dir/demo-node-config.py" "$repo" "$DEMO_DATA_DIR" check-pending ;;
+  *) python3 "$script_dir/demo-node-config.py" "$repo" "$DEMO_DATA_DIR" check-pending "$command" ;;
 esac
 : "${DEMO_HOST:?advertised DNS name or IPv4 address required}"
 : "${DEMO_PROJECT:?dedicated compose project required}"
@@ -251,22 +256,34 @@ case "$command" in up) mkdir -p "$DEMO_DATA_DIR" ;; esac
 [ -d "$DEMO_DATA_DIR" ] || fail 'demo data directory does not exist'
 state=$(CDPATH='' cd -- "$DEMO_DATA_DIR" && pwd -P)
 [ "$state" != / ] && [ "$state" != "$HOME" ] && [ "$state" != "$repo" ] || fail 'unsafe data directory'
-mkdir "$state.lock" 2>/dev/null || fail 'demo operation already running (check adjacent .lock directory)'
+if ! mkdir "$state.lock" 2>/dev/null; then
+  # A killed operation leaves its lock behind; reclaim it only when its whole process tree is gone.
+  if ! python3 "$script_dir/demo_node_lock.py" reclaim "$state.lock" "$state" || ! mkdir "$state.lock" 2>/dev/null; then
+    fail 'demo operation already running (check adjacent .lock directory)'
+  fi
+fi
 cleanup() {
   result=$?
   trap - EXIT
   set +e
   [ -f "$state/transaction.pending" ] || rm -f -- "$state/owner.json.pending"
+  rm -f -- "$state.lock/owner"
   rmdir "$state.lock" || printf 'warning: could not release demo operation lock %s.lock\n' "$state" >&2
   exit "$result"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+python3 "$script_dir/demo_node_lock.py" claim "$state.lock" "$$"
+# A pending rotation is resumed by its own command; recover and rollback finish or cancel it too.
+case "$command" in
+  recover|rollback)
+    [ -z "$(python3 "$script_dir/demo-node-config.py" "$repo" "$state" rotation-pending)" ] || command=rotate-custody ;;
+esac
 # Recheck under the lock: another invocation may have published a marker since entry.
 case "$command" in
   recover) ;;
   rollback) [ ! -f "$state/transaction.pending" ] || command=recover ;;
-  *) python3 "$script_dir/demo-node-config.py" "$repo" "$state" check-pending ;;
+  *) python3 "$script_dir/demo-node-config.py" "$repo" "$state" check-pending "$command" ;;
 esac
 if [ "$command" = recover ]; then
   [ -f "$state/transaction.pending" ] || fail 'no unfinished demo transaction is available for recovery'
@@ -498,6 +515,8 @@ compose() (
     health-logs) set -- "$@" logs --tail 50 ;;
     logs) set -- "$@" logs --tail 200 ;;
     restart-router) set -- "$@" restart ramflux-router ;;
+    # podman-compose also recreates the gateway's declared dependency ramflux-retention.
+    recreate-custody) set -- "$@" up -d --no-build --force-recreate ramflux-router ramflux-gateway ;;
     username-build) set -- "$@" build ramflux-federation ;;
     username-init) set -- "$@" run --rm --no-deps ramflux-username-init ;;
     down)
@@ -621,6 +640,74 @@ wait_for_services() {
     [ "$health_delay" -le 0 ] || sleep "$health_delay"
   done
 }
+# The container health check only proves that the binary starts. The router opens its mesh listener
+# (port 7443, 1D13 in the kernel table) only after it has persisted its custody record, so the
+# listening socket proves that the record was accepted. Its own mesh probe cannot be used: the
+# router certificate is not an authorized peer of the router.
+# Return 1 for a router that keeps exiting (it refused its configuration), 2 for a timeout.
+wait_for_router_record() {
+  router_deadline=$(( $(date +%s) + DEMO_HEALTH_TIMEOUT_SECONDS ))
+  while :; do
+    router_id=$(runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" --filter 'label=com.docker.compose.service=ramflux-router') || router_id=
+    case "$router_id" in
+      ''|*[!a-zA-Z0-9_-]*) ;;
+      *)
+        router_sockets=$(runtime exec "$router_id" cat /proc/net/tcp 2>/dev/null) || router_sockets=
+        if printf '%s\n' "$router_sockets" | awk '$2 ~ /:1D13$/ && $4 == "0A" { found = 1 } END { exit !found }'; then
+          return 0
+        fi
+        router_restarts=$(runtime inspect --format '{{.RestartCount}}' "$router_id" 2>/dev/null) || router_restarts=
+        case "$router_restarts" in ''|*[!0-9]*) router_restarts=0 ;; esac
+        [ "$router_restarts" -lt 3 ] || return 1
+        ;;
+    esac
+    [ "$(date +%s)" -lt "$router_deadline" ] || return 2
+    sleep 1
+  done
+}
+rotation_step() {
+  rotation_action=$1
+  shift
+  python3 "$script_dir/demo-node-config.py" "$repo" "$state" "rotation-$rotation_action" "$@"
+}
+revert_custody() {
+  rotation_step revert
+  compose recreate-custody
+  wait_for_router_record || fail 'the router does not start with the previous custody record either; the rotation stays pending: read the router log, then rerun rotate-custody or recover'
+  wait_for_services
+  verify_public_endpoints
+  rotation_step finish
+}
+rotate_custody() {
+  if [ -n "$fragment" ]; then rotation=$(rotation_step begin "$fragment"); else rotation=$(rotation_step begin); fi
+  case "$rotation" in
+    installed) printf 'custody rotation: this record and proxy seed are already installed\n'; return 0 ;;
+    cancelled) printf 'custody rotation cancelled before anything was installed\n'; return 0 ;;
+    cleaned) printf 'custody rotation had already ended; leftovers removed\n'; return 0 ;;
+    revert) revert_custody; printf 'custody rotation undone: the previous record and proxy seed are installed\n'; return 0 ;;
+    forward) ;;
+    *) fail 'internal error: invalid custody rotation state' ;;
+  esac
+  rotation_epochs=$(rotation_step epochs)
+  rotation_from=${rotation_epochs% *}
+  rotation_to=${rotation_epochs#* }
+  printf 'custody rotation: epoch %s to %s; recreating the router and gateway\n' "$rotation_from" "$rotation_to"
+  rotation_step apply
+  compose recreate-custody
+  if wait_for_router_record; then :; else
+    [ "$?" -eq 1 ] || fail 'the router has not answered yet; the rotation stays pending: rerun rotate-custody with the same fragment'
+    revert_custody
+    fail "DEMO_CUSTODY_ROTATION_REFUSED: the router refused custody epoch $rotation_to; epoch $rotation_from is installed again"
+  fi
+  rotation_step accepted
+  wait_for_services
+  gateway_id=$(runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" --filter 'label=com.docker.compose.service=ramflux-gateway')
+  runtime inspect "$gateway_id" | rotation_step check-gateway
+  verify_public_endpoints
+  python3 "$script_dir/demo-node-config.py" "$repo" "$state" commit rotate-custody
+  printf 'custody rotation complete: record epoch %s is installed\n' "$rotation_to"
+  printf 'before the next up or upgrade, point the operator env at the same custody fragment\n'
+}
 verify_public_endpoints() {
   # shellcheck disable=SC1091
   . "$state/identity.env"
@@ -650,6 +737,7 @@ case "$command" in
   up|upgrade)
     [ "$DEMO_PREBUILT_IMAGES" != 1 ] || check_prebuilt_images
     ;;
+  rotate-custody) check_prebuilt_images ;;
 esac
 if [ "$command" != recover ]; then
   # Refused resource adoption must leave every managed file and marker untouched.
@@ -707,7 +795,7 @@ owner=$(cat "$state/owner.token")
 if [ "$command" = rollback ] || [ "$command" = recover ]; then
   load_applied_overlays
 fi
-case "$command" in down|status|logs) load_applied_turn ;; esac
+case "$command" in down|status|logs|rotate-custody) load_applied_turn ;; esac
 check_resources
 if [ -n "$state_service" ]; then
   printf 'stopping project %s for service-state operation: %s\n' "$DEMO_PROJECT" "$state_service"
@@ -877,6 +965,7 @@ PY
     verify_published_discovery "$DEMO_EXPECTED_NODE_PUBLIC_KEY"
     ;;
   logs) compose logs ;;
+  rotate-custody) rotate_custody ;;
   down)
     if [ "$flag" = --purge ]; then
       compose down

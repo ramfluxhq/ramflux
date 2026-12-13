@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate, render, snapshot, and restore an isolated production demo project."""
 import hashlib
+import demo_node_custody
 import demo_node_state
 import demo_node_username
 import demo_node_centre_edge
@@ -756,12 +757,18 @@ def normalize_history(owner, previous_snapshot):
     return versions, snapshots
 
 
-def check_pending(state):
+def check_pending(state, command=""):
     marker = state / "transaction.pending"
     if marker.exists():
         transaction = json.loads(marker.read_text())
+        rotating = transaction.get("command") == demo_node_custody.COMMAND
+        if rotating and command == demo_node_custody.COMMAND:
+            return
         identifier = transaction["target_snapshot"]
         instruction = "run `demo-node.sh recover` (or `rollback`)"
+        if rotating:
+            instruction = ("custody rotation interrupted: rerun `demo-node.sh rotate-custody` with the same "
+                           "fragment, or run `demo-node.sh recover`")
         if not transaction.get("previous_snapshot"):
             instruction = "initial setup failed: run `demo-node.sh recover` to undo it"
         print(f"pending upgrade transaction {identifier}: {instruction}", file=sys.stderr)
@@ -797,7 +804,7 @@ def prepare(repo, state, command, validate_only=False):
         demo_node_username.ca_bytes(settings["DEMO_USERNAME_CENTER_CA_FILE"])
     marker = state / "owner.json"
     pending_marker = state / "owner.json.pending"
-    check_pending(state)
+    check_pending(state, command)
     if marker.exists():
         owner = json.loads(marker.read_text())
         if owner["directory"] != str(state):
@@ -888,20 +895,39 @@ def prepare(repo, state, command, validate_only=False):
         transaction["initial_mode"] = stat.S_IMODE(state.stat().st_mode)
     atomic_json(state / "transaction.pending", transaction)
     if command == "rollback":
+        custody = demo_node_custody.superseding(state, safe_snapshot_path(state, target_snapshot))
         restore_snapshot(state, target_snapshot)
+        if custody:
+            demo_node_custody.keep(sys.modules[__name__], state, custody)
+            print("rollback keeps the installed custody record and proxy seed: the router refuses an older epoch")
+            # The restored snapshot no longer describes this state, so commit captures a new one.
+            keep_rollback_snapshot(state, transaction)
     else:
         render_files(repo, state, target_owner)
+
+
+def keep_rollback_snapshot(state, transaction):
+    """Publish the owner of a rollback whose custody pair is newer than its snapshot's."""
+    owner = json.loads((state / "owner.json").read_text())
+    target = new_snapshot_reference(owner["settings"]["DEMO_VERSION"])
+    atomic_json(state / "owner.json.pending", {
+        **owner, "current_snapshot": target, "snapshot_history": [*owner["snapshot_history"][:-1], target]})
+    atomic_json(state / "transaction.pending",
+                {**transaction, "target_snapshot": target, "custody_kept": True})
 
 
 def commit(state, command):
     transaction = json.loads((state / "transaction.pending").read_text())
     if transaction["command"] != command:
         sys.exit("demo transaction command changed")
-    if command in ("up", "upgrade"):
+    if command in ("up", "upgrade", demo_node_custody.COMMAND) or transaction.get("custody_kept"):
         pending = state / "owner.json.pending"
         capture_snapshot(state, transaction["target_snapshot"], owner_source=pending)
         atomic_bytes(state / "owner.json", pending.read_bytes())
     prune_snapshots(state, json.loads((state / "owner.json").read_text()))
+    if command == demo_node_custody.COMMAND:
+        demo_node_custody.finish(sys.modules[__name__], state)
+        return
     durable_unlink(state / "owner.json.pending")
     durable_unlink(state / "transaction.pending")
 
@@ -1213,7 +1239,24 @@ def main():
         elif action == "client-runtime":
             print(client_runtime(), end="")
         elif action == "check-pending":
-            check_pending(state)
+            check_pending(state, *sys.argv[4:5])
+        elif action == "rotation-pending":
+            print("" if demo_node_custody.pending(state) is None else "1")
+        elif action == "rotation-begin":
+            fragment = Path(sys.argv[4]) if len(sys.argv) > 4 else None
+            print(demo_node_custody.begin(sys.modules[__name__], state, fragment))
+        elif action == "rotation-apply":
+            demo_node_custody.apply(sys.modules[__name__], state)
+        elif action == "rotation-accepted":
+            demo_node_custody.accepted(sys.modules[__name__], state)
+        elif action == "rotation-revert":
+            demo_node_custody.revert(sys.modules[__name__], state)
+        elif action == "rotation-finish":
+            demo_node_custody.finish(sys.modules[__name__], state)
+        elif action == "rotation-epochs":
+            print(demo_node_custody.epochs(state))
+        elif action == "rotation-check-gateway":
+            demo_node_custody.check_gateway(state, sys.stdin.read())
         elif action == "validate":
             owner = prepare(repo, state, sys.argv[4], validate_only=True)
             print(owner["token"])
