@@ -707,19 +707,24 @@ wait_for_router_record() {
   done
 }
 # A run killed inside Compose can leave a replacement container that was created and never started.
-# The next recreate would adopt it without starting it. Remove only those: this project, router or
-# gateway, state `created` and no start time. Without -f the engine refuses a container that runs.
-# The gateway goes first, because Podman keeps a container that another one depends on.
+# The next recreate or up would adopt or drop it without starting the service. Remove only those:
+# this project, the named services, state `created` and no start time. Without -f the engine
+# refuses a container that runs. The gateway goes first, because Podman keeps a container that
+# another one depends on.
 remove_unstarted_replacements() {
-  for leftover_service in gateway router; do
+  for leftover_service in "$@"; do
     leftover_ids=$(runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" \
       --filter "label=com.docker.compose.service=ramflux-$leftover_service" --filter status=created)
     for leftover_id in $leftover_ids; do
       leftover_state=$(runtime inspect --format '{{.State.Status}} {{json .State.StartedAt}}' "$leftover_id")
       case "$leftover_state" in 'created "0001-01-01T00:00:00Z"') ;; *) continue ;; esac
       printf 'removing a ramflux-%s container that an interrupted run created and never started\n' "$leftover_service"
-      runtime rm "$leftover_id" >/dev/null ||
-        fail "DEMO_CUSTODY_LEFTOVER_CONTAINER: cannot remove the never started container $leftover_id; the rotation stays pending: remove it, then rerun rotate-custody or recover"
+      if ! runtime rm "$leftover_id" >/dev/null; then
+        if [ "$command" = rotate-custody ]; then
+          fail "DEMO_CUSTODY_LEFTOVER_CONTAINER: cannot remove the never started container $leftover_id; the rotation stays pending: remove it, then rerun rotate-custody or recover"
+        fi
+        fail "DEMO_RECOVER_LEFTOVER_CONTAINER: cannot remove the never started container $leftover_id; recovery stays pending: remove it, then rerun recover"
+      fi
     done
   done
 }
@@ -754,7 +759,7 @@ EOF
   # the new one, so the only way on is forward again; the previous record is tried once per run.
   previous_refused=0
   while :; do
-    remove_unstarted_replacements
+    remove_unstarted_replacements gateway router
     routers_before=$(router_containers)
     routers_before=$(printf '%s' "$routers_before" | tr '\n' ' ')
     if [ "$rotation" = forward ]; then
@@ -1007,6 +1012,9 @@ finally:
     os.close(directory)
 PY
       python3 "$script_dir/compose-env.py" "$state/runtime.env"
+    fi
+    if [ "$command" = recover ]; then
+      remove_unstarted_replacements gateway router notify federation relay signaling retention username-center username-witness turn
     fi
     if [ "$command" = rollback ] || [ "$command" = recover ] || [ "$DEMO_PREBUILT_IMAGES" = 1 ]; then
       compose_up no-build
