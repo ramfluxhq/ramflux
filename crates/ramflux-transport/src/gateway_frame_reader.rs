@@ -40,6 +40,13 @@ impl GatewayFrameReader {
     ) -> Result<Vec<u8>, TransportError> {
         let deadline = *self.deadline.get_or_insert_with(|| tokio::time::Instant::now() + timeout);
         tokio::time::timeout_at(deadline, self.read(input, limit)).await.map_err(|error| {
+            tracing::debug!(
+                prefix_read = self.prefix_read,
+                body_read = self.body_read,
+                body_len = self.body.len(),
+                timeout_ms = timeout.as_millis(),
+                "gateway frame read deadline exceeded"
+            );
             TransportError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, error))
         })?
     }

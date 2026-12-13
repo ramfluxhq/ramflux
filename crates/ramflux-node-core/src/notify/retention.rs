@@ -8,7 +8,7 @@ use super::{
     deserialize_notify_bounded_snapshot, deserialize_notify_provider_attempt,
     deserialize_notify_queue_entry, serialize_notify_value,
 };
-use redb::ReadableTable;
+use redb::{ReadableDatabase, ReadableTable};
 use std::collections::BTreeMap;
 pub(crate) fn prune_attempts(attempts: &mut BTreeMap<String, Vec<ProviderPushAttempt>>, now: u64) {
     attempts.retain(|_, values| {
@@ -122,6 +122,28 @@ impl NotifyRedbStore {
         removed += self.prune_route_fences(now)?;
         removed += self.prune_notification_authority(now)?;
         Ok(removed)
+    }
+
+    /// Count currently pending wake entries without mutating storage.
+    ///
+    /// # Errors
+    /// Returns a storage error when the queue table cannot be read.
+    pub fn pending_wake_count(&self) -> Result<usize, NodeCoreError> {
+        let txn = self.db.begin_read().map_err(error)?;
+        let table = match txn.open_table(NOTIFY_QUEUE_ENTRY_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(source) => return Err(error(source)),
+        };
+        let mut count = 0usize;
+        for row in table.iter().map_err(error)? {
+            let (_, value) = row.map_err(error)?;
+            let entry = deserialize_notify_queue_entry(value.value())?;
+            if entry.status == NotifyQueueStatus::Pending {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
     }
 }
 fn error(value: impl std::fmt::Display) -> NodeCoreError {
