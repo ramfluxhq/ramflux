@@ -285,6 +285,15 @@ case "$command" in
   rollback) [ ! -f "$state/transaction.pending" ] || command=recover ;;
   *) python3 "$script_dir/demo-node-config.py" "$repo" "$state" check-pending "$command" ;;
 esac
+case "$command" in
+  recover|rotate-custody)
+    leftovers=$(python3 "$script_dir/demo-node-config.py" "$repo" "$state" rotation-clean)
+    if [ -n "$leftovers" ]; then
+      printf '%s\n' "$leftovers"
+      [ "$command" != recover ] || exit 0
+    fi
+    ;;
+esac
 if [ "$command" = recover ]; then
   [ -f "$state/transaction.pending" ] || fail 'no unfinished demo transaction is available for recovery'
   initial_owner=$(python3 "$script_dir/demo-node-config.py" "$repo" "$state" initial-recovery-owner)
@@ -640,15 +649,23 @@ wait_for_services() {
     [ "$health_delay" -le 0 ] || sleep "$health_delay"
   done
 }
+router_containers() {
+  runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" --filter 'label=com.docker.compose.service=ramflux-router'
+}
 # The container health check only proves that the binary starts. The router opens its mesh listener
 # (port 7443, 1D13 in the kernel table) only after it has persisted its custody record, so the
 # listening socket proves that the record was accepted. Its own mesh probe cannot be used: the
 # router certificate is not an authorized peer of the router.
-# Return 1 for a router that keeps exiting (it refused its configuration), 2 for a timeout.
+# Only a container that did not exist before the recreate counts: podman-compose exits 0 even when it
+# could not replace one. Return 1 for a router that keeps refusing the record, 2 for a timeout,
+# 3 when an old router container is still there.
 wait_for_router_record() {
   router_deadline=$(( $(date +%s) + DEMO_HEALTH_TIMEOUT_SECONDS ))
   while :; do
-    router_id=$(runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" --filter 'label=com.docker.compose.service=ramflux-router') || router_id=
+    router_id=$(router_containers) || router_id=
+    for router_found in $router_id; do
+      case " $routers_before " in *" $router_found "*) return 3 ;; esac
+    done
     case "$router_id" in
       ''|*[!a-zA-Z0-9_-]*) ;;
       *)
@@ -658,7 +675,9 @@ wait_for_router_record() {
         fi
         router_restarts=$(runtime inspect --format '{{.RestartCount}}' "$router_id" 2>/dev/null) || router_restarts=
         case "$router_restarts" in ''|*[!0-9]*) router_restarts=0 ;; esac
-        [ "$router_restarts" -lt 3 ] || return 1
+        if [ "$router_restarts" -ge 3 ] && runtime logs "$router_id" 2>&1 | rotation_step refused; then
+          return 1
+        fi
         ;;
     esac
     [ "$(date +%s)" -lt "$router_deadline" ] || return 2
@@ -670,43 +689,75 @@ rotation_step() {
   shift
   python3 "$script_dir/demo-node-config.py" "$repo" "$state" "rotation-$rotation_action" "$@"
 }
-revert_custody() {
-  rotation_step revert
-  compose recreate-custody
-  wait_for_router_record || fail 'the router does not start with the previous custody record either; the rotation stays pending: read the router log, then rerun rotate-custody or recover'
-  wait_for_services
-  verify_public_endpoints
-  rotation_step finish
+check_rotation_space() {
+  router_id=$(router_containers)
+  router_space=$(runtime exec "$router_id" df -Pk /var/lib/ramflux/router 2>/dev/null) || router_space=
+  rotation_step check-space "$router_space"
 }
 rotate_custody() {
+  [ -f "$state/transaction.pending" ] || check_rotation_space
   if [ -n "$fragment" ]; then rotation=$(rotation_step begin "$fragment"); else rotation=$(rotation_step begin); fi
   case "$rotation" in
     installed) printf 'custody rotation: this record and proxy seed are already installed\n'; return 0 ;;
     cancelled) printf 'custody rotation cancelled before anything was installed\n'; return 0 ;;
     cleaned) printf 'custody rotation had already ended; leftovers removed\n'; return 0 ;;
-    revert) revert_custody; printf 'custody rotation undone: the previous record and proxy seed are installed\n'; return 0 ;;
-    forward) ;;
+    forward|revert) ;;
     *) fail 'internal error: invalid custody rotation state' ;;
   esac
-  rotation_epochs=$(rotation_step epochs)
-  rotation_from=${rotation_epochs% *}
-  rotation_to=${rotation_epochs#* }
-  printf 'custody rotation: epoch %s to %s; recreating the router and gateway\n' "$rotation_from" "$rotation_to"
-  rotation_step apply
-  compose recreate-custody
-  if wait_for_router_record; then :; else
-    [ "$?" -eq 1 ] || fail 'the router has not answered yet; the rotation stays pending: rerun rotate-custody with the same fragment'
-    revert_custody
-    fail "DEMO_CUSTODY_ROTATION_REFUSED: the router refused custody epoch $rotation_to; epoch $rotation_from is installed again"
-  fi
-  rotation_step accepted
+  rotation_started=$rotation
+  rotation_facts=$(rotation_step facts)
+  IFS=' ' read -r rotation_from rotation_to deadline_from deadline_to <<EOF
+$rotation_facts
+EOF
+  printf 'custody rotation: epoch %s to %s, signing deadline %s to %s\n' \
+    "$rotation_from" "$rotation_to" "$deadline_from" "$deadline_to"
+  # A refusal turns the rotation round. A router that refuses the previous record has already stored
+  # the new one, so the only way on is forward again; the previous record is tried once per run.
+  previous_refused=0
+  while :; do
+    routers_before=$(router_containers)
+    routers_before=$(printf '%s' "$routers_before" | tr '\n' ' ')
+    if [ "$rotation" = forward ]; then
+      printf 'installing epoch %s; recreating the router and gateway\n' "$rotation_to"
+      rotation_step apply
+    else
+      printf 'putting epoch %s back; recreating the router and gateway\n' "$rotation_from"
+      rotation_step revert
+    fi
+    compose recreate-custody
+    router_result=0
+    wait_for_router_record || router_result=$?
+    case "$router_result:$rotation:$previous_refused" in
+      0:*) break ;;
+      1:forward:0)
+        printf 'the router refused custody epoch %s\n' "$rotation_to" >&2
+        rotation=revert ;;
+      1:revert:*)
+        printf 'the router refused custody epoch %s; going forward to epoch %s\n' "$rotation_from" "$rotation_to" >&2
+        previous_refused=1
+        rotation=forward ;;
+      1:*) fail 'DEMO_CUSTODY_ROTATION_STUCK: the router refused both custody records, so it probably cannot write its store; the rotation stays pending: read the router log, repair the cause, then rerun rotate-custody or recover' ;;
+      3:*) fail 'DEMO_CUSTODY_ROUTER_NOT_REPLACED: the router container from before this step is still there; the rotation stays pending: remove that container, then rerun rotate-custody or recover' ;;
+      *) fail 'DEMO_CUSTODY_ROUTER_NOT_READY: the router did not start and did not refuse the custody record, so nothing is undone; the rotation stays pending: read the router log, repair the cause, then rerun rotate-custody or recover' ;;
+    esac
+  done
+  [ "$rotation" = revert ] || rotation_step accepted
   wait_for_services
   gateway_id=$(runtime ps -aq --filter "label=com.docker.compose.project=$DEMO_PROJECT" --filter 'label=com.docker.compose.service=ramflux-gateway')
   runtime inspect "$gateway_id" | rotation_step check-gateway
   verify_public_endpoints
+  if [ "$rotation" = revert ]; then
+    rotation_step finish
+    [ "$rotation_started" = revert ] ||
+      fail "DEMO_CUSTODY_ROTATION_REFUSED: the router refused custody epoch $rotation_to; epoch $rotation_from is installed again, signing deadline $deadline_from"
+    printf 'custody rotation undone: record epoch %s is installed, signing deadline %s\n' "$rotation_from" "$deadline_from"
+    return 0
+  fi
   python3 "$script_dir/demo-node-config.py" "$repo" "$state" commit rotate-custody
   printf 'custody rotation complete: record epoch %s is installed\n' "$rotation_to"
+  printf 'signing deadline: %s (was %s)\n' "$deadline_to" "$deadline_from"
   printf 'before the next up or upgrade, point the operator env at the same custody fragment\n'
+  printf 'WARNING: from now on run this node only with this deploy tree or a newer one: rollback of an older tree reinstalls record epoch %s, the router refuses it and no device can connect\n' "$rotation_from"
 }
 verify_public_endpoints() {
   # shellcheck disable=SC1091

@@ -833,6 +833,9 @@ def prepare(repo, state, command, validate_only=False):
     if command not in ("up", "upgrade", "rollback"):
         if not (state / "compose.yml").is_file():
             sys.exit("saved compose.yml missing; run up before maintenance")
+        if command == demo_node_custody.COMMAND:
+            # Recreating a service without an applied overlay would silently drop its settings.
+            validate_maintenance_overlays(state)
         validate_selected_overlay_values(state)
         return owner
 
@@ -1253,8 +1256,15 @@ def main():
             demo_node_custody.revert(sys.modules[__name__], state)
         elif action == "rotation-finish":
             demo_node_custody.finish(sys.modules[__name__], state)
-        elif action == "rotation-epochs":
-            print(demo_node_custody.epochs(state))
+        elif action == "rotation-facts":
+            print(demo_node_custody.facts(state))
+        elif action == "rotation-clean":
+            demo_node_custody.clean(sys.modules[__name__], state)
+        elif action == "rotation-check-space":
+            demo_node_custody.check_space(state, sys.argv[4])
+        elif action == "rotation-refused":
+            log = sys.stdin.buffer.read().decode(errors="replace")
+            sys.exit(0 if demo_node_custody.router_refused(log) else 1)
         elif action == "rotation-check-gateway":
             demo_node_custody.check_gateway(state, sys.stdin.read())
         elif action == "validate":

@@ -1255,7 +1255,8 @@ deadline does not move. Run it before `sign_until` of the installed proxy key: a
 that time the gateway cannot sign for any device, and no device can connect.
 
 Preconditions: the node is healthy (`status` exits 0), no operation is pending, the
-operator env still carries the applied settings and `DEMO_VERSION`, OpenSSL 3 is
+operator env still carries the applied settings, overlays and `DEMO_VERSION` (and the same
+`--voice-udp-port`, if you pass it on the command line), OpenSSL 3 is
 installed, and the fragment was prepared from the record installed on this node. The
 fragment must be a regular file with mode 0600, and the record must not be writable by others;
 both must be owned by the user running the tool. Keep the record in its `records/` directory: the
@@ -1276,10 +1277,13 @@ change the images. It checks everything first and refuses with the node untouche
 | `DEMO_CUSTODY_PIN_MISMATCH` | the record belongs to another node id or node key |
 | `DEMO_CUSTODY_NOT_SUCCESSOR` | not epoch N+1 of the installed record, predecessor missing, or overlap shortened |
 | `DEMO_CUSTODY_SEED_MISMATCH`, `DEMO_CUSTODY_KEY_EXPIRED` | the seed is not the record's active key (a retiring key would not move the deadline), or that key cannot sign now |
+| `DEMO_CUSTODY_DEADLINE_NOT_LATER` | the prepared key does not sign longer than the installed one; often an old or test fragment |
+| `DEMO_CUSTODY_SPACE` | less than 512 MiB free on the router volume or the data directory, or the router is not running |
+| `demo overlay selection changed` | an overlay applied on the node is missing from the env or command line, or the reverse |
 | `DEMO_CUSTODY_NOT_INSTALLED` | the node runs without custody; use `up` |
 | exit 3, or `demo operation already running` | another operation is pending or running |
 
-It then installs the record, then the seed, and recreates the router and the gateway
+It prints both epochs and both signing deadlines, installs the record, then the seed, and recreates the router and the gateway
 (`podman-compose` also recreates retention). The new record still authorizes the old
 proxy key until that key's own `sign_until`, so either seed matches the new record at
 every moment. The reverse, a new seed with the old record, never exists. Clients keep
@@ -1291,19 +1295,34 @@ inputs) with the same fragment. Until then `up` and `upgrade` refuse with
 
 **Interrupted.** Run the same command again. It resumes from `transaction.pending` and
 ends on epoch N+1. `recover` (or `rollback`) also ends a pending rotation: it
-cancels one that has installed nothing yet and completes any other. All
+cancels one that has installed nothing yet and brings any other to the same end as a
+rerun. A run killed before it published its marker changed nothing; `recover` then only
+removes the copied credentials it left. All
 other commands refuse with exit 3 meanwhile. `$DEMO_DATA_DIR/custody-rotation/` holds the staged
 credentials during the operation; never edit it.
 
-**Refused by the router.** If the router keeps exiting with the new record, the tool puts
-the previous record and seed back, verifies the node, and exits 1 with
-`DEMO_CUSTODY_ROTATION_REFUSED`. If the router does not start with the previous record
-either, the rotation stays pending: read the router log before rerunning.
+**Refused by the router.** Only when the router's own log shows that it refuses the new
+record, the tool puts the previous record and seed back, verifies the node, and exits 1
+with `DEMO_CUSTODY_ROTATION_REFUSED`. If the router then refuses the previous record, it
+has already stored the new one, and the tool goes forward to N+1 again.
+
+**The router does not start.** A router that stops for any other reason may already have
+stored N+1, so nothing is undone and the rotation stays pending. Read the router log, repair
+the cause, then rerun the same command or `recover`; both end on N+1.
+
+| Pending with | Cause |
+|---|---|
+| `DEMO_CUSTODY_ROUTER_NOT_READY` | the router did not start within `DEMO_HEALTH_TIMEOUT_SECONDS` and did not refuse the record |
+| `DEMO_CUSTODY_ROTATION_STUCK` | it refused both records, so it probably cannot write its store (full disk) |
+| `DEMO_CUSTODY_ROUTER_NOT_REPLACED` | the engine could not remove the old router container; remove it first |
 
 **There is no way back after acceptance.** The router stores the accepted record in
 `router-redb` at startup and refuses any older epoch; clients pin the newest record they
 have seen in the same way. Therefore:
 
+- **Use only this deploy tree or a newer one on the node after its first rotation.**
+  `rollback` of a tree without `rotate-custody` reinstalls record N; the router refuses it
+  and no device can connect.
 - Epoch N cannot be restored, not by `rollback`, not from a file backup. Never restore an
   older `router-redb` volume for this purpose: clients that saw N+1 would refuse the node.
 - The only older part that stays valid is the old proxy seed, under the N+1 record and
