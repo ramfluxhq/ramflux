@@ -55,6 +55,18 @@ pub(crate) fn is_sender_lease_expired(error: &SdkError) -> bool {
     matches!(error, SdkError::InboundRejected(reason) if reason == SENDER_LEASE_EXPIRED_REASON)
 }
 
+const SENDER_WITHDRAWN_REASON: &str = "sender device is revoked or re-keyed by its signed record";
+
+/// The final refusal of a device that a verified signed record revokes or re-keys. Unlike a
+/// sender that is only absent from a manifest, this also ends an entry that already waits.
+pub(crate) fn sender_withdrawn() -> SdkError {
+    SdkError::InboundRejected(SENDER_WITHDRAWN_REASON.to_owned())
+}
+
+pub(crate) fn is_sender_withdrawn(error: &SdkError) -> bool {
+    matches!(error, SdkError::InboundRejected(reason) if reason == SENDER_WITHDRAWN_REASON)
+}
+
 pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
     match error {
         SdkError::DirectoryAuthorityUnavailable { source, .. } => deterministic(source),

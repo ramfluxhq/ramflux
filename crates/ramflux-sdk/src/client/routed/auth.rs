@@ -216,30 +216,43 @@ impl RamfluxClient {
 
     /// The refusal for a sender the freshly fetched manifest does not list. The node leaves out
     /// a device whose lease ran out, and the primary can still renew it, so an authentic entry
-    /// of such a device waits. Every other absent sender keeps the final refusal. Neither
-    /// result authorizes the entry.
+    /// of such a device waits. A device the fetched signed record revokes or re-keys is refused
+    /// with that proof; every other absent sender keeps the plain final refusal. No result
+    /// authorizes the entry.
     fn absent_sender_refusal(
         &self,
         entry: &GatewayInboxEntry,
         manifest: &crate::prekey::SdkDeviceManifestResponse,
         commitment: &str,
     ) -> Result<SdkError, SdkError> {
+        // The fetched head can be newer than the cached one. Revocations and device epochs only
+        // move forward, so any verified record is proof of them, whatever its own age.
+        let fetched = manifest
+            .custody
+            .as_deref()
+            .and_then(|native| Self::authenticate_custody_manifest(native, commitment).ok());
+        if fetched
+            .as_ref()
+            .is_some_and(|record| record.revoked_ids().contains(&entry.envelope.source_device_id))
+        {
+            return Ok(crate::client::inbox_failure::sender_withdrawn());
+        }
         let known = match self.expired_lease_sender(entry) {
             Ok(Some(known)) => known,
             Err(error @ SdkError::Storage(_)) => return Err(error),
             Ok(None) | Err(_) => return Ok(invalid(ABSENT_SENDER)),
         };
-        // The fetched head can be newer than the cached one: a device it revokes, removes or
-        // re-keys is final at once.
-        let listed = manifest
-            .custody
-            .as_deref()
-            .and_then(|native| Self::authenticate_custody_manifest(native, commitment).ok())
-            .is_some_and(|fetched| {
-                active_message_branch(&fetched, &known.reference).is_some_and(|branch| {
-                    branch.branch_signing_public_key == known.signing_public_key
-                })
-            });
+        let Some(fetched) = fetched else {
+            return Ok(invalid(ABSENT_SENDER));
+        };
+        if fetched.envelope().body.devices.iter().any(|device| {
+            device.device_id == known.reference.device_id
+                && device.device_epoch > known.reference.device_epoch
+        }) {
+            return Ok(crate::client::inbox_failure::sender_withdrawn());
+        }
+        let listed = active_message_branch(&fetched, &known.reference)
+            .is_some_and(|branch| branch.branch_signing_public_key == known.signing_public_key);
         Ok(if listed {
             crate::client::inbox_failure::sender_lease_expired()
         } else {
@@ -301,6 +314,92 @@ impl RamfluxClient {
             identity,
             reference,
             signing_public_key: branch.branch_signing_public_key.clone(),
+        }))
+    }
+
+    /// True when the last verified signed record of the sender's root revokes the device that
+    /// `entry` names. A record cannot drop a device without revoking it. `false` is no
+    /// statement about the device.
+    ///
+    /// # Errors
+    /// Returns storage errors; evidence that cannot be read is no proof.
+    pub(crate) fn sender_device_revoked(
+        &self,
+        entry: &GatewayInboxEntry,
+    ) -> Result<bool, SdkError> {
+        let Some(identity) = proven(
+            self.inbound_device_reference(entry)
+                .and_then(|reference| self.device_identity(&reference)),
+        )?
+        else {
+            return Ok(false);
+        };
+        if self
+            .account_db()?
+            .load_actor_state::<bool>(&Self::device_revocation_key(&identity))?
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+        let authority = proven(
+            crate::custody::network_now()
+                .and_then(|now| self.current_custody_authority(identity.root_commitment(), now)),
+        )?
+        .flatten();
+        Ok(authority.is_some_and(|record| record.revoked_ids().contains(identity.device_id())))
+    }
+
+    /// True when the sender of an entry held since `first_seen` can no longer be accepted: the
+    /// contact was removed or blocked, or the verified head fetched since then lists the device
+    /// with a key that did not sign the entry. `false` is no statement about the sender.
+    ///
+    /// # Errors
+    /// Returns storage errors; evidence that cannot be read is no proof.
+    pub(crate) fn held_sender_closed(
+        &self,
+        entry: &GatewayInboxEntry,
+        first_seen: i64,
+    ) -> Result<bool, SdkError> {
+        // The contact check must not need the sender's record: removing a contact can drop it.
+        let Some((root, device_id)) =
+            proven(self.inbound_device_reference(entry).and_then(|reference| {
+                Ok(ramflux_protocol::parse_qualified_device_id(&reference)?)
+            }))?
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        if self
+            .account_db()?
+            .friend_link_for_peer(&root)?
+            .is_some_and(|link| crate::client::own_contact::contact_link_restricted(&link))
+        {
+            return Ok(true);
+        }
+        // An older head can list the key the device used before the one that signed the entry.
+        if !self.custody_head_observed_after(&root, first_seen) {
+            return Ok(false);
+        }
+        let authority = proven(
+            crate::custody::network_now()
+                .and_then(|now| self.current_custody_authority(&root, now)),
+        )?
+        .flatten();
+        Ok(authority.is_some_and(|record| {
+            record
+                .envelope()
+                .body
+                .devices
+                .iter()
+                .find(|device| device.device_id == device_id)
+                .and_then(|device| device.branch_certificate.as_ref())
+                .is_some_and(|certificate| {
+                    ramflux_protocol::verify_envelope_sender_signature(
+                        &entry.envelope,
+                        &certificate.body.branch_signing_public_key,
+                    )
+                    .is_err()
+                })
         }))
     }
 
@@ -386,6 +485,15 @@ impl RamfluxClient {
             return Err(invalid("X3DH initiator differs from verified device identity"));
         }
         Ok(())
+    }
+}
+
+/// Evidence that cannot be read proves nothing; only a storage fault stays an error.
+fn proven<T>(evidence: Result<T, SdkError>) -> Result<Option<T>, SdkError> {
+    match evidence {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ SdkError::Storage(_)) => Err(error),
+        Err(_) => Ok(None),
     }
 }
 

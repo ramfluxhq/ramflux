@@ -15,7 +15,7 @@ use crate::bus::sync_driver::source::failure::SourceFailure;
 use crate::client::application_outbox::{Admit, AdmitRequest, ApplicationOutbox};
 use crate::client::inbox_failure::{
     MlsDisposition, SENDER_LEASE_EXPIRED, deterministic, expired_lease_policy,
-    is_sender_lease_expired, verified_failure_policy, wire_signature_error,
+    is_sender_lease_expired, is_sender_withdrawn, verified_failure_policy, wire_signature_error,
 };
 use crate::client::reply_outbox::{MARKER, ReplyOutbox};
 use crate::prelude::*;
@@ -846,19 +846,30 @@ fn admit_failure(
     let resting =
         run_fenced(account.client.account_db()?, handle_generation(), turn, |tx, expected| {
             let _ = expected;
-            let key = match tx.work_admission_key(sequence)? {
-                Some(existing) => existing,
-                None => computed.to_owned(),
-            };
+            let work = tx.work_admission_key(sequence)?;
+            let retained = work.is_some();
+            let key = work.unwrap_or_else(|| computed.to_owned());
             // Leftover persist-without-cover re-opens held W1; a still-retryable
             // outcome must keep the original backoff. Re-deferring from wall-clock
             // `now` would make the row due immediately on the next group.receive.
-            if !tx.account().has_inbox_retry(&key)? {
+            let held = tx.account().has_inbox_retry(&key)?;
+            let client = &account.client;
+            let ended = held
+                && retained
+                && (matches!(hold, Hold::Ended)
+                    || expiry_hold::sender_ended(tx, client, entry, &key, kind)?);
+            if ended || !held {
                 account.client.commit_generated_refusal_pair(
                     entry,
                     &account.gateway_config.device_id,
                     error_code,
                 )?;
+            }
+            if ended {
+                expiry_hold::settle_ended(tx, sequence, &key, at)?;
+                return Ok(None);
+            }
+            if !held {
                 match SourceFailure::admit_in(
                     tx,
                     ReceiveFailure {
@@ -885,12 +896,13 @@ fn admit_failure(
                 if upgrade {
                     tx.account().set_verified_inbox_failure_policy(&key, &json, policy.policy())?;
                 }
-                tx.account().extend_trusted_inbox_hold(&key, wire_expiry)?;
+                expiry_hold::raise(tx, &key, wire_expiry, at)?;
                 if tx.account().has_inbox_retry(&key)? {
                     return Ok(Some(key));
                 }
             }
-            Ok(None)
+            let rest = held && expiry_hold::rests(tx, client, entry, &key, kind, at)?;
+            Ok(rest.then_some(key))
         })?;
     if let Some(key) = resting {
         expiry_hold::rest(&key, at);
@@ -997,6 +1009,8 @@ enum Hold {
     /// Up to the envelope's wire expiry when the source is trusted (accepted contact, own
     /// device); an untrusted source keeps the generic bound.
     ToExpiry,
+    /// No longer: a verified signed record ended the sender's device.
+    Ended,
 }
 
 type Failure = (ReceiveFailureKind, &'static str, Hold);
@@ -1068,7 +1082,8 @@ fn failure_of(
         return Ok(Some((ReceiveFailureKind::Retryable, "head_changed", Hold::Bounded)));
     }
     if let Some(code) = deterministic(error) {
-        return Ok(Some((ReceiveFailureKind::Deterministic, code, Hold::Bounded)));
+        let hold = if is_sender_withdrawn(error) { Hold::Ended } else { Hold::Bounded };
+        return Ok(Some((ReceiveFailureKind::Deterministic, code, hold)));
     }
     if crate::bus::sync_driver::inbound_failure_kind(error) == "InboundPending" {
         return parked(entry, Hold::Bounded);
