@@ -40,8 +40,8 @@ registry `.crate` files, including offline/corruption checks. `--sources-only`
 skips Cargo graph resolution; it can be combined with `--verify-upstream`.
 The dedicated PR CI job runs archive verification and the dependency libraries.
 
-Product formatting command: `cargo +1.99.0 fmt --all`, with pinned toolchain
-1.99.0 and `rustfmt 1.10.0-stable (b940084d7e 2026-09-28)`. Excluded vendor
+Product formatting command: `cargo +1.100.1 fmt --all`, with pinned toolchain
+1.100.1 and `rustfmt 1.11.0-stable (20ddd01716 2026-11-25)`. Excluded vendor
 sources are not bulk formatted. To reproduce the vendored source, extract the
 verified upstream archive, prepend `// SPDX-License-Identifier: MIT OR Apache-2.0`
 to Quinn Rust sources (MIT alone for Bytes), then apply each declared delta. Scoped later formatting commands and upstream

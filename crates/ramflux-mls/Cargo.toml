@@ -3,7 +3,7 @@ name = "ramflux-mls"
 description = "MLS (RFC 9420) foundation for ramflux: openmls with RustCrypto, account-DB storage surface, credential gate."
 version.workspace = true
 edition = "2024"
-rust-version = "1.99.0"
+rust-version = "1.100.1"
 license.workspace = true
 repository = "https://github.com/ramflux/ramflux-mls"
 

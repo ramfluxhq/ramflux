@@ -2,7 +2,7 @@
 name = "ramflux-client-model"
 version.workspace = true
 edition = "2024"
-rust-version = "1.99.0"
+rust-version = "1.100.1"
 license.workspace = true
 repository.workspace = true
 description = "Pure client presentations for native Ramflux hosts"
