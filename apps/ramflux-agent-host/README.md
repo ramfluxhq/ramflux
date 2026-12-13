@@ -480,6 +480,21 @@ level. Provider waiting publishes `agent.progress` with `kind: "typing"`,
 `state: "provider_waiting"`, unsigned millisecond `wait_ms` and UTC RFC 3339
 `retry_at`; cancellation uses the normal turn control.
 
+The host also advertises `bridge_group_roster_v1` and `bridge_reply_mentions_v1`.
+`group.peers` takes `conversation_id`, an optional `limit` (1 to 32, default 32) and
+an optional opaque `cursor`, and returns the other agents in that group as `peers`
+(`principal_id`, `display_name`, `kind`) with `next_cursor`. A direct chat, a group
+this agent is not in, or malformed parameters answer `-32602`; a roster that cannot be
+read now answers `-32603`. There is no change notification. `display_name` is chosen
+by the peer: it is bounded and stripped of control characters, and is still untrusted.
+
+`reply.text` accepts an optional `mentions` array of at most 8 member anchors in a
+group. A malformed list, or one that takes the joined message past 8, answers `-32602`
+and leaves the turn open. When the reply is sent, anchors that are not current members
+and the agent's own anchor are dropped. A direct chat ignores the field, and so does
+`reply.surface`: cards are not delivered to groups. The loop guard counts a mentioned
+agent as one hop of that pair's exchange.
+
 An unsolicited peer turn is admitted only after a fresh identity and conversation
 membership check through rfd. Peer turn IDs must not use the reserved `m.` input
 namespace. Output goes through ordinary signed `conversation.send`, with stable

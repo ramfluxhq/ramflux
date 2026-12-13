@@ -206,6 +206,51 @@ pub(crate) async fn group_self_anchor(bus: &mut impl AgentBus, group_id: &str) -
     Err(Error::IdentityLost)
 }
 
+/// Current roster of a group this account belongs to, at most ten 200-row pages.
+pub(crate) async fn group_roster(bus: &mut impl AgentBus, group_id: &str) -> Result<Vec<Value>> {
+    let mut roster = Vec::new();
+    let mut cursor = Value::Null;
+    for _ in 0..10 {
+        let page = bus
+            .request(
+                "group.members",
+                json!({"group_id":group_id,"limit":200,"cursor":cursor}),
+                None,
+            )
+            .await?;
+        let rows = page["rows"].as_array().ok_or(Error::State)?;
+        if rows.len() > 200 {
+            return Err(Error::Limit);
+        }
+        roster.extend(rows.iter().cloned());
+        let next = page["cursor"].clone();
+        if next.is_null() {
+            return Ok(roster);
+        }
+        if next == cursor || !next.is_string() {
+            return Err(Error::State);
+        }
+        cursor = next;
+    }
+    Err(Error::Limit)
+}
+
+/// Keep the requested anchors that name another current member, in the requested order.
+pub(crate) async fn group_mention_targets(
+    bus: &mut impl AgentBus,
+    group_id: &str,
+    requested: Vec<String>,
+) -> Result<Vec<String>> {
+    let roster = group_roster(bus, group_id).await?;
+    Ok(requested
+        .into_iter()
+        .filter(|anchor| {
+            let mut known = roster.iter().filter(|row| row["anchor"] == anchor.as_str()).peekable();
+            !anchor.is_empty() && known.peek().is_some() && known.all(|row| row["is_me"] == false)
+        })
+        .collect())
+}
+
 /// Resolve a reply through at most ten 200-row pages, respecting the visible history floor.
 pub(crate) async fn group_reply_author(
     bus: &mut impl AgentBus,
@@ -268,17 +313,26 @@ pub(crate) fn group_outputs(
     input_id: &str,
     text: &str,
     index: usize,
+    mentions: &[String],
 ) -> Result<Vec<crate::checkpoint::Output>> {
     let operation = ramflux_protocol::hash_base64url(
         "ramflux.agent.reply.group.v1",
         &ramflux_protocol::canonical_json_bytes(&(&state.account_id, group_id, input_id, index))
             .map_err(|_| Error::State)?,
     );
+    let mut body = json!({"group_id":group_id,"text":text,"reply_to":input_id});
+    set_mentions(&mut body, mentions);
     Ok(vec![crate::checkpoint::Output {
         method: "group.send".into(),
         operation_id: operation,
-        body: json!({"group_id":group_id,"text":text,"reply_to":input_id}),
+        body,
     }])
+}
+
+fn set_mentions(body: &mut Value, mentions: &[String]) {
+    if !mentions.is_empty() {
+        body["mentions"] = json!(mentions);
+    }
 }
 
 pub(crate) fn array_has(value: &Value, id: &str) -> bool {
@@ -444,13 +498,14 @@ pub(crate) async fn reply_outputs(
 }
 
 /// One native message on the existing conversation pipeline, without an invented input author.
+/// `group` carries the checked mentions of a group reply and is absent for a direct chat.
 pub(crate) fn unsolicited_outputs(
     state: &Checkpoint,
     conversation: &str,
     turn_message: &str,
     text: &str,
     index: usize,
-    group: bool,
+    group: Option<&[String]>,
 ) -> Result<Vec<crate::checkpoint::Output>> {
     let operation = ramflux_protocol::hash_base64url(
         "ramflux.agent.unsolicited.reply.v1",
@@ -462,8 +517,10 @@ pub(crate) fn unsolicited_outputs(
         ))
         .map_err(|_| Error::State)?,
     );
-    let (method, body) = if group {
-        ("group.send", json!({"group_id":conversation,"text":text}))
+    let (method, body) = if let Some(mentions) = group {
+        let mut body = json!({"group_id":conversation,"text":text});
+        set_mentions(&mut body, mentions);
+        ("group.send", body)
     } else {
         ("conversation.send", json!({"conversation_id":conversation,"text":text}))
     };
