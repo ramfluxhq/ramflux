@@ -852,13 +852,13 @@ fn admit_failure(
             // Leftover persist-without-cover re-opens held W1; a still-retryable
             // outcome must keep the original backoff. Re-deferring from wall-clock
             // `now` would make the row due immediately on the next group.receive.
-            let held = tx.account().has_inbox_retry(&key)?;
+            let waiting = tx.account().has_inbox_retry(&key)?;
             let client = &account.client;
-            let ended = held
+            let ended = waiting
                 && retained
                 && (matches!(hold, Hold::Ended)
                     || expiry_hold::sender_ended(tx, client, entry, &key, kind)?);
-            if ended || !held {
+            if ended || !waiting {
                 account.client.commit_generated_refusal_pair(
                     entry,
                     &account.gateway_config.device_id,
@@ -869,7 +869,7 @@ fn admit_failure(
                 expiry_hold::settle_ended(tx, sequence, &key, at)?;
                 return Ok(None);
             }
-            if !held {
+            if !waiting {
                 match SourceFailure::admit_in(
                     tx,
                     ReceiveFailure {
@@ -901,7 +901,7 @@ fn admit_failure(
                     return Ok(Some(key));
                 }
             }
-            let rest = held && expiry_hold::rests(tx, client, entry, &key, kind, at)?;
+            let rest = waiting && expiry_hold::rests(tx, client, entry, &key, kind, at)?;
             Ok(rest.then_some(key))
         })?;
     if let Some(key) = resting {
