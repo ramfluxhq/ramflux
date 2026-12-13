@@ -314,6 +314,27 @@ impl<E: EngineProvider> AgentHost<E> {
         Ok(())
     }
 
+    /// Mentions of the reply being sent, reduced to other current members of the group.
+    /// A roster this account may no longer read costs the mentions, never the reply text.
+    pub(crate) async fn group_reply_mentions(
+        &mut self,
+        bus: &mut impl AgentBus,
+        group: &str,
+        message: &str,
+    ) -> Result<Vec<String>> {
+        let requested = self.engine.reply_mentions(group, message)?;
+        if requested.is_empty() {
+            return Ok(requested);
+        }
+        match participant::group_mention_targets(bus, group, requested).await {
+            Err(error) if !error.stops_host() && !matches!(error, Error::Bus | Error::Resync) => {
+                eprintln!("agent host sent a group reply without mentions: {error}");
+                Ok(Vec::new())
+            }
+            result => result,
+        }
+    }
+
     pub(crate) async fn group_self_anchor(
         &mut self,
         bus: &mut impl AgentBus,

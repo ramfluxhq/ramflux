@@ -7,6 +7,7 @@ use super::{
     engine::attach,
     objects::Objects,
     outbox::Journal,
+    peers::{self, Peers},
     wire::{self, Frame, Id},
 };
 use crate::{BridgeAuthorization, BridgeConfig, Error, Result};
@@ -34,12 +35,14 @@ pub(super) const REQUIRED_PEER_CAPABILITIES: [&str; 8] = [
     "bridge_approval_outcome_v1",
     "bridge_agent_runtime_v1",
 ];
-const HOST_CAPABILITIES: [&str; 5] = [
+const HOST_CAPABILITIES: [&str; 7] = [
     "bridge_v1",
     "bridge_object_ref_v1",
     "turn_status_provider_waiting_v1",
     "bridge_unsolicited_turn_v1",
     "bridge_attachment_refused_v1",
+    "bridge_group_roster_v1",
+    "bridge_reply_mentions_v1",
 ];
 pub(super) const OPTIONAL_PEER_CAPABILITIES: [&str; 5] = [
     "bridge_terminal_replay_v1",
@@ -175,10 +178,18 @@ async fn prepare_incoming(
     frame: &Frame,
     writer: &mut OwnedWriteHalf,
     diagnostics: &mut Diagnostics,
+    peers: &mut Peers,
 ) -> Result<bool> {
     let Some(method) = frame.method.as_deref() else {
         return Ok(true);
     };
+    if method == peers::METHOD {
+        if let Some(refused) = peers.start(journal, frame) {
+            write(writer, &refused).await?;
+            diagnostics.answered(&frame.id);
+        }
+        return Ok(false);
+    }
     let params = frame.params.as_ref().ok_or(Error::EngineRejected)?;
     if (super::unsolicited::handles(method)
         || matches!(method, "approval.request" | "approval.resolved"))
@@ -199,7 +210,8 @@ async fn prepare_incoming(
         diagnostics.answered(&frame.id);
         return Ok(false);
     }
-    match super::unsolicited::admit(journal, method, params).await {
+    let admitted = super::unsolicited::admit(journal, method, params).await;
+    match admitted.and_then(|()| super::mentions::check(journal, method, params)) {
         Ok(()) => Ok(true),
         Err(Error::Unauthorized | Error::EngineRejected | Error::Limit) => {
             write(writer, &wire::answer(&frame.id, Some(-32602))).await?;
@@ -231,6 +243,7 @@ async fn session(
     let mut reader = BufReader::new(read);
     let mut partial = wire::Reader::default();
     let (file_tx, mut file_rx) = tokio::sync::mpsc::channel::<attach::Completion>(2);
+    let mut peers = Peers::default();
     let mut pending = BTreeMap::new();
     let mut ready = false;
     let mut last_ping = Instant::now();
@@ -253,6 +266,11 @@ async fn session(
                 write(&mut writer, &result).await?;
                 diagnostics.answered(&completion.id);
             }
+            Some(done) = peers.next(), if !peers.is_empty() => {
+                let (id, reply) = done?;
+                write(&mut writer, &reply).await?;
+                diagnostics.answered(&id);
+            }
             bytes = partial.read(&mut reader) => {
                 let result = match bytes {
                     Ok(wire::ReadFrame::Normal(bytes)) => Frame::parse(&bytes),
@@ -263,7 +281,7 @@ async fn session(
                             super::unsolicited::log_frame(&frame.method, &params, "refused", "other");
                         }
                         attach::refuse_oversized(journal, &frame)?;
-                        let code = (frame.method == "reply.attachment").then_some(-32602);
+                        let code = matches!(frame.method.as_str(), "reply.attachment" | peers::METHOD).then_some(-32602);
                         write(&mut writer, &wire::answer(&frame.id, code)).await?;
                         diagnostics.answered(&frame.id);
                         // Host request watchdogs exclude time spent draining an oversized frame.
@@ -284,7 +302,7 @@ async fn session(
                 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
                 super::tap::record("prx_to_host", &frame.raw)?;
                 if frame.method.is_some() { diagnostics.received(&frame.id, frame.params.as_ref().ok_or(Error::EngineRejected)?); }
-                if !prepare_incoming(journal, &frame, &mut writer, diagnostics).await? { continue; }
+                if !prepare_incoming(journal, &frame, &mut writer, diagnostics, &mut peers).await? { continue; }
                 if attach::dispatch(journal, &mut frame, &file_tx)? { continue; }
                 if let Some(method) = frame.method.as_deref() {
                     incoming(&mut writer, journal, diagnostics, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;

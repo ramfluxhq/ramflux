@@ -1041,8 +1041,7 @@ mod tests {
                     while !shutdown.is_cancelled() {
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    // Model one in-flight send; cancellation cannot interrupt that send.
-                    std::thread::sleep(Duration::from_millis(25));
+                    // Model one in-flight send: it still completes after the cancellation.
                     Ok("delivered".into())
                 })
             });

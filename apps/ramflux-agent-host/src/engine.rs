@@ -344,6 +344,12 @@ pub trait EngineProvider {
     fn reply_index(&self, _conversation: &str, _message: &str) -> Result<usize> {
         Ok(0)
     }
+    /// Mentions asked for by the reply that [`Self::reply_index`] names, not yet roster-checked.
+    /// # Errors
+    /// Returns a checkpoint error when the engine cannot read its output journal.
+    fn reply_mentions(&self, _conversation: &str, _message: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
     /// Atomically transfer a durable engine event into the runner's exact write-ahead output.
     /// # Errors
     /// Returns a checkpoint failure; false requests the ordinary runner save path.

@@ -9,9 +9,11 @@ mod diagnostics;
 mod engine;
 mod hash;
 pub(crate) mod map_in;
+mod mentions;
 mod object_lifecycle;
 mod objects;
 mod outbox;
+mod peers;
 mod progress;
 mod surface;
 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
