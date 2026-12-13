@@ -27,6 +27,7 @@ const INPUTS: &[&str] = &[
     "WITNESS_UID",
     "REGISTERED_NODES_FILE",
     "AUTH_NODE_RATE_PER_MIN",
+    "STATUS_FILE",
 ];
 
 /// Per-node-key admissions per 60 s at the witness: 10x the per-prefix lookup limit (120).
@@ -136,6 +137,8 @@ pub struct WitnessPeer {
 pub struct DirectoryConfig {
     pub center: CenterPin,
     pub role: DirectoryRole,
+    /// Optional aggregate status file of a centre or witness.
+    pub status_file: Option<PathBuf>,
 }
 
 impl DirectoryConfig {
@@ -183,6 +186,7 @@ impl DirectoryConfig {
         }
         let registered_nodes = values.remove("REGISTERED_NODES_FILE").map(PathBuf::from);
         let node_rate = values.remove("AUTH_NODE_RATE_PER_MIN");
+        let status_file = values.remove("STATUS_FILE").map(PathBuf::from);
         let mut take =
             |key| values.remove(key).ok_or_else(|| named(key, None, "config_incomplete"));
         let role = take("ROLE")?;
@@ -260,8 +264,30 @@ impl DirectoryConfig {
         {
             require(database != &peer.socket && center.ca_file != peer.socket, "config_paths")?;
         }
-        Ok(Some(Self { center, role }))
+        if let Some(file) = &status_file {
+            validate_status_file(file, &center, &role)?;
+        }
+        Ok(Some(Self { center, role, status_file }))
     }
+}
+
+/// The status file lives in a directory of its own: that directory is shared with a reader, and
+/// the writer replaces files in it.
+fn validate_status_file(file: &Path, center: &CenterPin, role: &DirectoryRole) -> Result<()> {
+    validate_path(file).map_err(|_| named("STATUS_FILE", None, "config_path"))?;
+    let used = match role {
+        DirectoryRole::Home { .. } => {
+            return Err(named("STATUS_FILE", None, "config_foreign_role"));
+        }
+        DirectoryRole::Center { primary, witness } => vec![primary, &witness.socket],
+        DirectoryRole::Witness { database, peer, registered_nodes, .. } => {
+            vec![database, &peer.socket, registered_nodes]
+        }
+    };
+    if used.into_iter().chain([&center.ca_file]).any(|path| path.parent() == file.parent()) {
+        return Err(named("STATUS_FILE", None, "status_directory_shared"));
+    }
+    Ok(())
 }
 
 fn witness_peer(socket: String, center_uid: &str, witness_uid: &str) -> Result<WitnessPeer> {

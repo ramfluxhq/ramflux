@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! One-request QUIC adapter. Only the witness actor can write account response bytes.
-use super::{Result, directory, error, refuse, source::Sources, tcp, tls, wire};
+use super::{Result, directory, error, refuse, source::Sources, status::Status, tcp, tls, wire};
 use rustls::pki_types::CertificateDer;
 use std::{
     net::SocketAddr,
@@ -61,6 +61,16 @@ impl Drop for Writer {
 pub struct Admission {
     pub slots: Arc<Semaphore>,
     pub sources: Arc<Sources>,
+    pub status: Option<Arc<Status>>,
+}
+
+impl Admission {
+    fn refuse(&self, incoming: quinn::Incoming) {
+        incoming.refuse();
+        if let Some(status) = &self.status {
+            status.connection_dropped();
+        }
+    }
 }
 
 pub fn start(
@@ -71,7 +81,6 @@ pub fn start(
     sender: mpsc::SyncSender<tcp::Incoming>,
     admission: Admission,
 ) -> Result<()> {
-    let Admission { slots, sources } = admission;
     let receive_window = u32::try_from(directory::MAX_REPORT_BYTES + 65_536)?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -98,8 +107,8 @@ pub fn start(
                     Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                     incoming = endpoint.accept() => {
                         let Some(incoming) = incoming else { break; };
-                        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { incoming.refuse(); continue; };
-                        if !sources.admit(incoming.remote_address().ip()) { incoming.refuse(); continue; }
+                        let Ok(permit) = Arc::clone(&admission.slots).try_acquire_owned() else { admission.refuse(incoming); continue; };
+                        if !admission.sources.admit(incoming.remote_address().ip()) { admission.refuse(incoming); continue; }
                         let node = node.clone(); let sender = sender.clone();
                         tasks.spawn(async move {
                             let _permit = permit;

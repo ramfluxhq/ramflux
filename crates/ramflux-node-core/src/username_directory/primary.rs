@@ -10,6 +10,14 @@ use ramflux_protocol::username_directory as w;
 use redb::ReadableTable;
 use std::path::Path;
 
+/// Global directory totals at the projection's head. They identify no account, name or home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryCounts {
+    pub active_names: u64,
+    pub held_names: u64,
+    pub root_slots: u64,
+}
+
 pub struct PrimaryProjection {
     db: redb::Database,
     writer: WriterIdentity,
@@ -305,5 +313,21 @@ impl PrimaryProjection {
         require(self.complete && self.rebuilding.is_none(), "primary_unpublished")?;
         super::fixed(root)?;
         ImagePlan::new(&self.db).root(root)
+    }
+
+    /// A counter without a row was never incremented, so its total is zero.
+    /// # Errors
+    /// Refuses reads during an unfinished rebuild or on storage corruption.
+    pub fn counts(&self) -> Result<DirectoryCounts> {
+        require(self.complete && self.rebuilding.is_none(), "primary_unpublished")?;
+        let plan = ImagePlan::new(&self.db);
+        let total = |metric| -> Result<u64> {
+            Ok(plan.counter(&w::CounterKey::Global { metric })?.map_or(0, |row| row.value))
+        };
+        Ok(DirectoryCounts {
+            active_names: total(w::Metric::ActiveNames)?,
+            held_names: total(w::Metric::HeldNames)?,
+            root_slots: total(w::Metric::RootSlots)?,
+        })
     }
 }
