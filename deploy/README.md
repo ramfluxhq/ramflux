@@ -1103,7 +1103,10 @@ create the demo state and discovery identity with the normal `up` procedure abov
 without custody it prints the warning above and leaves accounts pending. Then
 provision custody and run `up` again with the same operator settings.
 `rf node custody-init` and `rf node custody-renew` are local operator
-commands: they do not connect to a daemon or a remote node.
+commands: they do not connect to a daemon or a remote node. On Linux `rf` still refuses
+with `socket_path_required` when it has neither `--socket` nor an absolute
+`XDG_RUNTIME_DIR`, as in a root shell. Both examples below therefore name a socket
+path; these two commands never open or create it.
 
 Custody records use the **existing pinned discovery identity**, not a separate
 custody root. Its signing seed is already online because federation signs live
@@ -1124,7 +1127,7 @@ set -a
 . "$DEMO_DATA_DIR/identity.env"
 set +a
 DEMO_NODE_ID=${DEMO_NODE_ID:-demo.invalid}
-rf node custody-init \
+rf --socket "$DEMO_DATA_DIR/custody.sock" node custody-init \
   --node-id "$DEMO_NODE_ID" \
   --node-signing-seed "$DEMO_DATA_DIR/certs/node-identity/node-signing.key" \
   --expected-public-key "$DEMO_EXPECTED_NODE_PUBLIC_KEY" \
@@ -1184,7 +1187,7 @@ record from a previous preparation. On the server, use the demo wrapper's manage
 copy:
 
 ```sh
-rf node custody-renew \
+rf --socket "$DEMO_DATA_DIR/custody.sock" node custody-renew \
   --node-id "$DEMO_NODE_ID" \
   --node-signing-seed "$DEMO_DATA_DIR/certs/node-identity/node-signing.key" \
   --expected-public-key "$DEMO_EXPECTED_NODE_PUBLIC_KEY" \
