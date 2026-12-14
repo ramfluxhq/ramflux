@@ -659,7 +659,10 @@ async fn reconcile_receive_epoch(
         return Ok(());
     };
     let page = match engine.resume_page(0, 64).await? {
-        crate::gateway::push_resume::PageReply::Page(page) => page,
+        crate::gateway::push_resume::PageReply::Page(page) => {
+            let _ = engine.take_pending_deliveries();
+            page
+        }
         crate::gateway::push_resume::PageReply::Refused(reason) => {
             return Err(SdkError::GatewaySessionRejected(reason.as_str().into()));
         }

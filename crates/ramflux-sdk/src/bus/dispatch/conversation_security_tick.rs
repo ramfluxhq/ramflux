@@ -32,6 +32,7 @@ pub(crate) struct TickThrottle {
     status_not_before: u64,
     last_scope_sweep: u64,
     device_add_backoff: BTreeMap<(String, Vec<u8>), (u32, u64)>,
+    uninitialized_backoff: BTreeMap<Vec<u8>, u64>,
 }
 
 impl TickThrottle {
@@ -91,6 +92,26 @@ impl TickThrottle {
     fn clear_device_add_key(&mut self, key: &str) {
         self.device_add_backoff.retain(|(entry_key, _), _| entry_key != key);
     }
+
+    fn uninitialized_due(&self, conversation_id: &[u8], now: u64) -> bool {
+        self.uninitialized_backoff
+            .get(conversation_id)
+            .is_none_or(|&not_before| now >= not_before)
+    }
+
+    fn note_uninitialized_deferred(&mut self, conversation_id: &[u8], now: u64) {
+        if !self.uninitialized_backoff.contains_key(conversation_id)
+            && self.uninitialized_backoff.len() >= DEVICE_ADD_BACKOFF_CAP
+        {
+            self.uninitialized_backoff.clear();
+        }
+        self.uninitialized_backoff
+            .insert(conversation_id.to_vec(), now.saturating_add(MIN_SCOPE_SWEEP_SECONDS));
+    }
+
+    fn clear_uninitialized(&mut self, conversation_id: &[u8]) {
+        self.uninitialized_backoff.remove(conversation_id);
+    }
 }
 
 pub(super) async fn tick_scopes(
@@ -107,13 +128,22 @@ pub(super) async fn tick_scopes(
     let rows = scopes(&account.client)?;
     let mut skipped = false;
     if account.mls_tick.status_allowed(now) {
+        let kv = open_kv(&account.client)?;
+        let store = ConvStore::new(&kv);
         let any_lost = rows.iter().any(|row| {
             scope_of_row(&account.client, row)
                 .is_some_and(|scope| local_scope_lost(&account.client, &scope).unwrap_or(false))
         });
+        let any_uninitialized = rows.iter().any(|row| {
+            scope_of_row(&account.client, row).is_some_and(|scope| {
+                account.mls_tick.uninitialized_due(&scope.conversation_id, now)
+                    && matches!(store.get(&scope.conversation_id), Ok(None))
+            })
+        });
         let sweep_due = daily
             || context.custody_head_changed
             || any_lost
+            || any_uninitialized
             || account.mls_tick.scope_sweep_due(now, rows.len());
         if sweep_due && !rows.is_empty() {
             account.mls_tick.note_scope_sweep(now);
@@ -123,7 +153,13 @@ pub(super) async fn tick_scopes(
                 // One scope's refusal (orderer error, fork) never stops the others,
                 // except an anchor-wide status rate limit which stops the remaining scopes.
                 let step = ScopeTick { scope: &scope, quiet, daily, now, context };
-                if let Err(error) = tick_scope(account, engine, &step).await {
+                let tick_result = tick_scope(account, engine, &step).await;
+                if store.get(&scope.conversation_id)?.is_some() {
+                    account.mls_tick.clear_uninitialized(&scope.conversation_id);
+                } else {
+                    account.mls_tick.note_uninitialized_deferred(&scope.conversation_id, now);
+                }
+                if let Err(error) = tick_result {
                     skipped = true;
                     if let Some(secs) = order::status_retry_after(&error) {
                         account.mls_tick.note_status_rate_limited(now, secs);
@@ -143,7 +179,9 @@ pub(super) async fn tick_scopes(
         skipped = true;
     }
     drain_device_adds(account, engine).await?;
-    clear_custody(&account.client)?;
+    if context.custody_head_changed && !skipped {
+        clear_custody(&account.client)?;
+    }
     if daily && !skipped {
         mark_daily(&account.client, now_unix_timestamp())?;
         drain_pin_sync(account)?;
@@ -395,7 +433,7 @@ async fn add_device_to_scope(
     let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
     let runtime = crate::mls::MlsRuntime::open_for(client, &peers)?;
     let store = ConvStore::new(runtime.mls().kv());
-    let Some(state) = store.get(&scope.conversation_id)? else { return Ok(true) };
+    let Some(state) = store.get(&scope.conversation_id)? else { return Ok(false) };
     if state.removed {
         return Ok(true);
     }

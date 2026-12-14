@@ -70,6 +70,9 @@ pub(super) async fn run(
                 }
                 return HostExit::Retired(reason);
             }
+            if matches!(engine.mode, crate::gateway::session_push::SessionMode::Push { .. }) {
+                let _ = engine.take_pending_deliveries();
+            }
             if handle.resync_needed() {
                 handle.shared.receive_wake.notify_one();
             }
@@ -91,6 +94,9 @@ pub(super) async fn run(
                 if let Err(error)=result {
                     tracing::debug!(%error,"resident gateway read ended");
                     return HostExit::Retired(engine.terminal_reason.unwrap_or(DisconnectReason::Transport));
+                }
+                if matches!(engine.mode, crate::gateway::session_push::SessionMode::Push { .. }) {
+                    let _ = engine.take_pending_deliveries();
                 }
                 super::worker::publish_metadata(handle,engine);
                 if handle.resync_needed() {handle.shared.receive_wake.notify_one();}

@@ -65,8 +65,12 @@ fn capture(account: &LocalBusAccountState) -> Result<ReceiveTurn, SdkError> {
 }
 
 async fn resume(account: &mut LocalBusAccountState, after: u64) -> Result<ResumePage, SdkError> {
-    match engine(account)?.resume_page(after, super::PAGE_LIMIT).await? {
-        PageReply::Page(page) => Ok(*page),
+    let eng = engine(account)?;
+    match eng.resume_page(after, super::PAGE_LIMIT).await? {
+        PageReply::Page(page) => {
+            let _ = eng.take_pending_deliveries();
+            Ok(*page)
+        }
         PageReply::Refused(reason) => Err(SdkError::GatewaySessionRejected(reason.as_str().into())),
     }
 }

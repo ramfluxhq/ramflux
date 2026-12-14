@@ -97,6 +97,47 @@ impl SessionClient {
             self.generation,
         ))
     }
+    /// Submits an envelope using a fresh per-attempt deadline and frame budget.
+    pub(crate) fn submit_envelope_with_budget(
+        &mut self,
+        envelope: ramflux_protocol::Envelope,
+        target_node: Option<String>,
+        budget: std::time::Duration,
+    ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
+        struct FrameBudgetGuard<'a> {
+            slot: &'a mut std::time::Duration,
+            saved: std::time::Duration,
+        }
+        impl Drop for FrameBudgetGuard<'_> {
+            fn drop(&mut self) {
+                *self.slot = self.saved;
+            }
+        }
+        let deadline = Instant::now() + budget;
+        Box::pin(self.handle.call_class_generation(
+            move |engine| {
+                Box::pin(async move {
+                    let saved = engine.frame_timeout;
+                    if budget > saved {
+                        engine.frame_timeout = budget;
+                    }
+                    let _guard = FrameBudgetGuard { slot: &mut engine.frame_timeout, saved };
+                    let mut extras = crate::gateway::engine::CallSubmitExtras::from_intent(None);
+                    extras.target_node = target_node;
+                    match engine.submit_envelope_classified_with_intent(envelope, extras).await? {
+                        Ok(entry) => Ok(entry),
+                        Err(refusal) => Err(crate::SdkError::GatewaySessionRejected(
+                            refusal.reason().to_owned(),
+                        )),
+                    }
+                })
+            },
+            deadline,
+            self.generation,
+            self.class,
+            Some(budget),
+        ))
+    }
     #[cfg(test)]
     pub(crate) fn submit_correlated_call(
         &mut self,

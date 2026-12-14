@@ -668,9 +668,9 @@ pub(crate) async fn submit(outbox: Outbox, mut engines: Vec<SessionClient>) -> L
         .collect::<Vec<_>>();
     let (peers, mut engines): (Vec<_>, Vec<_>) =
         super::conversation_send::join_in_order(submits).await.into_iter().unzip();
-    let every = peers.len() == outbox.copies.len() && peers.iter().all(Result::is_ok);
+    let deliver_siblings = outbox.copies.is_empty() || peers.iter().any(Result::is_ok);
     for (copy, mut engine) in outbox.siblings.iter().zip(own) {
-        if every && !expired {
+        if deliver_siblings && !expired {
             match submit_one(&mut engine, copy.envelope.clone(), copy.node.clone(), expires_at)
                 .await
             {
@@ -695,7 +695,7 @@ async fn submit_one(
     for attempt in 0..2 {
         let (outcome, timed_out) = match tokio::time::timeout(
             limit,
-            engine.submit_envelope_with_cost(envelope.clone(), None, node.clone()),
+            engine.submit_envelope_with_budget(envelope.clone(), node.clone(), limit),
         )
         .await
         {
@@ -722,6 +722,9 @@ fn is_submit_timeout(error: &SdkError) -> bool {
         }
         SdkError::Transport(ramflux_transport::TransportError::Quic(reason)) => {
             reason.contains("deadline") || reason.contains("timed out")
+        }
+        SdkError::GatewaySessionRejected(reason) => {
+            reason.contains("timed out") || reason.contains("deadline")
         }
         _ => false,
     }
