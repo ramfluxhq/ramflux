@@ -97,6 +97,7 @@ struct Applied {
 }
 
 /// One batch of candidate routes sent in a single central handoff request.
+#[derive(Clone, Copy)]
 struct ReplyBatch<'a> {
     entry: &'a NotifyQueueEntry,
     class: CentralClass,
