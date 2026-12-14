@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
 use crate::{RouterAsyncMeshClient, RouterMeshClient};
 
 const ROUTER_ASYNC_ENDPOINT_ENV: &str = "RAMFLUX_ROUTER_ASYNC_ENDPOINT";
@@ -214,8 +219,7 @@ const MAX_CA_PEM_BYTES: usize = 64 * 1024;
 const MAX_CA_PEM_READ_BYTES: u64 = 64 * 1024 + 1;
 
 fn gateway_notify_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
-    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
-        std::sync::OnceLock::new();
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -228,8 +232,14 @@ fn gateway_notify_runtime() -> Result<&'static tokio::runtime::Runtime, String> 
     }
 }
 
-fn read_gateway_ca_pem(path: &std::path::Path) -> Result<String, String> {
-    use std::io::Read;
+fn read_gateway_ca_pem(path: &Path) -> Result<String, String> {
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(path)
+    {
+        return Ok(cached.clone());
+    }
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut ca_pem = String::new();
     file.take(MAX_CA_PEM_READ_BYTES)
@@ -237,6 +247,12 @@ fn read_gateway_ca_pem(path: &std::path::Path) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
     if ca_pem.len() > MAX_CA_PEM_BYTES {
         return Err("mesh CA cert exceeds 64 KiB".to_owned());
+    }
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), ca_pem.clone());
     }
     Ok(ca_pem)
 }
@@ -301,23 +317,13 @@ pub(crate) fn notify_gateway_federated_deliver(
     let endpoint = gateway_endpoint.to_owned();
     let tls = router.tls.clone();
     let payload = request.clone();
-    let outcome = if tokio::runtime::Handle::try_current().is_ok() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if let Err(error) = std::thread::Builder::new().name("fed-gw-notify".into()).spawn(move || {
-            let _ = tx.send(runtime.block_on(post_gateway_federated_deliver(
-                endpoint, tls, ca_pem, payload,
-            )));
-        }) {
-            Err(error.to_string())
-        } else {
-            match rx.recv_timeout(GATEWAY_NOTIFY_TIMEOUT + std::time::Duration::from_secs(1)) {
-                Ok(outcome) => outcome,
-                Err(error) => Err(error.to_string()),
-            }
-        }
-    } else {
-        runtime.block_on(post_gateway_federated_deliver(endpoint, tls, ca_pem, payload))
-    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    runtime.spawn(async move {
+        let _ = tx.send(post_gateway_federated_deliver(endpoint, tls, ca_pem, payload).await);
+    });
+    let outcome = rx
+        .recv_timeout(GATEWAY_NOTIFY_TIMEOUT + std::time::Duration::from_secs(1))
+        .unwrap_or_else(|error| Err(error.to_string()));
     match outcome {
         Ok(reply) => {
             tracing::debug!(

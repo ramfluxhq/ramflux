@@ -967,6 +967,7 @@ pub(crate) fn ensure_receive_target_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     mod outbound_migration;
 
@@ -1606,7 +1607,11 @@ mod tests {
             let status = std::process::Command::new("openssl").args(&args).status()?;
             assert!(status.success(), "openssl CA command failed: {status}");
         }
-        let pem = std::fs::read_to_string(&ca_cert)?;
+        let mut pem = String::new();
+        std::fs::File::open(&ca_cert)?.take(65_537).read_to_string(&mut pem)?;
+        if pem.len() > 65_536 {
+            return Err("test CA cert exceeds 64 KiB".into());
+        }
         Ok((ca_cert, ca_key, pem))
     }
 

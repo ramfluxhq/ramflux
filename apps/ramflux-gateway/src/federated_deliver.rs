@@ -144,6 +144,7 @@ pub(crate) async fn handle(
 mod tests {
     use super::*;
 
+    use std::io::Read;
     use std::path::Path;
     use std::process::Command;
     use std::time::Duration;
@@ -195,7 +196,10 @@ mod tests {
             "-subj",
             "/CN=Ramflux Gateway Federated Deliver Test CA",
         ])?;
-        Ok(TestCa { pem: std::fs::read_to_string(&ca_cert)?, cert: ca_cert, key: ca_key })
+        let mut pem = String::new();
+        std::fs::File::open(&ca_cert)?.take(65_537).read_to_string(&mut pem)?;
+        anyhow::ensure!(pem.len() <= 65_536, "test CA cert exceeds 64 KiB");
+        Ok(TestCa { pem, cert: ca_cert, key: ca_key })
     }
 
     fn issue_test_service_cert(
