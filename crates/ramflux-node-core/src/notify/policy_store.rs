@@ -207,9 +207,7 @@ impl NotifyRedbStore {
                     map.remove(&old_group);
                 }
             }
-            map.entry(account_group.to_owned())
-                .or_default()
-                .insert(device_delivery_id.to_owned());
+            map.entry(account_group.to_owned()).or_default().insert(device_delivery_id.to_owned());
         }
         Ok(())
     }

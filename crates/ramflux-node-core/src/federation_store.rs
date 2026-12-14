@@ -410,7 +410,7 @@ impl FederationRedbStore {
         let mut cursor = String::new();
         while peers.len() < limit {
             let mut range = table
-                .range(cursor.as_str()..)
+                .range::<&str>(cursor.as_str()..)
                 .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
             let Some(first) = range.next() else {
                 break;
@@ -451,7 +451,7 @@ impl FederationRedbStore {
                 let take_count = chunk.min(limit - fetched);
                 let mut count = 0_usize;
                 let range = table
-                    .range((
+                    .range::<&str>((
                         std::ops::Bound::Excluded(peer.last_key.as_str()),
                         std::ops::Bound::Excluded(peer.next_peer.as_str()),
                     ))
