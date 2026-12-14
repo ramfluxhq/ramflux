@@ -88,7 +88,7 @@ pub fn open_service(path: impl AsRef<Path>) -> Result<redb::Database, redb::Data
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+    use redb::{ReadableDatabase, TableDefinition};
 
     const TEST_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("redb_open_test");
 
