@@ -885,8 +885,7 @@ impl<E: EngineProvider> AgentHost<E> {
         {
             return Err(Error::Unauthorized);
         }
-        if view["executor_device_id"] != self.state.device_id
-            || view["is_action_executor"] != true
+        if view["executor_device_id"] != self.state.device_id || view["is_action_executor"] != true
         {
             return Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotActionExecutor));
         }
