@@ -543,8 +543,7 @@ impl Drop for TestCentrePinGuard {
 
 #[cfg(test)]
 pub(crate) fn set_test_centre_pin(pin: Option<PushCentrePin>) -> TestCentrePinGuard {
-    let previous = TEST_CENTRE_PIN.with(|cell| {
-        std::mem::replace(&mut *cell.borrow_mut(), TestPinOverride::Forced(pin))
-    });
+    let previous = TEST_CENTRE_PIN
+        .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), TestPinOverride::Forced(pin)));
     TestCentrePinGuard { previous }
 }
