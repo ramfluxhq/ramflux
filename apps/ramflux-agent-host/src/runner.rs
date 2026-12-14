@@ -824,15 +824,46 @@ impl<E: EngineProvider> AgentHost<E> {
             }
             let reply = TextReply { conversation_id, message_id, text, group, unsolicited };
             self.text_outputs(bus, reply, &conversation, &message).await?
-        } else {
-            if !matches!(intents.first(), Some(Intent::CreateSurface(_))) {
-                return Err(Error::State);
-            }
+        } else if matches!(intents.first(), Some(Intent::CreateSurface(_))) {
             crate::runner_output::surface_outputs(
                 conversation_id,
                 &intents,
                 &ramflux_protocol::SurfaceState::default(),
             )?
+        } else if let Some(surface_id) = intents.first().and_then(Intent::surface_id) {
+            let view = bus
+                .request(
+                    "surface.get",
+                    serde_json::json!({
+                        "surface_id": surface_id,
+                        "conversation_id": conversation_id,
+                        "author_principal_id": self.state.principal_id,
+                    }),
+                    None,
+                )
+                .await?;
+            if view.is_null() {
+                return Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotFound));
+            }
+            if view["conversation_id"] != conversation_id
+                || view["author_principal_id"] != self.state.principal_id
+            {
+                return Err(Error::Unauthorized);
+            }
+            if view["executor_device_id"] != self.state.device_id
+                || view["is_action_executor"] != true
+            {
+                return Err(Error::SurfaceRefused(
+                    ramflux_sdk::SurfaceRefusalCode::NotActionExecutor,
+                ));
+            }
+            if view["out_of_sync"] == true {
+                return Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::OutOfSync));
+            }
+            let initial = crate::runner_output::state_from_view(conversation_id, &view)?;
+            crate::runner_output::surface_outputs(conversation_id, &intents, &initial)?
+        } else {
+            return Err(Error::State);
         };
         if serde_json::to_vec(&outputs).map_err(|_| Error::State)?.len()
             > if self.engine.is_bridge() { 48 * 1024 * 1024 } else { 262_144 }

@@ -287,6 +287,19 @@ impl LiveCall {
         self.refresh_media();
     }
 
+    fn retire_invited_callee(&mut self, callee: &CallEndpoint) -> bool {
+        self.invited.retain(|peer| peer != callee);
+        if self.invited.is_empty() {
+            return true;
+        }
+        if !self.invited.contains(&self.callee)
+            && let Some(next) = self.invited.first().cloned()
+        {
+            self.select_callee(next);
+        }
+        false
+    }
+
     /// Retain only a verified operation's exact peer and immutable Start binding.
     pub(crate) fn apply_media_for(
         &mut self,
@@ -600,8 +613,7 @@ impl LiveCall {
             }
             CallAction::Reject | CallAction::Busy if self.row.state == "outgoing_ringing" => {
                 // One device refusing does not suppress another ringing sibling.
-                self.invited.retain(|peer| peer != &c.callee);
-                if self.invited.is_empty() {
+                if self.retire_invited_callee(&c.callee) {
                     self.finish(
                         if matches!(c.body, CallAction::Busy) { "busy" } else { "declined" },
                         c.created_at,
@@ -609,10 +621,23 @@ impl LiveCall {
                 }
             }
             CallAction::Failed => {
+                if self.local == self.caller
+                    && self.row.state != "outgoing_ringing"
+                    && c.callee != self.callee
+                {
+                    return Ok(false);
+                }
                 self.finish_peer_failure(
                     VoiceCallFailureReason::SignalingUnavailable,
                     c.created_at,
                 )?;
+            }
+            CallAction::Timeout
+                if self.local == self.caller && self.row.state == "outgoing_ringing" =>
+            {
+                if self.retire_invited_callee(&c.callee) {
+                    self.finish("timeout", c.created_at)?;
+                }
             }
             CallAction::Hangup | CallAction::Timeout => {
                 if self.local == self.caller && c.callee != self.callee {
