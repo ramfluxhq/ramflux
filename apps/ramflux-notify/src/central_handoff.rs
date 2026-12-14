@@ -490,13 +490,13 @@ impl CentralPush {
         reply: &HandoffReply,
         now_ms: u64,
     ) -> Result<Applied, NodeCoreError> {
+        let ReplyBatch { entry, class, chunk } = batch;
         let mut applied = Applied::default();
         match reply.status {
             HandoffStatus::Ok => {
                 // An `invalid_route` without `at` is a bad reply (L1), never a settled route.
-                let matched = reply.results.len() == batch.chunk.len()
-                    && batch
-                        .chunk
+                let matched = reply.results.len() == chunk.len()
+                    && chunk
                         .iter()
                         .zip(reply.results.iter())
                         .all(|((_, wake), result)| result.w == wake.w)
@@ -508,12 +508,12 @@ impl CentralPush {
                     tracing::warn!(
                         "central handoff reply does not match the batch; treated as transport failure"
                     );
-                    self.back_off_transport(batch.class, now_ms);
-                    applied.unsettled = batch.chunk.len();
-                    applied.retry = Some(ceil_secs(self.backoff_until(batch.class)));
+                    self.back_off_transport(class, now_ms);
+                    applied.unsettled = chunk.len();
+                    applied.retry = Some(ceil_secs(self.backoff_until(class)));
                     return Ok(applied);
                 }
-                self.reset_transport_failures(batch.class);
+                self.reset_transport_failures(class);
             }
             HandoffStatus::Unavailable | HandoffStatus::Throttled => {
                 let retry = reply
@@ -521,36 +521,36 @@ impl CentralPush {
                     .unwrap_or(RETRY_AFTER_DEFAULT_MS)
                     .clamp(RETRY_AFTER_MIN_MS, RETRY_AFTER_MAX_MS);
                 let until = now_ms.saturating_add(with_jitter(retry, now_ms));
-                self.set_backoff(batch.class, until);
+                self.set_backoff(class, until);
                 tracing::warn!(status = ?reply.status, retry, "central handoff deferred by centre");
-                applied.unsettled = batch.chunk.len();
+                applied.unsettled = chunk.len();
                 applied.retry = Some(ceil_secs(until));
                 return Ok(applied);
             }
             HandoffStatus::Stopped => {
                 // Same back-off as a socket failure: 2 s doubling, capped (L2).
-                self.back_off_transport(batch.class, now_ms);
+                self.back_off_transport(class, now_ms);
                 tracing::warn!("central handoff stopped: federation has no session");
-                applied.unsettled = batch.chunk.len();
-                applied.retry = Some(ceil_secs(self.backoff_until(batch.class)));
+                applied.unsettled = chunk.len();
+                applied.retry = Some(ceil_secs(self.backoff_until(class)));
                 return Ok(applied);
             }
             HandoffStatus::Rejected => {
                 // The contract drops the batch: these wakes are never resent on these routes.
                 tracing::warn!(reason = ?reply.reason, "central handoff batch rejected; dropped");
-                for (route, _wake) in batch.chunk {
+                for (route, _wake) in chunk {
                     store.central_settle(
                         &route.device_delivery_id,
                         snapshot(route),
-                        &batch.entry.queue_id,
+                        &entry.queue_id,
                     )?;
                 }
                 return Ok(applied);
             }
         }
         let mut first_error: Option<NodeCoreError> = None;
-        for ((route, _wake), result) in batch.chunk.iter().zip(reply.results.iter()) {
-            let settled = settle_result(store, batch.entry, route, result.r, result.at, now_ms);
+        for ((route, _wake), result) in chunk.iter().zip(reply.results.iter()) {
+            let settled = settle_result(store, entry, route, result.r, result.at, now_ms);
             match settled {
                 Ok(outcome) => {
                     applied.changed |= outcome.changed;
