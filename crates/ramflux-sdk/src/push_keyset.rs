@@ -198,8 +198,11 @@ fn save_locked(state: &mut PushKeysetState) {
 #[must_use]
 pub(crate) fn configured_push_centre() -> Option<PushCentrePin> {
     #[cfg(test)]
-    if let Some(overridden) = TEST_CENTRE_PIN.with(|cell| cell.borrow().clone()) {
-        return overridden;
+    {
+        let state = TEST_CENTRE_PIN.with(|cell| cell.borrow().clone());
+        if let TestPinOverride::Forced(overridden) = state {
+            return overridden;
+        }
     }
     if let Some(path) = std::env::var_os(CENTRE_PIN_FILE_ENV) {
         return pin_from_bundle(&std::fs::read(path).ok()?);
@@ -513,27 +516,35 @@ pub(crate) fn restore_keyset(
 }
 
 #[cfg(test)]
+#[derive(Clone)]
+enum TestPinOverride {
+    Unset,
+    Forced(Option<PushCentrePin>),
+}
+
+#[cfg(test)]
 thread_local! {
-    static TEST_CENTRE_PIN: std::cell::RefCell<Option<Option<PushCentrePin>>> =
-        const { std::cell::RefCell::new(None) };
+    static TEST_CENTRE_PIN: std::cell::RefCell<TestPinOverride> =
+        const { std::cell::RefCell::new(TestPinOverride::Unset) };
 }
 
 #[cfg(test)]
 pub(crate) struct TestCentrePinGuard {
-    previous: Option<Option<PushCentrePin>>,
+    previous: TestPinOverride,
 }
 
 #[cfg(test)]
 impl Drop for TestCentrePinGuard {
     fn drop(&mut self) {
-        let previous = self.previous.take();
+        let previous = std::mem::replace(&mut self.previous, TestPinOverride::Unset);
         TEST_CENTRE_PIN.with(|cell| *cell.borrow_mut() = previous);
     }
 }
 
 #[cfg(test)]
 pub(crate) fn set_test_centre_pin(pin: Option<PushCentrePin>) -> TestCentrePinGuard {
-    let previous =
-        TEST_CENTRE_PIN.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), Some(pin)));
+    let previous = TEST_CENTRE_PIN.with(|cell| {
+        std::mem::replace(&mut *cell.borrow_mut(), TestPinOverride::Forced(pin))
+    });
     TestCentrePinGuard { previous }
 }

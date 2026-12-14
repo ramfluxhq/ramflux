@@ -1217,7 +1217,7 @@ mod tests {
             centre_id: "central-test".into(),
             keys: vec![("k1".into(), [0x42; 32])],
         };
-        let _pin_guard = crate::push_keyset::set_test_centre_pin(Some(pin));
+        let pin_guard = crate::push_keyset::set_test_centre_pin(Some(pin));
         let mut apns_with_app = apns("raw-apns-device-token");
         apns_with_app.app = Some("org.ramflux.ios".into());
         let fcm_no_app = GatewayPushRouteRegistration {
@@ -1264,7 +1264,7 @@ mod tests {
         }
 
         // Even without a centre pin, supplying `app` requires central sealing and fails closed.
-        drop(_pin_guard);
+        drop(pin_guard);
         let _no_pin = crate::push_keyset::set_test_centre_pin(None);
         let (mut engine, registrations) = engine(now + 30 * 86_400);
         crate::push_keyset::adopt_establishment(
