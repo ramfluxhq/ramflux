@@ -48,6 +48,13 @@ pub(crate) struct RelayClientQuicTombstonePayload {
     pub(crate) expires_at: u64,
 }
 
+/// Deserialize directly from a borrowed JSON value without cloning the value tree.
+fn deserialize_value_ref<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+) -> Result<T, serde_json::Error> {
+    T::deserialize(value)
+}
+
 pub(crate) fn relay_client_quic_response(
     status: u16,
     body: serde_json::Value,
@@ -78,7 +85,7 @@ pub(crate) fn relay_client_quic_verify_invocation(
     let unauthorized =
         |reason: String| relay_client_quic_response(403, serde_json::json!({ "error": reason }));
 
-    let envelope: RelayClientQuicV3Envelope = serde_json::from_value(request.body.clone())
+    let envelope: RelayClientQuicV3Envelope = deserialize_value_ref(&request.body)
         .map_err(|error| malformed(format!("malformed v3 ingress envelope: {error}")))?;
 
     // The capability is fixed by the route; a mismatch means the caller is presenting a token scoped
@@ -335,7 +342,7 @@ pub(crate) fn relay_client_quic_object_put(
         Ok(envelope) => envelope,
         Err(response) => return response,
     };
-    let payload: RelayClientQuicPutPayload = match serde_json::from_value(request.body.clone()) {
+    let payload: RelayClientQuicPutPayload = match deserialize_value_ref(&request.body) {
         Ok(payload) => payload,
         Err(error) => {
             return relay_client_quic_response(
@@ -384,10 +391,10 @@ pub(crate) fn relay_client_quic_object_put(
         object_id: token.object_id.clone(),
         manifest_hash: token.manifest_hash.clone(),
         chunk_index: payload.chunk_index,
-        chunk_cipher_hash: payload.chunk_cipher_hash.clone(),
+        chunk_cipher_hash: payload.chunk_cipher_hash,
         owner_signing_key_id: token.owner_signing_key_id.clone(),
         owner_public_key: token.owner_public_key.clone(),
-        encrypted_chunk: payload.encrypted_chunk.clone(),
+        encrypted_chunk: payload.encrypted_chunk,
         stored_at: now,
         expires_at: capped_expires_at,
         delete_after_ack: payload.delete_after_ack,
@@ -445,16 +452,15 @@ pub(crate) fn relay_client_quic_object_tombstone(
         Ok(envelope) => envelope,
         Err(response) => return response,
     };
-    let payload: RelayClientQuicTombstonePayload =
-        match serde_json::from_value(request.body.clone()) {
-            Ok(payload) => payload,
-            Err(error) => {
-                return relay_client_quic_response(
-                    401,
-                    serde_json::json!({ "error": format!("malformed tombstone payload: {error}") }),
-                );
-            }
-        };
+    let payload: RelayClientQuicTombstonePayload = match deserialize_value_ref(&request.body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return relay_client_quic_response(
+                401,
+                serde_json::json!({ "error": format!("malformed tombstone payload: {error}") }),
+            );
+        }
+    };
     let token = &envelope.token;
 
     // Bind the tombstone to the signed invocation: its `tombstone_hash` is the `body_hash` the owner

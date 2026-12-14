@@ -177,15 +177,15 @@ impl Handler {
             RTCIceConnectionState::Failed => IceLink::Failed,
             _ => IceLink::Other,
         };
-        let watched = if let Ok(mut health) = self.ice_health.lock() {
+        let watched = {
+            let mut health =
+                self.ice_health.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if health.link != link {
                 health.link = link;
                 health.since = std::time::Instant::now();
             }
             health.connected_once |= link == IceLink::Connected;
             health.connected_once && matches!(link, IceLink::Disconnected | IceLink::Failed)
-        } else {
-            false
         };
         if !watched {
             return;

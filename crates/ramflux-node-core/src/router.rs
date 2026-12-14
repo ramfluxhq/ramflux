@@ -1539,7 +1539,14 @@ impl RouterCore {
         let target_delivery_id = self
             .indexed_target_for_envelope(&ack.envelope_id)
             .ok_or_else(|| NodeCoreError::EnvelopeNotFound(ack.envelope_id.clone()))?;
-        self.target_shard(&target_delivery_id).inbox.apply_ack(ack)
+        let (result, evicted) = {
+            let mut shard = self.target_shard(&target_delivery_id);
+            let result = shard.inbox.apply_ack(ack);
+            let evicted = shard.inbox.take_evicted_envelope_ids();
+            (result, evicted)
+        };
+        self.unindex_evicted_envelopes(evicted);
+        result
     }
 
     /// # Errors
@@ -1562,7 +1569,14 @@ impl RouterCore {
             }
         }
         crate::record_router_ack();
-        self.target_shard(target_delivery_id).inbox.apply_ack_for_target(target_delivery_id, ack)
+        let (result, evicted) = {
+            let mut shard = self.target_shard(target_delivery_id);
+            let result = shard.inbox.apply_ack_for_target(target_delivery_id, ack);
+            let evicted = shard.inbox.take_evicted_envelope_ids();
+            (result, evicted)
+        };
+        self.unindex_evicted_envelopes(evicted);
+        result
     }
 
     /// # Errors
@@ -1574,7 +1588,14 @@ impl RouterCore {
         let target_delivery_id = self
             .indexed_target_for_envelope(&nack.envelope_id)
             .ok_or_else(|| NodeCoreError::EnvelopeNotFound(nack.envelope_id.clone()))?;
-        self.target_shard(&target_delivery_id).inbox.apply_nack(nack)
+        let (result, evicted) = {
+            let mut shard = self.target_shard(&target_delivery_id);
+            let result = shard.inbox.apply_nack(nack);
+            let evicted = shard.inbox.take_evicted_envelope_ids();
+            (result, evicted)
+        };
+        self.unindex_evicted_envelopes(evicted);
+        result
     }
 
     /// # Errors
@@ -1594,7 +1615,14 @@ impl RouterCore {
                 actual_target_delivery_id,
             });
         }
-        self.target_shard(target_delivery_id).inbox.apply_nack_for_target(target_delivery_id, nack)
+        let (result, evicted) = {
+            let mut shard = self.target_shard(target_delivery_id);
+            let result = shard.inbox.apply_nack_for_target(target_delivery_id, nack);
+            let evicted = shard.inbox.take_evicted_envelope_ids();
+            (result, evicted)
+        };
+        self.unindex_evicted_envelopes(evicted);
+        result
     }
 
     /// Returns the indexed target for an envelope, including entries restored from pending inbox
@@ -1921,6 +1949,22 @@ impl RouterCore {
         for index in &self.envelope_target_index_shards {
             lock_unpoisoned(index).retain(|_envelope_id, target| target != target_delivery_id);
         }
+    }
+
+    pub(crate) fn unindex_evicted_envelopes(&self, evicted: Vec<(String, String)>) {
+        for (target, envelope_id) in evicted {
+            let mut index = lock_unpoisoned(
+                &self.envelope_target_index_shards[envelope_target_index_shard_index(&envelope_id)],
+            );
+            if index.get(&envelope_id) == Some(&target) {
+                index.remove(&envelope_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn envelope_target_index_len(&self) -> usize {
+        self.envelope_target_index_shards.iter().map(|shard| lock_unpoisoned(shard).len()).sum()
     }
 
     fn indexed_target_for_envelope(&self, envelope_id: &str) -> Option<String> {
