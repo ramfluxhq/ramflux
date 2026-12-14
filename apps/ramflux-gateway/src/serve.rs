@@ -543,6 +543,8 @@ fn run_gateway_forward_mesh_listener(
             store: Arc::clone(&context.store),
             admission: Arc::new(tokio::sync::Semaphore::new(64)),
         });
+        let federated_deliver =
+            Arc::new(crate::federated_deliver::Context::from_listener(&context));
         loop {
             let shutdown = ramflux_node_core::service_shutdown_token();
             let accepted = tokio::select! {
@@ -558,9 +560,15 @@ fn run_gateway_forward_mesh_listener(
             };
             let connection_hub = Arc::clone(&context.hub);
             let reads = Arc::clone(&authority_reads);
+            let deliver = Arc::clone(&federated_deliver);
             tokio::spawn(async move {
-                if let Err(error) =
-                    gateway_mesh_connection_loop(connection, connection_hub, Some(reads)).await
+                if let Err(error) = gateway_mesh_connection_loop(
+                    connection,
+                    connection_hub,
+                    Some(reads),
+                    Some(deliver),
+                )
+                .await
                 {
                     tracing::debug!(%error, "gateway forward mesh connection ended");
                 }
@@ -577,13 +585,14 @@ pub(crate) async fn gateway_forward_mesh_connection_loop(
     connection: ramflux_transport::MeshQuicConnection,
     hub: Arc<GatewaySessionHub>,
 ) -> anyhow::Result<()> {
-    gateway_mesh_connection_loop(connection, hub, None).await
+    gateway_mesh_connection_loop(connection, hub, None, None).await
 }
 
 async fn gateway_mesh_connection_loop(
     connection: ramflux_transport::MeshQuicConnection,
     hub: Arc<GatewaySessionHub>,
     reads: Option<Arc<crate::send_authority::Reads>>,
+    federated_deliver: Option<Arc<crate::federated_deliver::Context>>,
 ) -> anyhow::Result<()> {
     let peer_spiffe_uri = connection.peer_spiffe_uri().map(str::to_owned);
     let controls = peer_spiffe_uri
@@ -606,12 +615,14 @@ async fn gateway_mesh_connection_loop(
         let request_hub = Arc::clone(&hub);
         let request_peer = peer_spiffe_uri.clone();
         let request_reads = reads.clone();
+        let request_federated_deliver = federated_deliver.clone();
         tokio::spawn(async move {
             if let Err(error) = handle_gateway_forward_mesh_request(
                 accepted,
                 request_hub,
                 request_peer,
                 request_reads,
+                request_federated_deliver,
             )
             .await
             {
@@ -655,6 +666,7 @@ async fn handle_gateway_forward_mesh_request(
     hub: Arc<GatewaySessionHub>,
     peer_spiffe_uri: Option<String>,
     reads: Option<Arc<crate::send_authority::Reads>>,
+    federated_deliver: Option<Arc<crate::federated_deliver::Context>>,
 ) -> anyhow::Result<()> {
     if accepted.request.method == "POST"
         && accepted.request.path == ramflux_node_core::send_authority::NOTIFY_CALL_READ_PATH
@@ -663,6 +675,16 @@ async fn handle_gateway_forward_mesh_request(
             return crate::send_authority::read(accepted, peer_spiffe_uri, reads).await;
         }
         accepted.write_text_response(503, "call authority unavailable").await?;
+        return Ok(());
+    }
+    if accepted.request.method == "POST"
+        && accepted.request.path == ramflux_node_core::GATEWAY_FEDERATED_DELIVER_PATH
+    {
+        if let Some(federated_deliver) = federated_deliver {
+            return crate::federated_deliver::handle(accepted, peer_spiffe_uri, federated_deliver)
+                .await;
+        }
+        accepted.write_text_response(503, "federated deliver unavailable").await?;
         return Ok(());
     }
     if accepted.request.method == "POST" && is_gateway_forward_path(&accepted.request.path) {

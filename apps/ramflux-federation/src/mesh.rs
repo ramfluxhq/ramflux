@@ -1582,6 +1582,7 @@ pub(crate) mod tests {
                 tls: server_tls.clone(),
                 client: ramflux_transport::MeshHttpClient::new(),
                 async_mesh: None,
+                gateway_endpoint: None,
             });
             let store = Arc::clone(&context.store);
             let pending_before = store.list_pending_outbound(100)?;
@@ -1746,6 +1747,7 @@ pub(crate) mod tests {
                 tls: server_tls.clone(),
                 client: ramflux_transport::MeshHttpClient::new(),
                 async_mesh: None,
+                gateway_endpoint: None,
             });
             let store = Arc::clone(&context.store);
             let pending_before = store.list_pending_outbound(100)?;
@@ -2114,6 +2116,7 @@ pub(crate) mod tests {
                     tls,
                     client: ramflux_transport::MeshHttpClient::new(),
                     async_mesh: None,
+                    gateway_endpoint: None,
                 },
                 discovery: FederationDiscoverySurface {
                     node_id: "node-a".to_owned(),
@@ -2222,6 +2225,7 @@ pub(crate) mod tests {
                 tls,
                 client: ramflux_transport::MeshHttpClient::new(),
                 async_mesh: None,
+                gateway_endpoint: None,
             }),
             observability: Arc::new(crate::FederationMeshObservability::default()),
             discovery: FederationDiscoverySurface {

@@ -17,6 +17,7 @@ mod durable_ingress_registry;
 mod durable_mode;
 mod ephemeral;
 mod ephemeral_forward;
+mod federated_deliver;
 mod group_direct;
 mod group_gate;
 mod group_gate_config;

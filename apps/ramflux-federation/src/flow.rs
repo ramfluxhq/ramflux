@@ -627,12 +627,12 @@ fn admit_authenticated_receive(
         Ok(bytes) => bytes,
         Err(outcome) => return Ok(permanent_forward_response(request, outcome)),
     };
-    let source = match ramflux_node_core::DeviceAuthKeyResponse::forwarded_envelope_source(
-        &request.envelope,
-    ) {
-        Ok((_, source)) => source,
-        Err(error) => return receive_verify_refusal(request, error),
-    };
+    let (authority, source) =
+        match ramflux_node_core::DeviceAuthKeyResponse::forwarded_envelope_source(&request.envelope)
+        {
+            Ok(pair) => pair,
+            Err(error) => return receive_verify_refusal(request, error),
+        };
     // A committed receipt returns before either counter. Device authentication has to
     // precede this peek, because the replay key is the authenticated device. The
     // attempt and delivery charges run in `deliver_reserved`, after the seen-table
@@ -646,13 +646,30 @@ fn admit_authenticated_receive(
     let tuple = ramflux_node_core::FederationRedbStore::inbound_replay_tuple(&source, request);
     let attempt_lease_seconds =
         ramflux_transport::router_post_worst_case_timeout().as_secs().saturating_mul(2).max(1);
-    handle_verified_s8_receive_envelope(
+    let response = handle_verified_s8_receive_envelope(
         request,
         store,
         observability,
         InboundForwardTiming { now, total_started, attempt_lease_seconds },
         || deliver_reserved(request, router, &tuple, bytes, now, home.as_ref()),
-    )
+    )?;
+    if response.accepted
+        && matches!(response.delivery.outcome.as_str(), "online" | "offline_queued")
+        && let Some(gateway_endpoint) = router.gateway_endpoint.as_deref()
+    {
+        let mut delivered_envelope = request.envelope.clone();
+        crate::source_home::apply(&mut delivered_envelope, home.as_ref());
+        let notify_request = ramflux_node_core::GatewayFederatedDeliverRequest {
+            source_identity: source.storage_key().to_owned(),
+            source_epoch: authority.device_epoch,
+            outcome: response.delivery.outcome.clone(),
+            target_delivery_id: response.delivery.target_delivery_id.clone(),
+            inbox_seq: response.delivery.inbox_seq,
+            envelope: delivered_envelope,
+        };
+        crate::notify_gateway_federated_deliver(router, gateway_endpoint, &notify_request);
+    }
+    Ok(response)
 }
 
 fn deliver_reserved(
@@ -949,6 +966,7 @@ pub(crate) fn ensure_receive_target_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     mod outbound_migration;
 
@@ -1559,6 +1577,290 @@ mod tests {
         {
             std::fs::remove_file(file)?;
         }
+        Ok(())
+    }
+
+    fn flow_issue_ca(
+        root: &std::path::Path,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf, String), Box<dyn std::error::Error>> {
+        let ca_key = root.join("ca-key.pem");
+        let ca_cert = root.join("ca.pem");
+        let key_str = ca_key.to_str().ok_or("bad ca key path")?;
+        let cert_str = ca_cert.to_str().ok_or("bad ca cert path")?;
+        for args in [
+            vec!["genpkey", "-algorithm", "ED25519", "-out", key_str],
+            vec![
+                "req",
+                "-x509",
+                "-new",
+                "-key",
+                key_str,
+                "-out",
+                cert_str,
+                "-days",
+                "30",
+                "-subj",
+                "/CN=Ramflux Federation Flow Wake Test CA",
+            ],
+        ] {
+            let status = std::process::Command::new("openssl").args(&args).status()?;
+            assert!(status.success(), "openssl CA command failed: {status}");
+        }
+        let mut pem = String::new();
+        std::fs::File::open(&ca_cert)?.take(65_537).read_to_string(&mut pem)?;
+        if pem.len() > 65_536 {
+            return Err("test CA cert exceeds 64 KiB".into());
+        }
+        Ok((ca_cert, ca_key, pem))
+    }
+
+    fn flow_issue_cert(
+        root: &std::path::Path,
+        ca_cert: &std::path::Path,
+        ca_key: &std::path::Path,
+        service_id: &str,
+        instance_id: Option<&str>,
+    ) -> Result<ramflux_transport::MeshTlsConfig, Box<dyn std::error::Error>> {
+        let dir = root.join(service_id);
+        std::fs::create_dir_all(&dir)?;
+        let key = dir.join("key.pem");
+        let csr = dir.join("req.csr");
+        let cert = dir.join("cert.pem");
+        let ext = dir.join("ext.cnf");
+        let spiffe = match instance_id {
+            Some(id) => format!("spiffe://node-b.example/{service_id}/{id}"),
+            None => format!("spiffe://node-b.example/{service_id}"),
+        };
+        std::fs::write(
+            &ext,
+            format!(
+                "subjectAltName = DNS:{service_id}, DNS:localhost, URI:{spiffe}\n\
+                 extendedKeyUsage = serverAuth, clientAuth\nkeyUsage = digitalSignature\n"
+            ),
+        )?;
+        let key_str = key.to_str().ok_or("bad key path")?;
+        let csr_str = csr.to_str().ok_or("bad csr path")?;
+        let cert_str = cert.to_str().ok_or("bad cert path")?;
+        let ca_str = ca_cert.to_str().ok_or("bad ca path")?;
+        let ca_key_str = ca_key.to_str().ok_or("bad ca key path")?;
+        let ext_str = ext.to_str().ok_or("bad ext path")?;
+        let subj = format!("/CN={service_id}");
+        for args in [
+            vec!["genpkey", "-algorithm", "ED25519", "-out", key_str],
+            vec!["req", "-new", "-key", key_str, "-out", csr_str, "-subj", &subj],
+            vec![
+                "x509",
+                "-req",
+                "-in",
+                csr_str,
+                "-CA",
+                ca_str,
+                "-CAkey",
+                ca_key_str,
+                "-CAcreateserial",
+                "-out",
+                cert_str,
+                "-days",
+                "30",
+                "-extfile",
+                ext_str,
+            ],
+        ] {
+            let status = std::process::Command::new("openssl").args(&args).status()?;
+            assert!(status.success(), "openssl cert command failed: {status}");
+        }
+        Ok(ramflux_transport::MeshTlsConfig {
+            ca_cert: ca_cert.to_path_buf(),
+            service_cert: cert,
+            service_key: key,
+        })
+    }
+
+    fn spawn_flow_router_stub(
+        router_tls: ramflux_transport::MeshTlsConfig,
+        ca_pem: String,
+        outcome: &'static str,
+        inbox_seq: u64,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let server = ramflux_transport::MeshTlsServer::bind("127.0.0.1:0", &router_tls)?;
+        let endpoint = server.local_addr()?.to_string();
+        std::thread::spawn(move || {
+            let Ok(accepted) = server.accept_authenticated_with_pem_roots(&router_tls, &[ca_pem])
+            else {
+                return;
+            };
+            let mut stream = accepted.stream;
+            let Ok(Some(req)) = ramflux_transport::read_mesh_http_request(&mut stream) else {
+                return;
+            };
+            if req.path != "/mvp0/envelope" {
+                return;
+            }
+            let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return;
+            };
+            let target = body["envelope"]["target_delivery_id"].as_str().unwrap_or("peer");
+            let reply = serde_json::json!({
+                "outcome": outcome,
+                "target_delivery_id": target,
+                "inbox_seq": inbox_seq,
+                "cursor": null,
+            });
+            let _ = ramflux_transport::write_mesh_json_response(&mut stream, "200 OK", &reply);
+            let _ = ramflux_transport::close_mesh_server_stream(&mut stream);
+        });
+        Ok(endpoint)
+    }
+
+    fn spawn_flow_gateway_quic_stub(
+        gateway_tls: ramflux_transport::MeshTlsConfig,
+        ca_pem: String,
+    ) -> Result<
+        (String, std::sync::mpsc::Receiver<ramflux_node_core::GatewayFederatedDeliverRequest>),
+        Box<dyn std::error::Error>,
+    > {
+        let (ep_tx, ep_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel(4);
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(error) => {
+                    let _ = ep_tx.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let roots = Arc::new(move || Ok(vec![ca_pem.clone()]));
+                let server = match ramflux_transport::MeshQuicServer::bind_with_pem_roots_provider(
+                    "127.0.0.1:0",
+                    &gateway_tls,
+                    roots,
+                ) {
+                    Ok(server) => server,
+                    Err(error) => {
+                        let _ = ep_tx.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                let addr = match server.local_addr() {
+                    Ok(addr) => addr.to_string(),
+                    Err(error) => {
+                        let _ = ep_tx.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                let _ = ep_tx.send(Ok(addr));
+                let Ok(connection) = server.accept_connection().await else { return };
+                let Ok(accepted) =
+                    ramflux_transport::MeshQuicServer::accept_request_on_connection(&connection)
+                        .await
+                else {
+                    return;
+                };
+                if accepted.request.path == ramflux_node_core::GATEWAY_FEDERATED_DELIVER_PATH
+                    && let Ok(parsed) = serde_json::from_value::<
+                        ramflux_node_core::GatewayFederatedDeliverRequest,
+                    >(accepted.request.body.clone())
+                {
+                    let _ = req_tx.send(parsed);
+                    let _ = accepted
+                        .write_json_response(
+                            200,
+                            &ramflux_node_core::GatewayFederatedDeliverResponse {
+                                live_delivered: true,
+                                wake_dispatched: false,
+                            },
+                        )
+                        .await;
+                }
+            });
+        });
+        let endpoint = ep_rx.recv()??;
+        Ok((endpoint, req_rx))
+    }
+
+    #[test]
+    fn admit_authenticated_receive_notifies_gateway_and_ignores_notify_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = ramflux_test_support::TestPath::new().expect("test: allocate temp root");
+        let (ca_cert, ca_key, ca_pem) = flow_issue_ca(&root)?;
+        let fed_tls = flow_issue_cert(&root, &ca_cert, &ca_key, "ramflux-federation", None)?;
+        let router_tls = flow_issue_cert(&root, &ca_cert, &ca_key, "ramflux-router", None)?;
+        let gw_tls =
+            flow_issue_cert(&root, &ca_cert, &ca_key, "ramflux-gateway", Some("ramflux-gateway"))?;
+
+        // 1. Live gateway QUIC notification receives exact source_identity, source_epoch, and seq.
+        let router_ep = spawn_flow_router_stub(router_tls.clone(), ca_pem.clone(), "online", 42)?;
+        let (gw_ep, gw_rx) = spawn_flow_gateway_quic_stub(gw_tls, ca_pem.clone())?;
+        let store = ramflux_node_core::FederationRedbStore::open(root.join("fed-ok.redb"))?;
+        let request = inbound_handler_request()?;
+        let router = RouterMeshClient {
+            endpoint: router_ep,
+            server_name: "ramflux-router".to_owned(),
+            tls: fed_tls.clone(),
+            client: ramflux_transport::MeshHttpClient::new(),
+            async_mesh: None,
+            gateway_endpoint: Some(gw_ep),
+        };
+        let response = admit_authenticated_receive(
+            &request,
+            &store,
+            &router,
+            None,
+            AuthenticatedReceive {
+                now: 1_760_000_000,
+                total_started: std::time::Instant::now(),
+                home: None,
+            },
+        )?;
+        assert!(response.accepted, "inbound forward must be accepted");
+        assert_eq!(response.delivery.outcome, "online");
+        let notified = gw_rx.try_recv()?;
+        let (_, expected_source) =
+            ramflux_node_core::DeviceAuthKeyResponse::forwarded_envelope_source(&request.envelope)?;
+        assert_eq!(notified.source_identity, expected_source.storage_key());
+        assert_eq!(notified.source_epoch, 1);
+        assert_eq!(notified.outcome, "online");
+        assert_eq!(notified.target_delivery_id, request.envelope.target_delivery_id);
+        assert_eq!(notified.inbox_seq, Some(42));
+        assert_eq!(notified.envelope.envelope_id, request.envelope.envelope_id);
+
+        // 2. Unreachable gateway endpoint must log warn only and still return Ok(response).
+        let router_ep2 = spawn_flow_router_stub(router_tls, ca_pem, "offline_queued", 7)?;
+        let store2 = ramflux_node_core::FederationRedbStore::open(root.join("fed-fail.redb"))?;
+        let router2 = RouterMeshClient {
+            endpoint: router_ep2,
+            server_name: "ramflux-router".to_owned(),
+            tls: fed_tls,
+            client: ramflux_transport::MeshHttpClient::new(),
+            async_mesh: None,
+            gateway_endpoint: Some("127.0.0.1:1".to_owned()),
+        };
+        let mut request2 = inbound_handler_request()?;
+        request2.envelope.envelope_id = "retained-2".to_owned();
+        let authority = request2.envelope.ext.ext.remove("source_device_authority");
+        request2.envelope.signed.signature =
+            ramflux_crypto::sign_protocol_object(&request2.envelope)?;
+        if let Some(authority) = authority {
+            request2.envelope.ext.ext.insert("source_device_authority".to_owned(), authority);
+        }
+        let response2 = admit_authenticated_receive(
+            &request2,
+            &store2,
+            &router2,
+            None,
+            AuthenticatedReceive {
+                now: 1_760_000_001,
+                total_started: std::time::Instant::now(),
+                home: None,
+            },
+        )?;
+        assert!(
+            response2.accepted,
+            "gateway notify failure must not fail committed inbound forward"
+        );
+        assert_eq!(response2.delivery.outcome, "offline_queued");
+        assert_eq!(response2.delivery.inbox_seq, Some(7));
         Ok(())
     }
 }
