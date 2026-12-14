@@ -891,12 +891,8 @@ mod tests {
             NotificationDeliveryClass::UserContentNotification,
             now_s + 300,
         );
-        let call = test_entry(
-            "c-1",
-            &target,
-            NotificationDeliveryClass::CallWakeNotification,
-            now_s + 30,
-        );
+        let call =
+            test_entry("c-1", &target, NotificationDeliveryClass::CallWakeNotification, now_s + 30);
 
         assert!(matches!(central.deliver(&store, &msg1)?, CentralDue::Retry(_)));
         assert!(matches!(central.deliver(&store, &msg2)?, CentralDue::Retry(_)));

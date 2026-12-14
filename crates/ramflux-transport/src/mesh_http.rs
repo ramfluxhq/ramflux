@@ -1961,8 +1961,7 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             accepted.flush().map_err(|error| error.to_string())?;
-            let extra =
-                read_mesh_http_request(&mut accepted).map_err(|error| error.to_string())?;
+            let extra = read_mesh_http_request(&mut accepted).map_err(|error| error.to_string())?;
             if extra.is_some() {
                 return Err("client replayed request after HttpStatus".to_owned());
             }
@@ -2002,8 +2001,8 @@ mod tests {
     }
 
     #[test]
-    fn pooled_post_does_not_retry_on_http_status_response()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn pooled_post_does_not_retry_on_http_status_response() -> Result<(), Box<dyn std::error::Error>>
+    {
         for (status_line, code, body) in [
             ("429 Too Many Requests", 429, r#"{"error":"rate_limited"}"#),
             ("503 Service Unavailable", 503, r#"{"error":"busy"}"#),
