@@ -136,7 +136,7 @@ impl Shared {
         let Some(operation) = operations.get(&id) else { return };
         let Ok(mut subscription) = self.subscription.lock() else { return };
         let detached = if let Ok(mut state) = operation.state.lock() {
-            if state.slot == ResultSlot::Frozen {
+            if state.slot == ResultSlot::Frozen || state.result.is_some() {
                 state.detached
             } else {
                 if (state.kind == OperationKind::SubscriptionClose && success)
@@ -276,15 +276,26 @@ impl Shared {
     }
 
     fn freeze_for_suspend(&self) {
-        let Ok(operations) = self.operations.lock() else { return };
-        for operation in operations.values() {
+        let Ok(mut operations) = self.operations.lock() else { return };
+        let mut detached_ids = Vec::new();
+        for (id, operation) in &*operations {
             let Ok(mut state) = operation.state.lock() else { continue };
             if state.result.is_some() {
+                if state.detached {
+                    detached_ids.push(*id);
+                }
                 continue;
             }
             let effects = if state.admitted { "unknown" } else { "none" };
             state.slot = ResultSlot::Frozen;
             state.result = Some(suspended_bytes(effects));
+            if state.detached {
+                detached_ids.push(*id);
+            }
+        }
+        for id in detached_ids {
+            operations.remove(&id);
+            self.credentials.forget(id);
         }
     }
 

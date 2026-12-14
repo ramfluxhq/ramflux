@@ -8,14 +8,22 @@ use crate::bus::app_lock_fence::Observer;
 use zeroize::Zeroizing;
 impl Observer for Shared {
     fn locked(&self, account: &str) {
-        if let Ok(operations) = self.operations.lock() {
-            for operation in operations.values() {
+        if let Ok(mut operations) = self.operations.lock() {
+            let mut detached_ids = Vec::new();
+            for (id, operation) in &*operations {
                 if let Ok(mut state) = operation.state.lock()
                     && state.access.as_ref().is_some_and(|access| access.affects(account))
                 {
                     state.slot = ResultSlot::Frozen;
                     state.result = Some(locked_bytes());
+                    if state.detached {
+                        detached_ids.push(*id);
+                    }
                 }
+            }
+            for id in detached_ids {
+                operations.remove(&id);
+                self.credentials.forget(id);
             }
         }
         if let Ok(mut subscription) = self.subscription.lock()
