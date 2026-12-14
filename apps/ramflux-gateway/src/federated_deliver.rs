@@ -283,13 +283,13 @@ mod tests {
     }
 
     fn spawn_federated_deliver_server(
-        server_tls: MeshTlsConfig,
+        server_tls: &MeshTlsConfig,
         ca_pem: String,
         context: Arc<Context>,
     ) -> anyhow::Result<(String, tokio::task::JoinHandle<()>)> {
         let roots = Arc::new(move || Ok(vec![ca_pem.clone()]));
         let server =
-            MeshQuicServer::bind_with_pem_roots_provider("127.0.0.1:0", &server_tls, roots)?;
+            MeshQuicServer::bind_with_pem_roots_provider("127.0.0.1:0", server_tls, roots)?;
         let endpoint = server.local_addr()?.to_string();
         let task = tokio::spawn(async move {
             loop {
@@ -351,7 +351,7 @@ mod tests {
 
         let context = Arc::new(Context { quic: fixture.context.clone() });
         let (endpoint, server_task) =
-            spawn_federated_deliver_server(gateway.tls, ca.pem.clone(), context)?;
+            spawn_federated_deliver_server(&gateway.tls, ca.pem.clone(), context)?;
         let request = sample_request("online", target, Some(1))?;
 
         for (label, peer) in
