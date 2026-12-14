@@ -628,9 +628,8 @@ fn admit_authenticated_receive(
         Err(outcome) => return Ok(permanent_forward_response(request, outcome)),
     };
     let (authority, source) =
-        match ramflux_node_core::DeviceAuthKeyResponse::forwarded_envelope_source(
-            &request.envelope,
-        ) {
+        match ramflux_node_core::DeviceAuthKeyResponse::forwarded_envelope_source(&request.envelope)
+        {
             Ok(pair) => pair,
             Err(error) => return receive_verify_refusal(request, error),
         };
@@ -1717,10 +1716,7 @@ mod tests {
         gateway_tls: ramflux_transport::MeshTlsConfig,
         ca_pem: String,
     ) -> Result<
-        (
-            String,
-            std::sync::mpsc::Receiver<ramflux_node_core::GatewayFederatedDeliverRequest>,
-        ),
+        (String, std::sync::mpsc::Receiver<ramflux_node_core::GatewayFederatedDeliverRequest>),
         Box<dyn std::error::Error>,
     > {
         let (ep_tx, ep_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);

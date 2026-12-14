@@ -540,7 +540,8 @@ fn run_gateway_forward_mesh_listener(
             store: Arc::clone(&context.store),
             admission: Arc::new(tokio::sync::Semaphore::new(64)),
         });
-        let federated_deliver = Arc::new(crate::federated_deliver::Context::from_listener(&context));
+        let federated_deliver =
+            Arc::new(crate::federated_deliver::Context::from_listener(&context));
         loop {
             let shutdown = ramflux_node_core::service_shutdown_token();
             let accepted = tokio::select! {

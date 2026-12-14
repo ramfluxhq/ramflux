@@ -7,8 +7,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 
 use ramflux_node_core::{
-    GatewayFederatedDeliverRequest, GatewayFederatedDeliverResponse, GatewayServerFrame, InboxEntry,
-    parse_mesh_spiffe_uri,
+    GatewayFederatedDeliverRequest, GatewayFederatedDeliverResponse, GatewayServerFrame,
+    InboxEntry, parse_mesh_spiffe_uri,
 };
 use ramflux_transport::MeshQuicAcceptedRequest;
 
@@ -354,10 +354,9 @@ mod tests {
             spawn_federated_deliver_server(gateway.tls, ca.pem.clone(), context).await?;
         let request = sample_request("online", target, Some(1))?;
 
-        for (label, peer) in [
-            ("same-node-router", &same_node_router),
-            ("cross-node-federation", &cross_node_fed),
-        ] {
+        for (label, peer) in
+            [("same-node-router", &same_node_router), ("cross-node-federation", &cross_node_fed)]
+        {
             let ca_pem = ca.pem.clone();
             let tls = peer.tls.clone();
             let endpoint = endpoint.clone();
