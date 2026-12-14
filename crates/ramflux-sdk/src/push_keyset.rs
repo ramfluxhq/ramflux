@@ -526,14 +526,14 @@ pub(crate) struct TestCentrePinGuard {
 #[cfg(test)]
 impl Drop for TestCentrePinGuard {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            TEST_CENTRE_PIN.with(|cell| *cell.borrow_mut() = previous);
-        }
+        let previous = self.previous.take();
+        TEST_CENTRE_PIN.with(|cell| *cell.borrow_mut() = previous);
     }
 }
 
 #[cfg(test)]
 pub(crate) fn set_test_centre_pin(pin: Option<PushCentrePin>) -> TestCentrePinGuard {
-    let previous = TEST_CENTRE_PIN.with(|cell| cell.borrow_mut().replace(Some(pin)));
-    TestCentrePinGuard { previous: Some(previous) }
+    let previous =
+        TEST_CENTRE_PIN.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), Some(pin)));
+    TestCentrePinGuard { previous }
 }
