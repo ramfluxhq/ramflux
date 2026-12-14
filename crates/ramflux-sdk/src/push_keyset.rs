@@ -197,6 +197,10 @@ fn save_locked(state: &mut PushKeysetState) {
 /// source is missing or malformed (fail closed).
 #[must_use]
 pub(crate) fn configured_push_centre() -> Option<PushCentrePin> {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_CENTRE_PIN.with(|cell| cell.borrow().clone()) {
+        return overridden;
+    }
     if let Some(path) = std::env::var_os(CENTRE_PIN_FILE_ENV) {
         return pin_from_bundle(&std::fs::read(path).ok()?);
     }
@@ -506,4 +510,30 @@ pub(crate) fn restore_keyset(
         .collect();
     config.push.attach(writer, keysets);
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CENTRE_PIN: std::cell::RefCell<Option<Option<PushCentrePin>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestCentrePinGuard {
+    previous: Option<Option<PushCentrePin>>,
+}
+
+#[cfg(test)]
+impl Drop for TestCentrePinGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            TEST_CENTRE_PIN.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_centre_pin(pin: Option<PushCentrePin>) -> TestCentrePinGuard {
+    let previous = TEST_CENTRE_PIN.with(|cell| cell.borrow_mut().replace(Some(pin)));
+    TestCentrePinGuard { previous: Some(previous) }
 }

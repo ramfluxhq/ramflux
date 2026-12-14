@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! One-account, one-page receive host. No supervisor, actors or background workers.
+//! One-account, bounded-page receive host. No supervisor, actors or background workers.
 
 use crate::custody::PrimaryVault;
 use crate::{GatewayCustodyConfig, GatewaySessionConfig, GatewaySessionEngine, LocalBusConfig};
@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const PAGE_LIMIT: usize = 32;
+const WAKE_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
 mod receive;
 
@@ -60,8 +61,14 @@ pub(crate) fn run(
         .await
     });
     let lease = match acquired {
-        Err(_) => return Ok(Outcome::Deadline),
-        Ok(Err(error)) => return classify(error),
+        Err(_) => {
+            shutdown_wake_runtime(runtime);
+            return Ok(Outcome::Deadline);
+        }
+        Ok(Err(error)) => {
+            shutdown_wake_runtime(runtime);
+            return classify(error);
+        }
         Ok(Ok(lease)) => lease,
     };
     let result = runtime.block_on(async {
@@ -76,11 +83,15 @@ pub(crate) fn run(
             Ok(Ok(items)) => Ok(Outcome::Fetched { items }),
         }
     });
-    // Join custody's blocking jobs before releasing ownership, including on timeout.
-    // Host custody callbacks must return promptly; no runtime can interrupt host code.
-    drop(runtime);
+    // Bound blocking-pool shutdown before releasing ownership, including on timeout,
+    // so hung DNS/TLS/custody callbacks cannot stall the extension past its deadline.
+    shutdown_wake_runtime(runtime);
     drop(lease);
     result
+}
+
+fn shutdown_wake_runtime(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(WAKE_RUNTIME_SHUTDOWN_TIMEOUT);
 }
 
 fn classify(error: SdkError) -> Result<Outcome, SdkError> {
@@ -189,4 +200,37 @@ async fn connection_config(
     gateway.last_seen_inbox_seq = super::push_receiver::apply_w1::read_cursor(db, &target)?;
     crate::gateway::apply_session_push_advertise(&mut gateway, db.receive_activation()?);
     Ok(gateway)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_wake_runtime_does_not_wait_indefinitely_for_hung_blocking_tasks() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .thread_name("ramflux-wake-io-test")
+            .max_blocking_threads(2)
+            .build()
+            .expect("test: build wake runtime");
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        runtime.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("test: blocking task started");
+        let started = std::time::Instant::now();
+        shutdown_wake_runtime(runtime);
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "shutdown_wake_runtime stalled for {elapsed:?} waiting on hung blocking work"
+        );
+    }
 }
