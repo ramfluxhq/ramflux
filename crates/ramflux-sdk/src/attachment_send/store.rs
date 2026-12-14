@@ -29,6 +29,8 @@ pub(crate) struct Store {
     account_secret: [u8; 32],
 }
 
+const MAX_ROOT_SCAN_ENTRIES: usize = 4096;
+
 impl Store {
     pub(crate) fn check_live_generation(&self, expected: &Row) -> Result<(), Refusal> {
         let current = self.load(&expected.prepare_id)?;
@@ -527,7 +529,7 @@ impl Store {
         for entry in entries {
             let entry = entry.map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
             seen = seen.saturating_add(1);
-            if seen > super::meta::MAX_ENTRIES.saturating_add(8) {
+            if seen > MAX_ROOT_SCAN_ENTRIES {
                 return Err(Refusal::new(CODE_SEAL_FAILED));
             }
             if !entry.file_type().map_err(|_| Refusal::new(CODE_SEAL_FAILED))?.is_dir() {
@@ -763,7 +765,7 @@ impl Store {
 
     fn remember(&self, row: &Row) -> Result<(), Refusal> {
         let mut index = self.index()?;
-        index.retain(|entry| entry.operation_id != row.operation_id);
+        index.retain(|entry| entry.prepare_id != row.prepare_id);
         index.push(IndexEntry {
             prepare_id: row.prepare_id.clone(),
             account: row.account.clone(),
@@ -774,7 +776,24 @@ impl Store {
             mime: row.mime.clone(),
             digest: row.plaintext_digest,
         });
-        let bytes = serde_json::to_vec(&index).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        self.write_index(&index)
+    }
+
+    pub(super) fn prune_index(&self, prepare_ids: &[String]) -> Result<(), Refusal> {
+        if prepare_ids.is_empty() || !self.root.join("index.json").exists() {
+            return Ok(());
+        }
+        let mut index = self.index()?;
+        let before = index.len();
+        index.retain(|entry| !prepare_ids.iter().any(|id| id == &entry.prepare_id));
+        if index.len() == before {
+            return Ok(());
+        }
+        self.write_index(&index)
+    }
+
+    fn write_index(&self, index: &[IndexEntry]) -> Result<(), Refusal> {
+        let bytes = serde_json::to_vec(index).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
         write_atomic(&self.root.join("index.json"), &bytes)
     }
 

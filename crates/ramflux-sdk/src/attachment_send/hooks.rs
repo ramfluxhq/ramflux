@@ -191,7 +191,10 @@ pub(crate) async fn sweep(account: &LocalBusAccountState, pin: &AuthorityPin) {
         tracing::warn!(%error, "attachment deletion retirement deferred");
         return;
     }
+    let _ = retire::with_ctx(account, |ctx| {
+        let now = super::unix_now()?;
+        ctx.store.cleanup_cancelled(now).map_err(SdkError::from)
+    });
     let Ok(plane) = super::plane_for(account) else { return };
-    let _ = retire::with_ctx(account, |ctx| ctx.store.cleanup_cancelled().map_err(SdkError::from));
     let _ = deliver_pending(account, plane, pin).await;
 }

@@ -287,6 +287,19 @@ impl LiveCall {
         self.refresh_media();
     }
 
+    fn retire_invited_callee(&mut self, callee: &CallEndpoint) -> bool {
+        self.invited.retain(|peer| peer != callee);
+        if self.invited.is_empty() {
+            return true;
+        }
+        if !self.invited.contains(&self.callee)
+            && let Some(next) = self.invited.first().cloned()
+        {
+            self.select_callee(next);
+        }
+        false
+    }
+
     /// Retain only a verified operation's exact peer and immutable Start binding.
     pub(crate) fn apply_media_for(
         &mut self,
@@ -600,8 +613,7 @@ impl LiveCall {
             }
             CallAction::Reject | CallAction::Busy if self.row.state == "outgoing_ringing" => {
                 // One device refusing does not suppress another ringing sibling.
-                self.invited.retain(|peer| peer != &c.callee);
-                if self.invited.is_empty() {
+                if self.retire_invited_callee(&c.callee) {
                     self.finish(
                         if matches!(c.body, CallAction::Busy) { "busy" } else { "declined" },
                         c.created_at,
@@ -609,30 +621,25 @@ impl LiveCall {
                 }
             }
             CallAction::Failed => {
+                if self.local == self.caller
+                    && self.row.state != "outgoing_ringing"
+                    && c.callee != self.callee
+                {
+                    return Ok(false);
+                }
                 self.finish_peer_failure(
                     VoiceCallFailureReason::SignalingUnavailable,
                     c.created_at,
                 )?;
             }
-            CallAction::Hangup | CallAction::Timeout => {
-                if self.local == self.caller && c.callee != self.callee {
-                    return Ok(false);
+            CallAction::Timeout
+                if self.local == self.caller && self.row.state == "outgoing_ringing" =>
+            {
+                if self.retire_invited_callee(&c.callee) {
+                    self.finish("timeout", c.created_at)?;
                 }
-                // The selected device's terminal is the clock every other device stores.
-                if self.local == self.caller {
-                    self.relay_terminal(c)?;
-                }
-                let reason = if matches!(c.body, CallAction::Timeout) {
-                    if self.local == self.caller { "timeout" } else { "missed" }
-                } else if self.row.answered_at.is_some() {
-                    "completed"
-                } else if self.local == self.callee {
-                    "missed"
-                } else {
-                    "declined"
-                };
-                self.finish(reason, c.created_at)?;
             }
+            CallAction::Hangup | CallAction::Timeout => self.apply_terminal_control(c)?,
             CallAction::VideoTrack { .. }
                 if matches!(self.row.state.as_str(), "connecting" | "active") =>
             {
@@ -646,6 +653,26 @@ impl LiveCall {
             _ => return Err(invalid("control invalid for current state")),
         }
         Ok(false)
+    }
+
+    fn apply_terminal_control(&mut self, c: &CallControl) -> Result<(), SdkError> {
+        if self.local == self.caller && c.callee != self.callee {
+            return Ok(());
+        }
+        // The selected device's terminal is the clock every other device stores.
+        if self.local == self.caller {
+            self.relay_terminal(c)?;
+        }
+        let reason = if matches!(c.body, CallAction::Timeout) {
+            if self.local == self.caller { "timeout" } else { "missed" }
+        } else if self.row.answered_at.is_some() {
+            "completed"
+        } else if self.local == self.callee {
+            "missed"
+        } else {
+            "declined"
+        };
+        self.finish(reason, c.created_at)
     }
 
     fn admit_video_control(&mut self, control: &CallControl) -> Result<(), SdkError> {

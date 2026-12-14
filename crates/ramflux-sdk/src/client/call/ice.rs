@@ -30,6 +30,7 @@ use rtc::peer_connection::transport::RTCIceServer;
 
 const CACHE_CAP: usize = 32;
 const EXPIRY_MARGIN_SECONDS: u64 = 60;
+const CLOCK_SKEW_TOLERANCE_SECONDS: u64 = ramflux_protocol::custody::CLOCK_SKEW_SECONDS;
 const USERNAME_MAX: usize = 128;
 const CREDENTIAL_MAX: usize = 128;
 const URL_MAX: usize = 512;
@@ -193,7 +194,10 @@ fn usable(credentials: &TurnCredentials, now: u64) -> bool {
     if credentials.ttl_seconds == 0 || credentials.ttl_seconds > TURN_CREDENTIAL_TTL_SECONDS {
         return false;
     }
-    let Some(latest) = now.checked_add(credentials.ttl_seconds) else {
+    let Some(latest) = now
+        .checked_add(credentials.ttl_seconds)
+        .and_then(|end| end.checked_add(CLOCK_SKEW_TOLERANCE_SECONDS))
+    else {
         return false;
     };
     let Some(earliest) = now.checked_add(EXPIRY_MARGIN_SECONDS) else {
