@@ -105,12 +105,12 @@ impl SessionClient {
         budget: std::time::Duration,
     ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
         struct FrameBudgetGuard<'a> {
-            slot: &'a mut std::time::Duration,
+            engine: &'a mut crate::gateway::GatewaySessionEngine,
             saved: std::time::Duration,
         }
         impl Drop for FrameBudgetGuard<'_> {
             fn drop(&mut self) {
-                *self.slot = self.saved;
+                self.engine.frame_timeout = self.saved;
             }
         }
         let deadline = Instant::now() + budget;
@@ -121,10 +121,14 @@ impl SessionClient {
                     if budget > saved {
                         engine.frame_timeout = budget;
                     }
-                    let _guard = FrameBudgetGuard { slot: &mut engine.frame_timeout, saved };
+                    let guard = FrameBudgetGuard { engine, saved };
                     let mut extras = crate::gateway::engine::CallSubmitExtras::from_intent(None);
                     extras.target_node = target_node;
-                    match engine.submit_envelope_classified_with_intent(envelope, extras).await? {
+                    match guard
+                        .engine
+                        .submit_envelope_classified_with_intent(envelope, extras)
+                        .await?
+                    {
                         Ok(entry) => Ok(entry),
                         Err(refusal) => Err(crate::SdkError::GatewaySessionRejected(
                             refusal.reason().to_owned(),
