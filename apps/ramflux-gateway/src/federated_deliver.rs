@@ -282,7 +282,7 @@ mod tests {
         })
     }
 
-    async fn spawn_federated_deliver_server(
+    fn spawn_federated_deliver_server(
         server_tls: MeshTlsConfig,
         ca_pem: String,
         context: Arc<Context>,
@@ -351,7 +351,7 @@ mod tests {
 
         let context = Arc::new(Context { quic: fixture.context.clone() });
         let (endpoint, server_task) =
-            spawn_federated_deliver_server(gateway.tls, ca.pem.clone(), context).await?;
+            spawn_federated_deliver_server(gateway.tls, ca.pem.clone(), context)?;
         let request = sample_request("online", target, Some(1))?;
 
         for (label, peer) in

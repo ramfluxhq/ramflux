@@ -1729,7 +1729,7 @@ mod tests {
                     return;
                 }
             };
-            let _ = runtime.block_on(async move {
+            runtime.block_on(async move {
                 let roots = Arc::new(move || Ok(vec![ca_pem.clone()]));
                 let server = match ramflux_transport::MeshQuicServer::bind_with_pem_roots_provider(
                     "127.0.0.1:0",
