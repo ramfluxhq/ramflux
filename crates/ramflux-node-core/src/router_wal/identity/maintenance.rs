@@ -225,7 +225,10 @@ impl RouterRedbStore {
         if let Some(root) = root {
             crate::RouterWalStore::validate_formats(root)?;
         }
-        let db = Arc::new(redb::Database::open(path).map_err(error)?);
+        let db = Arc::new(
+            crate::redb_open::open_bounded(path, crate::redb_open::DEFAULT_ROUTER_REDB_CACHE_MIB)
+                .map_err(error)?,
+        );
         // Run the shared read-only preflight before schema/import initialization.
         Self::initialize_open_schema(&db)?;
         let resume_pending = pending(&db)?;

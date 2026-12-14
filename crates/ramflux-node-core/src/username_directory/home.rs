@@ -206,7 +206,11 @@ impl HomeDirectory {
         crate::durability_io::sync_dir(
             path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")),
         )?;
-        let db = redb::Database::create(path).map_err(storage)?;
+        let db = crate::redb_open::create_bounded(
+            path,
+            crate::redb_open::DEFAULT_SERVICE_REDB_CACHE_MIB,
+        )
+        .map_err(storage)?;
         let mut tx = db.begin_write().map_err(storage)?;
         tx.set_durability(redb::Durability::Immediate).map_err(storage)?;
         tx.open_table(ROOTS).map_err(storage)?;
@@ -226,7 +230,11 @@ impl HomeDirectory {
         center.validate()?;
         super::config::validate_node(home)?;
         require(path.is_file(), "home_missing")?;
-        let db = redb::Database::open(path).map_err(storage)?;
+        let db = crate::redb_open::open_bounded(
+            path,
+            crate::redb_open::DEFAULT_SERVICE_REDB_CACHE_MIB,
+        )
+        .map_err(storage)?;
         {
             let tx = db.begin_read().map_err(storage)?;
             tx.open_table(ROOTS).map_err(storage)?;

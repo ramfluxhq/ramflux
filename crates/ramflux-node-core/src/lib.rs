@@ -15,6 +15,7 @@ pub use attachment_reader::*;
 mod authority_refusal;
 pub mod call_signal_trace;
 mod config;
+pub(crate) mod redb_open;
 mod log_path;
 pub use log_path::log_path;
 mod node_directory_config;

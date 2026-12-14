@@ -186,7 +186,11 @@ impl RouterRedbStore {
         if super::router_wal_enabled() {
             crate::RouterWalStore::validate_formats(&super::router_wal_root_for_redb_path(path))?;
         }
-        let db = redb::Database::open(path).map_err(error)?;
+        let db = crate::redb_open::open_bounded(
+            path,
+            crate::redb_open::DEFAULT_ROUTER_REDB_CACHE_MIB,
+        )
+        .map_err(error)?;
         super::startup_format::validate_formats(&db)?;
         let txn = db.begin_write().map_err(error)?;
         let (current_snapshot_hash, mut effective_registry) = {
