@@ -219,11 +219,9 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
         runtime.spawn_blocking(move || {
             let _ = started_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = release_rx.recv();
         });
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("test: blocking task started");
+        started_rx.recv().expect("test: blocking task started");
         let started = std::time::Instant::now();
         shutdown_wake_runtime(runtime);
         let elapsed = started.elapsed();

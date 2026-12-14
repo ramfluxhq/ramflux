@@ -595,7 +595,7 @@ mod tests {
         Harness { _root: root, account, fetched_seqs, acked_seqs, resume_afters }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn multi_page_drain_collects_and_acks_beyond_one_page() {
         let mut h = setup(35, BTreeSet::new(), BTreeMap::new());
         let entries = tokio::time::timeout(TEST_TIMEOUT, run(&mut h.account))
@@ -619,7 +619,7 @@ mod tests {
         assert_eq!(cursor, 35, "cursor must advance to 35 after 2-page drain");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn oversize_need_point_fetches_and_projects_oversize_entry() {
         let mut h = setup(35, BTreeSet::from([33]), BTreeMap::new());
         let entries = tokio::time::timeout(TEST_TIMEOUT, run(&mut h.account))
@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(cursor, 35, "cursor must advance through seq 35");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn oversize_gone_and_max_wake_pages_bound_are_enforced() {
         let total = u64::try_from(MAX_WAKE_PAGES * super::super::PAGE_LIMIT + 10)
             .expect("test: bounded count");
@@ -670,7 +670,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn need_fetch_fetches_missing_prefix_before_page_entries() {
         let mut h = setup(2, BTreeSet::new(), BTreeMap::new());
         let incarnation = IncarnationId::try_from(INCARNATION.to_owned())
