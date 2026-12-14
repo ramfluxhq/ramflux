@@ -260,17 +260,12 @@ fn apply_fetched_point(
             )));
         }
     };
-    let outcome = apply::apply_point(
-        account.client.account_db()?,
-        turn.expected(),
-        GENERATION,
-        seq,
-        point,
-    )
-    .map_err(|error| match error {
-        apply::ApplyError::Protocol(text) => SdkError::InboundRejected(text.into()),
-        apply::ApplyError::Storage(error) => error.into(),
-    })?;
+    let outcome =
+        apply::apply_point(account.client.account_db()?, turn.expected(), GENERATION, seq, point)
+            .map_err(|error| match error {
+            apply::ApplyError::Protocol(text) => SdkError::InboundRejected(text.into()),
+            apply::ApplyError::Storage(error) => error.into(),
+        })?;
     apply_w1::map_page_outcome(outcome, seq)
 }
 
@@ -346,9 +341,7 @@ mod tests {
     use crate::bus::runtime_tests;
     use crate::gateway::session_push::{IncarnationId, SessionMode};
     use ramflux_node_core as n;
-    use ramflux_transport::{
-        GatewaySessionFrameSink, GatewaySessionFrameSource, TransportError,
-    };
+    use ramflux_transport::{GatewaySessionFrameSink, GatewaySessionFrameSource, TransportError};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     use std::time::Duration;
@@ -393,8 +386,8 @@ mod tests {
         }
 
         fn push_frame(&mut self, frame: &n::SessionPushServerFrame) -> Result<(), TransportError> {
-            let bytes =
-                serde_json::to_vec(frame).map_err(|error| TransportError::Quic(error.to_string()))?;
+            let bytes = serde_json::to_vec(frame)
+                .map_err(|error| TransportError::Quic(error.to_string()))?;
             self.outbox.push_back(bytes);
             Ok(())
         }
@@ -673,8 +666,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn need_fetch_fetches_missing_prefix_before_page_entries() {
         let mut h = setup(2, BTreeSet::new(), BTreeMap::new());
-        let incarnation = IncarnationId::try_from(INCARNATION.to_owned())
-            .expect("test: incarnation");
+        let incarnation =
+            IncarnationId::try_from(INCARNATION.to_owned()).expect("test: incarnation");
         h.account
             .client
             .first_activate_receive_ledger(
@@ -701,13 +694,10 @@ mod tests {
             more: false,
         };
         let mut collected = Vec::new();
-        tokio::time::timeout(
-            TEST_TIMEOUT,
-            apply_page(&mut h.account, &page, turn, &mut collected),
-        )
-        .await
-        .expect("test: apply_page timed out")
-        .expect("test: NeedFetch apply_page failed");
+        tokio::time::timeout(TEST_TIMEOUT, apply_page(&mut h.account, &page, turn, &mut collected))
+            .await
+            .expect("test: apply_page timed out")
+            .expect("test: NeedFetch apply_page failed");
         let seqs: Vec<u64> = collected.iter().map(|entry| entry.inbox_seq).collect();
         assert_eq!(seqs, vec![1, 2], "NeedFetch must fetch seq 1 before staging seq 2");
         assert_eq!(
