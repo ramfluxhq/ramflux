@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_OUTBOUND_SPOOL_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
-const DEFAULT_OUTBOUND_SPOOL_RETRY_INTERVAL_SECONDS: u64 = 30;
+const DEFAULT_OUTBOUND_SPOOL_RETRY_INTERVAL_SECONDS: u64 = 5;
 const DEFAULT_OUTBOUND_SPOOL_RETRY_BATCH: usize = 256;
 
 pub(crate) fn handle_s12_discovery_resolve(
@@ -134,6 +134,13 @@ pub(crate) fn handle_s8_forward_envelope(
         "federation forward request signed"
     );
     match send_signed_forward_to_peer(router, &peer, &signed_request) {
+        Ok(response) if response.delivery.outcome == "rejected_limit" => spool_failed_forward(
+            store,
+            &signed_request,
+            &ramflux_node_core::NodeCoreError::ItestHttp(
+                "peer rate-limited: rejected_limit".to_owned(),
+            ),
+        ),
         Ok(response) => Ok(response),
         Err(error) => match crate::ingress_policy::permanent_outcome(&error) {
             Some(outcome) => Ok(permanent_forward_response(&signed_request, outcome)),
@@ -343,6 +350,16 @@ fn retry_outbound_spool_with(
         match send(&entry) {
             Ok(outcome) if crate::ingress_policy::is_permanent_outcome(&outcome) => {
                 dead_letter_permanent(store, &entry.peer_node_id, entry.seq, &outcome, now)?;
+            }
+            Ok(outcome) if outcome == "rejected_limit" => {
+                store.record_outbound_attempt(&entry.peer_node_id, entry.seq)?;
+                tracing::warn!(
+                    peer_node_id = %entry.peer_node_id,
+                    seq = entry.seq,
+                    %outcome,
+                    "federation outbound spool retry rate-limited; deferred"
+                );
+                blocked_peers.insert(entry.peer_node_id);
             }
             Ok(outcome) => {
                 store.mark_outbound_delivered(&entry.peer_node_id, entry.seq)?;

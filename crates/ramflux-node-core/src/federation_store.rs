@@ -400,18 +400,7 @@ impl FederationRedbStore {
         let table = read_txn
             .open_table(FEDERATION_OUTBOUND_SPOOL_TABLE)
             .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
-        let mut entries = Vec::new();
-        for entry in table.iter().map_err(|source| NodeCoreError::Redb(source.to_string()))? {
-            let (_key, value) = entry.map_err(|source| NodeCoreError::Redb(source.to_string()))?;
-            entries.push(deserialize_spool_entry(value.value())?);
-            if entries.len() == limit {
-                break;
-            }
-        }
-        entries.sort_by(|left, right| {
-            left.peer_node_id.cmp(&right.peer_node_id).then_with(|| left.seq.cmp(&right.seq))
-        });
-        Ok(entries)
+        collect_fair_outbound_batch(&table, limit)
     }
 
     /// # Errors
@@ -860,8 +849,133 @@ fn outbound_spool_key(peer_node_id: &str, seq: u64) -> String {
     format!("{}{:020}", outbound_spool_key_prefix(peer_node_id), seq)
 }
 
+struct PeerSpoolCursor {
+    last_key: String,
+    next_peer: String,
+    entries: std::collections::VecDeque<FederationOutboundSpoolEntry>,
+    done: bool,
+}
+
+fn collect_fair_outbound_batch(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    limit: usize,
+) -> Result<Vec<FederationOutboundSpoolEntry>, NodeCoreError> {
+    let mut peers = discover_outbound_peers(table, limit)?;
+    let fetched = fill_outbound_peers(table, &mut peers, limit)?;
+    Ok(interleave_outbound_peers(&mut peers, limit, fetched))
+}
+
+fn discover_outbound_peers(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    limit: usize,
+) -> Result<Vec<PeerSpoolCursor>, NodeCoreError> {
+    let mut peers: Vec<PeerSpoolCursor> = Vec::new();
+    let mut cursor = String::new();
+    while peers.len() < limit {
+        let mut range = table
+            .range::<&str>(cursor.as_str()..)
+            .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+        let Some(first) = range.next() else {
+            break;
+        };
+        let (key, value) = first.map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+        let key_str = key.value().to_owned();
+        let entry = deserialize_spool_entry(value.value())?;
+        let next_peer = outbound_spool_key_next_peer(&entry.peer_node_id);
+        let done = key_str >= next_peer;
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(entry);
+        peers.push(PeerSpoolCursor {
+            last_key: key_str.clone(),
+            next_peer: next_peer.clone(),
+            entries: queue,
+            done,
+        });
+        if key_str >= next_peer {
+            break;
+        }
+        cursor = next_peer;
+    }
+    Ok(peers)
+}
+
+fn fill_outbound_peers(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    peers: &mut [PeerSpoolCursor],
+    limit: usize,
+) -> Result<usize, NodeCoreError> {
+    let mut fetched = peers.len();
+    while fetched < limit {
+        let active_peers = peers.iter().filter(|peer| !peer.done).count();
+        if active_peers == 0 {
+            break;
+        }
+        let chunk = (limit - fetched).div_ceil(active_peers).max(1);
+        let mut progressed = false;
+        for peer in &mut *peers {
+            if fetched >= limit {
+                break;
+            }
+            if peer.done {
+                continue;
+            }
+            let take_count = chunk.min(limit - fetched);
+            let mut count = 0_usize;
+            let range = table
+                .range::<&str>((
+                    std::ops::Bound::Excluded(peer.last_key.as_str()),
+                    std::ops::Bound::Excluded(peer.next_peer.as_str()),
+                ))
+                .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+            for row in range.take(take_count) {
+                let (key, value) = row.map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+                peer.last_key = key.value().to_owned();
+                peer.entries.push_back(deserialize_spool_entry(value.value())?);
+                fetched += 1;
+                count += 1;
+                progressed = true;
+            }
+            if count < take_count {
+                peer.done = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(fetched)
+}
+
+fn interleave_outbound_peers(
+    peers: &mut [PeerSpoolCursor],
+    limit: usize,
+    fetched: usize,
+) -> Vec<FederationOutboundSpoolEntry> {
+    let mut entries = Vec::with_capacity(fetched.min(limit));
+    while entries.len() < limit {
+        let mut progressed = false;
+        for peer in &mut *peers {
+            if entries.len() >= limit {
+                break;
+            }
+            if let Some(entry) = peer.entries.pop_front() {
+                entries.push(entry);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    entries
+}
+
 fn outbound_spool_key_prefix(peer_node_id: &str) -> String {
     format!("{:08}:{}:", peer_node_id.len(), peer_node_id)
+}
+
+fn outbound_spool_key_next_peer(peer_node_id: &str) -> String {
+    format!("{:08}:{};", peer_node_id.len(), peer_node_id)
 }
 
 fn serialize_spool_entry(entry: &FederationOutboundSpoolEntry) -> Result<Vec<u8>, NodeCoreError> {
