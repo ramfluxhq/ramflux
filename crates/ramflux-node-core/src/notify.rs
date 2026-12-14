@@ -1966,27 +1966,18 @@ impl NotifyRedbStore {
             let mut tier_routable = Vec::new();
             let mut tier_unroutable = Vec::new();
             for entry in kept {
-                let has_route = match route_cache.get(&entry.device_delivery_id) {
-                    Some(&cached) => cached,
-                    None => {
-                        let exists =
-                            !self.load_notify_routes(&entry.device_delivery_id)?.is_empty();
-                        route_cache.insert(entry.device_delivery_id.clone(), exists);
-                        exists
-                    }
-                };
-                if has_route {
-                    use ramflux_protocol::NotificationDeliveryClass as Class;
-                    if matches!(
-                        entry.wake.delivery_class,
-                        Class::CallWakeNotification | Class::ConferenceWakeNotification
-                    ) {
-                        tier_urgent_routable.push(entry);
-                    } else {
-                        tier_routable.push(entry);
-                    }
-                } else {
+                if !self.cached_has_notify_route(&mut route_cache, &entry.device_delivery_id)? {
                     tier_unroutable.push(entry);
+                    continue;
+                }
+                if matches!(
+                    entry.wake.delivery_class,
+                    ramflux_protocol::NotificationDeliveryClass::CallWakeNotification
+                        | ramflux_protocol::NotificationDeliveryClass::ConferenceWakeNotification
+                ) {
+                    tier_urgent_routable.push(entry);
+                } else {
+                    tier_routable.push(entry);
                 }
             }
             let routable_count = tier_urgent_routable.len() + tier_routable.len();
@@ -2001,6 +1992,19 @@ impl NotifyRedbStore {
             }
             want = want.saturating_mul(2).min(MAX_PENDING_SCAN);
         }
+    }
+
+    fn cached_has_notify_route(
+        &self,
+        cache: &mut BTreeMap<String, bool>,
+        device_delivery_id: &str,
+    ) -> Result<bool, NodeCoreError> {
+        if let Some(&cached) = cache.get(device_delivery_id) {
+            return Ok(cached);
+        }
+        let exists = !self.load_notify_routes(device_delivery_id)?.is_empty();
+        cache.insert(device_delivery_id.to_owned(), exists);
+        Ok(exists)
     }
 
     fn pending_entries_without_attempts_raw(
