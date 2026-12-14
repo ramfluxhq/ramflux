@@ -1122,7 +1122,7 @@ pub(crate) async fn dispatch_offline_wake(
     Ok(())
 }
 
-async fn forward_deliver_on_local_miss(
+pub(crate) async fn forward_deliver_on_local_miss(
     context: &GatewayQuicContext,
     target_delivery_id: &str,
     frame: &ramflux_node_core::GatewayServerFrame,

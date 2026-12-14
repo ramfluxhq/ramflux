@@ -18,8 +18,7 @@ mod submission;
 use submission::elapsed_us;
 #[cfg(test)]
 pub(crate) use submission::{
-    AcceptedSubmit, commit_owner_resolution, dispatch_offline_wake, enforce_call_resolution,
-    finish_accepted_submit,
+    AcceptedSubmit, commit_owner_resolution, enforce_call_resolution, finish_accepted_submit,
 };
 #[cfg(test)]
 use submission::{
@@ -27,7 +26,10 @@ use submission::{
     deliver_own_device_fanout_entry, deliver_submitted_to_peer,
     own_device_fanout_session_rejection, reply_and_deliver_submitted,
 };
-pub(crate) use submission::{handle_gateway_own_device_fanout, handle_gateway_submit};
+pub(crate) use submission::{
+    dispatch_offline_wake, forward_deliver_on_local_miss, handle_gateway_own_device_fanout,
+    handle_gateway_submit,
+};
 
 pub(crate) const GATEWAY_FIRST_FRAME_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);

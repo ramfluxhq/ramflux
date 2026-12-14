@@ -320,6 +320,7 @@ impl Continuity {
             tls: node.client_tls.clone(),
             client: ramflux_transport::MeshHttpClient::new(),
             async_mesh: None,
+            gateway_endpoint: None,
         });
         let discovery = crate::http_listener_tests::context(&tls_root)?.discovery;
         let (public_addr, public) = crate::public_http::serve_public_http_owned(

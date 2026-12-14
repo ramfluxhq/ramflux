@@ -51,6 +51,7 @@ pub use federation_attachment::{
 };
 mod federation_store;
 mod federation_types;
+mod federation_wake;
 mod foreign_device_heads;
 mod foreign_device_store;
 mod franking;
@@ -157,6 +158,7 @@ pub use federation_store::{
     FederationRedbStore, MAX_AUTHORITY_NODES,
 };
 pub use federation_types::*;
+pub use federation_wake::*;
 pub use franking::*;
 pub use gateway_auth::{
     gateway_open_hash, validate_gateway_auth, validate_gateway_auth_source,

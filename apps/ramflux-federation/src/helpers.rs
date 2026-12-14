@@ -28,6 +28,12 @@ pub(crate) fn router_mesh_client(
         },
         client: ramflux_transport::MeshHttpClient::new(),
         async_mesh: router_async_mesh_client(config)?,
+        gateway_endpoint: config
+            .mesh
+            .endpoints
+            .get("gateway")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
     })
 }
 
@@ -203,6 +209,136 @@ pub(crate) fn mesh_transport_error(
     ramflux_node_core::NodeCoreError::ItestHttp(error.to_string())
 }
 
+const GATEWAY_NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_CA_PEM_BYTES: usize = 64 * 1024;
+const MAX_CA_PEM_READ_BYTES: u64 = 64 * 1024 + 1;
+
+fn gateway_notify_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+fn read_gateway_ca_pem(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut ca_pem = String::new();
+    file.take(MAX_CA_PEM_READ_BYTES)
+        .read_to_string(&mut ca_pem)
+        .map_err(|error| error.to_string())?;
+    if ca_pem.len() > MAX_CA_PEM_BYTES {
+        return Err("mesh CA cert exceeds 64 KiB".to_owned());
+    }
+    Ok(ca_pem)
+}
+
+async fn post_gateway_federated_deliver(
+    endpoint: String,
+    tls: ramflux_transport::MeshTlsConfig,
+    ca_pem: String,
+    request: ramflux_node_core::GatewayFederatedDeliverRequest,
+) -> Result<ramflux_node_core::GatewayFederatedDeliverResponse, String> {
+    match tokio::time::timeout(
+        GATEWAY_NOTIFY_TIMEOUT,
+        ramflux_transport::mesh_quic_post_json_with_peer_ca_pems_async::<
+            ramflux_node_core::GatewayFederatedDeliverRequest,
+            ramflux_node_core::GatewayFederatedDeliverResponse,
+        >(
+            &endpoint,
+            ramflux_node_core::GATEWAY_FEDERATED_DELIVER_PATH,
+            &tls,
+            "ramflux-gateway",
+            &[ca_pem],
+            &request,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_elapsed) => Err("gateway federated deliver notification timed out".to_owned()),
+    }
+}
+
+pub(crate) fn notify_gateway_federated_deliver(
+    router: &RouterMeshClient,
+    gateway_endpoint: &str,
+    request: &ramflux_node_core::GatewayFederatedDeliverRequest,
+) {
+    let ca_pem = match read_gateway_ca_pem(&router.tls.ca_cert) {
+        Ok(ca_pem) => ca_pem,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                gateway_endpoint,
+                target_delivery_id = %request.target_delivery_id,
+                "gateway federated deliver notification skipped: CA cert read failed"
+            );
+            return;
+        }
+    };
+    let runtime = match gateway_notify_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                gateway_endpoint,
+                target_delivery_id = %request.target_delivery_id,
+                "gateway federated deliver notification skipped: runtime unavailable"
+            );
+            return;
+        }
+    };
+    let endpoint = gateway_endpoint.to_owned();
+    let tls = router.tls.clone();
+    let payload = request.clone();
+    let outcome = if tokio::runtime::Handle::try_current().is_ok() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if let Err(error) = std::thread::Builder::new().name("fed-gw-notify".into()).spawn(move || {
+            let _ = tx.send(runtime.block_on(post_gateway_federated_deliver(
+                endpoint, tls, ca_pem, payload,
+            )));
+        }) {
+            Err(error.to_string())
+        } else {
+            match rx.recv_timeout(GATEWAY_NOTIFY_TIMEOUT + std::time::Duration::from_secs(1)) {
+                Ok(outcome) => outcome,
+                Err(error) => Err(error.to_string()),
+            }
+        }
+    } else {
+        runtime.block_on(post_gateway_federated_deliver(endpoint, tls, ca_pem, payload))
+    };
+    match outcome {
+        Ok(reply) => {
+            tracing::debug!(
+                gateway_endpoint,
+                target_delivery_id = %request.target_delivery_id,
+                live_delivered = reply.live_delivered,
+                wake_dispatched = reply.wake_dispatched,
+                "notified gateway of inbound federated delivery"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                gateway_endpoint,
+                target_delivery_id = %request.target_delivery_id,
+                "gateway federated deliver notification failed"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod router_quic_tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -341,6 +477,7 @@ mod router_quic_tests {
             tls: mesh_tls_config(config),
             client: ramflux_transport::MeshHttpClient::new(),
             async_mesh,
+            gateway_endpoint: None,
         }
     }
 

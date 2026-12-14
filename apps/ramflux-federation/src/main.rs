@@ -56,8 +56,8 @@ pub(crate) use flow::{
     start_outbound_spool_retry_loop,
 };
 pub(crate) use helpers::{
-    mesh_tls_config, mesh_transport_error, now_unix_seconds, router_get_json, router_mesh_client,
-    router_post_json,
+    mesh_tls_config, mesh_transport_error, notify_gateway_federated_deliver, now_unix_seconds,
+    router_get_json, router_mesh_client, router_post_json,
 };
 #[cfg(feature = "itest-http")]
 pub(crate) use itest_http::serve_itest_http;

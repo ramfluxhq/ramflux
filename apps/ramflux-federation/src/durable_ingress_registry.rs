@@ -391,6 +391,7 @@ fn dummy_router() -> crate::RouterMeshClient {
         },
         client: ramflux_transport::MeshHttpClient::new(),
         async_mesh: None,
+        gateway_endpoint: None,
     }
 }
 
