@@ -639,25 +639,7 @@ impl LiveCall {
                     self.finish("timeout", c.created_at)?;
                 }
             }
-            CallAction::Hangup | CallAction::Timeout => {
-                if self.local == self.caller && c.callee != self.callee {
-                    return Ok(false);
-                }
-                // The selected device's terminal is the clock every other device stores.
-                if self.local == self.caller {
-                    self.relay_terminal(c)?;
-                }
-                let reason = if matches!(c.body, CallAction::Timeout) {
-                    if self.local == self.caller { "timeout" } else { "missed" }
-                } else if self.row.answered_at.is_some() {
-                    "completed"
-                } else if self.local == self.callee {
-                    "missed"
-                } else {
-                    "declined"
-                };
-                self.finish(reason, c.created_at)?;
-            }
+            CallAction::Hangup | CallAction::Timeout => self.apply_terminal_control(c)?,
             CallAction::VideoTrack { .. }
                 if matches!(self.row.state.as_str(), "connecting" | "active") =>
             {
@@ -671,6 +653,26 @@ impl LiveCall {
             _ => return Err(invalid("control invalid for current state")),
         }
         Ok(false)
+    }
+
+    fn apply_terminal_control(&mut self, c: &CallControl) -> Result<(), SdkError> {
+        if self.local == self.caller && c.callee != self.callee {
+            return Ok(());
+        }
+        // The selected device's terminal is the clock every other device stores.
+        if self.local == self.caller {
+            self.relay_terminal(c)?;
+        }
+        let reason = if matches!(c.body, CallAction::Timeout) {
+            if self.local == self.caller { "timeout" } else { "missed" }
+        } else if self.row.answered_at.is_some() {
+            "completed"
+        } else if self.local == self.callee {
+            "missed"
+        } else {
+            "declined"
+        };
+        self.finish(reason, c.created_at)
     }
 
     fn admit_video_control(&mut self, control: &CallControl) -> Result<(), SdkError> {
