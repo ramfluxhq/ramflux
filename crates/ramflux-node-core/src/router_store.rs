@@ -597,8 +597,12 @@ impl RouterRedbStore {
             })?;
         }
         let db = Arc::new(
-            if create { redb::Database::create(path) } else { redb::Database::open(path) }
-                .map_err(|source| NodeCoreError::Redb(source.to_string()))?,
+            if create {
+                crate::redb_open::create_router(path)
+            } else {
+                crate::redb_open::open_router(path)
+            }
+            .map_err(|source| NodeCoreError::Redb(source.to_string()))?,
         );
         if let Some(root) = wal_root {
             RouterWalStore::validate_formats(root)?;

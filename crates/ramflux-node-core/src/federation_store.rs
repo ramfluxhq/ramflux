@@ -161,7 +161,7 @@ impl FederationRedbStore {
                 source,
             })?;
         }
-        let db = redb::Database::create(&path)
+        let db = crate::redb_open::create_service(&path)
             .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
         crate::foreign_device_store::validate(&db)?;
         let write_txn =

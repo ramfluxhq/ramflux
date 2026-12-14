@@ -36,7 +36,7 @@ impl PrimaryProjection {
         require(path.is_file(), "missing_primary")?;
         super::fixed(&writer.witness_boot)?;
         super::fixed(&writer.incarnation)?;
-        let db = redb::Database::open(path).map_err(storage)?;
+        let db = crate::redb_open::open_service(path).map_err(storage)?;
         let head = read_head(&db)?;
         require(head.generation == writer.generation, "primary_generation")?;
         let mut tx = db.begin_write().map_err(storage)?;
@@ -66,7 +66,7 @@ impl PrimaryProjection {
         crate::durability_io::sync_dir(
             path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")),
         )?;
-        let db = redb::Database::create(path).map_err(storage)?;
+        let db = crate::redb_open::create_service(path).map_err(storage)?;
         let mut tx = db.begin_write().map_err(storage)?;
         tx.set_durability(redb::Durability::Immediate).map_err(storage)?;
         tx.open_table(IMAGE).map_err(storage)?;

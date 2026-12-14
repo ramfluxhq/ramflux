@@ -834,7 +834,7 @@ impl NotifyRedbStore {
                 source,
             })?;
         }
-        let db = redb::Database::create(path)
+        let db = crate::redb_open::create_service(path)
             .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
         let route_key = route_key_override.map_or_else(routes::configured_key, Ok)?;
         format::validate_store(&db)?;

@@ -498,7 +498,7 @@ impl MeshHttpClient {
                 self.checkin(key, connection);
                 Ok(body)
             }
-            Err(_error) if reused => {
+            Err(error) if reused && !matches!(error, TransportError::HttpStatus { .. }) => {
                 close_mesh_client_connection(connection);
                 // The retry shares the same absolute deadline: its connect fails at once once
                 // the deadline has passed, so a stale-connection retry cannot outlive the caller.
@@ -1921,6 +1921,94 @@ mod tests {
         });
         assert!(rejected.is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
+        Ok(())
+    }
+
+    fn assert_pooled_http_status_not_retried(
+        status_line: &str,
+        expected_status: u16,
+        expected_body: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ca = test_ca_dir()?;
+        let server =
+            MeshTlsServer::bind("127.0.0.1:0", &test_mesh_tls_config(ca.path(), "router")?)?;
+        let endpoint = server.local_addr()?.to_string();
+        let status_owned = status_line.to_owned();
+        let body_owned = expected_body.to_owned();
+        let router = thread::spawn(move || -> Result<(), String> {
+            let mut accepted =
+                server.accept_authenticated().map_err(|error| error.to_string())?.stream;
+            accepted
+                .sock
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(|error| error.to_string())?;
+            accepted
+                .sock
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .map_err(|error| error.to_string())?;
+            read_mesh_http_request(&mut accepted)
+                .map_err(|error| error.to_string())?
+                .ok_or("missing first request")?;
+            write_mesh_json_response(&mut accepted, "200 OK", &serde_json::json!({"first":true}))
+                .map_err(|error| error.to_string())?;
+            read_mesh_http_request(&mut accepted)
+                .map_err(|error| error.to_string())?
+                .ok_or("missing pooled request")?;
+            write!(
+                accepted,
+                "HTTP/1.1 {status_owned}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body_owned}",
+                body_owned.len()
+            )
+            .map_err(|error| error.to_string())?;
+            accepted.flush().map_err(|error| error.to_string())?;
+            let extra = read_mesh_http_request(&mut accepted).map_err(|error| error.to_string())?;
+            if extra.is_some() {
+                return Err("client replayed request after HttpStatus".to_owned());
+            }
+            Ok(())
+        });
+        let tls = test_mesh_tls_config(ca.path(), "gateway")?;
+        let first_deadline = Instant::now() + Duration::from_secs(30);
+        let second_deadline = Instant::now() + Duration::from_secs(10);
+        let recorder = stalling_resolver(usize::MAX);
+        let (resolver, seen) = (recorder.resolver, recorder.deadlines);
+        let (first, second) = within_hang_guard("pooled HttpStatus non-retry", move || {
+            let client = MeshHttpClient::new().with_resolver(resolver, ResolverPool::new(4));
+            let first = post_probe(&client, &endpoint, &tls, first_deadline);
+            let second = post_probe(&client, &endpoint, &tls, second_deadline);
+            (first, second)
+        })?;
+        assert_eq!(first?["first"], true, "first request must warm the pooled connection");
+        match second {
+            Err(crate::TransportError::HttpStatus { status, body }) => {
+                assert_eq!(
+                    status, expected_status,
+                    "expected HTTP {expected_status}, got {status}"
+                );
+                assert_eq!(body, expected_body, "HttpStatus body must match server response");
+            }
+            other => {
+                return Err(format!("expected HttpStatus {expected_status}, got {other:?}").into());
+            }
+        }
+        assert_eq!(
+            seen_deadlines(&seen)?,
+            vec![Some(first_deadline)],
+            "HttpStatus on a reused connection must not dial a retry connection"
+        );
+        router.join().map_err(|_| "router panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_post_does_not_retry_on_http_status_response() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (status_line, code, body) in [
+            ("429 Too Many Requests", 429, r#"{"error":"rate_limited"}"#),
+            ("503 Service Unavailable", 503, r#"{"error":"busy"}"#),
+        ] {
+            assert_pooled_http_status_not_retried(status_line, code, body)?;
+        }
         Ok(())
     }
 

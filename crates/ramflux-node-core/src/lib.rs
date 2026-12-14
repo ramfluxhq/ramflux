@@ -16,6 +16,7 @@ mod authority_refusal;
 pub mod call_signal_trace;
 mod config;
 mod log_path;
+pub(crate) mod redb_open;
 pub use log_path::log_path;
 mod node_directory_config;
 mod node_push_config;

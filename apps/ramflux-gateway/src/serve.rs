@@ -435,6 +435,9 @@ pub(crate) async fn serve_gateway_tcp_listener(
         if let Err(error) = stream.set_nodelay(true) {
             tracing::debug!(%error, "gateway TCP-TLS connection refused TCP_NODELAY");
         }
+        if let Err(error) = crate::tcp_keepalive::configure(&stream) {
+            tracing::debug!(%error, "gateway TCP-TLS connection refused TCP keepalive");
+        }
         let acceptor = acceptor.clone();
         let context = context.clone();
         tokio::spawn(async move {
