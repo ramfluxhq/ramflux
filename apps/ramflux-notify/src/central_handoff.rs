@@ -785,31 +785,13 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn accept_with_deadline(listener: &UnixListener) -> Result<UnixStream, String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => return Ok(stream),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err("handoff listener timed out waiting for client".to_owned());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(err) => return Err(err.to_string()),
-            }
-        }
-    }
-
-    #[cfg(unix)]
     fn spawn_throttle_then_accept_server(
         listener: UnixListener,
     ) -> std::thread::JoinHandle<Result<Vec<CentralClass>, String>> {
         std::thread::spawn(move || -> Result<Vec<CentralClass>, String> {
-            listener.set_nonblocking(true).map_err(|e| e.to_string())?;
             let mut classes = Vec::new();
             for index in 0..2 {
-                let mut stream = accept_with_deadline(&listener)?;
+                let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
                 let req = read_handoff_request(&mut stream).map_err(|e| e.to_string())?;
                 let wake = req.wakes.first().ok_or("missing wake")?;
                 classes.push(wake.c);

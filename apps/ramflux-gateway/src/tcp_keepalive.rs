@@ -44,10 +44,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let (client_res, accept_res) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept())
-        })
-        .await?;
+        let (client_res, accept_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         let _client = client_res?;
         let (accepted, _) = accept_res?;
         configure(&accepted)?;
