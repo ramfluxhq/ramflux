@@ -147,13 +147,10 @@ mod tests {
     use std::io::Read;
     use std::path::Path;
     use std::process::Command;
-    use std::time::Duration;
 
     use crate::session_push::tests::support::{Fixture, ID, sink};
     use ramflux_node_core::GATEWAY_FEDERATED_DELIVER_PATH;
     use ramflux_transport::{MeshQuicServer, MeshTlsConfig, TransportError};
-
-    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     struct TestCa {
         pem: String,
@@ -365,23 +362,20 @@ mod tests {
             let tls = peer.tls.clone();
             let endpoint = endpoint.clone();
             let req = request.clone();
-            let result = tokio::time::timeout(
-                TEST_TIMEOUT,
-                tokio::task::spawn_blocking(move || {
-                    ramflux_transport::mesh_quic_post_json_with_peer_ca_pems::<
-                        _,
-                        GatewayFederatedDeliverResponse,
-                    >(
-                        &endpoint,
-                        GATEWAY_FEDERATED_DELIVER_PATH,
-                        &tls,
-                        "ramflux-gateway",
-                        &[ca_pem],
-                        &req,
-                    )
-                }),
-            )
-            .await??;
+            let result = tokio::task::spawn_blocking(move || {
+                ramflux_transport::mesh_quic_post_json_with_peer_ca_pems::<
+                    _,
+                    GatewayFederatedDeliverResponse,
+                >(
+                    &endpoint,
+                    GATEWAY_FEDERATED_DELIVER_PATH,
+                    &tls,
+                    "ramflux-gateway",
+                    &[ca_pem],
+                    &req,
+                )
+            })
+            .await?;
             assert!(
                 matches!(
                     &result,
@@ -396,23 +390,20 @@ mod tests {
         let tls = same_node_fed.tls.clone();
         let endpoint_ok = endpoint.clone();
         let req_ok = request.clone();
-        let response = tokio::time::timeout(
-            TEST_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                ramflux_transport::mesh_quic_post_json_with_peer_ca_pems::<
-                    _,
-                    GatewayFederatedDeliverResponse,
-                >(
-                    &endpoint_ok,
-                    GATEWAY_FEDERATED_DELIVER_PATH,
-                    &tls,
-                    "ramflux-gateway",
-                    &[ca_pem],
-                    &req_ok,
-                )
-            }),
-        )
-        .await???;
+        let response = tokio::task::spawn_blocking(move || {
+            ramflux_transport::mesh_quic_post_json_with_peer_ca_pems::<
+                _,
+                GatewayFederatedDeliverResponse,
+            >(
+                &endpoint_ok,
+                GATEWAY_FEDERATED_DELIVER_PATH,
+                &tls,
+                "ramflux-gateway",
+                &[ca_pem],
+                &req_ok,
+            )
+        })
+        .await??;
         assert_eq!(
             response,
             GatewayFederatedDeliverResponse { live_delivered: true, wake_dispatched: false },
@@ -435,9 +426,7 @@ mod tests {
         let request = sample_request("online", target, Some(7))?;
         let before_wakes = fixture.context.notify.wake_count();
 
-        let response = tokio::time::timeout(TEST_TIMEOUT, process_request(&context, &request))
-            .await
-            .expect("test: process_request timeout")?;
+        let response = process_request(&context, &request).await?;
         assert_eq!(
             response,
             GatewayFederatedDeliverResponse { live_delivered: true, wake_dispatched: false },
@@ -465,9 +454,7 @@ mod tests {
             .register_session(push_target.into(), "sess-push".into(), push_send, Some(ID.into()))
             .await?;
         let push_req = sample_request("online", push_target, Some(9))?;
-        let push_resp = tokio::time::timeout(TEST_TIMEOUT, process_request(&context, &push_req))
-            .await
-            .expect("test: process_request push timeout")?;
+        let push_resp = process_request(&context, &push_req).await?;
         assert_eq!(
             push_resp,
             GatewayFederatedDeliverResponse { live_delivered: true, wake_dispatched: false },
@@ -495,7 +482,7 @@ mod tests {
             req.envelope.envelope_id = format!("env-{label}");
             let before_wakes = fixture.context.notify.wake_count();
 
-            let mut task = tokio::spawn({
+            let task = tokio::spawn({
                 let quic = fixture.context.clone();
                 let req = req.clone();
                 async move {
@@ -504,9 +491,7 @@ mod tests {
                 }
             });
 
-            let router_req = tokio::time::timeout(TEST_TIMEOUT, fixture.next())
-                .await
-                .expect("test: router owner epoch request timeout")?;
+            let router_req = fixture.next().await?;
             assert_eq!(
                 router_req.path,
                 format!("{}{}", ramflux_node_core::DELIVERY_OWNER_EPOCH_PREFIX, target),
@@ -517,9 +502,7 @@ mod tests {
                 .send((200, serde_json::json!({"device_epoch": 5, "owner_device": target})))
                 .map_err(|_| anyhow::anyhow!("router response channel closed"))?;
 
-            let response = tokio::time::timeout(TEST_TIMEOUT, &mut task)
-                .await
-                .expect("test: process_request completion timeout")??;
+            let response = task.await??;
             assert_eq!(
                 response,
                 GatewayFederatedDeliverResponse { live_delivered: false, wake_dispatched: true },

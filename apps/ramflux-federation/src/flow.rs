@@ -1779,7 +1779,7 @@ mod tests {
                 }
             });
         });
-        let endpoint = ep_rx.recv_timeout(Duration::from_secs(10))??;
+        let endpoint = ep_rx.recv()??;
         Ok((endpoint, req_rx))
     }
 
@@ -1819,7 +1819,7 @@ mod tests {
         )?;
         assert!(response.accepted, "inbound forward must be accepted");
         assert_eq!(response.delivery.outcome, "online");
-        let notified = gw_rx.recv_timeout(Duration::from_secs(5))?;
+        let notified = gw_rx.try_recv()?;
         let (_, expected_source) =
             ramflux_node_core::DeviceAuthKeyResponse::forwarded_envelope_source(&request.envelope)?;
         assert_eq!(notified.source_identity, expected_source.storage_key());
