@@ -598,15 +598,9 @@ impl RouterRedbStore {
         }
         let db = Arc::new(
             if create {
-                crate::redb_open::create_bounded(
-                    path,
-                    crate::redb_open::DEFAULT_ROUTER_REDB_CACHE_MIB,
-                )
+                crate::redb_open::create_router(path)
             } else {
-                crate::redb_open::open_bounded(
-                    path,
-                    crate::redb_open::DEFAULT_ROUTER_REDB_CACHE_MIB,
-                )
+                crate::redb_open::open_router(path)
             }
             .map_err(|source| NodeCoreError::Redb(source.to_string()))?,
         );

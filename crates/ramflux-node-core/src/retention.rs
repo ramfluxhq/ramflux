@@ -737,11 +737,8 @@ impl RetentionRedbStore {
                 source,
             })?;
         }
-        let db = crate::redb_open::create_bounded(
-            path,
-            crate::redb_open::DEFAULT_SERVICE_REDB_CACHE_MIB,
-        )
-        .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+        let db = crate::redb_open::create_service(path)
+            .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
         let write_txn =
             db.begin_write().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
         {

@@ -53,6 +53,38 @@ pub fn open_bounded(
     builder.open(path)
 }
 
+/// Creates or opens the router `redb` database at `path` with [`DEFAULT_ROUTER_REDB_CACHE_MIB`].
+///
+/// # Errors
+/// Returns any [`redb::DatabaseError`] raised by `redb::Builder::create`.
+pub fn create_router(path: impl AsRef<Path>) -> Result<redb::Database, redb::DatabaseError> {
+    create_bounded(path, DEFAULT_ROUTER_REDB_CACHE_MIB)
+}
+
+/// Opens the router `redb` database at `path` with [`DEFAULT_ROUTER_REDB_CACHE_MIB`].
+///
+/// # Errors
+/// Returns any [`redb::DatabaseError`] raised by `redb::Builder::open`.
+pub fn open_router(path: impl AsRef<Path>) -> Result<redb::Database, redb::DatabaseError> {
+    open_bounded(path, DEFAULT_ROUTER_REDB_CACHE_MIB)
+}
+
+/// Creates or opens a service `redb` database at `path` with [`DEFAULT_SERVICE_REDB_CACHE_MIB`].
+///
+/// # Errors
+/// Returns any [`redb::DatabaseError`] raised by `redb::Builder::create`.
+pub fn create_service(path: impl AsRef<Path>) -> Result<redb::Database, redb::DatabaseError> {
+    create_bounded(path, DEFAULT_SERVICE_REDB_CACHE_MIB)
+}
+
+/// Opens a service `redb` database at `path` with [`DEFAULT_SERVICE_REDB_CACHE_MIB`].
+///
+/// # Errors
+/// Returns any [`redb::DatabaseError`] raised by `redb::Builder::open`.
+pub fn open_service(path: impl AsRef<Path>) -> Result<redb::Database, redb::DatabaseError> {
+    open_bounded(path, DEFAULT_SERVICE_REDB_CACHE_MIB)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

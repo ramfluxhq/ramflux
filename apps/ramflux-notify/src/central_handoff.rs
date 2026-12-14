@@ -646,8 +646,21 @@ fn wake_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ramflux_node_core::push_handoff::{
+        HANDOFF_VERSION, HandoffResult, MAX_HANDOFF_FRAME, PushPolicy, Served, TtlMax,
+        write_push_central_state,
+    };
+    #[cfg(unix)]
+    use ramflux_node_core::test_support::federation_fixtures::{
+        gateway_open_frame, gateway_registered_key,
+    };
     use ramflux_node_core::{NotifyQueueStatus, PushRouteCapability, PushRouteEnvironment};
     use ramflux_protocol::{Ext, NotificationWake, PushPriority, SignatureAlg, SignedFields};
+    #[cfg(unix)]
+    use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::os::unix::net::{UnixListener, UnixStream};
 
     fn test_entry(
         queue_id: &str,
@@ -742,16 +755,15 @@ mod tests {
 
     #[cfg(unix)]
     fn read_handoff_request(
-        stream: &mut std::os::unix::net::UnixStream,
+        stream: &mut UnixStream,
     ) -> Result<HandoffRequest, Box<dyn std::error::Error + Send + Sync>> {
-        use std::io::Read;
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
         let mut hdr = [0_u8; 4];
         stream.read_exact(&mut hdr)?;
-        let len = u32::from_be_bytes(hdr) as usize;
-        if len > ramflux_node_core::push_handoff::MAX_HANDOFF_FRAME {
+        let len = usize::try_from(u32::from_be_bytes(hdr))?;
+        if len > MAX_HANDOFF_FRAME {
             return Err("handoff frame exceeds max".into());
         }
         let mut buf = vec![0_u8; len];
@@ -761,10 +773,9 @@ mod tests {
 
     #[cfg(unix)]
     fn write_handoff_reply(
-        stream: &mut std::os::unix::net::UnixStream,
+        stream: &mut UnixStream,
         reply: &HandoffReply,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        use std::io::Write;
         let body = serde_json::to_vec(reply)?;
         let len = u32::try_from(body.len())?;
         stream.write_all(&len.to_be_bytes())?;
@@ -774,9 +785,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn accept_with_deadline(
-        listener: &std::os::unix::net::UnixListener,
-    ) -> Result<std::os::unix::net::UnixStream, String> {
+    fn accept_with_deadline(listener: &UnixListener) -> Result<UnixStream, String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match listener.accept() {
@@ -794,9 +803,8 @@ mod tests {
 
     #[cfg(unix)]
     fn spawn_throttle_then_accept_server(
-        listener: std::os::unix::net::UnixListener,
+        listener: UnixListener,
     ) -> std::thread::JoinHandle<Result<Vec<CentralClass>, String>> {
-        use ramflux_node_core::push_handoff::{HANDOFF_VERSION, HandoffResult};
         std::thread::spawn(move || -> Result<Vec<CentralClass>, String> {
             listener.set_nonblocking(true).map_err(|e| e.to_string())?;
             let mut classes = Vec::new();
@@ -838,10 +846,6 @@ mod tests {
         dir: &std::path::Path,
         now_ms: u64,
     ) -> Result<(NotifyRedbStore, PathBuf, String), Box<dyn std::error::Error>> {
-        use ramflux_node_core::push_handoff::{Served, TtlMax, write_push_central_state};
-        use ramflux_node_core::test_support::federation_fixtures::{
-            gateway_open_frame, gateway_registered_key,
-        };
         let mut store = NotifyRedbStore::open(dir.join("notify.redb"))?;
         store.set_push_route_authorizer(|_| Ok(true));
         let open = gateway_open_frame("device-call", "central-backoff");
@@ -873,7 +877,7 @@ mod tests {
             served: Served { apns: true, apns_voip: false, fcm: false },
             classes: vec![CentralClass::M, CentralClass::Call],
             ttl_max_s: TtlMax::default(),
-            policy: Default::default(),
+            policy: PushPolicy::default(),
             quota: None,
             updated_at_ms: now_ms,
         };
@@ -890,7 +894,7 @@ mod tests {
         let now_s = now_ms / 1000;
         let (store, state_path, target) = setup_central_route_and_state(dir.path(), now_ms)?;
         let sock_path = dir.path().join("handoff.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+        let listener = UnixListener::bind(&sock_path)?;
         let server = spawn_throttle_then_accept_server(listener);
         let central = CentralPush::new(state_path, sock_path);
         let msg1 = test_entry(
