@@ -94,9 +94,7 @@ impl TickThrottle {
     }
 
     fn uninitialized_due(&self, conversation_id: &[u8], now: u64) -> bool {
-        self.uninitialized_backoff
-            .get(conversation_id)
-            .is_none_or(|&not_before| now >= not_before)
+        self.uninitialized_backoff.get(conversation_id).is_none_or(|&not_before| now >= not_before)
     }
 
     fn note_uninitialized_deferred(&mut self, conversation_id: &[u8], now: u64) {
