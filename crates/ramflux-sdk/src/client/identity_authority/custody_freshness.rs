@@ -134,7 +134,6 @@ impl RamfluxClient {
         {
             Ok(())
         } else {
-            self.manifest_demand.request_throttled(root);
             Err(SdkError::FreshHeadRequired { root: root.to_owned() })
         }
     }
