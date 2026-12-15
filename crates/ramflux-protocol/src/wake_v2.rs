@@ -26,7 +26,7 @@ pub const CLOCK_UNCERTAINTY_SECONDS: u64 = 5;
 /// Maximum signed lifetime of a message wake, in seconds.
 pub const MESSAGE_MAX_LIFETIME_SECONDS: u64 = 86_400;
 /// Maximum signed lifetime of a call wake or call intent, in seconds.
-pub const CALL_MAX_LIFETIME_SECONDS: u64 = 30;
+pub const CALL_MAX_LIFETIME_SECONDS: u64 = 60;
 /// Lifetime cap of a clear wake (central class `x`, 3600 s).
 pub const CLEAR_MAX_LIFETIME_SECONDS: u64 = 3_600;
 /// Lifetime cap of a push test wake (central class `t`, 300 s).
@@ -604,7 +604,7 @@ mod tests {
             seq: 0,
             created_at: 1_000,
             issued_at: 1_000,
-            expires_at: 1_030,
+            expires_at: 1_060,
             start_digest: None,
         })
     }
@@ -687,7 +687,7 @@ mod tests {
         ));
         let mut call = message_body();
         call.class = WakeClass::CallWake;
-        call.expires_at = 1_030;
+        call.expires_at = 1_060;
         assert!(matches!(
             parse_signed_wake_v2(&wrap_wake(call)?),
             Err(ProtocolError::NotificationContract("call_intent_digest"))
@@ -700,7 +700,7 @@ mod tests {
         ));
         let mut long_call = message_body();
         long_call.class = WakeClass::CallWake;
-        long_call.expires_at = 1_031;
+        long_call.expires_at = 1_061;
         long_call.call_intent_digest = Some(crate::encode_base64url([1_u8; 32]));
         assert!(matches!(
             parse_signed_wake_v2(&wrap_wake(long_call)?),
@@ -763,7 +763,7 @@ mod tests {
         })?;
         conference["body"]["kind"] = serde_json::json!("conference");
         assert!(parse_signed_call_intent_v1(&serde_json::to_vec(&conference)?).is_err());
-        assert_eq!(effective_expiry(1_000, 900, WakeClass::CallWake), 930);
+        assert_eq!(effective_expiry(1_000, 900, WakeClass::CallWake), 960);
         assert_eq!(effective_expiry(1_000, 900, WakeClass::Message), 1_000);
         Ok(())
     }

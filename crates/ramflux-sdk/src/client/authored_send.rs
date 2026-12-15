@@ -137,12 +137,69 @@ impl RamfluxClient {
         }
         let required_layer = Self::required_content_layer(content)?;
         if required_layer > g::registry::PROFILE_FLOOR {
-            let plan = Self::candidate_target_plan(|| {
-                self.dm_selection_request(message, g::KindId::KindMessage)
-            })?;
-            self.require_dm_layer(message, plan, required_layer)?;
+            let (kind, call) = match content.value.as_ref() {
+                Some(g::content::Value::Call(call)) => (g::KindId::KindCall, Some(call)),
+                _ => (g::KindId::KindMessage, None),
+            };
+            self.require_dm_layer_with_call_proof(message, kind, required_layer, call)?;
         }
         Ok((own, own_only))
+    }
+
+    pub(crate) fn require_dm_layer_with_call_proof(
+        &self,
+        message: &GatewayDirectMessage,
+        kind: g::KindId,
+        required_layer: u32,
+        call: Option<&g::Call>,
+    ) -> Result<(), SdkError> {
+        let plan = Self::candidate_target_plan(|| self.dm_selection_request(message, kind))?;
+        match self.require_dm_layer(message, plan, required_layer) {
+            Ok(()) => Ok(()),
+            Err(SdkError::LocalBusRefused { ref code, .. })
+                if code == "PeerUpgradeRequired"
+                    && call.is_some_and(|call| {
+                        self.peer_proved_call_video_layer(message, call, required_layer)
+                    }) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn peer_proved_call_video_layer(
+        &self,
+        message: &GatewayDirectMessage,
+        call_msg: &g::Call,
+        required_layer: u32,
+    ) -> bool {
+        if required_layer > g::registry::COMPILED_LAYER {
+            return false;
+        }
+        let Some(g::call::Payload::Control(ref control)) = call_msg.payload else {
+            return false;
+        };
+        let Some(live) = self.voice_calls.get(&control.call_id) else {
+            return false;
+        };
+        if live.video_offer.is_none() && !live.video.is_capable() {
+            return false;
+        }
+        let peer = if live.local == live.caller { &live.callee } else { &live.caller };
+        if message.recipient_device_id.as_deref() != Some(peer.device_id.as_str())
+            || crate::identity_root_public_key_commitment(&peer.root_public_key).ok().as_deref()
+                != message.recipient_principal_commitment.as_deref()
+        {
+            return false;
+        }
+        if live.local == live.caller {
+            live.row.video.offered.is_enabled()
+                && live.row.answered_at.is_some()
+                && live.video.peer_selected_layer6()
+        } else {
+            live.video_offer.is_some()
+        }
     }
 
     fn authored_operation_keys(
@@ -594,4 +651,83 @@ fn media_owner_stopped(bound: usize) -> bool {
         let stop = cell.get();
         stop > 0 && bound >= stop
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::call::state::LiveCall;
+    use crate::client::native_test_support::{Fixture, TestResult};
+
+    #[tokio::test]
+    async fn callee_can_answer_video_call_when_caller_layer_declaration_is_stale() -> TestResult {
+        let now = crate::custody::network_now()?;
+        let origin =
+            Fixture::with_device_at("video-caller-stale", "primary", now.saturating_sub(90_000))
+                .await?;
+        let mut target = Fixture::new("video-callee-fresh").await?;
+        target.accept_peer(&origin)?;
+
+        let origin_endpoint = origin.client.call_local_endpoint()?;
+        let target_endpoint = target.client.call_local_endpoint()?;
+        let conversation_id = target
+            .client
+            .generated_direct_conversation_id(&origin.client.owned_device_identity()?)?;
+        let call_id = ramflux_protocol::encode_base64url([44_u8; 16]);
+        let outgoing = LiveCall::outgoing(
+            call_id.clone(),
+            conversation_id.clone(),
+            origin_endpoint,
+            vec![target_endpoint.clone()],
+            true,
+            crate::time::now_unix_timestamp(),
+        )?;
+        let invite = outgoing.pending.into_iter().next().ok_or("missing invite")?;
+        let mut live =
+            LiveCall::incoming(&invite, target_endpoint, crate::time::now_unix_timestamp())?;
+        live.allow_media();
+        live.video.set_accept(true);
+        live.answer(crate::time::now_unix_timestamp())?;
+        let answer_control = live
+            .pending
+            .iter()
+            .find(|c| matches!(c.body, ramflux_protocol::CallAction::Answer { .. }))
+            .ok_or("missing answer control")?
+            .clone();
+        let call_proto = crate::client::generated_call::native::from_native(&answer_control)?;
+        let content = g::Content { value: Some(g::content::Value::Call(call_proto)) };
+        let mut message = GatewayDirectMessage {
+            conversation_id,
+            message_id: "answer-video-op".into(),
+            envelope_id: "env-answer-video".into(),
+            source_principal_id: target.manifest.principal_id.clone(),
+            sender_id: target.config.device_id.clone(),
+            recipient_device_id: Some(origin.config.device_id.clone()),
+            recipient_principal_commitment: Some(origin.manifest.principal_commitment.clone()),
+            target_delivery_id: origin.config.target_delivery_id.clone(),
+            encrypted_body: Vec::new(),
+            created_at: crate::time::now_unix_timestamp(),
+            ttl: crate::offline_retention::CALL_SIGNAL_TTL_SECS,
+        };
+
+        // Without a live call proving caller's video offer, stale declaration is refused.
+        let unproved = target.client.prepare_authored_content(&mut message, &content);
+        assert!(
+            matches!(
+                unproved,
+                Err(SdkError::LocalBusRefused { ref code, .. }) if code == "PeerUpgradeRequired"
+            ),
+            "layer-6 Answer without live call proof must still fail with PeerUpgradeRequired"
+        );
+
+        target.client.voice_calls.insert(call_id, live);
+        let _ = target.client.manifest_demand.take();
+        let prepared = target.client.prepare_authored_content(&mut message, &content)?;
+        assert!(
+            target.client.manifest_demand.take().contains(&origin.manifest.principal_commitment),
+            "stale peer declaration must still trigger manifest_demand refresh"
+        );
+        target.client.require_generated_send_layer(&message, &prepared.wire)?;
+        Ok(())
+    }
 }

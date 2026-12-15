@@ -23,7 +23,7 @@ impl RamfluxClient {
         Ok(())
     }
 
-    pub(super) fn require_pair_device_active(
+    pub(crate) fn require_pair_device_active(
         &self,
         local: &ramflux_crypto::RootQualifiedDeviceRef,
     ) -> Result<(), SdkError> {

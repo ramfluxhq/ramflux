@@ -489,20 +489,6 @@ impl RamfluxClient {
         Ok(Some(ramflux_protocol::custody::CustodyAuthority { publication, custodian_publication }))
     }
 
-    fn require_owned_custody_floor(
-        &self,
-        anchor: &str,
-        cached: &VerifiedRecord,
-        now: u64,
-    ) -> Result<(), SdkError> {
-        if self.owned_custody_floor_mismatch(anchor, cached, now)?.is_some() {
-            return Err(SdkError::InboundPending(
-                "own custody cache is behind the durable authority floor".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// For this account's own root, returns the durable authority when it differs from the
     /// cached directory authority. The same mismatch asks the head refresh for an immediate
     /// network observation (rate limited), so the cache follows the floor without waiting
@@ -544,16 +530,55 @@ impl RamfluxClient {
         identity: &RootQualifiedDeviceRef,
         now: u64,
     ) -> Result<bool, SdkError> {
-        let Some(verified) = self.current_custody_authority(identity.root_commitment(), now)?
-        else {
+        let Some(cached) = self.current_custody_authority(identity.root_commitment(), now)? else {
             return Ok(false);
         };
-        self.require_owned_custody_floor(identity.root_commitment(), &verified, now)?;
-        self.require_fresh_custody_head(purpose, identity.root_commitment(), verified.envelope())?;
-        let row = self
-            .account_db()?
-            .client_record("device", identity.storage_key())?
-            .ok_or_else(|| invalid("custody device metadata absent"))?;
+        let (verified, preloaded_row) = if let Some(durable) =
+            self.owned_custody_floor_mismatch(identity.root_commitment(), &cached, now)?
+        {
+            if durable.envelope().body.device_set_epoch <= cached.envelope().body.device_set_epoch {
+                return Err(SdkError::InboundPending(
+                    "own custody cache is behind the durable authority floor".into(),
+                ));
+            }
+            if self
+                .account_db()?
+                .load_actor_state::<bool>(&Self::device_revocation_key(identity))?
+                .unwrap_or(false)
+            {
+                return Err(invalid("device is locally fenced by a pending root revocation"));
+            }
+            let Some(row) = self.account_db()?.client_record("device", identity.storage_key())?
+            else {
+                return Err(SdkError::InboundPending(
+                    "own custody cache is behind the durable authority floor".into(),
+                ));
+            };
+            let reference = DeviceRef {
+                account_anchor: identity.root_commitment().into(),
+                device_id: identity.device_id().into(),
+                device_epoch: row["device_epoch"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("custody device epoch absent"))?,
+            };
+            if durable.authorize(&reference, "message", now).is_err() {
+                return Err(SdkError::InboundPending(
+                    "own custody cache is behind the durable authority floor".into(),
+                ));
+            }
+            (durable, Some(row))
+        } else {
+            (cached.clone(), None)
+        };
+        // Freshness tracks the fetched directory head while any newer local floor stands in.
+        self.require_fresh_custody_head(purpose, identity.root_commitment(), cached.envelope())?;
+        let row = match preloaded_row {
+            Some(row) => row,
+            None => self
+                .account_db()?
+                .client_record("device", identity.storage_key())?
+                .ok_or_else(|| invalid("custody device metadata absent"))?,
+        };
         let reference = DeviceRef {
             account_anchor: identity.root_commitment().into(),
             device_id: identity.device_id().into(),

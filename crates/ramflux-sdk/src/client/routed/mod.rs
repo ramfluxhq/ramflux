@@ -528,7 +528,7 @@ impl RamfluxClient {
             .write_transaction(|| self.seal_routed_with_route_in(message, body, route, pair, None))
     }
 
-    fn require_generated_send_layer(
+    pub(crate) fn require_generated_send_layer(
         &self,
         message: &GatewayDirectMessage,
         body: &[u8],
@@ -547,10 +547,17 @@ impl RamfluxClient {
                 i32::try_from(inner.kind).map_err(|_| invalid("invalid generated kind"))?,
             )
             .map_err(|_| invalid("unsupported generated kind"))?;
-            self.require_dm_layer(
+            let decoded_call = if kind == ramflux_protocol::message::KindId::KindCall {
+                <ramflux_protocol::message::Call as prost::Message>::decode(inner.body.as_slice())
+                    .ok()
+            } else {
+                None
+            };
+            self.require_dm_layer_with_call_proof(
                 message,
-                Self::candidate_target_plan(|| self.dm_selection_request(message, kind))?,
+                kind,
                 inner.layer,
+                decoded_call.as_ref(),
             )?;
         }
         Ok(())
