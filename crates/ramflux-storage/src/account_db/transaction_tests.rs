@@ -140,3 +140,104 @@ fn journal_observer_fires_only_after_committed_journal_inserts() -> Result<(), S
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn journal_observer_defers_nested_savepoints_until_outer_commit() -> Result<(), StorageError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (root, db) = crate::tests::test_db("journal-observer-nested")?;
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&notifications);
+    db.set_journal_observer(Some(Arc::new(move || {
+        observed.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    // 1. Nested journal write + subsequent non-journal savepoint defer wakeup to outer commit.
+    db.write_transaction(|| {
+        db.write_transaction(|| {
+            db.insert_journal(
+                "obs:nested-1",
+                "account.networking.changed",
+                &serde_json::json!({}),
+                20,
+                None,
+            )?;
+            Ok::<(), StorageError>(())
+        })?;
+        assert_eq!(
+            notifications.load(Ordering::Acquire),
+            0,
+            "nested journal savepoint must not fire observer before outer WAL commit",
+        );
+
+        db.write_transaction(|| {
+            db.connection.execute(
+                "INSERT INTO runtime_actor_state(state_kind,state_json) VALUES('obs/nested-non-journal','{}')",
+                [],
+            )?;
+            Ok::<(), StorageError>(())
+        })?;
+        assert_eq!(
+            notifications.load(Ordering::Acquire),
+            0,
+            "nested non-journal savepoint must not fire observer before outer WAL commit",
+        );
+        Ok::<(), StorageError>(())
+    })?;
+    assert_eq!(
+        notifications.load(Ordering::Acquire),
+        1,
+        "outer commit must fire once and preserve journal_dirty across non-journal savepoints",
+    );
+
+    // 2. Rolled-back nested journal write restores prior_dirty == false.
+    db.write_transaction(|| {
+        let inner: Result<(), StorageError> = db.write_transaction(|| {
+            db.insert_journal(
+                "obs:nested-rollback",
+                "message.created",
+                &serde_json::json!({}),
+                21,
+                None,
+            )?;
+            Err(StorageError::AuthorizationRejected)
+        });
+        assert!(inner.is_err(), "nested savepoint returning an error must fail");
+        db.connection.execute(
+            "INSERT INTO runtime_actor_state(state_kind,state_json) VALUES('obs/outer-survives','{}')",
+            [],
+        )?;
+        Ok::<(), StorageError>(())
+    })?;
+    assert_eq!(
+        notifications.load(Ordering::Acquire),
+        1,
+        "rolled-back nested journal savepoint must restore prior_dirty == false",
+    );
+
+    // 3. Rolled-back nested savepoint preserves outer prior_dirty == true.
+    db.write_transaction(|| {
+        db.insert_journal(
+            "obs:outer-survives",
+            "message.created",
+            &serde_json::json!({}),
+            22,
+            None,
+        )?;
+        let inner: Result<(), StorageError> =
+            db.write_transaction(|| Err(StorageError::AuthorizationRejected));
+        assert!(inner.is_err(), "nested savepoint returning an error must fail");
+        Ok::<(), StorageError>(())
+    })?;
+    assert_eq!(
+        notifications.load(Ordering::Acquire),
+        2,
+        "rolled-back nested savepoint must preserve outer prior_dirty == true",
+    );
+
+    drop(db);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

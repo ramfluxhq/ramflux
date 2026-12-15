@@ -13,10 +13,7 @@ impl AccountDb {
     where
         E: From<StorageError>,
     {
-        let transaction = self.connection.immediate_transaction().map_err(StorageError::from)?;
-        let value = write()?;
-        transaction.commit().map_err(StorageError::from)?;
-        Ok(value)
+        self.write_transaction(write)
     }
     /// Replaces an authenticated surface carrier with its validated text fallback.
     /// # Errors
