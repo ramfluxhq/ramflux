@@ -201,6 +201,7 @@ methods! {
         "account.remove_local",
         "account.switch",
         "daemon.stop",
+        "network.changed",
         "node.confirm",
         "node.remove",
         "node.set_default",

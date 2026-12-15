@@ -104,6 +104,8 @@ impl AccountDb {
             volatile_typing: RefCell::new(BTreeMap::new()),
             segment_reconciled: std::cell::OnceCell::new(),
             volatile_presence: RefCell::new(BTreeMap::new()),
+            journal_dirty: std::cell::Cell::new(false),
+            journal_observer: RefCell::new(None),
         })
     }
 
@@ -164,12 +166,27 @@ impl AccountDb {
     where
         E: From<StorageError>,
     {
+        self.journal_dirty.set(false);
         let transaction = self.connection.immediate_transaction().map_err(StorageError::from)?;
-        let value = write()?;
-        transaction.commit().map_err(StorageError::from)?;
+        let value = match write() {
+            Ok(value) => value,
+            Err(error) => {
+                self.journal_dirty.set(false);
+                return Err(error);
+            }
+        };
+        if let Err(error) = transaction.commit() {
+            self.journal_dirty.set(false);
+            return Err(E::from(StorageError::from(error)));
+        }
         if let Err(error) = self.notify_object_retirement() {
             // The write is committed. Notification already invalidated the cache conservatively.
             tracing::warn!(%error, "committed write retirement notification failed");
+        }
+        if self.journal_dirty.replace(false)
+            && let Some(observer) = self.journal_observer.borrow().as_ref().cloned()
+        {
+            observer();
         }
         Ok(value)
     }

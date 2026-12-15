@@ -5,6 +5,7 @@
 
 mod account_db;
 mod sync_path;
+pub use account_db::JournalWakeObserver;
 pub use account_db::backup::{AccountBackupSnapshot, BackupCounts, FullTransferCut};
 pub use account_db::backup_database::{
     BackupAttachmentVerification, BackupDatabase, BackupInputObservation, BackupOpenMode,

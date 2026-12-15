@@ -119,6 +119,7 @@ impl AccountRuntime {
             return Ok(());
         }
         self.reopen_account_db()?;
+        self.install_journal_observer();
         self.attachment_sends.clear_lifecycle_hold();
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             account.head_refresh.release_after_suspend();

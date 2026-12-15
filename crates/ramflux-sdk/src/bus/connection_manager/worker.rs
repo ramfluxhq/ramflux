@@ -196,7 +196,7 @@ async fn run_account(
                 tokio::select! {
                     biased;
                     _=stopping.changed()=>break,
-                    _=networks.changed()=>continue 'account,
+                    _=networks.changed()=>{retry.reset_on_network_change();continue 'account;},
                     ()=tokio::time::sleep_until(not_before)=>{},
                     call=calls.recv()=>{if let Some(call)=call {let _=call.reply.send(Err(handle.pending()));}}
                     child=registrations.recv()=>{if let Some(child)=child {children.factories.insert(child.name,child.factory);}}
@@ -210,7 +210,7 @@ async fn run_account(
             }
             let result = tokio::select! {
                 biased;
-                _ = networks.changed() => continue,
+                _ = networks.changed() => { retry.reset_on_network_change(); continue; },
                 result = connect_attempt(handle, config, connector, timeouts, stopping, retry) => result,
             };
             let Some(result) = result else {
@@ -266,10 +266,20 @@ async fn run_account(
         if matches!(reason, DisconnectReason::Stop | DisconnectReason::Lock) {
             break;
         }
+        note_session_end(retry, was_stable, network_changed);
         if reconnect_immediately(network_changed, was_stable, reason, why.as_deref()) {
             continue;
         }
         reconnect_after_retirement(handle, retry, reason, why.as_deref(), generation);
+    }
+}
+
+fn note_session_end(retry: &mut AdmissionRetry, was_stable: bool, network_changed: bool) {
+    if was_stable {
+        retry.reset_attempts();
+    }
+    if network_changed {
+        retry.reset_on_network_change();
     }
 }
 

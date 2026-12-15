@@ -46,6 +46,8 @@ pub(super) struct Client {
     pub data_root: std::path::PathBuf,
     /// Same control the supervisor registered. Absent when media ownership is external.
     pub(super) media: Option<crate::bus::media::InProcessMediaControl>,
+    /// Shared host network monitor cloned from the supervisor config.
+    pub network_monitor: crate::NetworkMonitor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +152,7 @@ impl Client {
         let data_root = config.data_root.clone();
         let username_directory = config.username_directory.clone();
         let media = config.media_control();
+        let network_monitor = config.network_monitor.clone();
         let (commands, receiver) = mpsc::channel(MAX_OPERATIONS);
         let (lifecycle, lifecycle_rx) = mpsc::channel(4);
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -213,6 +216,7 @@ impl Client {
             close_wait,
             closing: AtomicBool::new(false),
             media,
+            network_monitor,
         }))
     }
 

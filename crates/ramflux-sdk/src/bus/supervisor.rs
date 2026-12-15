@@ -677,6 +677,7 @@ impl Supervisor {
             "account.app_lock.lifecycle" => {
                 return self.app_lifecycle(&request, connection).await;
             }
+            "network.changed" => return self.network_changed(&request),
             _ => {}
         }
         if request.method.starts_with("node.")
@@ -699,6 +700,49 @@ impl Supervisor {
         // The owner updates this shared gate synchronously; frame traffic never enters
         // its account mailbox, mutation receipts, database or journal.
         Ok(reply(super::media::video::dispatch(self.config.media_control.as_ref(), request)?))
+    }
+
+    fn network_changed(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
+        let body = request.body.as_object().ok_or_else(|| {
+            SdkError::LocalBus("network.changed body must be a JSON object".to_owned())
+        })?;
+        if body.keys().any(|key| !matches!(key.as_str(), "kind" | "network_label" | "networkLabel"))
+        {
+            return Err(SdkError::LocalBus("unknown network.changed field".to_owned()));
+        }
+        let kind = body
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| SdkError::LocalBus("invalid network.changed kind".to_owned()))?;
+        let label_value = match (body.get("network_label"), body.get("networkLabel")) {
+            (Some(_), Some(_)) => {
+                return Err(SdkError::LocalBus("duplicate network_label field".to_owned()));
+            }
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        };
+        let key = match label_value {
+            None | Some(serde_json::Value::Null) => crate::NetworkKey::unknown(),
+            Some(serde_json::Value::String(label)) if label.is_empty() => {
+                crate::NetworkKey::unknown()
+            }
+            Some(serde_json::Value::String(label)) if label.len() > 256 => {
+                return Err(SdkError::LocalBus("network_label exceeds 256 bytes".to_owned()));
+            }
+            Some(serde_json::Value::String(label)) => {
+                crate::NetworkKey::from_host_label(label.as_bytes())
+            }
+            Some(_) => return Err(SdkError::LocalBus("network_label must be a string".to_owned())),
+        };
+        let change = match kind {
+            "available" => crate::NetworkChangeKind::Available(key),
+            "changed" => crate::NetworkChangeKind::Changed(key),
+            "lost" => crate::NetworkChangeKind::Lost,
+            _ => return Err(SdkError::LocalBus("invalid network.changed kind".to_owned())),
+        };
+        self.config.network_monitor.on_network_changed(change);
+        let snap = self.config.network_monitor.snapshot();
+        Ok(reply(serde_json::json!({ "generation": snap.generation })))
     }
 
     /// The voice pump never enters the account mailbox: it reads the gate the actor last

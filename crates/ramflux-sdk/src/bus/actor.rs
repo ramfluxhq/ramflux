@@ -163,6 +163,7 @@ pub(super) struct AccountActor {
     sender: mpsc::Sender<AccountCommand>,
     lifecycle: mpsc::Sender<AccountCommand>,
     preempt: watch::Sender<u64>,
+    journal_wake: watch::Sender<u64>,
     shutdown_signal: watch::Sender<bool>,
     done: watch::Receiver<ActorExit>,
     readers: Arc<RoutingMutex<Option<AccountReaders>>>,
@@ -204,6 +205,13 @@ fn is_lifecycle_private(command: &PrivateCommand) -> bool {
 impl AccountActor {
     pub(super) fn account_id(&self) -> &str {
         &self.account_id
+    }
+    pub(in crate::bus) fn subscribe_journal(&self) -> watch::Receiver<u64> {
+        self.journal_wake.subscribe()
+    }
+    #[cfg(feature = "c-abi")]
+    pub(super) fn wake_journal(&self) {
+        self.journal_wake.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
     #[cfg(test)]
     pub(super) fn connection_for_test(
@@ -272,6 +280,7 @@ impl AccountActor {
         let (sender, receiver) = mpsc::channel(64);
         let (lifecycle, lifecycle_receiver) = mpsc::channel(super::runtime_limits::LIFECYCLE_QUEUE);
         let (preempt, preempt_receiver) = watch::channel(0);
+        let (journal_wake, _) = watch::channel(0_u64);
         let (lifetime, shutdown) = watch::channel(false);
         let (finished, done) = watch::channel(ActorExit::Running);
         let readers = Arc::new(RoutingMutex::new(None));
@@ -289,6 +298,7 @@ impl AccountActor {
             receiver,
             lifecycle: lifecycle_receiver,
             preempt: preempt_receiver,
+            journal_wake: journal_wake.clone(),
             readers: Arc::clone(&readers),
             command_waiting: Arc::clone(&command_waiting),
             shutdown,
@@ -300,6 +310,7 @@ impl AccountActor {
             sender,
             lifecycle,
             preempt,
+            journal_wake,
             readers,
             command_waiting,
             shutdown_signal: lifetime,
