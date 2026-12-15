@@ -530,13 +530,42 @@ impl RamfluxClient {
         identity: &RootQualifiedDeviceRef,
         now: u64,
     ) -> Result<bool, SdkError> {
+        self.check_custody_device(purpose, identity, now, false)
+    }
+
+    pub(crate) fn require_active_own_pair_device(
+        &self,
+        identity: &RootQualifiedDeviceRef,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        if db.load_actor_state::<bool>(&Self::device_revocation_key(identity))?.unwrap_or(false) {
+            return Err(invalid("device is locally fenced by a pending root revocation"));
+        }
+        let now = u64::try_from(crate::time::now_unix_timestamp())
+            .map_err(|_| invalid("invalid authority clock"))?;
+        if !self.check_custody_device(HeadUse::NewAuthorization, identity, now, true)? {
+            return Err(SdkError::InboundPending("custody device authority unavailable".into()));
+        }
+        Ok(())
+    }
+
+    fn check_custody_device(
+        &self,
+        purpose: HeadUse,
+        identity: &RootQualifiedDeviceRef,
+        now: u64,
+        allow_newer_own_floor: bool,
+    ) -> Result<bool, SdkError> {
         let Some(cached) = self.current_custody_authority(identity.root_commitment(), now)? else {
             return Ok(false);
         };
         let (verified, preloaded_row) = if let Some(durable) =
             self.owned_custody_floor_mismatch(identity.root_commitment(), &cached, now)?
         {
-            if durable.envelope().body.device_set_epoch <= cached.envelope().body.device_set_epoch {
+            if !allow_newer_own_floor
+                || durable.envelope().body.device_set_epoch
+                    <= cached.envelope().body.device_set_epoch
+            {
                 return Err(SdkError::InboundPending(
                     "own custody cache is behind the durable authority floor".into(),
                 ));

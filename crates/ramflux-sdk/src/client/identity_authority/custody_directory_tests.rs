@@ -341,8 +341,18 @@ async fn own_floor_allows_still_authorized_device_on_sibling_addition_and_blocks
     )?;
 
     let identity = fixture.client.owned_device_identity()?;
+    let directory_error = fixture
+        .client
+        .require_current_device_authorization(&identity)
+        .err()
+        .ok_or("directory cache check must stay fenced until refreshed")?;
+    assert!(
+        directory_error
+            .to_string()
+            .contains("own custody cache is behind the durable authority floor"),
+        "strict directory cache check must fail with floor mismatch, got: {directory_error}",
+    );
     let _ = fixture.client.manifest_demand.take();
-    fixture.client.require_current_device_authorization(&identity)?;
     fixture.client.require_pair_device_active(&identity)?;
     assert!(
         fixture.client.manifest_demand.take().contains(identity.root_commitment()),
@@ -366,6 +376,15 @@ async fn own_floor_allows_still_authorized_device_on_sibling_addition_and_blocks
     assert!(
         error.to_string().contains("own custody cache is behind the durable authority floor"),
         "revoked device must still fail with floor mismatch, got: {error}",
+    );
+    let pair_error = fixture
+        .client
+        .require_pair_device_active(&identity)
+        .err()
+        .ok_or("revoked own device must fail pair active check")?;
+    assert!(
+        pair_error.to_string().contains("own custody cache is behind the durable authority floor"),
+        "revoked device pair check must fail with floor mismatch, got: {pair_error}",
     );
     Ok(())
 }

@@ -166,24 +166,29 @@ impl AccountDb {
     where
         E: From<StorageError>,
     {
-        self.journal_dirty.set(false);
+        let outer = self.connection.is_autocommit().map_err(StorageError::from)?;
+        let prior_dirty = if outer { false } else { self.journal_dirty.get() };
+        if outer {
+            self.journal_dirty.set(false);
+        }
         let transaction = self.connection.immediate_transaction().map_err(StorageError::from)?;
         let value = match write() {
             Ok(value) => value,
             Err(error) => {
-                self.journal_dirty.set(false);
+                self.journal_dirty.set(prior_dirty);
                 return Err(error);
             }
         };
         if let Err(error) = transaction.commit() {
-            self.journal_dirty.set(false);
+            self.journal_dirty.set(prior_dirty);
             return Err(E::from(StorageError::from(error)));
         }
         if let Err(error) = self.notify_object_retirement() {
             // The write is committed. Notification already invalidated the cache conservatively.
             tracing::warn!(%error, "committed write retirement notification failed");
         }
-        if self.journal_dirty.replace(false)
+        if outer
+            && self.journal_dirty.replace(false)
             && let Some(observer) = self.journal_observer.borrow().as_ref().cloned()
         {
             observer();
