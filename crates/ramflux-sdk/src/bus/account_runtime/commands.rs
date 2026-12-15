@@ -847,6 +847,13 @@ impl AccountRuntime {
             Ok(()) => result,
             Err(error) => Err(error),
         };
+        if let Err(
+            SdkError::FreshHeadRequired { root } | SdkError::SenderManifestRequired { root },
+        ) = &result
+            && let Some(account) = self.state.accounts.get(&self.id)
+        {
+            account.client.manifest_demand.request(root);
+        }
         self.start_connection_or_defer();
         if (command.request.method == "account.unlock"
             || (command.request.method.starts_with("group.")
