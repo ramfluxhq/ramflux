@@ -91,3 +91,52 @@ fn backup_reader_nested_snapshot_keeps_outer_snapshot_pinned() -> Result<(), Sto
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn journal_observer_fires_only_after_committed_journal_inserts() -> Result<(), StorageError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (root, db) = crate::tests::test_db("journal-observer")?;
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&notifications);
+    db.set_journal_observer(Some(Arc::new(move || {
+        observed.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    // Non-journal writes do not wake journal subscribers.
+    db.write_transaction(|| {
+        db.connection.execute(
+            "INSERT INTO runtime_actor_state(state_kind,state_json) VALUES('obs/non-journal','{}')",
+            [],
+        )?;
+        Ok::<(), StorageError>(())
+    })?;
+    assert_eq!(notifications.load(Ordering::Acquire), 0);
+
+    // Rolled-back transactions never fire the observer.
+    let rolled_back: Result<(), StorageError> = db.write_transaction(|| {
+        db.insert_journal("obs:rollback", "message.created", &serde_json::json!({}), 10, None)?;
+        Err(StorageError::AuthorizationRejected)
+    });
+    assert!(rolled_back.is_err());
+    assert_eq!(notifications.load(Ordering::Acquire), 0);
+
+    // Committed journal inserts fire once per committed transaction.
+    db.append_journal("obs:commit-1", "message.created", &serde_json::json!({}), 11, None)?;
+    assert_eq!(notifications.load(Ordering::Acquire), 1);
+
+    // Idempotent duplicate source_key inserts no new row and does not fire.
+    db.append_journal("obs:commit-1", "message.created", &serde_json::json!({}), 12, None)?;
+    assert_eq!(notifications.load(Ordering::Acquire), 1);
+
+    // Clearing the observer stops notifications.
+    db.set_journal_observer(None);
+    db.append_journal("obs:commit-2", "message.created", &serde_json::json!({}), 13, None)?;
+    assert_eq!(notifications.load(Ordering::Acquire), 1);
+
+    drop(db);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

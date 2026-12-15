@@ -39,8 +39,8 @@ struct Registry {
 }
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
-/// Minor 2 makes video call controls and the remote encoded-frame path available.
-const ABI_V2_MINOR: u32 = 2;
+/// Minor 3 adds host network-change notifications (`ramflux_v2_network_changed`).
+const ABI_V2_MINOR: u32 = 3;
 
 #[derive(zeroize::ZeroizeOnDrop)]
 pub(super) struct Config {
@@ -1040,6 +1040,11 @@ pub extern "C" fn ramflux_v2_set_credential_provider(
 #[cfg(test)]
 pub(super) fn test_shared(handle: u64) -> Arc<super::state::Shared> {
     Arc::clone(&client(handle).expect("test: live client").shared)
+}
+
+#[cfg(test)]
+pub(super) fn test_network_monitor(handle: u64) -> crate::NetworkMonitor {
+    client(handle).expect("test: live client").network_monitor.clone()
 }
 
 impl super::input::Decode for Request {

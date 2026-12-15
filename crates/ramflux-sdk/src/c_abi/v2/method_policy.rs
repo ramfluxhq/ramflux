@@ -285,6 +285,7 @@ policies! {
     "conversation.react" => ("conversation", true, true, false, false),
     "conversation.reply" => ("conversation", true, true, false, false),
     "conversation.delete" => ("conversation", true, true, false, false),
+    "network.changed" => ("bus", false, false, false, false),
     "node.add" => ("node", false, false, false, false),
     "node.confirm" => ("node", false, false, false, false),
     "node.list" => ("node", false, false, false, false),

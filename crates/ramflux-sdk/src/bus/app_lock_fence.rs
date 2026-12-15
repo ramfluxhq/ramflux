@@ -354,6 +354,7 @@ pub(crate) fn control(method: &str) -> bool {
             | "device.credential.request"
             | "daemon.status"
             | "daemon.stop"
+            | "network.changed"
             | "subscription.close"
             | "account.app_lock.changed"
             | "account.session.changed"

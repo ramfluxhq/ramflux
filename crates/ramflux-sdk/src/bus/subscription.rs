@@ -142,7 +142,9 @@ async fn tail(
     mut cursor: u64,
 ) -> Result<(), SdkError> {
     let mut delivered = cursor;
+    let mut wake = readers.subscribe_journal();
     loop {
+        let _ = wake.borrow_and_update();
         query.body = serde_json::json!({"since_seq":cursor});
         let Ok(page) = readers.request(query.clone()).await else {
             lagged(&outbound, &request, delivered);
@@ -177,7 +179,8 @@ async fn tail(
         if empty {
             tokio::select! {
                 () = outbound.closed() => return Ok(()),
-                () = tokio::time::sleep(Duration::from_millis(50)) => {},
+                _ = wake.changed() => {},
+                () = tokio::time::sleep(Duration::from_secs(2)) => {},
             }
         }
     }
