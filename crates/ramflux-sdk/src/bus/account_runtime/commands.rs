@@ -847,9 +847,8 @@ impl AccountRuntime {
             Ok(()) => result,
             Err(error) => Err(error),
         };
-        if let Err(
-            SdkError::FreshHeadRequired { root } | SdkError::SenderManifestRequired { root },
-        ) = &result
+        if let Err(SdkError::FreshHeadRequired { root } | SdkError::SenderManifestRequired { root }) =
+            &result
             && let Some(account) = self.state.accounts.get(&self.id)
         {
             account.client.manifest_demand.request(root);
