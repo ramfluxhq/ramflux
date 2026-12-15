@@ -878,7 +878,9 @@ impl AccountRuntime {
         Ok(activity || fetched)
     }
 
-    async fn record_local_maintenance(&mut self) -> Result<bool, SdkError> {
+    pub(in crate::bus::account_runtime) async fn record_local_maintenance(
+        &mut self,
+    ) -> Result<bool, SdkError> {
         loop {
             ramflux_storage::writer_budget::begin_attempt();
             let activity = {
