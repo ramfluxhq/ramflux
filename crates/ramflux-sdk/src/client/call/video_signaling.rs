@@ -76,6 +76,7 @@ struct Consent {
 pub(crate) struct VideoTrackPeer {
     capable: bool,
     accept: bool,
+    peer_selected_layer6: bool,
     consent: Consent,
     pub(crate) state: CallVideoState,
 }
@@ -97,6 +98,7 @@ impl VideoTrackPeer {
     }
 
     pub(crate) fn selected(&mut self, accepted: bool, receive_enabled: bool, max_rung: u32) {
+        self.peer_selected_layer6 = true;
         self.consent.peer = accepted && receive_enabled;
         self.consent.peer_accepted = accepted;
         self.state.peer_receive_enabled = self.consent.peer.into();
@@ -115,6 +117,9 @@ impl VideoTrackPeer {
     }
     pub(crate) fn is_capable(&self) -> bool {
         self.capable
+    }
+    pub(crate) fn peer_selected_layer6(&self) -> bool {
+        self.peer_selected_layer6
     }
 
     pub(crate) fn local(&mut self, enabled: bool) -> Result<Option<CallAction>, SdkError> {
@@ -160,6 +165,7 @@ impl VideoTrackPeer {
         }
         self.state.peer_revision =
             self.state.peer_revision.max(u32::try_from(revision).unwrap_or(u32::MAX));
+        self.peer_selected_layer6 = true;
         self.state.peer_enabled = enabled.into();
         if enabled {
             self.consent.peer = true;

@@ -240,7 +240,7 @@ pub(crate) async fn enforce_call_resolution(
         now,
     };
     let Some(call_context) = submit.call_context.as_deref() else {
-        nack_call_resolution(send).await?;
+        nack_call_resolution(send, "missing_call_context").await?;
         return Ok(false);
     };
     if context
@@ -248,23 +248,23 @@ pub(crate) async fn enforce_call_resolution(
         .resolve_call_context(call_context, owner_device, runtime.device_epoch, now)
         .is_err()
     {
-        nack_call_resolution(send).await?;
+        nack_call_resolution(send, "unresolvable_call_context").await?;
         return Ok(false);
     }
     if context.store.validate_call_owner_context(&lookup, call_context).is_err() {
-        nack_call_resolution(send).await?;
+        nack_call_resolution(send, "owner_context_mismatch").await?;
         return Ok(false);
     }
     match context.store.owner_terminal_permitted(&lookup, submit.call_terminal.as_deref()) {
         Ok(Some(())) => Ok(true),
         Ok(None) => {
-            nack_call_resolution(send).await?;
+            nack_call_resolution(send, "terminal_not_permitted").await?;
             Ok(false)
         }
         Err(ramflux_node_core::NodeCoreError::InvalidConfiguration(reason))
             if reason == "call resolution refused" =>
         {
-            nack_call_resolution(send).await?;
+            nack_call_resolution(send, "store_refused").await?;
             Ok(false)
         }
         Err(error) => Err(anyhow::anyhow!(error)),
@@ -319,7 +319,11 @@ pub(crate) async fn commit_owner_resolution(
     Ok(true)
 }
 
-async fn nack_call_resolution(send: &GatewaySendHandle) -> anyhow::Result<()> {
+async fn nack_call_resolution(
+    send: &GatewaySendHandle,
+    reason_tag: &'static str,
+) -> anyhow::Result<()> {
+    tracing::warn!(reason_tag, "gateway refused call resolution");
     write_gateway_handle(
         send,
         &ramflux_node_core::GatewayServerFrame::Nack {

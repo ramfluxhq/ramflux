@@ -24,12 +24,15 @@ fn parse<T: DeserializeOwned>(body: &Value) -> Result<T, SdkError> {
     serde_json::from_value(body.clone()).map_err(|_| invalid("media body"))
 }
 
-/// Entry for every `call.media.*` method. Refuses unless this process owns in-process media.
+/// Entry for every `call.media.*` method. Refuses unless this process owns in-process media,
+/// except `call.media.set_video`, which updates call signaling state for external media too.
 pub(super) fn dispatch(
     account: &mut LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    if account.client.media_ownership != MediaOwnership::InProcess {
+    if request.method != "call.media.set_video"
+        && account.client.media_ownership != MediaOwnership::InProcess
+    {
         return Err(SdkError::LocalBusPermissionDenied);
     }
     account.client.require_native_operation(
@@ -221,4 +224,46 @@ fn close(account: &mut LocalBusAccountState, token: u64) -> Result<Value, SdkErr
         return Err(invalid("media drain pending"));
     }
     Ok(json!({"media_token": token.to_string(), "phase": "closed", "drained": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn set_video_succeeds_when_media_ownership_is_external_while_audio_remains_gated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut state, id) =
+            crate::bus::dispatch::call::tests::fixture("call-media-external").await?;
+        let account = state.accounts.get_mut("alice").ok_or("account")?;
+        account.client.media_ownership = MediaOwnership::External;
+
+        let set_video_req = LocalBusFrame::request(
+            "set-video-ext",
+            Some("alice".into()),
+            "test",
+            "call.media.set_video",
+            json!({"call_id": id, "enabled": false}),
+        );
+        let result = dispatch(account, &set_video_req)?;
+        assert_eq!(result.response_body["call_id"], id);
+        assert_eq!(result.response_body["video"]["local_revision"], 1);
+
+        let set_muted_req = LocalBusFrame::request(
+            "set-muted-ext",
+            Some("alice".into()),
+            "test",
+            "call.media.set_muted",
+            json!({"media_token": 1, "io_generation": 1, "muted": true}),
+        );
+        let muted = dispatch(account, &set_muted_req);
+        assert!(
+            matches!(muted, Err(SdkError::LocalBusPermissionDenied)),
+            "audio media methods must still require InProcess ownership"
+        );
+
+        drop(state);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

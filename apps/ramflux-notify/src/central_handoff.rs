@@ -32,7 +32,7 @@ const HOLD_RECHECK_MS: u64 = 2_000;
 const BUSY_RECHECK_MS: u64 = 1_000;
 /// Hard caps of the TTL classes (N4 and section 1.1). The state file is clamped to these (M3).
 const CAP_M_S: u64 = 3_600;
-const CAP_CALL_S: u64 = 30;
+const CAP_CALL_S: u64 = ramflux_protocol::CALL_MAX_LIFETIME_SECONDS;
 const CAP_X_S: u64 = 3_600;
 const CAP_T_S: u64 = 300;
 
@@ -734,7 +734,7 @@ mod tests {
             "wake-call-1",
             "dev-1",
             NotificationDeliveryClass::CallWakeNotification,
-            now_secs + 30,
+            now_secs + CAP_CALL_S,
         );
         assert_eq!(
             central.deliver(&store, &msg)?,
@@ -903,7 +903,7 @@ mod tests {
             "c-1",
             &target,
             NotificationDeliveryClass::CallWakeNotification,
-            now_secs + 30,
+            now_secs + CAP_CALL_S,
         );
 
         assert!(matches!(central.deliver(&store, &msg1)?, CentralDue::Retry(_)));
