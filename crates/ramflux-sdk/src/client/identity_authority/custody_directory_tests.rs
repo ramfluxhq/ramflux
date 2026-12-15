@@ -341,6 +341,12 @@ async fn own_floor_allows_still_authorized_device_on_sibling_addition_and_blocks
     )?;
 
     let identity = fixture.client.owned_device_identity()?;
+    let _ = fixture.client.manifest_demand.take();
+    fixture.client.require_pair_device_active(&identity)?;
+    assert!(
+        fixture.client.manifest_demand.take().contains(identity.root_commitment()),
+        "stale directory cache behind durable sibling floor must still trigger manifest_demand",
+    );
     let directory_error = fixture
         .client
         .require_current_device_authorization(&identity)
@@ -351,12 +357,6 @@ async fn own_floor_allows_still_authorized_device_on_sibling_addition_and_blocks
             .to_string()
             .contains("own custody cache is behind the durable authority floor"),
         "strict directory cache check must fail with floor mismatch, got: {directory_error}",
-    );
-    let _ = fixture.client.manifest_demand.take();
-    fixture.client.require_pair_device_active(&identity)?;
-    assert!(
-        fixture.client.manifest_demand.take().contains(identity.root_commitment()),
-        "stale directory cache behind durable sibling floor must still trigger manifest_demand",
     );
 
     let durable =
