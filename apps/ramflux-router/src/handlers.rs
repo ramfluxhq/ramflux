@@ -2210,7 +2210,7 @@ mod tests {
         let root = ramflux_crypto::create_identity_root("alice", root_seed);
         let anchor = ramflux_crypto::identity_root_commitment(&root.signing_key.verifying_key());
         let legacy = state
-            .ordinary_device_manifest(&anchor, ramflux_node_core::now_unix_seconds(), &store)?
+            .ordinary_device_manifest(&anchor, 1_760_000_011, &store)?
             .ok_or_else(|| anyhow::anyhow!("missing legacy manifest"))?;
         assert!(legacy.custody.is_none());
         assert_eq!(manifest_device_count(&legacy), legacy.devices.len());
