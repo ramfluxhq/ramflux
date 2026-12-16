@@ -2218,22 +2218,22 @@ mod tests {
         let registered = crate::router_runtime::tests::register_test_device_at(
             &state,
             "alice",
-            "alice_phone",
-            "target_alice",
-            1,
-            1_760_000_011,
+            "alice_tablet",
+            "target_alice_2",
+            2,
+            1_760_000_012,
         )?;
-        let device = ramflux_crypto::create_device_branch("alice", "alice_phone", 1, [7_u8; 32]);
+        let device = ramflux_crypto::create_device_branch("alice", "alice_tablet", 1, [7_u8; 32]);
         let key = ramflux_crypto::X25519KeyPair::from_seed([9_u8; 32]);
         let bundle =
             ramflux_crypto::create_prekey_bundle(&device, &key, "spk-1", &key, None, None)?;
         legacy.devices.push(ramflux_node_core::DeviceManifestEntry {
             principal_id: "alice".to_owned(),
             principal_commitment: anchor.clone(),
-            device_id: "alice_phone".to_owned(),
+            device_id: "alice_tablet".to_owned(),
             device_epoch: 1,
             branch_public_key: registered.branch_public_key,
-            target_delivery_id: "target_alice".to_owned(),
+            target_delivery_id: "target_alice_2".to_owned(),
             branch_proof: registered.proof,
             prekey_bundle: bundle,
             branch_authorized_event_id: "evt-1".to_owned(),
