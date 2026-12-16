@@ -127,6 +127,7 @@ impl Reader {
             LocalEvent::FullStatus { outcome: FullStatusEvent::FullStatus { value }, .. } => {
                 (&value.operation_id, value.generation)
             }
+            LocalEvent::Rendezvous { .. } => return self.push_event(event),
         };
         let last = self.last.lock().map_err(|_| SdkError::PairingCode("Retired"))?;
         if !last.as_ref().is_some_and(|(id, saved_generation)| {
@@ -134,6 +135,11 @@ impl Reader {
         }) {
             return Ok(());
         }
+        drop(last);
+        self.push_event(event)
+    }
+
+    fn push_event(&self, event: LocalEvent) -> Result<(), SdkError> {
         let mut events = self.events.lock().map_err(|_| SdkError::PairingCode("Retired"))?;
         if self.closed.load(Ordering::Acquire) {
             return Ok(());

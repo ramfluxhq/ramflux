@@ -424,6 +424,7 @@ impl PairingWire for Failure {
                     | "UpdateRequired"
                     | "VaultUnavailable"
                     | "NotFound"
+                    | "NodeMismatch"
             ),
             "code",
         )?;

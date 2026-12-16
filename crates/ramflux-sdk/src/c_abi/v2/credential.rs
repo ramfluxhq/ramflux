@@ -292,7 +292,9 @@ fn allowed(method: &str, action: &str) -> bool {
         return false;
     }
     match method {
-        "device.pair.join" | "device.transfer.join" => matches!(action, "setup" | "unlock"),
+        "device.pair.join" | "device.pair.join_qr.accept" | "device.transfer.join" => {
+            matches!(action, "setup" | "unlock")
+        }
         "device.transfer.prepare" => action == "phrase",
         // Weakening the app lock (`account.app_lock.configure`) re-asks the account code.
         "device.transfer.status" | "account.unlock" | "account.app_lock.configure" => {

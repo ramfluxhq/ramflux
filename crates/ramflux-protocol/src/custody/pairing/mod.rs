@@ -18,9 +18,14 @@ pub mod full_transfer;
 pub mod kem;
 pub mod local_dto;
 pub mod native;
+pub mod qr_rendezvous;
 pub mod relay;
 mod sas_context;
 pub use kem::KemShare;
+pub use qr_rendezvous::{
+    JOIN_QR_PREFIX, QrRendezvousPayload, normalize_https_origin, rendezvous_aad_bytes,
+    validate_https_origin,
+};
 pub use sas_context::{SasContext, require_context_version};
 
 pub const PROFILE: &str = "device_pairing_v2";

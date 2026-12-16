@@ -32,6 +32,7 @@ pub(super) fn error_code(v: &str) -> Result<()> {
                 | "UpdateRequired"
                 | "VaultUnavailable"
                 | "NotFound"
+                | "NodeMismatch"
         ),
         "code",
     )

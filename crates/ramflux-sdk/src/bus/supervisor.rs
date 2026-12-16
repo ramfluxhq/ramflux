@@ -49,7 +49,7 @@ pub(super) struct Supervisor {
     pub(super) root_lease: RefCell<Option<Arc<super::data_root_lock::DataRootLock>>>,
     owner: RefCell<std::rc::Weak<Supervisor>>,
     pub(super) index: AccountIndex,
-    nodes: RefCell<crate::node::NodeStore>,
+    pub(super) nodes: RefCell<crate::node::NodeStore>,
     pub(super) node_actor: AccountActor,
     pub(super) backup_jobs: super::backup_jobs::BackupJobs,
     pub(super) daemon_attended: RefCell<BTreeSet<u64>>,
@@ -678,12 +678,17 @@ impl Supervisor {
                 return self.app_lifecycle(&request, connection).await;
             }
             "network.changed" => return self.network_changed(&request),
+            "device.pair.join_qr" => return self.join_qr_open(&request).await,
+            "device.pair.join_qr.status" => return self.join_qr_status(&request).await,
+            "device.pair.join_qr.cancel" => return self.join_qr_cancel(&request).await,
             _ => {}
         }
         if request.method.starts_with("node.")
             && (request.method != "node.probe" || request.account_id.is_none())
         {
-            let mut response = self.node_actor.request(command(request, connection)).await?;
+            let mut cmd = command(request, connection);
+            cmd.nodes = Some(self.nodes.borrow().clone());
+            let mut response = self.node_actor.request(cmd).await?;
             if let Some(nodes) = response.nodes.take() {
                 *self.nodes.borrow_mut() = nodes;
             }
@@ -789,6 +794,9 @@ impl Supervisor {
                 "local_account_id": id, "locked": true, "signed_out": true,
             })));
         }
+        if request.method == "device.pair.join_qr.accept" {
+            super::pairing::qr_rendezvous::adopt_slot_node(self, &request)?;
+        }
         let creating = opens_account(&request.method);
         let creating_pairing = super::pairing::creates_recipient(&self.config, &request)?;
         self.require_restore_ready(&id, creating)?;
@@ -831,6 +839,7 @@ impl Supervisor {
                 "device.transfer.begin"
                     | "device.transfer.status"
                     | "device.pair.join"
+                    | "device.pair.join_qr.accept"
                     | "device.transfer.join"
             ) {
             // Source preparation and attended recipient input belong to the initiating
@@ -1798,7 +1807,7 @@ impl Supervisor {
         })
     }
 }
-fn reply(body: serde_json::Value) -> ActorResponse {
+pub(super) fn reply(body: serde_json::Value) -> ActorResponse {
     ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None }
 }
 

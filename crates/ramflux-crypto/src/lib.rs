@@ -40,6 +40,7 @@ pub use signed_device_set::{
 mod kdf;
 mod key_verification;
 pub mod node_enrolment;
+pub mod pairing_rendezvous;
 mod prekey;
 pub mod push_keyset;
 pub mod push_token;

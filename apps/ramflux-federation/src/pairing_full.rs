@@ -115,7 +115,10 @@ pub(crate) fn admit(
         return Err(NodeCoreError::HttpRequestRejected { status: "429 Too Many Requests" });
     }
     ctx.source_charged.set(true);
-    if !is_pairing_path(path) || path == PAIRING_CLAIM_PATH {
+    if !is_pairing_path(path)
+        || path == PAIRING_CLAIM_PATH
+        || ramflux_node_core::pairing_relay::is_pairing_rendezvous_path(path)
+    {
         return Ok(None);
     }
     if !full_headers(original) && length <= ramflux_node_core::pairing_relay::PAIRING_MAX_BODY_BYTES

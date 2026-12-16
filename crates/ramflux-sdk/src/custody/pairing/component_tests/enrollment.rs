@@ -23,6 +23,7 @@ pub(super) async fn enroll(rig: &mut Rig) -> TestResult {
 
             device_label: None,
             platform: None,
+            rendezvous_qr: None,
         })
         .await?;
     let Outcome::Begin { value } = begun.outcome else {
@@ -112,6 +113,7 @@ mod tests {
 
                 device_label: None,
                 platform: None,
+                rendezvous_qr: None,
             })
             .await?;
         let Outcome::Begin { value } = result.outcome else {

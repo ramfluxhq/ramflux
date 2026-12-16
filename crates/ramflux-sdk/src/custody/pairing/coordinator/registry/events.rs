@@ -2,19 +2,28 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Bounded public display snapshots. Tokens and private inputs have no event variant.
-use super::{Arc, Entry, PairingActor, Path, SdkError};
+use super::{Arc, Entry, Key, PairingActor, Path, SdkError};
 use ramflux_protocol::custody::pairing::{
     PairingWire,
-    local_dto::{FullStatusEvent, LocalEvent, LocalResult, Outcome, StatusRequest},
+    local_dto::{
+        FullStatusEvent, LocalEvent, LocalResult, Outcome, RendezvousEvent, StatusRequest,
+    },
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+
 const CAPACITY: usize = 64;
+
 #[derive(Default)]
 pub(super) struct Events {
     head: u64,
     last: VecDeque<((String, u64), Vec<u8>)>,
     rows: VecDeque<(u64, LocalEvent)>,
 }
+
 impl Events {
     pub(super) fn remember(&mut self, result: LocalResult) -> Result<bool, SdkError> {
         let event = match result.outcome {
@@ -28,16 +37,25 @@ impl Events {
                 version: 2,
                 outcome: FullStatusEvent::FullStatus { value },
             },
-            Outcome::Begin { .. } | Outcome::Error { .. } => return Ok(false),
-        };
-        let bytes = event.to_wire_bytes().map_err(|_| SdkError::PairingCode("WrongContext"))?;
-        let (operation, generation) = match &event {
-            LocalEvent::Update { update, .. } => (&update.operation_id, update.generation),
-            LocalEvent::FullStatus { outcome: FullStatusEvent::FullStatus { value }, .. } => {
-                (&value.operation_id, value.generation)
+            Outcome::RendezvousStatus { value } => LocalEvent::Rendezvous {
+                schema: "ramflux.pairing.LocalEvent.v2".into(),
+                version: 2,
+                outcome: RendezvousEvent::Rendezvous { value },
+            },
+            Outcome::Begin { .. } | Outcome::Rendezvous { .. } | Outcome::Error { .. } => {
+                return Ok(false);
             }
         };
-        let identity = (operation.clone(), generation);
+        let bytes = event.to_wire_bytes().map_err(|_| SdkError::PairingCode("WrongContext"))?;
+        let identity = match &event {
+            LocalEvent::Update { update, .. } => (update.operation_id.clone(), update.generation),
+            LocalEvent::FullStatus { outcome: FullStatusEvent::FullStatus { value }, .. } => {
+                (value.operation_id.clone(), value.generation)
+            }
+            LocalEvent::Rendezvous { outcome: RendezvousEvent::Rendezvous { value }, .. } => {
+                (format!("rendezvous:{}", value.rendezvous_id), 1)
+            }
+        };
         if self.last.iter().any(|(scope, prior)| scope == &identity && *prior == bytes) {
             return Ok(false);
         }
@@ -61,17 +79,110 @@ impl Events {
         self.rows.push_back((self.head, event));
         Ok(true)
     }
+
     fn floor(&self) -> u64 {
         self.rows.front().map_or(self.head, |(seq, _)| seq.saturating_sub(1))
     }
 }
-pub(crate) struct PairingEventSubscription(Arc<Entry>);
+
+pub(crate) struct EventStream {
+    events: Mutex<Events>,
+    signal: Arc<tokio::sync::Notify>,
+    retired: AtomicBool,
+}
+
+impl EventStream {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Events::default()),
+            signal: Arc::new(tokio::sync::Notify::new()),
+            retired: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn remember_result(&self, result: LocalResult) -> Result<bool, SdkError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(SdkError::PairingCode("Retired"));
+        }
+        let mut events = self.events.lock().map_err(|_| SdkError::PairingCode("Retired"))?;
+        let changed = events.remember(result)?;
+        drop(events);
+        if changed {
+            self.signal.notify_waiters();
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.signal.notify_waiters();
+    }
+
+    fn require_live(&self) -> Result<(), SdkError> {
+        if self.retired.load(Ordering::Acquire) {
+            Err(SdkError::PairingCode("Retired"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn streams() -> &'static Mutex<HashMap<Key, Arc<EventStream>>> {
+    static EVENT_STREAMS: OnceLock<Mutex<HashMap<Key, Arc<EventStream>>>> = OnceLock::new();
+    EVENT_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn ensure_event_stream(
+    root: &Path,
+    account: &str,
+) -> Result<Arc<EventStream>, SdkError> {
+    let key = super::key(root, account)?;
+    Ok(ensure_event_stream_for_key(&key))
+}
+
+pub(super) fn ensure_event_stream_for_key(key: &Key) -> Arc<EventStream> {
+    let mut map = streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = map.get(key)
+        && !existing.retired.load(Ordering::Acquire)
+    {
+        return existing.clone();
+    }
+    let fresh = Arc::new(EventStream::new());
+    map.insert(key.clone(), fresh.clone());
+    fresh
+}
+
+pub(crate) fn release_event_stream_if_unused(root: &Path, account: &str) {
+    let Ok(key) = super::key(root, account) else { return };
+    let actor_live = super::actors()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&key);
+    let slot_live =
+        crate::custody::pairing::rendezvous::has_active_slot_canonical(&key.0, &key.1);
+    if !actor_live && !slot_live {
+        streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    }
+}
+
+pub(super) fn retire_actor_stream(key: &Key, stream: &EventStream) {
+    let slot_live =
+        crate::custody::pairing::rendezvous::has_active_slot_canonical(&key.0, &key.1);
+    if !slot_live {
+        stream.retire();
+        streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(key);
+    }
+}
+
+pub(crate) struct PairingEventSubscription(pub(super) Arc<EventStream>);
+
 impl PairingEventSubscription {
     pub(crate) fn bounds(&self) -> Result<(u64, u64), SdkError> {
         self.0.require_live()?;
         let events = self.0.events.lock().map_err(|_| SdkError::PairingCode("Retired"))?;
         Ok((events.floor(), events.head))
     }
+
     pub(crate) fn page(&self, cursor: u64) -> Result<Vec<(u64, LocalEvent)>, SdkError> {
         self.0.require_live()?;
         let events = self.0.events.lock().map_err(|_| SdkError::PairingCode("Retired"))?;
@@ -80,25 +191,34 @@ impl PairingEventSubscription {
         }
         Ok(events.rows.iter().filter(|(seq, _)| *seq > cursor).cloned().collect())
     }
+
     pub(crate) fn signal(&self) -> Arc<tokio::sync::Notify> {
-        self.0.event_signal.clone()
+        self.0.signal.clone()
     }
 }
+
 pub(crate) fn pairing_event_stream(
     root: &Path,
     account: &str,
 ) -> Result<PairingEventSubscription, SdkError> {
-    let entry = super::find(root, account)?;
-    entry.require_live()?;
-    Ok(PairingEventSubscription(entry))
+    if let Ok(entry) = super::find(root, account) {
+        entry.require_live()?;
+        return Ok(PairingEventSubscription(entry.event_stream.clone()));
+    }
+    if let Some(stream) = crate::custody::pairing::rendezvous::active_event_stream(root, account)? {
+        return Ok(PairingEventSubscription(stream));
+    }
+    Err(SdkError::PairingCode("NotFound"))
 }
+
 impl Entry {
     pub(in crate::custody::pairing::coordinator) fn remember_display(
         &self,
         actor: &PairingActor,
     ) -> Result<(), SdkError> {
         self.require_live()?;
-        let mut events = self.events.lock().map_err(|_| SdkError::PairingCode("Retired"))?;
+        let mut events =
+            self.event_stream.events.lock().map_err(|_| SdkError::PairingCode("Retired"))?;
         let mut changed = false;
         if let Some(result) = actor.display_snapshot()? {
             changed |= events.remember(result)?;
@@ -113,11 +233,12 @@ impl Entry {
         }
         drop(events);
         if changed {
-            self.event_signal.notify_waiters();
+            self.event_stream.signal.notify_waiters();
         }
         Ok(())
     }
 }
+
 impl PairingActor {
     fn display_snapshot(&self) -> Result<Option<LocalResult>, SdkError> {
         if let Some(ceremony) = &self.ceremony {

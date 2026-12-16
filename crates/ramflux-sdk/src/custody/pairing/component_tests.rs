@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 mod branch_traffic;
 mod full_relay;
 mod generation;
+mod qr_rendezvous;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -78,6 +79,7 @@ fn phase(result: LocalResult) -> Result<String, SdkError> {
 struct Rig {
     primary: PairingActor,
     secondary: PairingActor,
+    relay: Arc<dyn PairingTransport>,
     clock: Arc<TestPairingClock>,
     participant_b: Arc<LocalPairingParticipant>,
     participant_a: Arc<LocalPairingParticipant>,
@@ -261,7 +263,7 @@ impl Rig {
                 is_primary: false,
             },
             None,
-            relay,
+            relay.clone(),
             config,
         );
         secondary.set_participant(participant_b.clone());
@@ -273,6 +275,7 @@ impl Rig {
         Ok(Self {
             primary,
             secondary,
+            relay,
             clock,
             participant_b,
             participant_a,
@@ -303,6 +306,7 @@ fn admission_begin(now: u64) -> Begin {
         display_name: "Primary".into(),
         device_label: None,
         platform: None,
+        rendezvous_qr: None,
     }
 }
 

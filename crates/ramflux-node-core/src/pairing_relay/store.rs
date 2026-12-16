@@ -40,9 +40,9 @@ pub struct PairingRelayConfig {
 }
 
 #[derive(Clone, Copy)]
-struct Now {
-    wall: u64,
-    mono: u64,
+pub(super) struct Now {
+    pub(super) wall: u64,
+    pub(super) mono: u64,
 }
 
 #[derive(Default)]
@@ -111,7 +111,7 @@ pub struct PairingRelayStore {
     allocations: super::PairingAllocations,
     clock: Arc<dyn PairingClock>,
     seed: Zeroizing<[u8; 32]>,
-    node_key: String,
+    pub(super) node_key: String,
     boot_id_b64: String,
     public_origin: String,
     issuer_seq: u64,
@@ -120,6 +120,7 @@ pub struct PairingRelayStore {
     hour: HashMap<[u8; 32], VecDeque<u64>>,
     claims: HashMap<[u8; 32], ClaimEntry>,
     closed: HashMap<[u8; 32], ClosedSlot>,
+    pub(super) rendezvous: super::rendezvous::RendezvousRelay,
     accounted: usize,
     high_water: usize,
     registry_mark: usize,
@@ -161,6 +162,7 @@ impl PairingRelayStore {
             hour: HashMap::with_capacity(MAX_HOUR_ENTRIES),
             claims: HashMap::with_capacity(MAX_CLAIMS),
             closed: HashMap::with_capacity(MAX_CLOSED),
+            rendezvous: super::rendezvous::RendezvousRelay::default(),
             accounted: 0,
             high_water: 0,
             registry_mark: 0,
@@ -951,12 +953,12 @@ impl Drop for PairingRelayStore {
     }
 }
 
-fn admit() -> Result<InFlightGuard, PairingRelayError> {
+pub(super) fn admit() -> Result<InFlightGuard, PairingRelayError> {
     begin_service_request().ok_or_else(|| PairingRelayError::busy(0))
 }
 
 impl PairingRelayStore {
-    fn now(&self) -> Result<Now, PairingRelayError> {
+    pub(super) fn now(&self) -> Result<Now, PairingRelayError> {
         Ok(Now { wall: self.clock.wall_unix_secs()?, mono: self.clock.monotonic_ms() })
     }
 
@@ -1476,7 +1478,7 @@ fn created_reply(
     Ok(created)
 }
 
-fn parse_id(value: &str, field: &'static str) -> Result<[u8; 32], PairingRelayError> {
+pub(super) fn parse_id(value: &str, field: &'static str) -> Result<[u8; 32], PairingRelayError> {
     let bytes = decode_base64url(value).map_err(|_| PairingRelayError::invalid(field))?;
     <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| PairingRelayError::invalid(field))
 }
