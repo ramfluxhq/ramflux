@@ -182,37 +182,15 @@ async fn install_source(
     let profile =
         state.nodes.selected(saved.as_deref(), saved.is_some())?.ok_or(SdkError::NoNodeSelected)?;
     capability::require_for_new_ceremony(&profile, resume.is_none())?;
-    let old = &account.gateway_config;
-    let endpoint = profile
-        .gateway_config(
-            root,
-            GatewayQuicEndpointConfig {
-                bind_addr: old.bind_addr,
-                gateway_addr: old.gateway_addr,
-                server_name: old.server_name.clone(),
-                ca_cert: old.ca_cert.clone(),
-                principal_id: record.body.principal_id.clone(),
-                device_id: device_id.into(),
-                target_delivery_id: old.target_delivery_id.clone(),
-                prekey_http_url: None,
-            },
-        )
-        .await?;
-    let tcp = crate::node::resolve_node_addr(&profile.gateway.tcp_addr).await?;
-    let vault = super::custody_setup::primary_provider(&state.config);
-    let home_node_key = profile.node_public_key.clone();
-    let home_origin = profile.discovery_origin().ok();
-    let gateway = GatewaySessionConfig::auto(endpoint)
-        .with_host_network(&state.config)
-        .with_tcp_gateway_addr(tcp)
-        .with_native_custody(GatewayCustodyConfig {
-            account_root: root.clone(),
-            account_id: account_id.into(),
-            node_id: profile.node_id,
-            node_public_key: profile.node_public_key,
-            vault: vault.clone(),
-        })
-        .with_account_identity(&account.client)?;
+    let (gateway, vault) = build_source_gateway(
+        state,
+        account_id,
+        account,
+        &profile,
+        &record.body.principal_id,
+        device_id,
+    )
+    .await?;
     let network = crate::gateway::proof_network_config(&gateway)?;
     let recipient_node = verified_recipient_node(recipient, network.clone(), &gateway).await?;
     let proof = FreshPairingNative::for_gateway(network, vault.clone(), gateway.clone());
@@ -245,10 +223,51 @@ async fn install_source(
     if let Some(node) = recipient_node {
         actor.set_full_node(node);
     }
-    actor.set_home_node(home_node_key, home_origin);
+    actor.set_home_node(profile.node_public_key.clone(), profile.discovery_origin().ok());
     actor.set_participant(participant);
     let writer = actor.bind_frontend_writer(account.client.account_db()?)?;
     install_actor_with_writer(root, account_id.into(), actor, Some(writer))
+}
+
+async fn build_source_gateway(
+    state: &LocalBusDaemonState,
+    account_id: &str,
+    account: &super::state::LocalBusAccountState,
+    profile: &crate::node::NodeProfile,
+    principal_id: &str,
+    device_id: &str,
+) -> Result<(GatewaySessionConfig, Arc<dyn crate::custody::PrimaryVault>), SdkError> {
+    let root = &state.config.data_root;
+    let old = &account.gateway_config;
+    let endpoint = profile
+        .gateway_config(
+            root,
+            GatewayQuicEndpointConfig {
+                bind_addr: old.bind_addr,
+                gateway_addr: old.gateway_addr,
+                server_name: old.server_name.clone(),
+                ca_cert: old.ca_cert.clone(),
+                principal_id: principal_id.into(),
+                device_id: device_id.into(),
+                target_delivery_id: old.target_delivery_id.clone(),
+                prekey_http_url: None,
+            },
+        )
+        .await?;
+    let tcp = crate::node::resolve_node_addr(&profile.gateway.tcp_addr).await?;
+    let vault = super::custody_setup::primary_provider(&state.config);
+    let gateway = GatewaySessionConfig::auto(endpoint)
+        .with_host_network(&state.config)
+        .with_tcp_gateway_addr(tcp)
+        .with_native_custody(GatewayCustodyConfig {
+            account_root: root.clone(),
+            account_id: account_id.into(),
+            node_id: profile.node_id.clone(),
+            node_public_key: profile.node_public_key.clone(),
+            vault: vault.clone(),
+        })
+        .with_account_identity(&account.client)?;
+    Ok((gateway, vault))
 }
 
 fn source_authority(

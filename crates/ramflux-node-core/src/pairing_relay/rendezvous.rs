@@ -340,10 +340,10 @@ mod tests {
             rendezvous_id: opened.rendezvous_id.clone(),
             poll_token: opened.poll_token,
         };
-        let closed: RendezvousClosed =
+        let close_reply: RendezvousClosed =
             post_http(&store, PAIRING_RENDEZVOUS_CLOSE_PATH, &close_req)?
                 .map_err(|f| format!("idempotent close failed: {}", f.code))?;
-        assert_eq!(closed.rendezvous_id, opened.rendezvous_id);
+        assert_eq!(close_reply.rendezvous_id, opened.rendezvous_id);
 
         clock.advance_secs(1);
         Ok(())
@@ -384,16 +384,17 @@ mod tests {
 
         let s2: RendezvousOpened = post_http(&store, PAIRING_RENDEZVOUS_OPEN_PATH, &open_req)?
             .map_err(|f| format!("open2 failed: {}", f.code))?;
-        let close2 = RendezvousClose {
+        let close_second = RendezvousClose {
             schema: "ramflux.pairing.RendezvousClose.v2".into(),
             version: 2,
             rendezvous_id: s2.rendezvous_id.clone(),
             poll_token: s2.poll_token.clone(),
         };
-        let closed: RendezvousClosed = post_http(&store, PAIRING_RENDEZVOUS_CLOSE_PATH, &close2)?
-            .map_err(|f| format!("close2 failed: {}", f.code))?;
-        assert_eq!(closed.rendezvous_id, s2.rendezvous_id);
-        let _: RendezvousClosed = post_http(&store, PAIRING_RENDEZVOUS_CLOSE_PATH, &close2)?
+        let first_close_reply: RendezvousClosed =
+            post_http(&store, PAIRING_RENDEZVOUS_CLOSE_PATH, &close_second)?
+                .map_err(|f| format!("close2 failed: {}", f.code))?;
+        assert_eq!(first_close_reply.rendezvous_id, s2.rendezvous_id);
+        let _: RendezvousClosed = post_http(&store, PAIRING_RENDEZVOUS_CLOSE_PATH, &close_second)?
             .map_err(|f| format!("idempotent close2 failed: {}", f.code))?;
         let poll2 = RendezvousPoll {
             schema: "ramflux.pairing.RendezvousPoll.v2".into(),

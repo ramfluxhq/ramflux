@@ -190,7 +190,7 @@ async fn resolve_node_profile(
         return Err(SdkError::PairingCode("UntrustedPeer"));
     }
     let mut profile = NodeProfile::from_record(record, now_u64());
-    profile.discovery_url = origin.to_owned();
+    origin.clone_into(&mut profile.discovery_url);
     profile.pin_source = NodePinSource::Invitation;
     profile.safety_warnings.clear();
     crate::bus::pairing::capability::require_device_pairing(&profile)?;

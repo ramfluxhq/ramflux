@@ -30,9 +30,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ORIGIN: &str = "https://relay.example:443";
 
+type StepResult<T> = Result<T, Box<dyn std::error::Error>>;
+
 fn relay_node_store(now: u64, node_key: String) -> NodeStore {
     let mut profiles = BTreeMap::new();
-    let profile = NodeProfile {
+    let node_profile = NodeProfile {
         discovery_url: ORIGIN.into(),
         node_id: "relay-node".into(),
         node_public_key: node_key,
@@ -57,7 +59,7 @@ fn relay_node_store(now: u64, node_key: String) -> NodeStore {
         builtin: false,
         safety_warnings: BTreeSet::new(),
     };
-    profiles.insert(profile.node_id.clone(), profile);
+    profiles.insert(node_profile.node_id.clone(), node_profile);
     NodeStore { profiles, default_node_id: Some("relay-node".into()), ..Default::default() }
 }
 
@@ -89,7 +91,7 @@ async fn open_and_deliver_qr(
     account_id: &str,
     config: &PairingConfig,
     nodes: &NodeStore,
-) -> TestResult<(BeginResult, Join)> {
+) -> StepResult<(BeginResult, Join)> {
     let opened = open_join_qr(
         joiner_root,
         account_id,
@@ -170,7 +172,7 @@ fn build_qr_joiner(
     account_id: &str,
     config: PairingConfig,
     join: Join,
-) -> TestResult<PairingActor> {
+) -> StepResult<PairingActor> {
     let participant_joiner = Arc::new(LocalPairingParticipant {
         root: joiner_root.to_path_buf(),
         account_id: account_id.into(),
@@ -206,7 +208,7 @@ async fn drive_joiner_to_sas(
     rig: &mut Rig,
     joiner: &mut PairingActor,
     operation_id: &str,
-) -> TestResult<String> {
+) -> StepResult<String> {
     rig.clock.advance_ms(1001);
     let _ = rig.primary.sync_relay().await?;
     rig.clock.advance_ms(1001);

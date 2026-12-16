@@ -632,17 +632,7 @@ impl Supervisor {
                 return self.account_list(request.account_id.as_deref()).await;
             }
             "account.switch" => return self.switch_account(request).await,
-            "diag.export" => {
-                let since_ms = match request.body.get("since_ms") {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(value) => Some(value.as_u64().ok_or_else(|| {
-                        SdkError::LocalBus(
-                            "diag.export since_ms must be an unsigned integer".into(),
-                        )
-                    })?),
-                };
-                return Ok(reply(crate::diag::export::export(&self.config.data_root, since_ms)));
-            }
+            "diag.export" => return self.diag_export(&request),
             "diag.snapshot" => {
                 return Ok(reply(crate::diag::export::snapshot(&self.config.data_root)));
             }
@@ -695,6 +685,16 @@ impl Supervisor {
             return Ok(response);
         }
         Box::pin(self.route_account(request, connection)).await
+    }
+
+    fn diag_export(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
+        let since_ms = match request.body.get("since_ms") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                SdkError::LocalBus("diag.export since_ms must be an unsigned integer".into())
+            })?),
+        };
+        Ok(reply(crate::diag::export::export(&self.config.data_root, since_ms)))
     }
 
     fn video_request(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
