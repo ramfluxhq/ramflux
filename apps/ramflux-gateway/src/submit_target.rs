@@ -114,8 +114,8 @@ mod tests {
     fn call_submits_with_valid_remote_target_route_to_remote_while_malformed_is_refused()
     -> anyhow::Result<()> {
         let now = i64::try_from(ramflux_node_core::now_unix_seconds())?;
-        let runtime = crate::submit_fixtures::test_runtime()?;
-        let mut submit = crate::submit_fixtures::signed_submit(&runtime, now)?;
+        let runtime = crate::session::submit_fixtures::test_runtime()?;
+        let mut submit = crate::session::submit_fixtures::signed_submit(&runtime, now)?;
         submit.call_ref = Some("call-ref-1".to_owned());
         submit.call_terminal = Some("answer".to_owned());
         submit.target_node = Some("node-b.example".into());

@@ -671,50 +671,68 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn federated_deliver_admits_call_intent_and_applies_remote_terminal() -> anyhow::Result<()>
-    {
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            use ramflux_node_core::test_support::notification_authority::{
-                NativeDevice, NativeScenario,
-            };
+    struct CallScenarioSetup {
+        _temp: tempfile::TempDir,
+        system: ramflux_node_core::test_support::notification_authority::NativeScenario,
+        now: u64,
+        caller: ramflux_node_core::test_support::notification_authority::NativeDevice,
+        target: ramflux_node_core::test_support::notification_authority::NativeDevice,
+        start: ramflux_protocol::SignedCallIntentV1,
+    }
 
-            let temp = tempfile::TempDir::new()?;
-            let system = NativeScenario::new(temp.path())?;
-            let now = ramflux_node_core::now_unix_seconds();
-            let caller = NativeDevice::new("caller.example", 10, now)?;
-            let target = NativeDevice::new("callee.example", 30, now)?;
-            system.publish(&caller, now)?;
-            system.publish(&target, now)?;
-            let start = caller.call_start(&target, "fed-invite-1", 41, now)?;
+    fn setup_call_scenario() -> anyhow::Result<CallScenarioSetup> {
+        use ramflux_node_core::test_support::notification_authority::{
+            NativeDevice, NativeScenario,
+        };
+
+        let temp = tempfile::TempDir::new()?;
+        let system = NativeScenario::new(temp.path()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let now = ramflux_node_core::now_unix_seconds();
+        let caller =
+            NativeDevice::new("caller.example", 10, now).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let target =
+            NativeDevice::new("callee.example", 30, now).map_err(|e| anyhow::anyhow!("{e}"))?;
+        system.publish(&caller, now).map_err(|e| anyhow::anyhow!("{e}"))?;
+        system.publish(&target, now).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let start = caller
+            .call_start(&target, "fed-invite-1", 41, now)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(CallScenarioSetup { _temp: temp, system, now, caller, target, start })
+    }
+
+    #[tokio::test]
+    async fn federated_deliver_admits_call_intent_and_grants_call_wake() -> anyhow::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let setup = setup_call_scenario()?;
 
             let mut fixture = Fixture::new("fed-deliver-call-intent")?;
             fixture.context.notify.endpoint = unused_loopback_http_endpoint()?;
-            fixture.context.store = Arc::clone(&system.gateway);
+            fixture.context.store = Arc::clone(&setup.system.gateway);
 
-            let mut envelope = crate::session::submit_fixtures::test_envelope(i64::try_from(now)?);
-            envelope.envelope_id = start.body.source_event_id.clone();
-            envelope.target_delivery_id = target.target.clone();
-            envelope.created_at = i64::try_from(start.body.created_at)?;
+            let mut envelope =
+                crate::session::submit_fixtures::test_envelope(i64::try_from(setup.now)?);
+            envelope.envelope_id = setup.start.body.source_event_id.clone();
+            envelope.target_delivery_id = setup.target.target.clone();
+            envelope.created_at = i64::try_from(setup.start.body.created_at)?;
 
             let inbound_start = GatewayFederatedDeliverRequest {
-                source_identity: caller.target.clone(),
+                source_identity: setup.caller.target.clone(),
                 source_epoch: 1,
                 source_branch_public_key: ramflux_protocol::encode_base64url(
-                    caller.branch.signing_key.verifying_key().to_bytes(),
+                    setup.caller.branch.signing_key.verifying_key().to_bytes(),
                 ),
                 outcome: "offline_queued".to_owned(),
-                target_delivery_id: target.target.clone(),
+                target_delivery_id: setup.target.target.clone(),
                 inbox_seq: Some(11),
                 envelope,
                 call: Some(ramflux_node_core::ForwardedCallMetadata {
-                    call_intent: Some(start.clone()),
+                    call_intent: Some(setup.start.clone()),
                     call_ref: None,
                     call_terminal: None,
                 }),
             };
 
-            let target_owner = target.target.clone();
+            let target_owner = setup.target.target.clone();
             let task = tokio::spawn({
                 let quic = fixture.context.clone();
                 let req = inbound_start.clone();
@@ -741,66 +759,71 @@ mod tests {
                 GatewayFederatedDeliverResponse { live_delivered: false, wake_dispatched: true },
                 "offline federated call invite must dispatch wake"
             );
-            let grant = system.gateway.call_grant(
-                &caller.target,
+            let grant = setup.system.gateway.call_grant(
+                &setup.caller.target,
                 1,
-                &start.body.source_event_id,
-                &target.target,
-                now,
+                &setup.start.body.source_event_id,
+                &setup.target.target,
+                setup.now,
             )?;
             assert!(
                 matches!(grant, ramflux_node_core::CallGrant::Wake { .. }),
                 "admitted federated Start intent must produce CallGrant::Wake, got {grant:?}"
             );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
 
-            // Caller gateway receiving federated call_terminal = "answer" transitions CALL_INTENT to Answered.
-            let caller_temp = tempfile::TempDir::new()?;
-            let caller_system = NativeScenario::new(caller_temp.path())?;
-            let digest = ramflux_protocol::call_intent_digest(&start)?;
-            caller_system.gateway.admit_verified_call_intent_with_expiry(
+    #[tokio::test]
+    async fn federated_deliver_applies_remote_answer_terminal() -> anyhow::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let setup = setup_call_scenario()?;
+            let digest = ramflux_protocol::call_intent_digest(&setup.start)?;
+            setup.system.gateway.admit_verified_call_intent_with_expiry(
                 &ramflux_node_core::CallIntentAdmission {
-                    signed: &start,
+                    signed: &setup.start,
                     start_digest: &digest,
-                    envelope_id: &start.body.source_event_id,
-                    source_identity: &caller.target,
+                    envelope_id: &setup.start.body.source_event_id,
+                    source_identity: &setup.caller.target,
                     source_epoch: 1,
                     encrypted_invite: b"encrypted invite",
                 },
-                start.body.expires_at,
+                setup.start.body.expires_at,
             )?;
 
-            let mut caller_fixture = Fixture::new("fed-deliver-call-answer")?;
-            caller_fixture.context.notify.endpoint = unused_loopback_http_endpoint()?;
-            caller_fixture.context.store = Arc::clone(&caller_system.gateway);
+            let mut fixture = Fixture::new("fed-deliver-call-answer")?;
+            fixture.context.notify.endpoint = unused_loopback_http_endpoint()?;
+            fixture.context.store = Arc::clone(&setup.system.gateway);
             let (send, _frames) = sink();
-            let _reg = caller_fixture
+            let _reg = fixture
                 .context
                 .hub
-                .register(caller.target.clone(), "sess-caller".into(), send)
+                .register(setup.caller.target.clone(), "sess-caller".into(), send)
                 .await?;
 
             let mut answer_envelope =
-                crate::session::submit_fixtures::test_envelope(i64::try_from(now)?);
+                crate::session::submit_fixtures::test_envelope(i64::try_from(setup.now)?);
             answer_envelope.envelope_id = "fed-answer-1".to_owned();
-            answer_envelope.target_delivery_id = caller.target.clone();
+            answer_envelope.target_delivery_id = setup.caller.target.clone();
             let inbound_answer = GatewayFederatedDeliverRequest {
-                source_identity: target.target.clone(),
+                source_identity: setup.target.target.clone(),
                 source_epoch: 1,
                 source_branch_public_key: ramflux_protocol::encode_base64url(
-                    target.branch.signing_key.verifying_key().to_bytes(),
+                    setup.target.branch.signing_key.verifying_key().to_bytes(),
                 ),
                 outcome: "online".to_owned(),
-                target_delivery_id: caller.target.clone(),
+                target_delivery_id: setup.caller.target.clone(),
                 inbox_seq: Some(12),
                 envelope: answer_envelope,
                 call: Some(ramflux_node_core::ForwardedCallMetadata {
                     call_intent: None,
-                    call_ref: Some(start.body.call_ref.clone()),
+                    call_ref: Some(setup.start.body.call_ref.clone()),
                     call_terminal: Some("answer".to_owned()),
                 }),
             };
 
-            let caller_ctx = Context { quic: caller_fixture.context.clone() };
+            let caller_ctx = Context { quic: fixture.context.clone() };
             let answer_resp = process_request(&caller_ctx, &inbound_answer).await?;
             assert_eq!(
                 answer_resp,
@@ -814,11 +837,15 @@ mod tests {
                 session_generation: ramflux_protocol::encode_base64url([5_u8; 32]),
                 request_id: "req-1".to_owned(),
                 envelope_id: "fed-answer-1".to_owned(),
-                call_ref: start.body.call_ref.clone(),
+                call_ref: setup.start.body.call_ref.clone(),
                 start_digest: digest,
             };
-            let resolution =
-                caller_system.gateway.resolve_call_context(&call_ctx, &caller.target, 1, now)?;
+            let resolution = setup.system.gateway.resolve_call_context(
+                &call_ctx,
+                &setup.caller.target,
+                1,
+                setup.now,
+            )?;
             assert_eq!(
                 resolution.state,
                 ramflux_protocol::CallResolutionState::Answered,
