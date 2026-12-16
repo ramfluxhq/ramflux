@@ -207,29 +207,18 @@ async fn drive_joiner_to_sas(
     joiner: &mut PairingActor,
     operation_id: &str,
 ) -> TestResult<String> {
+    rig.clock.advance_ms(1001);
+    let _ = rig.primary.sync_relay().await?;
+    rig.clock.advance_ms(1001);
     let pending_join = joiner.take_pending_qr_join()?;
-    let join_fut = joiner.join_attended(pending_join);
-    tokio::pin!(join_fut);
-    let mut join_done = false;
-    for _ in 0..24 {
-        tokio::select! {
-            res = &mut join_fut, if !join_done => {
-                let _ = res?;
-                join_done = true;
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-        }
+    let _ = joiner.join_attended(pending_join).await?;
+    for _ in 0..8 {
         rig.clock.advance_ms(1001);
         let _ = rig.primary.sync_relay().await?;
-        if join_done
-            && rig.primary.displayed_transcript().is_ok()
-            && joiner.displayed_transcript().is_ok()
-        {
+        let _ = joiner.sync_relay().await?;
+        if rig.primary.displayed_transcript().is_ok() && joiner.displayed_transcript().is_ok() {
             break;
         }
-    }
-    if !join_done {
-        let _ = join_fut.await?;
     }
     let th = rig.primary.displayed_transcript()?;
     assert_eq!(th, joiner.displayed_transcript()?, "test: QR SAS transcript mismatch");
