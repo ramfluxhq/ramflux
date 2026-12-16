@@ -1179,11 +1179,10 @@ mod tests {
             &serde_json::json!({"id": "thread"}),
         )?;
 
-        let peer_endpoint = ramflux_protocol::CallEndpoint {
-            principal_id: "bob".into(),
-            device_id: "bob-device".into(),
-            root_public_key: ramflux_crypto::public_key_base64url_from_seed(&[9; 32]),
-        };
+        let bob = crate::client::native_test_support::Fixture::new("call-remote-bind-bob").await?;
+        account.client.persist_observed_identity_directory_now(&bob.manifest)?;
+        let peer_endpoint = bob.client.call_local_endpoint()?;
+        let peer_epoch = bob.manifest.devices.first().ok_or("bob device")?.device_epoch;
         let local = account.client.call_local_endpoint()?;
         let now = now_unix_timestamp();
         let outgoing_id = ramflux_protocol::encode_base64url([19; 16]);
@@ -1199,14 +1198,11 @@ mod tests {
         account.client.voice_calls.insert(outgoing_id.clone(), outgoing);
 
         let plan = prepare(account, &outgoing_id)?.ok_or("prepared")?.plan;
-        let peer_commitment =
-            crate::identity_root_public_key_commitment(&peer_endpoint.root_public_key)?;
-        let peer_identity =
-            account.client.device_identity_for_root(&peer_commitment, &peer_endpoint.device_id)?;
+        let peer_identity = account.client.call_device_identity(&peer_endpoint)?;
         let remote_target = Target {
             device: peer_endpoint.device_id.clone(),
             identity: peer_identity,
-            delivery: "bob-delivery-remote".into(),
+            delivery: bob.config.target_delivery_id.clone(),
             federation: Some(crate::bus::protocol::LocalBusFederationRoute {
                 source_node_id: "node-a.example".into(),
                 target_node_id: "node-b.example".into(),
@@ -1219,7 +1215,7 @@ mod tests {
             account,
             &plan,
             &[remote_target],
-            &[(peer_endpoint.device_id, 7)],
+            &[(peer_endpoint.device_id.clone(), peer_epoch)],
             invite,
             now_u64,
         )?;
@@ -1230,7 +1226,7 @@ mod tests {
             .as_ref()
             .ok_or("remote federation target must still bind SignedCallIntentV1")?;
         assert_eq!(intent.body.action, ramflux_protocol::CallIntentAction::Start);
-        assert_eq!(intent.body.target_epoch, 7);
+        assert_eq!(intent.body.target_epoch, peer_epoch);
         assert_eq!(bound.extras.call_ref.as_deref(), Some(intent.body.call_ref.as_str()));
         assert!(bound.extras.start_digest.is_some(), "start_digest must be populated");
 
