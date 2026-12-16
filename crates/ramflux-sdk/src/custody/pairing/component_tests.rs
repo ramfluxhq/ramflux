@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 mod branch_traffic;
 mod full_relay;
 mod generation;
+mod qr_rendezvous;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -78,6 +79,7 @@ fn phase(result: LocalResult) -> Result<String, SdkError> {
 struct Rig {
     primary: PairingActor,
     secondary: PairingActor,
+    relay: Arc<dyn PairingTransport>,
     clock: Arc<TestPairingClock>,
     participant_b: Arc<LocalPairingParticipant>,
     participant_a: Arc<LocalPairingParticipant>,
@@ -182,6 +184,36 @@ fn fixture_transports(
     Ok((native, relay, verified_node, full_hellos, wire_evidence))
 }
 
+fn make_secondary_actor(
+    relay: Arc<dyn PairingTransport>,
+    config: PairingConfig,
+    participant_b: Arc<LocalPairingParticipant>,
+    verified_node: Option<ramflux_crypto::custody::VerifiedNodeRecord>,
+) -> PairingActor {
+    let mut secondary = PairingActor::new(
+        PairingIdentity {
+            account_id: "component-recipient".into(),
+            local_ref: ramflux_protocol::custody::DeviceRef {
+                account_anchor: String::new(),
+                device_id: "uncommitted".into(),
+                device_epoch: 1,
+            },
+            master_public_key: None,
+            base_record_hash: ramflux_protocol::encode_base64url([0; 32]),
+            base_epoch: 1,
+            is_primary: false,
+        },
+        None,
+        relay,
+        config,
+    );
+    secondary.set_participant(participant_b);
+    if let Some(identity) = verified_node {
+        secondary.set_full_node(identity);
+    }
+    secondary
+}
+
 impl Rig {
     async fn open() -> Result<Self, Box<dyn std::error::Error>> {
         Self::open_profile(false).await
@@ -247,32 +279,16 @@ impl Rig {
             config.clone(),
         );
         primary.set_participant(participant_a.clone());
-        let mut secondary = PairingActor::new(
-            PairingIdentity {
-                account_id: "component-recipient".into(),
-                local_ref: ramflux_protocol::custody::DeviceRef {
-                    account_anchor: String::new(),
-                    device_id: "uncommitted".into(),
-                    device_epoch: 1,
-                },
-                master_public_key: None,
-                base_record_hash: ramflux_protocol::encode_base64url([0; 32]),
-                base_epoch: 1,
-                is_primary: false,
-            },
-            None,
-            relay,
-            config,
-        );
-        secondary.set_participant(participant_b.clone());
-        if let Some(identity) = verified_node {
+        if let Some(identity) = &verified_node {
             primary.set_full_node(identity.clone());
-            secondary.set_full_node(identity);
         }
+        let secondary =
+            make_secondary_actor(relay.clone(), config, participant_b.clone(), verified_node);
 
         Ok(Self {
             primary,
             secondary,
+            relay,
             clock,
             participant_b,
             participant_a,
@@ -303,6 +319,7 @@ fn admission_begin(now: u64) -> Begin {
         display_name: "Primary".into(),
         device_label: None,
         platform: None,
+        rendezvous_qr: None,
     }
 }
 

@@ -19,11 +19,16 @@ mod full;
 pub use full::FullTransferBegin;
 mod full_status;
 pub use full_status::{FullStatus, FullStatusStage, FullTailStatus};
+mod rendezvous;
+pub use rendezvous::{
+    JoinQr, JoinQrAccept, JoinQrCancel, JoinQrStatus, RendezvousEvent, RendezvousReady,
+    RendezvousStatus,
+};
 
-fn name(v: &str) -> Result<()> {
+pub(super) fn name(v: &str) -> Result<()> {
     require(v.len() <= 128 && crate::text_safety::free_text_is_safe(v), "display_name")
 }
-fn device_face(label: Option<&String>, platform: Option<&String>) -> Result<()> {
+pub(super) fn device_face(label: Option<&String>, platform: Option<&String>) -> Result<()> {
     match (label, platform) {
         (None, None) => Ok(()),
         (Some(label), Some(platform)) => {
@@ -59,7 +64,7 @@ pub(super) fn selection(v: &[DataSelection]) -> Result<()> {
     }
     Ok(())
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Begin {
     pub schema: String,
@@ -74,6 +79,14 @@ pub struct Begin {
     /// Closed platform of the calling device. Present only together with `device_label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Optional joiner-initiated QR rendezvous payload scanned by the sponsor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendezvous_qr: Option<String>,
+}
+impl std::fmt::Debug for Begin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Begin { redacted }")
+    }
 }
 impl PairingWire for Begin {
     fn normalize(&mut self) {
@@ -85,6 +98,10 @@ impl PairingWire for Begin {
         rights(&self.capabilities, self.lease_not_before, self.lease_expires_at)?;
         name(&self.display_name)?;
         device_face(self.device_label.as_ref(), self.platform.as_ref())?;
+        if let Some(qr) = &self.rendezvous_qr {
+            super::qr_rendezvous::QrRendezvousPayload::parse_qr(qr)
+                .map_err(|_| WireError::Field("rendezvous_qr"))?;
+        }
         budget(self, Self::LIMIT)
     }
 }
@@ -364,6 +381,8 @@ pub enum Outcome {
     Begin { value: Box<BeginResult> },
     Update { value: Box<Update> },
     FullStatus { value: Box<FullStatus> },
+    Rendezvous { value: Box<RendezvousReady> },
+    RendezvousStatus { value: Box<RendezvousStatus> },
     Error { error: Failure },
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,7 +396,10 @@ impl PairingWire for LocalResult {
     fn received_limit(&self) -> usize {
         match self.outcome {
             Outcome::Begin { .. } => 18_432,
-            Outcome::Update { .. } | Outcome::FullStatus { .. } => 4608,
+            Outcome::Update { .. }
+            | Outcome::FullStatus { .. }
+            | Outcome::Rendezvous { .. }
+            | Outcome::RendezvousStatus { .. } => 4608,
             Outcome::Error { .. } => 1024,
         }
     }
@@ -396,6 +418,14 @@ impl PairingWire for LocalResult {
                 value.validate()?;
                 budget(self, 4608)?;
             }
+            Outcome::Rendezvous { value } => {
+                value.validate()?;
+                budget(self, 4608)?;
+            }
+            Outcome::RendezvousStatus { value } => {
+                value.validate()?;
+                budget(self, 4608)?;
+            }
             Outcome::Error { error } => {
                 error.validate()?;
                 budget(self, 1024)?;
@@ -411,11 +441,16 @@ impl LocalResult {
     pub fn validate_method(&self, method: &str) -> Result<()> {
         self.validate()?;
         let begin = matches!(method, "pair.begin" | "transfer.begin");
+        let join_qr = method == "pair.join_qr";
+        let join_qr_status = matches!(method, "pair.join_qr.status" | "pair.join_qr.cancel");
         require(
             begin
+                || join_qr
+                || join_qr_status
                 || matches!(
                     method,
                     "pair.join"
+                        | "pair.join_qr.accept"
                         | "transfer.join"
                         | "pair.confirm"
                         | "pair.approve"
@@ -437,7 +472,9 @@ impl LocalResult {
         )?;
         require(
             matches!(self.outcome, Outcome::Error { .. })
-                || begin == matches!(self.outcome, Outcome::Begin { .. }),
+                || (begin == matches!(self.outcome, Outcome::Begin { .. })
+                    && join_qr == matches!(self.outcome, Outcome::Rendezvous { .. })
+                    && join_qr_status == matches!(self.outcome, Outcome::RendezvousStatus { .. })),
             "result_method",
         )
     }
@@ -449,6 +486,7 @@ impl LocalResult {
 pub enum LocalEvent {
     Update { schema: String, version: u32, update: Box<Update> },
     FullStatus { schema: String, version: u32, outcome: FullStatusEvent },
+    Rendezvous { schema: String, version: u32, outcome: RendezvousEvent },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tag", rename_all = "snake_case", deny_unknown_fields)]
@@ -466,6 +504,11 @@ impl PairingWire for LocalEvent {
             Self::FullStatus { schema, version, outcome } => {
                 header(schema, *version, "LocalEvent")?;
                 let FullStatusEvent::FullStatus { value } = outcome;
+                value.validate()?;
+            }
+            Self::Rendezvous { schema, version, outcome } => {
+                header(schema, *version, "LocalEvent")?;
+                let RendezvousEvent::Rendezvous { value } = outcome;
                 value.validate()?;
             }
         }

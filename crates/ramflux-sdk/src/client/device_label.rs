@@ -153,7 +153,11 @@ pub(crate) fn pairing_declaration(
 ) -> Result<Option<PairingDeclaration>, SdkError> {
     if !matches!(
         method,
-        "device.pair.begin" | "device.pair.join" | "device.transfer.begin" | "device.transfer.join"
+        "device.pair.begin"
+            | "device.pair.join"
+            | "device.pair.join_qr.accept"
+            | "device.transfer.begin"
+            | "device.transfer.join"
     ) {
         return Ok(None);
     }

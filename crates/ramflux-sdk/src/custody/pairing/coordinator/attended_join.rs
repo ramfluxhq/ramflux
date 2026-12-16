@@ -4,7 +4,10 @@
 //! Keep the initiating private input window alive until the recipient actually stages.
 use super::{Join, LocalResult, PairingActor, SdkError, terminal};
 impl PairingActor {
-    pub(super) async fn join_attended(&mut self, join: Join) -> Result<LocalResult, SdkError> {
+    pub(in crate::custody::pairing) async fn join_attended(
+        &mut self,
+        join: Join,
+    ) -> Result<LocalResult, SdkError> {
         let mut result = Box::pin(self.join(join)).await?;
         // Direct protocol-only actors have no local credential operation to complete.
         if self.recipient_stage.is_none() {

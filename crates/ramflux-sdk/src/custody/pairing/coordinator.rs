@@ -35,10 +35,14 @@ use zeroize::{Zeroize, Zeroizing};
 mod full;
 pub(super) use full::cancel::FullRuntimeCancel;
 mod local_writer;
-mod registry;
+pub(super) mod registry;
 pub use local_writer::PairingLocalWriterService;
 mod attended_join;
+mod bus;
+mod qr_rendezvous;
 mod workflow;
+pub(crate) use bus::ceremony_role;
+pub use bus::handle_bus;
 #[cfg(test)]
 pub(crate) use registry::settle_actor_data_for_test;
 pub(crate) use registry::{
@@ -115,6 +119,8 @@ pub struct PairingActor {
     unsolicited: u32,
     recipient_stage: Option<Arc<dyn super::recipient::RecipientKeyStaging>>,
     local_writer: Option<local_writer::LocalWriterPort>,
+    home_node: Option<(String, Option<String>)>,
+    pending_qr_join: Option<Join>,
 }
 
 struct Ceremony {
@@ -240,7 +246,23 @@ impl PairingActor {
             unsolicited: 0,
             recipient_stage: None,
             local_writer: None,
+            home_node: None,
+            pending_qr_join: None,
         }
+    }
+
+    /// Pin the sponsor's home node key and optional discovery origin for QR rendezvous validation.
+    pub fn set_home_node(&mut self, node_key: String, origin: Option<String>) {
+        self.home_node = Some((node_key, origin));
+    }
+
+    /// Stage a joiner-synthesized `Join` decoded from a delivered QR rendezvous slot.
+    pub fn set_pending_qr_join(&mut self, join: Join) {
+        self.pending_qr_join = Some(join);
+    }
+
+    pub(crate) fn take_pending_qr_join(&mut self) -> Result<Join, SdkError> {
+        self.pending_qr_join.take().ok_or(SdkError::PairingCode("NotFound"))
     }
 
     /// Set the full-profile receiving-node record from the configured native pin owner.
@@ -295,6 +317,10 @@ impl PairingActor {
     /// # Errors
     /// `PrimaryRequired`, `Busy`, native refusal, or a live ceremony.
     pub async fn begin(&mut self, begin: Begin) -> Result<LocalResult, SdkError> {
+        Box::pin(self.begin_inner(begin)).await
+    }
+
+    async fn begin_inner(&mut self, begin: Begin) -> Result<LocalResult, SdkError> {
         begin.validate().map_err(|e| wire(&e))?;
         self.require_open()?;
         if !self.identity.is_primary {
@@ -310,6 +336,10 @@ impl PairingActor {
         if self.ceremony.as_ref().is_some_and(|c| !terminal(&c.phase)) {
             return Err(SdkError::PairingCode("Busy"));
         }
+        let parsed_qr = qr_rendezvous::parse_qr_for_begin(
+            begin.rendezvous_qr.as_deref(),
+            self.home_node.as_ref(),
+        )?;
         self.refresh_generation().await?;
         let spec = spec_from_begin(&self.identity, &begin)?;
         crate::custody::record_trace::issue(&spec.base_record_hash, "memory");
@@ -359,6 +389,9 @@ impl PairingActor {
             },
         };
         result.validate().map_err(|e| wire(&e))?;
+        if let Some(qr) = parsed_qr {
+            Box::pin(self.deliver_qr_on_begin(qr, &result)).await?;
+        }
         attempt.armed = false;
         Ok(local_begin(result))
     }
@@ -1766,79 +1799,9 @@ fn local_update(value: Update) -> LocalResult {
     }
 }
 
-/// Dispatch a pairing bus method to the actor for `account_id`.
-/// # Errors
-/// `NotFound` when no actor is installed, or the method/ceremony error.
-pub async fn handle_bus(
-    root: &std::path::Path,
-    account_id: &str,
-    method: &str,
+pub(crate) fn bus_body<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
-) -> Result<LocalResult, SdkError> {
-    let entry = registry::find(root, account_id)?;
-    let mut actor = entry.actor.lock().await;
-    entry.require_live()?;
-    let result = match method {
-        "device.pair.begin" => Box::pin(actor.begin(bus_body(body)?)).await,
-        "device.pair.join" | "device.transfer.join" => {
-            Box::pin(actor.join_attended(bus_body(body)?)).await
-        }
-        "device.pair.confirm" | "device.transfer.confirm" => {
-            Box::pin(actor.confirm(&bus_body(body)?)).await
-        }
-        "device.pair.approve" => Box::pin(actor.approve(&bus_body(body)?)).await,
-        "device.pair.cancel" | "device.transfer.cancel" => {
-            Box::pin(actor.cancel(&bus_body(body)?)).await
-        }
-        "device.pair.status" => Box::pin(actor.status(&bus_body(body)?)).await,
-        "device.transfer.begin" => Box::pin(actor.begin_full(bus_body(body)?)).await,
-        "device.transfer.tail_abandon" => Box::pin(actor.tail_abandon(&bus_body(body)?)).await,
-        "device.transfer.prepare" => Box::pin(actor.prepare_full_transfer(&bus_body(body)?)).await,
-        "device.transfer.affirm" => Box::pin(actor.affirm_full_transfer(&bus_body(body)?)).await,
-        "device.transfer.status" => {
-            let request = bus_body(body)?;
-            if actor.ceremony.is_none() {
-                if let Some(result) = Box::pin(actor.resume_full_tail(&request)).await? {
-                    Ok(result)
-                } else if let Some(result) =
-                    Box::pin(actor.recover_full_installation(&request)).await?
-                {
-                    Ok(result)
-                } else {
-                    Box::pin(actor.resume_full_data(&request)).await
-                }
-            } else {
-                Box::pin(actor.transfer_status(&request)).await
-            }
-        }
-        _ => Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
-    };
-    if result.is_ok()
-        && let Err(error) = entry.remember_display(&actor)
-    {
-        tracing::warn!(
-            error_code = crate::bus::io::local_bus_error_code(&error),
-            "pairing display publication deferred"
-        );
-    }
-    if entry.require_live().is_err() {
-        actor.retire_owned_runtime().await;
-        return Err(SdkError::PairingCode("Retired"));
-    }
-    result
-}
-
-pub(crate) async fn ceremony_role(
-    root: &std::path::Path,
-    account_id: &str,
-) -> Result<String, SdkError> {
-    let entry = registry::find(root, account_id)?;
-    let actor = entry.actor.lock().await;
-    entry.require_live()?;
-    actor.with_ceremony(|ceremony| Ok(ceremony.role.as_str().to_owned()))
-}
-
-fn bus_body<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> Result<T, SdkError> {
+) -> Result<T, SdkError> {
     serde_json::from_value(body).map_err(SdkError::from)
 }
 

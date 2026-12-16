@@ -16,7 +16,9 @@ use ramflux_protocol::custody::pairing::local_dto::{
 };
 use ramflux_protocol::custody::pairing::native::{Create, CreateSpec, Created, Issued};
 use ramflux_protocol::custody::pairing::relay::{
-    Claim, Claimed, Close, Closed, Poll, Polled, RelayFrame, Send, Sent,
+    Claim, Claimed, Close, Closed, Poll, Polled, RelayFrame, RendezvousClose, RendezvousClosed,
+    RendezvousDeliver, RendezvousDelivered, RendezvousOpen, RendezvousOpened, RendezvousPoll,
+    RendezvousPolled, Send, Sent,
 };
 use ramflux_protocol::encode_base64url;
 use std::future::Future;
@@ -66,6 +68,40 @@ impl PairingTransport for MemoryRelay {
     fn close(&self, _origin: String, close: Close) -> BoxFut<Result<Closed, SdkError>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move { held(&store).close(&close).map_err(relay_err) })
+    }
+    fn rendezvous_open(
+        &self,
+        _origin: String,
+        open: RendezvousOpen,
+    ) -> BoxFut<Result<RendezvousOpened, SdkError>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            held(&store).rendezvous_open(IpAddr::V4(Ipv4Addr::LOCALHOST), &open).map_err(relay_err)
+        })
+    }
+    fn rendezvous_deliver(
+        &self,
+        _origin: String,
+        deliver: RendezvousDeliver,
+    ) -> BoxFut<Result<RendezvousDelivered, SdkError>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move { held(&store).rendezvous_deliver(&deliver).map_err(relay_err) })
+    }
+    fn rendezvous_poll(
+        &self,
+        _origin: String,
+        poll: RendezvousPoll,
+    ) -> BoxFut<Result<RendezvousPolled, SdkError>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move { held(&store).rendezvous_poll(&poll).map_err(relay_err) })
+    }
+    fn rendezvous_close(
+        &self,
+        _origin: String,
+        close: RendezvousClose,
+    ) -> BoxFut<Result<RendezvousClosed, SdkError>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move { held(&store).rendezvous_close(&close).map_err(relay_err) })
     }
 }
 
@@ -404,6 +440,7 @@ fn begin_body() -> Begin {
         display_name: "Primary".into(),
         device_label: None,
         platform: None,
+        rendezvous_qr: None,
     }
 }
 
@@ -421,7 +458,9 @@ fn begin_result(result: LocalResult) -> TestResult<BeginResult> {
         Outcome::Begin { value } => Ok(*value),
         Outcome::Update { value } => Err(format!("begin {}", value.phase).into()),
         Outcome::Error { error } => Err(error.code.into()),
-        Outcome::FullStatus { .. } => Err("unexpected full status".into()),
+        Outcome::FullStatus { .. }
+        | Outcome::Rendezvous { .. }
+        | Outcome::RendezvousStatus { .. } => Err("unexpected full status".into()),
     }
 }
 
@@ -430,7 +469,9 @@ fn update(result: LocalResult) -> TestResult<Update> {
         Outcome::Update { value } => Ok(*value),
         Outcome::Begin { .. } => Err("update was begin".into()),
         Outcome::Error { error } => Err(error.code.into()),
-        Outcome::FullStatus { .. } => Err("unexpected full status".into()),
+        Outcome::FullStatus { .. }
+        | Outcome::Rendezvous { .. }
+        | Outcome::RendezvousStatus { .. } => Err("unexpected full status".into()),
     }
 }
 

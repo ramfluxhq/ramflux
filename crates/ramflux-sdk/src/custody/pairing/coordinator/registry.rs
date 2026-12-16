@@ -13,7 +13,10 @@ use std::{
 };
 
 mod events;
-pub(crate) use events::{PairingEventSubscription, pairing_event_stream};
+pub(crate) use events::{
+    EventStream, PairingEventSubscription, ensure_event_stream, pairing_event_stream,
+    release_event_stream_if_unused,
+};
 
 type Key = (PathBuf, String);
 fn key(root: &Path, account: &str) -> Result<Key, SdkError> {
@@ -26,8 +29,7 @@ pub(super) struct Entry {
     credential_provider: Option<Arc<dyn crate::custody::pairing::LocalCredentialProvider>>,
     full_runtime: Arc<super::full::cancel::FullRuntimeCancel>,
     work: Arc<tokio::sync::Notify>,
-    events: Mutex<events::Events>,
-    event_signal: Arc<tokio::sync::Notify>,
+    event_stream: Arc<events::EventStream>,
     writer: Mutex<Option<super::PairingLocalWriterService>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -88,8 +90,7 @@ pub(crate) fn install_actor_with_writer(
             || Arc::new(tokio::sync::Notify::new()),
             super::PairingLocalWriterService::work_signal,
         ),
-        events: Mutex::new(events::Events::default()),
-        event_signal: Arc::new(tokio::sync::Notify::new()),
+        event_stream: events::ensure_event_stream_for_key(&key),
         writer: Mutex::new(writer),
         pump: Mutex::new(None),
     });
@@ -183,7 +184,7 @@ fn remove_entry(root: &Path, account_id: &str) -> Result<Option<Arc<Entry>>, Sdk
             provider.cancel();
         }
         entry.cancelled.store(true, Ordering::Release);
-        entry.event_signal.notify_waiters();
+        events::retire_actor_stream(&key, &entry.event_stream);
         entry.full_runtime.stop();
         if let Some(pump) =
             entry.pump.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()

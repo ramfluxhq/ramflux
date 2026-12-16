@@ -6,6 +6,9 @@ use super::{
     Commit, Deserialize, PairingWire, Result, Serialize, WireError, b32, budget, decode_base64url,
     domain, encode_base64url, header, integer, require,
 };
+mod rendezvous;
+pub use rendezvous::*;
+
 fn role(v: &str) -> Result<()> {
     require(matches!(v, "initiator" | "responder"), "role")
 }
@@ -19,7 +22,7 @@ fn issuer(v: u64) -> Result<()> {
     integer(v, "issuer_seq")?;
     require(v >= 1, "issuer_seq")
 }
-fn raw(v: &str, min: usize, max: usize, field: &'static str) -> Result<usize> {
+pub(super) fn raw(v: &str, min: usize, max: usize, field: &'static str) -> Result<usize> {
     let b = decode_base64url(v).map_err(|_| WireError::Field(field))?;
     require(b.len() >= min && b.len() <= max && encode_base64url(&b) == v, field)?;
     Ok(b.len())

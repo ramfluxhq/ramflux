@@ -11,7 +11,7 @@ const DEVICE_PAIRING_CAPABILITY: &str = "device_pairing_v2";
 /// Refuse to start a pairing ceremony with a node that does not advertise `device_pairing_v2`.
 /// # Errors
 /// `CapabilityDenied`, naming the missing capability, when the selected node profile lacks it.
-pub(super) fn require_device_pairing(profile: &NodeProfile) -> Result<(), SdkError> {
+pub(crate) fn require_device_pairing(profile: &NodeProfile) -> Result<(), SdkError> {
     if profile.client_capabilities.iter().any(|capability| capability == DEVICE_PAIRING_CAPABILITY)
     {
         return Ok(());

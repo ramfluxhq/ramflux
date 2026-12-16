@@ -97,7 +97,9 @@ pub(super) fn call(
         return Ok(None);
     };
     let kind = match request.method.as_str() {
-        "device.pair.join" | "device.transfer.join" => PrivateCredentialCallKind::Join,
+        "device.pair.join" | "device.pair.join_qr.accept" | "device.transfer.join" => {
+            PrivateCredentialCallKind::Join
+        }
         "device.transfer.prepare" => PrivateCredentialCallKind::Prepare {
             operation_id: request
                 .body

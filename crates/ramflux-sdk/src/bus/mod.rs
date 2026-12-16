@@ -109,7 +109,7 @@ mod transport_security_tests;
 pub(crate) mod outbound;
 
 mod own_contact_backfill;
-mod pairing;
+pub(crate) mod pairing;
 #[cfg(test)]
 pub(crate) use pairing::unlock_for_test;
 

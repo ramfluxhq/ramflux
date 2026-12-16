@@ -928,6 +928,7 @@ impl AccountRuntime {
             "device.transfer.begin"
             | "device.transfer.status"
             | "device.pair.join"
+            | "device.pair.join_qr.accept"
             | "device.transfer.join" => {
                 Box::pin(self.start_pairing_begin(command, reply)).await;
             }
@@ -952,6 +953,7 @@ fn owned_command(method: &str) -> bool {
         "device.transfer.begin"
             | "device.transfer.status"
             | "device.pair.join"
+            | "device.pair.join_qr.accept"
             | "device.transfer.join"
             | "object.fetch"
             | "object.put.finish"

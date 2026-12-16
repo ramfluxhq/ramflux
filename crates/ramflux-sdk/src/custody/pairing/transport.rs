@@ -16,7 +16,9 @@ use ramflux_protocol::custody::pairing::native::{
     Create, CreateSpec, Created, Failure, Issue, Issued, NativeReply,
 };
 use ramflux_protocol::custody::pairing::relay::{
-    Claim, Claimed, Close, Closed, Poll, Polled, RelayFrame, Send, Sent,
+    Claim, Claimed, Close, Closed, Poll, Polled, RelayFrame, RendezvousClose, RendezvousClosed,
+    RendezvousDeliver, RendezvousDelivered, RendezvousOpen, RendezvousOpened, RendezvousPoll,
+    RendezvousPolled, Send, Sent,
 };
 use ramflux_protocol::custody::{CustodyProofAction, CustodyServerFrame};
 use ramflux_protocol::encode_base64url;
@@ -446,6 +448,34 @@ pub trait PairingTransport: std::marker::Send + Sync {
     fn send(&self, origin: String, send: Send) -> BoxFut<Result<Sent, SdkError>>;
     fn poll(&self, origin: String, poll: Poll) -> BoxFut<Result<Polled, SdkError>>;
     fn close(&self, origin: String, close: Close) -> BoxFut<Result<Closed, SdkError>>;
+    fn rendezvous_open(
+        &self,
+        _origin: String,
+        _open: RendezvousOpen,
+    ) -> BoxFut<Result<RendezvousOpened, SdkError>> {
+        Box::pin(async { Err(SdkError::PairingCode("UpdateRequired")) })
+    }
+    fn rendezvous_deliver(
+        &self,
+        _origin: String,
+        _deliver: RendezvousDeliver,
+    ) -> BoxFut<Result<RendezvousDelivered, SdkError>> {
+        Box::pin(async { Err(SdkError::PairingCode("UpdateRequired")) })
+    }
+    fn rendezvous_poll(
+        &self,
+        _origin: String,
+        _poll: RendezvousPoll,
+    ) -> BoxFut<Result<RendezvousPolled, SdkError>> {
+        Box::pin(async { Err(SdkError::PairingCode("UpdateRequired")) })
+    }
+    fn rendezvous_close(
+        &self,
+        _origin: String,
+        _close: RendezvousClose,
+    ) -> BoxFut<Result<RendezvousClosed, SdkError>> {
+        Box::pin(async { Err(SdkError::PairingCode("UpdateRequired")) })
+    }
 }
 
 /// Prepared Issue body, applied once over the native worker.
@@ -589,6 +619,38 @@ impl PairingTransport for HttpRelay {
         let this = self.clone();
         Box::pin(async move { this.round(&origin, "close", &close).await })
     }
+    fn rendezvous_open(
+        &self,
+        origin: String,
+        open: RendezvousOpen,
+    ) -> BoxFut<Result<RendezvousOpened, SdkError>> {
+        let this = self.clone();
+        Box::pin(async move { this.round(&origin, "rendezvous/open", &open).await })
+    }
+    fn rendezvous_deliver(
+        &self,
+        origin: String,
+        deliver: RendezvousDeliver,
+    ) -> BoxFut<Result<RendezvousDelivered, SdkError>> {
+        let this = self.clone();
+        Box::pin(async move { this.round(&origin, "rendezvous/deliver", &deliver).await })
+    }
+    fn rendezvous_poll(
+        &self,
+        origin: String,
+        poll: RendezvousPoll,
+    ) -> BoxFut<Result<RendezvousPolled, SdkError>> {
+        let this = self.clone();
+        Box::pin(async move { this.round(&origin, "rendezvous/poll", &poll).await })
+    }
+    fn rendezvous_close(
+        &self,
+        origin: String,
+        close: RendezvousClose,
+    ) -> BoxFut<Result<RendezvousClosed, SdkError>> {
+        let this = self.clone();
+        Box::pin(async move { this.round(&origin, "rendezvous/close", &close).await })
+    }
 }
 
 /// Split a reveal object into ≤8KiB relay chunks.
@@ -718,6 +780,7 @@ fn failure_error(failure: &Failure) -> SdkError {
         "UpdateRequired" => SdkError::PairingCode("UpdateRequired"),
         "VaultUnavailable" => SdkError::PairingCode("VaultUnavailable"),
         "NotFound" => SdkError::PairingCode("NotFound"),
+        "NodeMismatch" => SdkError::PairingCode("NodeMismatch"),
         _ => SdkError::PairingCode("InvalidInput"),
     }
 }

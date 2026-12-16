@@ -13,13 +13,14 @@ use crate::{
 };
 use ramflux_protocol::custody::pairing::{
     PairingWire,
-    local_dto::{Begin, FullTransferBegin, Join, StatusRequest},
+    local_dto::{Begin, FullTransferBegin, Join, JoinQrAccept, StatusRequest},
 };
 use ramflux_protocol::custody::{DeviceRef, object_hash};
 use std::sync::{Arc, Mutex};
 
-mod capability;
+pub(crate) mod capability;
 pub(in crate::bus) mod events;
+pub(in crate::bus) mod qr_rendezvous;
 mod staged_resume;
 #[cfg(test)]
 pub(crate) use staged_resume::unlock_for_test;
@@ -111,8 +112,18 @@ pub(super) async fn ensure_actor(
             return if join.token.invitation.body.recipient_mode == "existing" {
                 install_source(state, account_id, Some(&join), None).await
             } else {
-                install_new_recipient(state, account_id, join).await
+                install_new_recipient(state, account_id, join, None).await
             };
+        }
+        "device.pair.join_qr.accept" => {
+            let accept: JoinQrAccept = crate::custody::pairing::bus_body(request.body.clone())?;
+            accept.validate().map_err(|_| SdkError::PairingCode("InvalidInput"))?;
+            let (join, profile) = crate::custody::pairing::rendezvous::take_delivered_for_accept(
+                &state.config.data_root,
+                account_id,
+                &accept,
+            )?;
+            return install_new_recipient(state, account_id, join, Some(profile)).await;
         }
         "device.transfer.status" => {
             let status: StatusRequest = serde_json::from_value(request.body.clone())?;
@@ -171,35 +182,15 @@ async fn install_source(
     let profile =
         state.nodes.selected(saved.as_deref(), saved.is_some())?.ok_or(SdkError::NoNodeSelected)?;
     capability::require_for_new_ceremony(&profile, resume.is_none())?;
-    let old = &account.gateway_config;
-    let endpoint = profile
-        .gateway_config(
-            root,
-            GatewayQuicEndpointConfig {
-                bind_addr: old.bind_addr,
-                gateway_addr: old.gateway_addr,
-                server_name: old.server_name.clone(),
-                ca_cert: old.ca_cert.clone(),
-                principal_id: record.body.principal_id.clone(),
-                device_id: device_id.into(),
-                target_delivery_id: old.target_delivery_id.clone(),
-                prekey_http_url: None,
-            },
-        )
-        .await?;
-    let tcp = crate::node::resolve_node_addr(&profile.gateway.tcp_addr).await?;
-    let vault = super::custody_setup::primary_provider(&state.config);
-    let gateway = GatewaySessionConfig::auto(endpoint)
-        .with_host_network(&state.config)
-        .with_tcp_gateway_addr(tcp)
-        .with_native_custody(GatewayCustodyConfig {
-            account_root: root.clone(),
-            account_id: account_id.into(),
-            node_id: profile.node_id,
-            node_public_key: profile.node_public_key,
-            vault: vault.clone(),
-        })
-        .with_account_identity(&account.client)?;
+    let (gateway, vault) = build_source_gateway(
+        state,
+        account_id,
+        account,
+        &profile,
+        &record.body.principal_id,
+        device_id,
+    )
+    .await?;
     let network = crate::gateway::proof_network_config(&gateway)?;
     let recipient_node = verified_recipient_node(recipient, network.clone(), &gateway).await?;
     let proof = FreshPairingNative::for_gateway(network, vault.clone(), gateway.clone());
@@ -232,9 +223,51 @@ async fn install_source(
     if let Some(node) = recipient_node {
         actor.set_full_node(node);
     }
+    actor.set_home_node(profile.node_public_key.clone(), profile.discovery_origin().ok());
     actor.set_participant(participant);
     let writer = actor.bind_frontend_writer(account.client.account_db()?)?;
     install_actor_with_writer(root, account_id.into(), actor, Some(writer))
+}
+
+async fn build_source_gateway(
+    state: &LocalBusDaemonState,
+    account_id: &str,
+    account: &super::state::LocalBusAccountState,
+    profile: &crate::node::NodeProfile,
+    principal_id: &str,
+    device_id: &str,
+) -> Result<(GatewaySessionConfig, Arc<dyn crate::custody::PrimaryVault>), SdkError> {
+    let root = &state.config.data_root;
+    let old = &account.gateway_config;
+    let endpoint = profile
+        .gateway_config(
+            root,
+            GatewayQuicEndpointConfig {
+                bind_addr: old.bind_addr,
+                gateway_addr: old.gateway_addr,
+                server_name: old.server_name.clone(),
+                ca_cert: old.ca_cert.clone(),
+                principal_id: principal_id.into(),
+                device_id: device_id.into(),
+                target_delivery_id: old.target_delivery_id.clone(),
+                prekey_http_url: None,
+            },
+        )
+        .await?;
+    let tcp = crate::node::resolve_node_addr(&profile.gateway.tcp_addr).await?;
+    let vault = super::custody_setup::primary_provider(&state.config);
+    let gateway = GatewaySessionConfig::auto(endpoint)
+        .with_host_network(&state.config)
+        .with_tcp_gateway_addr(tcp)
+        .with_native_custody(GatewayCustodyConfig {
+            account_root: root.clone(),
+            account_id: account_id.into(),
+            node_id: profile.node_id.clone(),
+            node_public_key: profile.node_public_key.clone(),
+            vault: vault.clone(),
+        })
+        .with_account_identity(&account.client)?;
+    Ok((gateway, vault))
 }
 
 fn source_authority(
@@ -406,6 +439,20 @@ pub(super) fn creates_recipient(
         let account = request.account_id.as_deref().ok_or(SdkError::PairingCode("InvalidInput"))?;
         return staged_resume::has_pending(&config.data_root, account, &status);
     }
+    if request.method == "device.pair.join_qr.accept" {
+        if !config.pairing.as_ref().is_some_and(|config| config.enabled) {
+            return Err(SdkError::PairingCode("NotFound"));
+        }
+        let account = request.account_id.as_deref().ok_or(SdkError::PairingCode("InvalidInput"))?;
+        let accept: JoinQrAccept = crate::custody::pairing::bus_body(request.body.clone())?;
+        accept.validate().map_err(|_| SdkError::PairingCode("InvalidInput"))?;
+        crate::custody::pairing::rendezvous::peek_delivered_for_accept(
+            &config.data_root,
+            account,
+            &accept,
+        )?;
+        return Ok(true);
+    }
     if !matches!(request.method.as_str(), "device.pair.join" | "device.transfer.join") {
         return Ok(false);
     }
@@ -419,6 +466,7 @@ async fn install_new_recipient(
     state: &LocalBusDaemonState,
     account_id: &str,
     join: Join,
+    node_profile: Option<crate::node::NodeProfile>,
 ) -> Result<(), SdkError> {
     let config = state.config.pairing.clone().ok_or(SdkError::PairingCode("NotFound"))?;
     if !config.enabled {
@@ -436,7 +484,11 @@ async fn install_new_recipient(
     if crate::custody::account_exists(root, account_id)? {
         return Err(SdkError::PairingCode("Busy"));
     }
-    let profile = state.nodes.selected(None, false)?.ok_or(SdkError::NoNodeSelected)?;
+    let qr_accept = node_profile.is_some();
+    let profile = match node_profile {
+        Some(profile) => profile,
+        None => state.nodes.selected(None, false)?.ok_or(SdkError::NoNodeSelected)?,
+    };
     capability::require_device_pairing(&profile)?;
     let invitation = &join.token.invitation.body;
     let tcp = crate::node::resolve_node_addr(&profile.gateway.tcp_addr).await?;
@@ -504,6 +556,9 @@ async fn install_new_recipient(
     );
     actor.set_full_node(node);
     actor.set_participant(participant);
+    if qr_accept {
+        actor.set_pending_qr_join(join);
+    }
     install_actor_with_writer(root, account_id.into(), actor, None)
 }
 

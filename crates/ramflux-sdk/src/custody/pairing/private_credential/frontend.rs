@@ -103,7 +103,7 @@ pub(crate) fn prompt(
         return Err(invalid());
     }
     let allowed = match request.method.as_str() {
-        "device.pair.join" | "device.transfer.join" => {
+        "device.pair.join" | "device.pair.join_qr.accept" | "device.transfer.join" => {
             matches!(metadata.action.as_str(), "setup" | "unlock")
         }
         "device.transfer.prepare" => metadata.action == "phrase",
