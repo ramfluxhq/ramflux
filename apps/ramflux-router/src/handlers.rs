@@ -2206,8 +2206,7 @@ mod tests {
     fn manifest_device_count_prefers_custody_devices_and_falls_back_to_legacy() -> anyhow::Result<()>
     {
         let (_path, state, store) = crate::router_runtime::tests::test_router("manifest-count")?;
-        let root_seed =
-            ramflux_crypto::blake3_256("ramflux.test.registration_root.v1", b"alice");
+        let root_seed = ramflux_crypto::blake3_256("ramflux.test.registration_root.v1", b"alice");
         let root = ramflux_crypto::create_identity_root("alice", root_seed);
         let anchor = ramflux_crypto::identity_root_commitment(&root.signing_key.verifying_key());
         let legacy = state
@@ -2219,11 +2218,8 @@ mod tests {
 
         let mut native = legacy.clone();
         native.devices.clear();
-        native.custody = Some(Box::new(test_custody_manifest(
-            &anchor,
-            &legacy.root_public_key,
-            &["d1", "d2"],
-        )));
+        native.custody =
+            Some(Box::new(test_custody_manifest(&anchor, &legacy.root_public_key, &["d1", "d2"])));
         assert_eq!(manifest_device_count(&native), 2);
         Ok(())
     }

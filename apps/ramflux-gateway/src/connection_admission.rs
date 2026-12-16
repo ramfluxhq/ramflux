@@ -126,7 +126,8 @@ impl ConnectionAdmission {
             return Err(Refusal::Total);
         }
         let slots = inner.sources.get(&source).copied().unwrap_or_default();
-        let unvalidated_cap = MAX_UNVALIDATED_PER_SOURCE.min(self.limits.max_connections_per_source);
+        let unvalidated_cap =
+            MAX_UNVALIDATED_PER_SOURCE.min(self.limits.max_connections_per_source);
         // A spoofed source never completes validation, so it can hold at most
         // `MAX_UNVALIDATED_PER_SOURCE` unvalidated slots per address and only while the listener
         // is less than half full.
