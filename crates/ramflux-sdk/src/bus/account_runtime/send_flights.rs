@@ -44,6 +44,8 @@ const SWEEP_SPACING: Duration = Duration::from_secs(1);
 const SEAL_RETRY: Duration = Duration::from_millis(500);
 /// Longest wait between seal attempts of one queued send.
 const SEAL_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Longest wait between seal attempts when refreshing a demanded head or sender manifest.
+const HEAD_DEMAND_SEAL_RETRY_MAX: Duration = Duration::from_secs(2);
 /// Flights of different conversations that run at once.
 const MAX_FLIGHTS: usize = 8;
 
@@ -303,6 +305,26 @@ pub(super) async fn wait_until(at: Option<Instant>) {
     }
 }
 
+fn demand_head_for_seal_error(
+    account: Option<&crate::bus::state::LocalBusAccountState>,
+    error: &SdkError,
+) -> bool {
+    if let SdkError::FreshHeadRequired { root } | SdkError::SenderManifestRequired { root } = error
+    {
+        if let Some(account) = account {
+            account.client.manifest_demand.request(root);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn seal_retry_wait(previous: Option<(Instant, Duration)>, head_demanded: bool) -> Duration {
+    let max_wait = if head_demanded { HEAD_DEMAND_SEAL_RETRY_MAX } else { SEAL_RETRY_MAX };
+    previous.map_or(SEAL_RETRY, |(_, wait)| (wait * 2).min(max_wait))
+}
+
 impl AccountRuntime {
     /// When the next queued send's seal is due: the earliest lane whose conversation has no
     /// attachment send uploading.
@@ -484,6 +506,7 @@ impl AccountRuntime {
         let sealed = flight::seal_queued(account, &queued).await;
         let flights = &mut self.send_flights;
         let Some(lane) = flights.lanes.get_mut(&conversation) else { return Ok(false) };
+        let mut wake_head_refresh = false;
         match sealed {
             Ok(outcome) => {
                 tracing::debug!(
@@ -497,8 +520,12 @@ impl AccountRuntime {
             }
             Err(SdkError::WriterPause) => lane.intents.push_front(queued),
             Err(error) if crate::bus::io::local_bus_error_code(&error) == "NetworkingPending" => {
-                let wait =
-                    lane.retry.map_or(SEAL_RETRY, |(_, wait)| (wait * 2).min(SEAL_RETRY_MAX));
+                let head_demanded =
+                    demand_head_for_seal_error(self.state.accounts.get(&self.id), &error);
+                if head_demanded {
+                    wake_head_refresh = true;
+                }
+                let wait = seal_retry_wait(lane.retry, head_demanded);
                 let left = queued.expires_at.saturating_sub(crate::prelude::now_unix_timestamp());
                 let left = Duration::from_secs(u64::try_from(left).unwrap_or(0));
                 tracing::debug!(%error, "conversation send seal deferred");
@@ -516,6 +543,10 @@ impl AccountRuntime {
                     tracing::warn!(%error, "conversation send failure kept for the next start");
                 }
             }
+        }
+        if wake_head_refresh {
+            self.start_connection_or_defer();
+            self.start_courier();
         }
         // The staged row keeps the send's number: adopt it before the lane is tidied.
         self.adopt_send_flights();
@@ -634,5 +665,85 @@ impl AccountRuntime {
         }
         self.start_send_flight();
         self.journal_background_rows().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::state::LocalBusAccountState;
+    use crate::gateway::{GatewayQuicEndpointConfig, GatewaySessionConfig};
+    use crate::prelude::RamfluxClient;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::path::PathBuf;
+
+    fn test_account() -> LocalBusAccountState {
+        let gateway = GatewaySessionConfig::quic(GatewayQuicEndpointConfig {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            gateway_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            server_name: "ramflux-gateway".to_owned(),
+            ca_cert: PathBuf::from("ca.pem"),
+            principal_id: "principal_seal_test".to_owned(),
+            device_id: "device_seal_test".to_owned(),
+            target_delivery_id: "target_seal_test".to_owned(),
+            prekey_http_url: None,
+        });
+        LocalBusAccountState::disconnected(
+            RamfluxClient::new(),
+            gateway,
+            "principal_seal_test".to_owned(),
+        )
+    }
+
+    #[test]
+    fn head_demand_seal_errors_enqueue_manifest_demand_and_cap_retry_at_2s() {
+        let account = test_account();
+        let now = Instant::now();
+
+        assert!(demand_head_for_seal_error(
+            Some(&account),
+            &SdkError::FreshHeadRequired { root: "root-fresh".to_owned() },
+        ));
+        assert!(
+            account.client.manifest_demand.take().contains("root-fresh"),
+            "FreshHeadRequired must enqueue its root into manifest_demand"
+        );
+
+        assert!(demand_head_for_seal_error(
+            Some(&account),
+            &SdkError::SenderManifestRequired { root: "root-manifest".to_owned() },
+        ));
+        assert!(
+            account.client.manifest_demand.take().contains("root-manifest"),
+            "SenderManifestRequired must enqueue its root into manifest_demand"
+        );
+
+        assert!(!demand_head_for_seal_error(Some(&account), &SdkError::NetworkingPending));
+        assert!(
+            account.client.manifest_demand.take().is_empty(),
+            "generic NetworkingPending must not enqueue manifest_demand"
+        );
+
+        let mut wait = seal_retry_wait(None, true);
+        assert_eq!(wait, SEAL_RETRY);
+        for expected_ms in [1_000, 2_000, 2_000] {
+            wait = seal_retry_wait(Some((now, wait)), true);
+            assert_eq!(
+                wait,
+                Duration::from_millis(expected_ms),
+                "head-demanded seal retry must cap at HEAD_DEMAND_SEAL_RETRY_MAX"
+            );
+        }
+
+        let mut generic_wait = seal_retry_wait(None, false);
+        assert_eq!(generic_wait, SEAL_RETRY);
+        for expected_ms in [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            generic_wait = seal_retry_wait(Some((now, generic_wait)), false);
+            assert_eq!(
+                generic_wait,
+                Duration::from_millis(expected_ms),
+                "generic NetworkingPending seal retry must scale up to SEAL_RETRY_MAX"
+            );
+        }
     }
 }
