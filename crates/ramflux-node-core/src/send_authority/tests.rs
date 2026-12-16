@@ -425,3 +425,115 @@ fn native_gateway_accepts_maximum_invite_and_refuses_one_extra_byte() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+fn owner_terminal_permitted_distinguishes_already_terminal_from_refused() -> TestResult {
+    let temp = tempfile::TempDir::new()?;
+    let system = NativeScenario::new(temp.path())?;
+    let now = crate::now_unix_seconds();
+    let caller = NativeDevice::new("caller.example", 10, now)?;
+    let target = NativeDevice::new("callee.example", 30, now)?;
+    system.publish(&caller, now)?;
+    system.publish(&target, now)?;
+
+    let start = caller.call_start(&target, "terminal-race-invite", 9, now)?;
+    let digest = ramflux_protocol::call_intent_digest(&start)?;
+    system.gateway.admit_verified_call_intent(&crate::CallIntentAdmission {
+        signed: &start,
+        start_digest: &digest,
+        envelope_id: "terminal-race-invite",
+        source_identity: &caller.target,
+        source_epoch: 1,
+        encrypted_invite: b"encrypted invite",
+    })?;
+
+    let caller_lookup = crate::WakeOwnerLookup {
+        owner_device: &caller.target,
+        owner_epoch: 1,
+        wake_id: None,
+        call_ref: Some(&start.body.call_ref),
+        now,
+    };
+    assert_eq!(
+        system.gateway.owner_terminal_permitted(&caller_lookup, None)?,
+        Some(()),
+        "open unexpired call must permit non-terminal control"
+    );
+
+    let illegal_answer = system.gateway.owner_terminal_permitted(&caller_lookup, Some("answer"));
+    assert!(
+        matches!(
+            illegal_answer,
+            Err(crate::NodeCoreError::InvalidConfiguration(ref msg)) if msg == "call resolution refused"
+        ),
+        "caller attempting answer must return 'call resolution refused', got {illegal_answer:?}"
+    );
+
+    system.gateway.apply_owner_terminal(&caller_lookup, "end")?;
+    let after_end = system.gateway.owner_terminal_permitted(&caller_lookup, None);
+    assert!(
+        matches!(
+            after_end,
+            Err(crate::NodeCoreError::InvalidConfiguration(ref msg))
+                if msg == crate::CALL_ALREADY_TERMINAL_REASON
+        ),
+        "non-terminal control after Ended must return CALL_ALREADY_TERMINAL_REASON, got {after_end:?}"
+    );
+
+    // Rejected state also returns CALL_ALREADY_TERMINAL_REASON.
+    let reject_start = caller.call_start(&target, "terminal-race-reject", 10, now)?;
+    let reject_digest = ramflux_protocol::call_intent_digest(&reject_start)?;
+    system.gateway.admit_verified_call_intent(&crate::CallIntentAdmission {
+        signed: &reject_start,
+        start_digest: &reject_digest,
+        envelope_id: "terminal-race-reject",
+        source_identity: &caller.target,
+        source_epoch: 1,
+        encrypted_invite: b"encrypted invite",
+    })?;
+    let target_lookup = crate::WakeOwnerLookup {
+        owner_device: &target.target,
+        owner_epoch: 1,
+        wake_id: None,
+        call_ref: Some(&reject_start.body.call_ref),
+        now,
+    };
+    system.gateway.apply_owner_terminal(&target_lookup, "reject")?;
+    let after_reject = system.gateway.owner_terminal_permitted(&target_lookup, None);
+    assert!(
+        matches!(
+            after_reject,
+            Err(crate::NodeCoreError::InvalidConfiguration(ref msg))
+                if msg == crate::CALL_ALREADY_TERMINAL_REASON
+        ),
+        "non-terminal control after Rejected must return CALL_ALREADY_TERMINAL_REASON, got {after_reject:?}"
+    );
+
+    // Expired Open state must still return "call resolution refused".
+    let open_start = caller.call_start(&target, "terminal-race-expired", 11, now)?;
+    let open_digest = ramflux_protocol::call_intent_digest(&open_start)?;
+    system.gateway.admit_verified_call_intent(&crate::CallIntentAdmission {
+        signed: &open_start,
+        start_digest: &open_digest,
+        envelope_id: "terminal-race-expired",
+        source_identity: &caller.target,
+        source_epoch: 1,
+        encrypted_invite: b"encrypted invite",
+    })?;
+    let expired_lookup = crate::WakeOwnerLookup {
+        owner_device: &caller.target,
+        owner_epoch: 1,
+        wake_id: None,
+        call_ref: Some(&open_start.body.call_ref),
+        now: open_start.body.expires_at,
+    };
+    let expired_res = system.gateway.owner_terminal_permitted(&expired_lookup, None);
+    assert!(
+        matches!(
+            expired_res,
+            Err(crate::NodeCoreError::InvalidConfiguration(ref msg)) if msg == "call resolution refused"
+        ),
+        "expired Open call must still return 'call resolution refused', got {expired_res:?}"
+    );
+    Ok(())
+}

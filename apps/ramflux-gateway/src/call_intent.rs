@@ -127,6 +127,21 @@ pub(crate) fn authenticated_submit_body(
     })?)
 }
 
+/// Scalar verification inputs so callers without an `Envelope` parameter can still verify intents.
+pub(crate) struct IntentVerifyInput<'a> {
+    pub(crate) branch_public_key: &'a str,
+    pub(crate) source_identity: &'a str,
+    pub(crate) source_epoch: u64,
+    pub(crate) envelope_id: &'a str,
+    pub(crate) target_delivery_id: &'a str,
+    pub(crate) delivery_class: DeliveryClass,
+    pub(crate) envelope_created_at: i64,
+    pub(crate) envelope_ttl: u32,
+    pub(crate) encrypted_payload_len: usize,
+    pub(crate) target_owner_epoch: u64,
+    pub(crate) owner_device: &'a str,
+}
+
 /// Verify the signature, audience, session bind, and envelope bind.
 ///
 /// # Errors
@@ -140,27 +155,52 @@ pub(crate) fn verify_submission(
     owner_device: &str,
     now: u64,
 ) -> anyhow::Result<VerifiedIntent> {
-    if envelope.encrypted_payload.len() > 32768
+    let input = IntentVerifyInput {
+        branch_public_key: &runtime.branch_public_key,
+        source_identity: runtime.source_identity.storage_key(),
+        source_epoch: runtime.device_epoch,
+        envelope_id: &envelope.envelope_id,
+        target_delivery_id: &envelope.target_delivery_id,
+        delivery_class: envelope.delivery_class.clone(),
+        envelope_created_at: envelope.created_at,
+        envelope_ttl: envelope.ttl,
+        encrypted_payload_len: envelope.encrypted_payload.len(),
+        target_owner_epoch,
+        owner_device,
+    };
+    verify_intent_fields(&input, signed, now)
+}
+
+/// Verify a signed call intent against explicit scalar metadata.
+///
+/// # Errors
+/// Returns an error when the intent is forged, expired, or does not match the bound metadata.
+pub(crate) fn verify_intent_fields(
+    input: &IntentVerifyInput<'_>,
+    signed: &SignedCallIntentV1,
+    now: u64,
+) -> anyhow::Result<VerifiedIntent> {
+    if input.encrypted_payload_len > 32768
         || ramflux_protocol::canonical_json_bytes(signed)?.len() > 8192
     {
         anyhow::bail!("call intent rejected");
     }
     // Generated Call controls use the generation-one Message envelope.
-    if envelope.delivery_class != DeliveryClass::Message {
+    if input.delivery_class != DeliveryClass::Message {
         anyhow::bail!("call intent rejected");
     }
     signed.body.validate_shape().map_err(|_source| anyhow::anyhow!("call intent rejected"))?;
     signed.body.validate_times(now).map_err(|_source| anyhow::anyhow!("call intent rejected"))?;
-    let source_created = u64::try_from(envelope.created_at).unwrap_or(u64::MAX);
-    let source_expires = source_created.saturating_add(u64::from(envelope.ttl));
+    let source_created = u64::try_from(input.envelope_created_at).unwrap_or(u64::MAX);
+    let source_expires = source_created.saturating_add(u64::from(input.envelope_ttl));
     let start = matches!(signed.body.action, CallIntentAction::Start);
     if signed.body.audience != GATEWAY_CALL_INTENT_AUDIENCE
-        || signed.body.signing_key_id != runtime.branch_public_key
-        || signed.body.sender_device != runtime.source_identity.storage_key()
-        || signed.body.sender_epoch != runtime.device_epoch
-        || signed.body.target_delivery_id != envelope.target_delivery_id
-        || signed.body.target_epoch != target_owner_epoch
-        || signed.body.target_device != owner_device
+        || signed.body.signing_key_id != input.branch_public_key
+        || signed.body.sender_device != input.source_identity
+        || signed.body.sender_epoch != input.source_epoch
+        || signed.body.target_delivery_id != input.target_delivery_id
+        || signed.body.target_epoch != input.target_owner_epoch
+        || signed.body.target_device != input.owner_device
         || (start && signed.body.created_at != source_created)
         || (start && signed.body.expires_at > source_expires)
     {
@@ -168,15 +208,11 @@ pub(crate) fn verify_submission(
     }
     let bytes = call_intent_signing_bytes(&signed.body)
         .map_err(|_source| anyhow::anyhow!("call intent rejected"))?;
-    ramflux_crypto::verify_canonical_signature(
-        &bytes,
-        &signed.signature,
-        &runtime.branch_public_key,
-    )
-    .map_err(|_source| anyhow::anyhow!("call intent rejected"))?;
+    ramflux_crypto::verify_canonical_signature(&bytes, &signed.signature, input.branch_public_key)
+        .map_err(|_source| anyhow::anyhow!("call intent rejected"))?;
     let start_digest = match signed.body.action {
         CallIntentAction::Start => {
-            if signed.body.source_event_id != envelope.envelope_id {
+            if signed.body.source_event_id != input.envelope_id {
                 anyhow::bail!("call intent rejected");
             }
             call_intent_digest(signed).map_err(|_source| anyhow::anyhow!("call intent rejected"))?

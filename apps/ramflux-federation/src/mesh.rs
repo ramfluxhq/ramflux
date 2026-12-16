@@ -603,6 +603,7 @@ fn handle_home_submit_forward(
         required_capability: "opaque_delivery".into(),
         envelope: request.envelope,
         send_cost: request.send_cost,
+        call: request.call.filter(|c| !c.is_empty()),
     };
     let response = crate::flow::handle_s8_forward_envelope(
         &forward,

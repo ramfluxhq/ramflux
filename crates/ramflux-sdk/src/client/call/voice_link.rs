@@ -281,7 +281,7 @@ async fn answer(
     sdp: &str,
     config: &TransportConfig,
 ) -> Result<Done, SdkError> {
-    let config = startup_config(config, startup.video);
+    let config = startup_config(config, startup.video && sdp_has_video(sdp));
     let (transport, description) =
         VoiceTransport::answer(&startup.material, &config, sdp).await.map_err(map_error)?;
     startup.install_previous_receive(&transport)?;
@@ -471,6 +471,10 @@ fn fingerprint_of(sdp: &str) -> Result<String, SdkError> {
         found = Some(value.trim().to_owned());
     }
     found.filter(|value| !value.is_empty()).ok_or_else(|| invalid("sdp fingerprint"))
+}
+
+fn sdp_has_video(sdp: &str) -> bool {
+    sdp.lines().any(|line| line.trim().starts_with("m=video "))
 }
 
 fn startup_config(config: &TransportConfig, video: bool) -> TransportConfig {

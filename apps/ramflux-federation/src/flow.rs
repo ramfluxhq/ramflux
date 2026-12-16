@@ -662,10 +662,12 @@ fn admit_authenticated_receive(
         let notify_request = ramflux_node_core::GatewayFederatedDeliverRequest {
             source_identity: source.storage_key().to_owned(),
             source_epoch: authority.device_epoch,
+            source_branch_public_key: authority.branch_public_key.clone(),
             outcome: response.delivery.outcome.clone(),
             target_delivery_id: response.delivery.target_delivery_id.clone(),
             inbox_seq: response.delivery.inbox_seq,
             envelope: delivered_envelope,
+            call: request.call.clone().filter(|c| !c.is_empty()),
         };
         crate::notify_gateway_federated_deliver(router, gateway_endpoint, &notify_request);
     }
@@ -1224,6 +1226,7 @@ mod tests {
                 report_commitment: Some("MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM".to_owned()),
             },
             send_cost: None,
+            call: None,
         };
 
         let rejected = ensure_receive_target_node(&request, "node_b.example");

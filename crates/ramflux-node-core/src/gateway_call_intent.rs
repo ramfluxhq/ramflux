@@ -17,6 +17,9 @@ mod retention;
 
 const CALL_INTENT: TableDefinition<&str, &[u8]> = TableDefinition::new("gateway_call_intent_v1");
 
+/// Gateway refusal reason when a non-terminal control arrives after the call is already terminal.
+pub const CALL_ALREADY_TERMINAL_REASON: &str = "call_already_terminal";
+
 pub(super) fn ensure_call_intent_table(db: &redb::Database) -> Result<(), NodeCoreError> {
     let tx = db.begin_write().map_err(redb_error)?;
     let table = tx.open_table(CALL_INTENT).map_err(redb_error)?;
@@ -433,7 +436,15 @@ impl GatewayRedbStore {
             }
             resolution_transition(&row, action, lookup.now)?;
         } else if !media_allowed_for(row.state, lookup.now, row.expires_at) {
-            return Err(NodeCoreError::InvalidConfiguration("call resolution refused".to_owned()));
+            let reason = if matches!(
+                row.state,
+                IntentState::Ended | IntentState::Cancelled | IntentState::Rejected
+            ) {
+                CALL_ALREADY_TERMINAL_REASON
+            } else {
+                "call resolution refused"
+            };
+            return Err(NodeCoreError::InvalidConfiguration(reason.to_owned()));
         }
         Ok(Some(()))
     }

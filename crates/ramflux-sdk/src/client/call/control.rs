@@ -580,13 +580,19 @@ impl RamfluxClient {
 
 fn stored_accepts_end(row: &CallRow, control: &CallControl, local: &CallEndpoint) -> bool {
     row.state == "ended"
-        && row.direction == "incoming"
-        && control.callee == *local
-        && control.sender.principal_id == row.peer_id
-        && matches!(
-            control.body,
-            ramflux_protocol::CallAction::Hangup | ramflux_protocol::CallAction::Timeout
-        )
+        && ((row.direction == "incoming"
+            && control.callee == *local
+            && control.sender.principal_id == row.peer_id
+            && matches!(
+                control.body,
+                ramflux_protocol::CallAction::Hangup | ramflux_protocol::CallAction::Timeout
+            ))
+            || (row.direction == "outgoing"
+                && row.answered_at.is_some()
+                && control.caller == *local
+                && control.sender == control.callee
+                && control.sender.principal_id == row.peer_id
+                && matches!(control.body, ramflux_protocol::CallAction::Hangup)))
 }
 
 /// Whether a control ends the call; the receipt cap never refuses it.

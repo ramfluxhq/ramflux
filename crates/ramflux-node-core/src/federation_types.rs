@@ -202,6 +202,23 @@ pub struct FederatedFriendRequestResponse {
     pub delivery: EnvelopeSubmitResponse,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ForwardedCallMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_intent: Option<ramflux_protocol::SignedCallIntentV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_terminal: Option<String>,
+}
+
+impl ForwardedCallMetadata {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.call_intent.is_none() && self.call_ref.is_none() && self.call_terminal.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FederatedEnvelopeForwardRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +234,8 @@ pub struct FederatedEnvelopeForwardRequest {
     pub envelope: ramflux_protocol::Envelope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_cost: Option<ramflux_protocol::send_cost::SendCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<ForwardedCallMetadata>,
 }
 
 #[must_use]
@@ -355,13 +374,15 @@ pub const KEY_PACKAGE_FETCH_PATH: &str = "/mvp1/key-package/fetch";
 /// Same-node router-to-federation mTLS handoff; never served by an admin listener.
 pub const HOME_SUBMIT_FORWARD_PATH: &str = "/internal/cross-node/forward";
 
-/// Maximum compact handoff: one complete envelope, a 63-byte ASCII node id and JSON framing.
+/// Maximum compact handoff: one complete envelope, a 63-byte ASCII node id, optional call
+/// metadata, and JSON framing.
 pub const HOME_SUBMIT_FORWARD_MAX_BYTES: usize =
     ramflux_protocol::message::outer::MAX_COMPLETE_FRAME_BYTES
         + 63
         + br#"{"target_node":"","envelope":}"#.len()
         + br#","send_cost":{"cost_epoch":18446744073709551615,"work_nonce":18446744073709551615}"#
-            .len();
+            .len()
+        + 10_240;
 
 /// Gateway submit that this node's federation must forward. Not an inter-node envelope field.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -370,4 +391,6 @@ pub struct HomeSubmitForward {
     pub envelope: ramflux_protocol::Envelope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_cost: Option<ramflux_protocol::send_cost::SendCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<ForwardedCallMetadata>,
 }
