@@ -177,7 +177,7 @@ fn build_qr_joiner(
         root: joiner_root.to_path_buf(),
         account_id: account_id.into(),
         vault: Arc::new(DiskVault::open(joiner_root.join("branch-vault"))?),
-        provider: Arc::new(Phrase::setup(b"123456")),
+        provider: Arc::new(Phrase::setup(b"752913")),
         db: Mutex::new(None),
         persist: rig.node.clone(),
         query: rig.node.clone(),
