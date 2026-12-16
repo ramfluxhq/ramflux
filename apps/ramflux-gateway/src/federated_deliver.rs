@@ -79,7 +79,7 @@ async fn admit_federated_call_metadata(
             source_epoch: request.source_epoch,
             envelope_id: &request.envelope.envelope_id,
             target_delivery_id: &request.target_delivery_id,
-            delivery_class: request.envelope.delivery_class,
+            delivery_class: request.envelope.delivery_class.clone(),
             envelope_created_at: request.envelope.created_at,
             envelope_ttl: request.envelope.ttl,
             encrypted_payload_len: request.envelope.encrypted_payload.len(),
@@ -654,7 +654,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn federated_deliver_admits_call_intent_and_applies_remote_terminal() -> anyhow::Result<()> {
+    async fn federated_deliver_admits_call_intent_and_applies_remote_terminal() -> anyhow::Result<()>
+    {
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             use ramflux_node_core::test_support::notification_authority::{
                 NativeDevice, NativeScenario,

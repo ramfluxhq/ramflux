@@ -107,7 +107,11 @@ fn person_reason(
                 && control.sender == control.caller
                 && matches!(control.body, CallAction::Hangup | CallAction::Timeout) =>
         {
-            if outgoing { "cancelled" } else { "missed" }
+            if outgoing {
+                "cancelled"
+            } else {
+                "missed"
+            }
         }
         Some("failed") => "failed",
         _ => {

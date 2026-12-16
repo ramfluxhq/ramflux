@@ -139,7 +139,10 @@ mod tests {
 
         submit.target_node = Some("Bad_Node!".into());
         assert!(
-            matches!(route_frame("node-a.example", &submit), Route::Refused("rejected_target_node")),
+            matches!(
+                route_frame("node-a.example", &submit),
+                Route::Refused("rejected_target_node")
+            ),
             "malformed target_node must still be refused"
         );
         Ok(())

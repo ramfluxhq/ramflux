@@ -379,8 +379,9 @@ async fn send_controls(
     })
     .await;
     let outcome = outcome_of_control_send(&result);
+    let already_terminal = outcome.failure == Some(ControlFailure::AlreadyTerminal);
     writer.apply(move |account| note_control_result(account, &plan, &outcome)).await?;
-    if outcome.failure == Some(ControlFailure::AlreadyTerminal) {
+    if already_terminal {
         return Ok(false);
     }
     result.map(|(sent, _, _)| sent)
@@ -523,8 +524,9 @@ fn note_control_result(
     } else if outcome.success {
         // The control was not posted. Keep it pending so a hangup is retried.
     } else if outcome.failure == Some(ControlFailure::AlreadyTerminal) {
-        next.pending
-            .retain(|c| !plan.original.pending.contains(c) || call::resolution_terminal(c).is_some());
+        next.pending.retain(|c| {
+            !plan.original.pending.contains(c) || call::resolution_terminal(c).is_some()
+        });
         if next.row.state != "ended" {
             if next.local == next.caller
                 && next.row.answered_at.is_some()

@@ -161,7 +161,7 @@ pub(crate) fn verify_submission(
         source_epoch: runtime.device_epoch,
         envelope_id: &envelope.envelope_id,
         target_delivery_id: &envelope.target_delivery_id,
-        delivery_class: envelope.delivery_class,
+        delivery_class: envelope.delivery_class.clone(),
         envelope_created_at: envelope.created_at,
         envelope_ttl: envelope.ttl,
         encrypted_payload_len: envelope.encrypted_payload.len(),

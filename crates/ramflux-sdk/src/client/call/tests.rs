@@ -279,10 +279,7 @@ fn late_callee_hangup_revises_answered_caller_failure_to_completed() -> Result<(
 
     callee.pending.clear();
     callee.end(false, 121)?;
-    let hangup = callee
-        .pending
-        .last()
-        .ok_or_else(|| invalid("test: callee hangup missing"))?;
+    let hangup = callee.pending.last().ok_or_else(|| invalid("test: callee hangup missing"))?;
     assert!(
         origin.accepts_authoritative_end(hangup),
         "answered caller must accept late callee Hangup"
@@ -352,11 +349,8 @@ fn voice_initiated_call_allows_mid_call_video_upgrade_with_strict_camera_privacy
     assert_eq!(origin.row.video.offered, Disabled);
 
     origin.set_video(true, 102)?;
-    let track = origin
-        .pending
-        .last()
-        .ok_or_else(|| invalid("test: expected queued VideoTrack"))?
-        .clone();
+    let track =
+        origin.pending.last().ok_or_else(|| invalid("test: expected queued VideoTrack"))?.clone();
     assert_eq!(track.body, CallAction::VideoTrack { revision: 1, enabled: true, max_rung: 3 });
     assert_eq!(origin.row.video.negotiated, Enabled);
     assert_eq!(origin.row.video.local_enabled, Enabled);
