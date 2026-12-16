@@ -200,6 +200,8 @@ async fn install_source(
         .await?;
     let tcp = crate::node::resolve_node_addr(&profile.gateway.tcp_addr).await?;
     let vault = super::custody_setup::primary_provider(&state.config);
+    let home_node_key = profile.node_public_key.clone();
+    let home_origin = profile.discovery_origin().ok();
     let gateway = GatewaySessionConfig::auto(endpoint)
         .with_host_network(&state.config)
         .with_tcp_gateway_addr(tcp)
@@ -243,7 +245,7 @@ async fn install_source(
     if let Some(node) = recipient_node {
         actor.set_full_node(node);
     }
-    actor.set_home_node(profile.node_public_key.clone(), profile.discovery_origin().ok());
+    actor.set_home_node(home_node_key, home_origin);
     actor.set_participant(participant);
     let writer = actor.bind_frontend_writer(account.client.account_db()?)?;
     install_actor_with_writer(root, account_id.into(), actor, Some(writer))

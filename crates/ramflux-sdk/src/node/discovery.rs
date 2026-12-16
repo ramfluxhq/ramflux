@@ -135,7 +135,7 @@ async fn fetch_client_record_once(
     url.set_fragment(None);
     let client = if let Some(pem) = extra_root_ca_pem {
         let cert = reqwest::Certificate::from_pem(pem.as_bytes())
-            .map_err(|error| node_error(error.to_string()))?;
+            .map_err(|error| node_error(&error.to_string()))?;
         discovery_builder(reqwest::Client::builder(), &url)
             .https_only(true)
             .add_root_certificate(cert)
