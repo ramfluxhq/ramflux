@@ -22,7 +22,7 @@ struct GroupSocket {
 }
 
 // The frame budget covers large catch-up pages. Connection liveness is separate: the QUIC
-// carrier uses the gateway session's keep-alive (`SESSION_MAX_IDLE_TIMEOUT`, 3 s), so a lost
+// carrier uses the gateway session's keep-alive (`SESSION_MAX_IDLE_TIMEOUT`, 20 s), so a lost
 // gateway is noticed before the account command expires.
 const GROUP_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 

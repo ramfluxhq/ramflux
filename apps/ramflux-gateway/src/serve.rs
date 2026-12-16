@@ -338,7 +338,7 @@ pub(crate) async fn serve_gateway_quic_endpoint(
         let started = std::time::Instant::now();
         tokio::spawn(async move {
             // Held for the whole task: the handshake and the connection free it on every exit.
-            let _permit = permit;
+            let permit = permit;
             match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(started + auth_timeout),
                 connecting,
@@ -346,6 +346,7 @@ pub(crate) async fn serve_gateway_quic_endpoint(
             .await
             {
                 Ok(Ok(connection)) => {
+                    permit.mark_validated();
                     let _ = events.try_send(None);
                     handle_gateway_quic_connection(connection, context, started).await;
                 }

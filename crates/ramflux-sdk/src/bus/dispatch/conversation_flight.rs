@@ -81,7 +81,7 @@ pub(crate) struct PeerCopy {
     pub(crate) node: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct OwnCopy {
     pub(crate) target: String,
     pub(crate) envelope: ramflux_protocol::Envelope,
@@ -646,7 +646,8 @@ pub(crate) fn settle_resumed(client: &RamfluxClient, outbox: &mut Outbox) -> Res
     Ok(())
 }
 
-/// Submits the peer copies of one send together, then its own-device copies. Runs off the
+/// Submits the peer copies of one send together, completing the flight as soon as they finish,
+/// while own-device sibling copies are handed off concurrently in the background. Runs off the
 /// actor; nothing of the account is read or written here. `engines` holds one session per
 /// peer copy followed by one per own copy.
 pub(crate) async fn submit(outbox: Outbox, mut engines: Vec<SessionClient>) -> Landed {
@@ -669,20 +670,32 @@ pub(crate) async fn submit(outbox: Outbox, mut engines: Vec<SessionClient>) -> L
     let (peers, mut engines): (Vec<_>, Vec<_>) =
         super::conversation_send::join_in_order(submits).await.into_iter().unzip();
     let deliver_siblings = outbox.copies.is_empty() || peers.iter().any(Result::is_ok);
-    for (copy, mut engine) in outbox.siblings.iter().zip(own) {
-        if deliver_siblings && !expired {
-            match submit_one(&mut engine, copy.envelope.clone(), copy.node.clone(), expires_at)
-                .await
-            {
-                Ok(()) => tracing::debug!(target = %copy.target, "DM handed to group sibling"),
-                Err(error) => {
-                    tracing::warn!(%error, target = %copy.target, "DM sibling handoff deferred");
-                }
-            }
+    if deliver_siblings && !expired && !outbox.siblings.is_empty() {
+        let sibling_jobs: Vec<(OwnCopy, SessionClient)> =
+            outbox.siblings.iter().cloned().zip(own).collect();
+        if !sibling_jobs.is_empty() {
+            tokio::spawn(submit_siblings(sibling_jobs, expires_at));
         }
-        engines.push(engine);
+    } else {
+        engines.extend(own);
     }
     Landed { outbox, peers, engines }
+}
+
+async fn submit_siblings(jobs: Vec<(OwnCopy, SessionClient)>, expires_at: i64) {
+    let submits = jobs
+        .into_iter()
+        .map(|(copy, mut engine)| async move {
+            let outcome = submit_one(&mut engine, copy.envelope, copy.node, expires_at).await;
+            (copy.target, outcome)
+        })
+        .collect::<Vec<_>>();
+    for (target, outcome) in super::conversation_send::join_in_order(submits).await {
+        match outcome {
+            Ok(()) => tracing::debug!(target = %target, "DM handed to group sibling"),
+            Err(error) => tracing::warn!(%error, target = %target, "DM sibling handoff deferred"),
+        }
+    }
 }
 
 async fn submit_one(
@@ -787,4 +800,117 @@ pub(crate) fn land(
         db.remove_actor_state(&key(&outbox.operation))?;
         publish(db, &outbox.operation, body)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::connection_manager::tests::{entry, fixture, send};
+    use crate::{GatewayClientFrame, GatewayServerFrame};
+    use std::time::Duration;
+
+    fn test_outbox() -> Result<Outbox, Box<dyn std::error::Error>> {
+        let peer_env = entry("peer-env", 1)?.envelope;
+        let own_env = entry("own-env", 2)?.envelope;
+        let now = now_unix_timestamp();
+        Ok(Outbox {
+            operation: "op-flight-1".to_owned(),
+            account_id: "acct-flight-1".to_owned(),
+            conversation_id: "conv-flight-1".to_owned(),
+            client_message_id: "msg-flight-1".to_owned(),
+            expires_at: now + 600,
+            sealed_at: 1,
+            response: json!({}),
+            rows: vec![json!({"target": "peer-1", "state": "submitting"})],
+            copies: vec![PeerCopy {
+                index: 0,
+                root: "peer-root".to_owned(),
+                target: "peer-1".to_owned(),
+                message_id: "msg-flight-1".to_owned(),
+                envelope: peer_env,
+                node: None,
+            }],
+            siblings: vec![OwnCopy {
+                target: "own-sibling-1".to_owned(),
+                envelope: own_env,
+                node: None,
+            }],
+            first_submit_at: Some(now),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_completes_peer_flight_without_waiting_for_slow_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (peer_handle, mut peer_io) = fixture().await?;
+        let (own_handle, mut own_io) = fixture().await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let peer_meta = peer_handle.metadata().ok_or("missing peer metadata")?;
+        let own_meta = own_handle.metadata().ok_or("missing own metadata")?;
+        let peer_client = SessionClient::new(peer_handle.clone(), peer_meta, deadline);
+        let own_client = SessionClient::new(own_handle.clone(), own_meta, deadline);
+        let outbox = test_outbox()?;
+
+        let (peer_close_tx, peer_close_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer_task = tokio::spawn(async move {
+            if let Some(GatewayClientFrame::Submit { .. }) = peer_io.output.recv().await {
+                let _ = send(
+                    &peer_io,
+                    &GatewayServerFrame::Deliver {
+                        entry: entry("peer-env", 1).expect("test: peer entry"),
+                    },
+                );
+            }
+            let _ = peer_close_rx.await;
+        });
+
+        let (own_done_tx, own_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (own_close_tx, own_close_rx) = tokio::sync::oneshot::channel::<()>();
+        let own_task = tokio::spawn(async move {
+            if let Some(GatewayClientFrame::Submit { .. }) = own_io.output.recv().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = send(
+                    &own_io,
+                    &GatewayServerFrame::Deliver {
+                        entry: entry("own-env", 2).expect("test: own entry"),
+                    },
+                );
+                let _ = own_done_tx.send(());
+            }
+            let _ = own_close_rx.await;
+        });
+
+        let landed = tokio::time::timeout(
+            Duration::from_millis(500),
+            submit(outbox, vec![peer_client, own_client]),
+        )
+        .await
+        .map_err(|_| "submit blocked on slow own-sibling session")?;
+
+        assert_eq!(landed.peers.len(), 1, "peer outcome count must match peer copies");
+        assert!(
+            landed.peers.first().is_some_and(Result::is_ok),
+            "peer copy must succeed without waiting for slow sibling"
+        );
+        assert_eq!(
+            landed.engines.len(),
+            1,
+            "own-sibling session moves into detached background task"
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), own_done_rx)
+            .await
+            .map_err(|_| "background sibling task timed out")??;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let _ = peer_close_tx.send(());
+        let _ = own_close_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), own_task).await;
+        peer_handle.stop().await;
+        own_handle.stop().await;
+        Ok(())
+    }
 }

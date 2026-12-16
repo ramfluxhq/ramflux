@@ -343,6 +343,8 @@ fn apply_safety(
     }
 }
 
+const OWN_BACKFILL_REFRESH_SECS: i64 = 60;
+
 fn prepare_backfill(
     account: &crate::bus::state::LocalBusAccountState,
 ) -> Result<BackfillPreparation, SdkError> {
@@ -350,15 +352,14 @@ fn prepare_backfill(
     let db = client.account_db()?;
     let now = now_unix_timestamp();
     let last = db.load_actor_state::<i64>("own-contact/last-refresh")?.unwrap_or(0);
-    let (kind, root) = if now.saturating_sub(last) >= 5 {
+    let (kind, root) = if now.saturating_sub(last) >= OWN_BACKFILL_REFRESH_SECS {
         db.persist_actor_state("own-contact/last-refresh", &now)?;
         (BackfillKind::Own, client.owned_device_identity()?.root_commitment().to_owned())
     } else if let Some(root) = client.claim_contact_backfill_refresh(now)? {
         (BackfillKind::Peer, root)
     } else {
-        stage_backfill(account)?;
-        // A wake within the fetch throttle must still observe the directory once it expires.
-        return Ok(BackfillPreparation::Staged(BackfillProgress::Pending));
+        let progress = stage_backfill(account)?;
+        return Ok(BackfillPreparation::Staged(progress));
     };
     let checkpoint_key = match kind {
         BackfillKind::Own => "own-contact/last-refresh",
