@@ -144,7 +144,7 @@ pub enum NodeCoreError {
     MissingInboxSequence { target: String, envelope_id: String },
     #[error("invalid inbox_seq for delivery target {target}, envelope {envelope_id}")]
     InvalidInboxSequence { target: String, envelope_id: String },
-    #[error("itest HTTP operation failed: {0}")]
+    #[error("HTTP operation failed: {0}")]
     ItestHttp(String),
     #[error("itest HTTP JSON failed: {0}")]
     ItestJson(String),

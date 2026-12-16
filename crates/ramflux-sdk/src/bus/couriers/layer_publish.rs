@@ -316,7 +316,7 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
     }
     // Enrollment history is bound to the head that enrolled the device and its fetch/persist
     // steps refuse while another head is in flight: a fresh layer head waits for that job.
-    if account.client.account_db()?.next_pairing_own_sync()?.is_some() {
+    if account.pairing_own_sync_blocks_head_renewal()? {
         return Ok(None);
     }
     let born = account.client.born_v3_account.as_deref().ok_or(SdkError::NetworkingPending)?;

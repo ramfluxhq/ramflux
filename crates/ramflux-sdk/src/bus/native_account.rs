@@ -79,9 +79,14 @@ pub(super) fn unlock(
         }
         NativeUnlockSecret::Device => client.unlock_account_with_device(id)?,
     }
-    if let Some(node_id) = home_node_id {
+    let resolved_home_node = match home_node_id {
+        Some(node_id) => Some(node_id),
+        None => super::pairing::home_node::load_pending_home_node(&root, id)?,
+    };
+    if let Some(node_id) = resolved_home_node {
         client.account_db()?.persist_actor_state("account/node-id", &node_id)?;
         client.account_db()?.persist_actor_state("sync/node-id", &Some(&node_id))?;
+        super::pairing::home_node::clear_pending_home_node(&root, id);
     }
     drop(secret);
     // A crash inside a layer head's local installation is repaired before admission, so the
@@ -532,7 +537,11 @@ pub(super) async fn configure_pending(account: &mut LocalBusAccountState) -> Res
     }
     let setup = account.native_setup.as_ref().ok_or(SdkError::NetworkingPending)?;
     let root = &setup.data_root;
-    let saved = account.client.account_db()?.load_actor_state::<String>("account/node-id")?;
+    let account_id = account.client.account_db()?.local_account_id.clone();
+    let saved = match account.client.account_db()?.load_actor_state::<String>("account/node-id")? {
+        Some(id) => Some(id),
+        None => super::pairing::home_node::load_pending_home_node(root, &account_id)?,
+    };
     let nodes = crate::node::NodeStore::load(root, &setup.builtin_nodes)?;
     let profile = if let Some(id) = saved.as_deref() {
         nodes.profiles.get(id).cloned().ok_or(SdkError::NoNodeSelected)?
@@ -568,6 +577,7 @@ pub(super) async fn configure_pending(account: &mut LocalBusAccountState) -> Res
     let relay = profile.relay_options(root, &gateway.principal_id).await?;
     account.client.account_db()?.persist_actor_state("account/node-id", &profile.node_id)?;
     account.client.account_db()?.persist_actor_state("sync/node-id", &Some(&profile.node_id))?;
+    super::pairing::home_node::clear_pending_home_node(root, &account_id);
     account.client.node_relay_options = Some(relay);
     account.gateway_config = gateway;
     Ok(())

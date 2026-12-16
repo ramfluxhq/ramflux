@@ -27,7 +27,7 @@ mod connection;
 mod open_cost_calls;
 mod pairing_calls;
 mod pairing_data;
-mod pairing_own_sync;
+pub(crate) mod pairing_own_sync;
 mod send_flights;
 mod username_calls;
 #[cfg(test)]

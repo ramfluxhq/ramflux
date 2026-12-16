@@ -41,6 +41,11 @@ pub(crate) enum Prepared {
     Draft(Box<DraftPlan>),
     Send(Box<SendPlan>),
 }
+pub(crate) enum DraftOutcome {
+    Ready(Prepared),
+    Skipped,
+    WaitingForSibling,
+}
 pub(crate) enum OwnCopyWork {
     Prepare {
         generation: u64,
@@ -50,7 +55,7 @@ pub(crate) enum OwnCopyWork {
         generation: u64,
         plan: Box<Plan>,
         manifest: Box<Result<Option<SdkDeviceManifestResponse>, SdkError>>,
-        reply: oneshot::Sender<Result<Option<Prepared>, SdkError>>,
+        reply: oneshot::Sender<Result<DraftOutcome, SdkError>>,
     },
     Seal {
         generation: u64,
@@ -146,7 +151,11 @@ async fn deliver_plan(
         },
     )
     .await?;
-    let Some(prepared) = response.await.map_err(|_| stopped())?? else { return Ok(true) };
+    let prepared = match response.await.map_err(|_| stopped())?? {
+        DraftOutcome::Ready(prepared) => prepared,
+        DraftOutcome::Skipped => return Ok(true),
+        DraftOutcome::WaitingForSibling => return Ok(false),
+    };
     let plan = match prepared {
         Prepared::Send(plan) => *plan,
         Prepared::Draft(mut draft) => {
@@ -324,16 +333,18 @@ fn draft(
     account: &LocalBusAccountState,
     plan: Plan,
     manifest: Result<Option<SdkDeviceManifestResponse>, SdkError>,
-) -> Result<Option<Prepared>, SdkError> {
+) -> Result<DraftOutcome, SdkError> {
     if !current(account, &plan)? {
-        return Ok(None);
+        return Ok(DraftOutcome::Skipped);
     }
     let Some(plan) = refresh_planned_block_broadcast(account, plan)? else {
-        return Ok(None);
+        return Ok(DraftOutcome::Skipped);
     };
     if let Some(generated) = plan.work.generated.clone() {
-        return resume_generated(account, plan, generated)
-            .map(|plan| plan.map(|plan| Prepared::Send(Box::new(plan))));
+        return Ok(match resume_generated(account, plan, generated)? {
+            Some(plan) => DraftOutcome::Ready(Prepared::Send(Box::new(plan))),
+            None => DraftOutcome::Skipped,
+        });
     }
     let manifest = manifest?
         .ok_or_else(|| SdkError::InboundPending("own-device manifest unavailable".into()))?;
@@ -370,7 +381,7 @@ fn draft(
             if reason == crate::client::own_device_copy::TOO_LARGE =>
         {
             finish(account, &plan.key, &plan.work, "failed")?;
-            return Ok(None);
+            return Ok(DraftOutcome::Skipped);
         }
         result => result?,
     };
@@ -379,16 +390,16 @@ fn draft(
         // sibling until that sibling publishes a prekey. Finishing not_needed is terminal.
         // An audience stays on the same retry. The attempt cap stops a sibling that never publishes.
         if plan.work.audience.is_some() || account.client.own_sent_has_siblings()? {
-            return Ok(None);
+            return Ok(DraftOutcome::WaitingForSibling);
         }
         finish(account, &plan.key, &plan.work, "not_needed")?;
-        return Ok(None);
+        return Ok(DraftOutcome::Skipped);
     };
     if let Some(target) = plan.work.audience.as_ref() {
         crate::RamfluxClient::restrict_own_copy_target(&mut draft, target)?;
     }
     let requests = account.client.own_copy_material_requests(&plan.config, &draft)?;
-    Ok(Some(Prepared::Draft(Box::new(DraftPlan { plan, draft, requests }))))
+    Ok(DraftOutcome::Ready(Prepared::Draft(Box::new(DraftPlan { plan, draft, requests }))))
 }
 fn refresh_planned_block_broadcast(
     account: &LocalBusAccountState,

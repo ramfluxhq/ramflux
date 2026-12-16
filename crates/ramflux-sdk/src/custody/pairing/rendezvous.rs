@@ -172,27 +172,49 @@ async fn resolve_node_profile(
     pairing_config: &PairingConfig,
     existing_nodes: &NodeStore,
 ) -> Result<NodeProfile, SdkError> {
+    let now = now_u64();
     let matched = existing_nodes.profiles.values().find(|p| {
-        p.enabled
-            && (p.discovery_origin().ok().as_deref() == Some(origin)
-                || normalize_https_origin(&p.discovery_url).ok().as_deref() == Some(origin))
+        p.discovery_origin().ok().as_deref() == Some(origin)
+            || normalize_https_origin(&p.discovery_url).ok().as_deref() == Some(origin)
     });
-    if let Some(profile) = matched {
-        if profile.node_public_key != opened.node_key {
+    if let Some(existing) = matched {
+        if existing.node_public_key != opened.node_key
+            && !existing_nodes.shipped_builtin_key_matches(&existing.node_id, &opened.node_key)
+        {
             return Err(SdkError::PairingCode("UntrustedPeer"));
         }
-        crate::bus::pairing::capability::require_device_pairing(profile)?;
-        return Ok(profile.clone());
+        if existing.enabled
+            && now < existing.expires_at
+            && existing.node_public_key == opened.node_key
+        {
+            crate::bus::pairing::capability::require_device_pairing(existing)?;
+            return Ok(existing.clone());
+        }
     }
     let record =
         fetch_client_record_with_ca(origin, pairing_config.extra_root_ca_pem.as_deref()).await?;
     if record.node_public_key != opened.node_key {
         return Err(SdkError::PairingCode("UntrustedPeer"));
     }
-    let mut profile = NodeProfile::from_record(record, now_u64());
+    let existing = existing_nodes.profiles.get(&record.node_id);
+    if let Some(existing) = existing
+        && existing.node_public_key != record.node_public_key
+        && !existing_nodes.shipped_builtin_key_matches(&record.node_id, &record.node_public_key)
+    {
+        return Err(SdkError::PairingCode("UntrustedPeer"));
+    }
+    let mut profile = NodeProfile::from_record(record, now);
     origin.clone_into(&mut profile.discovery_url);
-    profile.pin_source = NodePinSource::Invitation;
+    profile.enabled = true;
     profile.safety_warnings.clear();
+    profile.pin_source = match existing {
+        Some(existing) if existing.builtin => {
+            profile.builtin = true;
+            NodePinSource::Builtin
+        }
+        Some(existing) if existing.pin_source == NodePinSource::Operator => NodePinSource::Operator,
+        _ => NodePinSource::Invitation,
+    };
     crate::bus::pairing::capability::require_device_pairing(&profile)?;
     Ok(profile)
 }

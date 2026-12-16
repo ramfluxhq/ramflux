@@ -271,6 +271,15 @@ impl PairingActor {
         self.full_node = Some(node);
     }
 
+    pub(in crate::custody::pairing::coordinator) fn verified_node_id(&self) -> Option<String> {
+        self.ceremony
+            .as_ref()
+            .and_then(|c| c.full.as_ref())
+            .and_then(|full| full.node.as_ref())
+            .or(self.full_node.as_ref())
+            .map(|node| node.envelope().body.node_id.clone())
+    }
+
     /// Attach the device-local storage participant used by SDK, bus and CLI ceremonies.
     pub fn set_participant(&mut self, participant: Arc<super::LocalPairingParticipant>) {
         self.recipient_stage = Some(participant.clone());

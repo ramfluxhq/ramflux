@@ -223,7 +223,7 @@ fn publication_priority(
     // Existing publications retain priority; do not repeatedly stop their courier merely
     // because an unrelated branch is due. A higher observed head uses guarded supersession.
     {
-        if db.next_pairing_own_sync()?.is_some()
+        if account.pairing_own_sync_blocks_head_renewal()?
             || db.pairing_live_rows()?.iter().any(|live| {
                 !matches!(
                     live.phase.as_str(),
@@ -524,7 +524,7 @@ impl AccountRuntime {
             }
             return Ok(Some(false));
         }
-        if db.next_pairing_own_sync()?.is_some() {
+        if account.pairing_own_sync_blocks_head_renewal()? {
             return Ok(Some(false));
         }
         Ok(None)

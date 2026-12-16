@@ -788,6 +788,7 @@ impl Supervisor {
             && crate::custody::account_exists(&self.config.data_root, &id)?
         {
             crate::mls::group::mark_forget_open_grants(&self.config.data_root, &id);
+            super::pairing::home_node::clear_pending_home_node(&self.config.data_root, &id);
             self.clear_device_wrap(&id).await?;
             self.announce_settled_session(&request.method, &id, false, true);
             return Ok(reply(serde_json::json!({
@@ -893,6 +894,7 @@ impl Supervisor {
         let creating = opens_account(method);
         let unlocking = method == "account.unlock";
         let locking = matches!(method, "account.lock" | "account.sign_out");
+        let signing_out = method == "account.sign_out";
         let response = match response {
             Ok(mut response) => {
                 if let Some(activity) = response.owner_copy.take() {
@@ -917,7 +919,7 @@ impl Supervisor {
             self.app_unlocked(id)?;
         }
         if locking && response.is_ok() {
-            self.finish_account_lock(id, actor).await?;
+            self.finish_account_lock(id, actor, signing_out).await?;
         }
         if locking && response.is_err() {
             self.allow_agent_hosts_for(id);
@@ -927,10 +929,18 @@ impl Supervisor {
     }
 
     /// Finish the successful explicit lock before acknowledging it or allowing another host.
-    async fn finish_account_lock(&self, id: &str, actor: &AccountActor) -> Result<(), SdkError> {
+    async fn finish_account_lock(
+        &self,
+        id: &str,
+        actor: &AccountActor,
+        signing_out: bool,
+    ) -> Result<(), SdkError> {
         actor.stop().await?;
         self.set_unlocked(id, false).await?;
         self.clear_device_wrap(id).await?;
+        if signing_out {
+            super::pairing::home_node::clear_pending_home_node(&self.config.data_root, id);
+        }
         self.accounts.borrow_mut().remove(id);
         self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
         self.attended.borrow_mut().retain(|_, account| account != id);

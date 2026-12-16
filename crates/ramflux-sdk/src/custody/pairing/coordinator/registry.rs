@@ -266,14 +266,7 @@ pub(crate) fn take_installed_recipient(
         return Ok(None);
     }
     let participant = actor.participant.clone().ok_or(SdkError::PairingCode("WrongContext"))?;
-    let node_id = actor
-        .ceremony
-        .as_ref()
-        .and_then(|c| c.full.as_ref())
-        .and_then(|full| full.node.as_ref())
-        .or(actor.full_node.as_ref())
-        .map(|node| node.envelope().body.node_id.clone())
-        .ok_or(SdkError::PairingCode("WrongContext"))?;
+    let node_id = actor.verified_node_id().ok_or(SdkError::PairingCode("WrongContext"))?;
     let mut client = crate::RamfluxClient::new();
     participant.return_client(&mut client)?;
     let bind = (|| {
