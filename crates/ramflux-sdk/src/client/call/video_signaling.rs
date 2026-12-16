@@ -72,10 +72,17 @@ struct Consent {
     peer_accepted: bool,
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Capability {
+    #[default]
+    Incompatible,
+    Offered,
+    VoiceUpgrade,
+}
+
 #[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct VideoTrackPeer {
-    capable: bool,
-    voice_upgrade_allowed: bool,
+    capability: Capability,
     accept: bool,
     peer_selected_layer6: bool,
     consent: Consent,
@@ -84,8 +91,7 @@ pub(crate) struct VideoTrackPeer {
 
 impl VideoTrackPeer {
     pub(crate) fn allow_mid_call_upgrade(&mut self) {
-        self.capable = true;
-        self.voice_upgrade_allowed = true;
+        self.capability = Capability::VoiceUpgrade;
     }
 
     pub(crate) fn note_peer_video_sdp(&mut self) {
@@ -93,8 +99,8 @@ impl VideoTrackPeer {
     }
 
     pub(crate) fn offered(&mut self, offer: &VideoOffer, caller: bool) {
-        self.capable = check_offer(offer).is_ok();
-        self.voice_upgrade_allowed = false;
+        self.capability =
+            if check_offer(offer).is_ok() { Capability::Offered } else { Capability::Incompatible };
         self.state.offered = true.into();
         self.state.max_rung = offer.max_rung.min(VIDEO_MAX_RUNG);
         self.consent.local = caller && offer.receive_enabled;
@@ -105,7 +111,7 @@ impl VideoTrackPeer {
     }
 
     pub(crate) fn negotiate(&mut self, accepted: bool) {
-        self.state.negotiated = (self.capable && accepted).into();
+        self.state.negotiated = (self.is_capable() && accepted).into();
     }
 
     pub(crate) fn selected(&mut self, accepted: bool, receive_enabled: bool, max_rung: u32) {
@@ -127,14 +133,14 @@ impl VideoTrackPeer {
         self.accept
     }
     pub(crate) fn is_capable(&self) -> bool {
-        self.capable
+        !matches!(self.capability, Capability::Incompatible)
     }
     pub(crate) fn peer_selected_layer6(&self) -> bool {
         self.peer_selected_layer6
     }
 
     pub(crate) fn local(&mut self, enabled: bool) -> Result<Option<CallAction>, SdkError> {
-        if enabled && !self.capable {
+        if enabled && !self.is_capable() {
             return Err(invalid("video not offered or incompatible"));
         }
         if self.state.local_revision != 0 && self.state.local_enabled.is_enabled() == enabled {
@@ -149,7 +155,7 @@ impl VideoTrackPeer {
         self.state.local_enabled = enabled.into();
         if enabled {
             self.consent.local = true;
-            if self.voice_upgrade_allowed {
+            if self.capability == Capability::VoiceUpgrade {
                 if self.state.max_rung == 0 {
                     self.state.max_rung = VIDEO_MAX_RUNG;
                 }
@@ -173,10 +179,10 @@ impl VideoTrackPeer {
         enabled: bool,
         max_rung: u32,
     ) -> Result<(), SdkError> {
-        if enabled && self.voice_upgrade_allowed && self.state.max_rung == 0 {
+        if enabled && self.capability == Capability::VoiceUpgrade && self.state.max_rung == 0 {
             self.state.max_rung = VIDEO_MAX_RUNG;
         }
-        if enabled && (!self.capable || max_rung > self.state.max_rung) {
+        if enabled && (!self.is_capable() || max_rung > self.state.max_rung) {
             return Err(invalid("video not offered or unsupported rung"));
         }
         if enabled
@@ -192,7 +198,7 @@ impl VideoTrackPeer {
         if enabled {
             self.consent.peer = true;
             self.consent.peer_accepted = true;
-            if self.voice_upgrade_allowed {
+            if self.capability == Capability::VoiceUpgrade {
                 self.consent.local = true;
                 self.state.local_receive_enabled = true.into();
             }

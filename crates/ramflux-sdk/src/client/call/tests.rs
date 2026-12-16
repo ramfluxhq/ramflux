@@ -351,7 +351,10 @@ fn voice_initiated_call_allows_mid_call_video_upgrade_with_strict_camera_privacy
     origin.set_video(true, 102)?;
     let track =
         origin.pending.last().ok_or_else(|| invalid("test: expected queued VideoTrack"))?.clone();
-    assert_eq!(track.body, CallAction::VideoTrack { revision: 1, enabled: true, max_rung: 3 });
+    assert!(
+        matches!(track.body, CallAction::VideoTrack { revision: 1, enabled: true, max_rung: 3 }),
+        "expected queued VideoTrack(revision=1, enabled=true, max_rung=3)"
+    );
     assert_eq!(origin.row.video.negotiated, Enabled);
     assert_eq!(origin.row.video.local_enabled, Enabled);
     assert_eq!(origin.row.video.peer_receive_enabled, Enabled);

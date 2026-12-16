@@ -58,6 +58,132 @@ fn validate_request(request: &GatewayFederatedDeliverRequest) -> Result<(), &'st
     Ok(())
 }
 
+async fn admit_federated_call_intent(
+    context: &Context,
+    request: &GatewayFederatedDeliverRequest,
+    intent: &ramflux_protocol::SignedCallIntentV1,
+    owner: Option<&ramflux_node_core::DeliveryOwnerEpoch>,
+) {
+    if request.source_branch_public_key.is_empty() {
+        tracing::warn!("federated call intent missing source branch public key");
+        return;
+    }
+    let Some(owner) = owner else {
+        tracing::warn!("federated call intent missing target owner epoch");
+        return;
+    };
+    let input = crate::call_intent::IntentVerifyInput {
+        branch_public_key: &request.source_branch_public_key,
+        source_identity: &request.source_identity,
+        source_epoch: request.source_epoch,
+        envelope_id: &request.envelope.envelope_id,
+        target_delivery_id: &request.target_delivery_id,
+        delivery_class: request.envelope.delivery_class.clone(),
+        envelope_created_at: request.envelope.created_at,
+        envelope_ttl: request.envelope.ttl,
+        encrypted_payload_len: request.envelope.encrypted_payload.len(),
+        target_owner_epoch: owner.device_epoch,
+        owner_device: &owner.owner_device,
+    };
+    let verified = match crate::call_intent::verify_intent_fields(
+        &input,
+        intent,
+        ramflux_node_core::now_unix_seconds(),
+    ) {
+        Ok(verified) => verified,
+        Err(error) => {
+            tracing::warn!(%error, "federated call intent verification failed");
+            return;
+        }
+    };
+    let owned_intent = intent.clone();
+    let owned_digest = verified.start_digest.clone();
+    let owned_envelope_id = request.envelope.envelope_id.clone();
+    let owned_source_id = request.source_identity.clone();
+    let source_epoch = request.source_epoch;
+    let ciphertext = request.envelope.encrypted_payload.as_bytes().to_vec();
+    let admitted = crate::durable_work::run(&context.quic, None, move |quic| {
+        Ok(quic.store.admit_verified_call_intent_with_expiry(
+            &ramflux_node_core::CallIntentAdmission {
+                signed: &owned_intent,
+                start_digest: &owned_digest,
+                envelope_id: &owned_envelope_id,
+                source_identity: &owned_source_id,
+                source_epoch,
+                encrypted_invite: &ciphertext,
+            },
+            owned_intent.body.expires_at,
+        )?)
+    })
+    .await;
+    match admitted {
+        Ok(ramflux_node_core::CallIntentEffect::Cancelled { wake_id: Some(wake_id) }) => {
+            crate::session::dispatch_cancel_wake(
+                &context.quic,
+                intent,
+                &verified.start_digest,
+                &wake_id,
+                intent.body.target_epoch,
+            )
+            .await;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "federated call intent admission failed");
+        }
+    }
+}
+
+async fn apply_federated_call_terminal(
+    context: &Context,
+    request: &GatewayFederatedDeliverRequest,
+    call_ref: &str,
+    action: &str,
+) {
+    let owned_source_id = request.source_identity.clone();
+    let source_epoch = request.source_epoch;
+    let owned_call_ref = call_ref.to_owned();
+    let owned_action = action.to_owned();
+    let applied = crate::durable_work::run(&context.quic, None, move |quic| {
+        let now = ramflux_node_core::now_unix_seconds();
+        let lookup = ramflux_node_core::WakeOwnerLookup {
+            owner_device: &owned_source_id,
+            owner_epoch: source_epoch,
+            wake_id: None,
+            call_ref: Some(&owned_call_ref),
+            now,
+        };
+        let wake_id = quic.store.apply_owner_terminal(&lookup, &owned_action)?;
+        let cancel = if let Some(wake_id) = wake_id {
+            quic.store.resolve_wake_for_owner(&lookup)?.and_then(|res| {
+                ramflux_protocol::call_intent_digest(&res.signed_start)
+                    .ok()
+                    .map(|d| (res.signed_start, d, wake_id))
+            })
+        } else {
+            None
+        };
+        Ok(cancel)
+    })
+    .await;
+    match applied {
+        Ok(Some((start, digest, wake_id))) => {
+            crate::session::dispatch_cancel_wake(
+                &context.quic,
+                &start,
+                &digest,
+                &wake_id,
+                start.body.target_epoch,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "federated call terminal update failed");
+        }
+    }
+}
+
 async fn admit_federated_call_metadata(
     context: &Context,
     request: &GatewayFederatedDeliverRequest,
@@ -65,119 +191,11 @@ async fn admit_federated_call_metadata(
     owner: Option<&ramflux_node_core::DeliveryOwnerEpoch>,
 ) {
     if let Some(intent) = call_meta.call_intent.as_ref() {
-        if request.source_branch_public_key.is_empty() {
-            tracing::warn!("federated call intent missing source branch public key");
-            return;
-        }
-        let Some(owner) = owner else {
-            tracing::warn!("federated call intent missing target owner epoch");
-            return;
-        };
-        let input = crate::call_intent::IntentVerifyInput {
-            branch_public_key: &request.source_branch_public_key,
-            source_identity: &request.source_identity,
-            source_epoch: request.source_epoch,
-            envelope_id: &request.envelope.envelope_id,
-            target_delivery_id: &request.target_delivery_id,
-            delivery_class: request.envelope.delivery_class.clone(),
-            envelope_created_at: request.envelope.created_at,
-            envelope_ttl: request.envelope.ttl,
-            encrypted_payload_len: request.envelope.encrypted_payload.len(),
-            target_owner_epoch: owner.device_epoch,
-            owner_device: &owner.owner_device,
-        };
-        let verified = match crate::call_intent::verify_intent_fields(
-            &input,
-            intent,
-            ramflux_node_core::now_unix_seconds(),
-        ) {
-            Ok(verified) => verified,
-            Err(error) => {
-                tracing::warn!(%error, "federated call intent verification failed");
-                return;
-            }
-        };
-        let owned_intent = intent.clone();
-        let owned_digest = verified.start_digest.clone();
-        let owned_envelope_id = request.envelope.envelope_id.clone();
-        let owned_source_id = request.source_identity.clone();
-        let source_epoch = request.source_epoch;
-        let ciphertext = request.envelope.encrypted_payload.as_bytes().to_vec();
-        let admitted = crate::durable_work::run(&context.quic, None, move |quic| {
-            Ok(quic.store.admit_verified_call_intent_with_expiry(
-                &ramflux_node_core::CallIntentAdmission {
-                    signed: &owned_intent,
-                    start_digest: &owned_digest,
-                    envelope_id: &owned_envelope_id,
-                    source_identity: &owned_source_id,
-                    source_epoch,
-                    encrypted_invite: &ciphertext,
-                },
-                owned_intent.body.expires_at,
-            )?)
-        })
-        .await;
-        match admitted {
-            Ok(ramflux_node_core::CallIntentEffect::Cancelled { wake_id: Some(wake_id) }) => {
-                crate::session::dispatch_cancel_wake(
-                    &context.quic,
-                    intent,
-                    &verified.start_digest,
-                    &wake_id,
-                    intent.body.target_epoch,
-                )
-                .await;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "federated call intent admission failed");
-            }
-        }
+        admit_federated_call_intent(context, request, intent, owner).await;
     } else if let (Some(call_ref), Some(action)) =
         (call_meta.call_ref.as_deref(), call_meta.call_terminal.as_deref())
     {
-        let owned_source_id = request.source_identity.clone();
-        let source_epoch = request.source_epoch;
-        let owned_call_ref = call_ref.to_owned();
-        let owned_action = action.to_owned();
-        let applied = crate::durable_work::run(&context.quic, None, move |quic| {
-            let now = ramflux_node_core::now_unix_seconds();
-            let lookup = ramflux_node_core::WakeOwnerLookup {
-                owner_device: &owned_source_id,
-                owner_epoch: source_epoch,
-                wake_id: None,
-                call_ref: Some(&owned_call_ref),
-                now,
-            };
-            let wake_id = quic.store.apply_owner_terminal(&lookup, &owned_action)?;
-            let cancel = if let Some(wake_id) = wake_id {
-                quic.store.resolve_wake_for_owner(&lookup)?.and_then(|res| {
-                    ramflux_protocol::call_intent_digest(&res.signed_start)
-                        .ok()
-                        .map(|d| (res.signed_start, d, wake_id))
-                })
-            } else {
-                None
-            };
-            Ok(cancel)
-        })
-        .await;
-        match applied {
-            Ok(Some((start, digest, wake_id))) => {
-                crate::session::dispatch_cancel_wake(
-                    &context.quic,
-                    &start,
-                    &digest,
-                    &wake_id,
-                    start.body.target_epoch,
-                )
-                .await;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, "federated call terminal update failed");
-            }
-        }
+        apply_federated_call_terminal(context, request, call_ref, action).await;
     }
 }
 

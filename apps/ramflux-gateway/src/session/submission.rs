@@ -52,6 +52,40 @@ async fn validate_durable_submit(
     .await
 }
 
+fn forwarded_call_metadata(
+    submit: &ramflux_node_core::GatewaySubmitFrame,
+) -> Option<ramflux_node_core::ForwardedCallMetadata> {
+    let meta = ramflux_node_core::ForwardedCallMetadata {
+        call_intent: submit.call_intent.as_deref().cloned(),
+        call_ref: submit.call_ref.clone(),
+        call_terminal: submit.call_terminal.clone(),
+    };
+    (!meta.is_empty()).then_some(meta)
+}
+
+fn stamp_and_capture_submit(
+    context: &GatewayQuicContext,
+    envelope: &mut ramflux_protocol::Envelope,
+) {
+    let accepted_at_unix_ms = now_unix_millis();
+    if let Err(error) = attach_franking_node_tag(
+        envelope,
+        &context.node_id,
+        &context.notify.signer,
+        accepted_at_unix_ms,
+    ) {
+        tracing::warn!(%error, "gateway franking tag not attached");
+        tracing::debug!(envelope_id = %envelope.envelope_id, "gateway franking tag not attached ids");
+    }
+    capture_itest_gateway_json(
+        "submit",
+        &serde_json::json!({
+            "path": "/gateway/session/submit",
+            "envelope": &envelope,
+        }),
+    );
+}
+
 pub(crate) async fn handle_gateway_submit(
     send: &GatewaySendHandle,
     context: &GatewayQuicContext,
@@ -83,23 +117,7 @@ pub(crate) async fn handle_gateway_submit(
             CheckedSubmitIntent::Answered => return Ok(()),
             CheckedSubmitIntent::Continue(verified) => verified,
         };
-    let accepted_at_unix_ms = now_unix_millis();
-    if let Err(error) = attach_franking_node_tag(
-        &mut envelope,
-        &context.node_id,
-        &context.notify.signer,
-        accepted_at_unix_ms,
-    ) {
-        tracing::warn!(%error, "gateway franking tag not attached");
-        tracing::debug!(envelope_id = %envelope.envelope_id, "gateway franking tag not attached ids");
-    }
-    capture_itest_gateway_json(
-        "submit",
-        &serde_json::json!({
-            "path": "/gateway/session/submit",
-            "envelope": &envelope,
-        }),
-    );
+    stamp_and_capture_submit(context, &mut envelope);
     let decision = crate::submit_target::route_frame(&context.node_id, submit);
     if let crate::submit_target::Route::Refused(reason) = decision {
         write_gateway_handle(
@@ -109,18 +127,12 @@ pub(crate) async fn handle_gateway_submit(
         .await?;
         return Ok(());
     }
-    let forwarded_call = ramflux_node_core::ForwardedCallMetadata {
-        call_intent: submit.call_intent.as_deref().cloned(),
-        call_ref: submit.call_ref.clone(),
-        call_terminal: submit.call_terminal.clone(),
-    };
-    let call_meta = (!forwarded_call.is_empty()).then_some(forwarded_call);
     let mesh: serde_json::Value = crate::submit_target::post(
         &context.router,
         decision,
         &envelope,
         submit.send_cost.as_ref(),
-        call_meta,
+        forwarded_call_metadata(submit),
     )
     .await?;
     let response: ramflux_node_core::EnvelopeSubmitResponse = serde_json::from_value(mesh.clone())?;
