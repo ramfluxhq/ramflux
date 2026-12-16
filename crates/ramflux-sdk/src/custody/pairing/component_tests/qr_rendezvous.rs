@@ -305,10 +305,11 @@ async fn run_e2e() -> TestResult {
     let account_id = "qr-joiner";
 
     let (begun, join) =
-        open_and_deliver_qr(&mut rig, joiner_root.path(), account_id, &config, &nodes).await?;
+        Box::pin(open_and_deliver_qr(&mut rig, joiner_root.path(), account_id, &config, &nodes))
+            .await?;
     let mut joiner = build_qr_joiner(&rig, joiner_root.path(), account_id, config, join)?;
-    let th = drive_joiner_to_sas(&mut rig, &mut joiner, &begun.operation_id).await?;
-    accept_and_finish_sas(&mut rig, &mut joiner, begun.operation_id, th).await
+    let th = Box::pin(drive_joiner_to_sas(&mut rig, &mut joiner, &begun.operation_id)).await?;
+    Box::pin(accept_and_finish_sas(&mut rig, &mut joiner, begun.operation_id, th)).await
 }
 
 #[tokio::test(start_paused = true)]

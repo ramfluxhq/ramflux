@@ -317,6 +317,10 @@ impl PairingActor {
     /// # Errors
     /// `PrimaryRequired`, `Busy`, native refusal, or a live ceremony.
     pub async fn begin(&mut self, begin: Begin) -> Result<LocalResult, SdkError> {
+        Box::pin(self.begin_inner(begin)).await
+    }
+
+    async fn begin_inner(&mut self, begin: Begin) -> Result<LocalResult, SdkError> {
         begin.validate().map_err(|e| wire(&e))?;
         self.require_open()?;
         if !self.identity.is_primary {
@@ -386,7 +390,7 @@ impl PairingActor {
         };
         result.validate().map_err(|e| wire(&e))?;
         if let Some(qr) = parsed_qr {
-            self.deliver_qr_on_begin(qr, &result).await?;
+            Box::pin(self.deliver_qr_on_begin(qr, &result)).await?;
         }
         attempt.armed = false;
         Ok(local_begin(result))
