@@ -194,11 +194,10 @@ impl RamfluxClient {
             return false;
         }
         if live.local == live.caller {
-            live.row.video.offered.is_enabled()
-                && live.row.answered_at.is_some()
-                && live.video.peer_selected_layer6()
+            live.row.answered_at.is_some() && live.video.peer_selected_layer6()
         } else {
             live.video_offer.is_some()
+                || (live.row.answered_at.is_some() && live.video.peer_selected_layer6())
         }
     }
 

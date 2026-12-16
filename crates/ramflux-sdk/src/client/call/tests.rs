@@ -269,5 +269,142 @@ fn refused_caller_without_hangup_fails_at_original_lease_expiry() -> Result<(), 
     Ok(())
 }
 
+#[test]
+fn late_callee_hangup_revises_answered_caller_failure_to_completed() -> Result<(), SdkError> {
+    let (mut origin, mut callee) = active_pair()?;
+    origin.fail(VoiceCallFailureReason::SignalingUnavailable, 120)?;
+    assert_eq!(origin.row.state, "ended");
+    assert_eq!(origin.row.end_reason.as_deref(), Some("failed"));
+    assert_eq!(origin.row.failure_reason, Some(VoiceCallFailureReason::SignalingUnavailable));
+
+    callee.pending.clear();
+    callee.end(false, 121)?;
+    let hangup = callee
+        .pending
+        .last()
+        .ok_or_else(|| invalid("test: callee hangup missing"))?;
+    assert!(
+        origin.accepts_authoritative_end(hangup),
+        "answered caller must accept late callee Hangup"
+    );
+    origin.apply(hangup, 121)?;
+    assert_eq!(origin.row.end_reason.as_deref(), Some("completed"));
+    assert_eq!(origin.row.failure_reason, None);
+    assert_eq!(origin.row.peer_reason, None);
+    Ok(())
+}
+
+#[test]
+fn late_caller_hangup_revises_unanswered_signaling_failure_but_preserves_relay_failure()
+-> Result<(), SdkError> {
+    let mut origin = outgoing()?;
+    let mut callee = resolved_incoming(&origin.pending[0], origin.callee.clone(), 100)?;
+    callee.fail(VoiceCallFailureReason::SignalingUnavailable, 110)?;
+    assert_eq!(callee.row.end_reason.as_deref(), Some("failed"));
+    assert_eq!(callee.row.failure_reason, Some(VoiceCallFailureReason::SignalingUnavailable));
+
+    origin.pending.clear();
+    origin.end(false, 111)?;
+    let caller_hangup = origin
+        .pending
+        .iter()
+        .find(|c| c.callee == callee.local && matches!(c.body, CallAction::Hangup))
+        .ok_or_else(|| invalid("test: caller hangup missing"))?;
+    assert!(callee.accepts_authoritative_end(caller_hangup));
+    callee.apply(caller_hangup, 111)?;
+    assert_eq!(callee.row.end_reason.as_deref(), Some("missed"));
+    assert_eq!(callee.row.failure_reason, None);
+
+    // Genuine RelayUnavailable failure must remain "failed".
+    let mut origin_relay = outgoing()?;
+    let mut callee_relay =
+        resolved_incoming(&origin_relay.pending[0], origin_relay.callee.clone(), 100)?;
+    callee_relay.fail(VoiceCallFailureReason::RelayUnavailable, 110)?;
+    origin_relay.pending.clear();
+    origin_relay.end(false, 111)?;
+    let relay_hangup = origin_relay
+        .pending
+        .iter()
+        .find(|c| c.callee == callee_relay.local && matches!(c.body, CallAction::Hangup))
+        .ok_or_else(|| invalid("test: relay caller hangup missing"))?;
+    callee_relay.apply(relay_hangup, 111)?;
+    assert_eq!(callee_relay.row.end_reason.as_deref(), Some("failed"));
+    assert_eq!(callee_relay.row.failure_reason, Some(VoiceCallFailureReason::RelayUnavailable));
+    Ok(())
+}
+
+#[test]
+fn voice_initiated_call_allows_mid_call_video_upgrade_with_strict_camera_privacy()
+-> Result<(), SdkError> {
+    use ramflux_protocol::VideoFlag::{Disabled, Enabled};
+
+    let mut origin = outgoing()?;
+    let mut callee = resolved_incoming(&origin.pending[0], origin.callee.clone(), 100)?;
+    assert_eq!(origin.row.video.offered, Disabled);
+    assert_eq!(origin.row.video.local_enabled, Disabled);
+    assert_eq!(origin.row.video.peer_enabled, Disabled);
+    assert_eq!(callee.row.video.offered, Disabled);
+
+    callee.pending.clear();
+    callee.answer(101)?;
+    origin.apply(&callee.pending[0], 101)?;
+    assert_eq!(origin.row.state, "active");
+    assert_eq!(origin.row.video.offered, Disabled);
+
+    origin.set_video(true, 102)?;
+    let track = origin
+        .pending
+        .last()
+        .ok_or_else(|| invalid("test: expected queued VideoTrack"))?
+        .clone();
+    assert_eq!(track.body, CallAction::VideoTrack { revision: 1, enabled: true, max_rung: 3 });
+    assert_eq!(origin.row.video.negotiated, Enabled);
+    assert_eq!(origin.row.video.local_enabled, Enabled);
+    assert_eq!(origin.row.video.peer_receive_enabled, Enabled);
+
+    callee.apply(&track, 102)?;
+    assert_eq!(callee.row.video.negotiated, Enabled);
+    assert_eq!(callee.row.video.peer_enabled, Enabled);
+    assert_eq!(callee.row.video.local_receive_enabled, Enabled);
+    assert_eq!(
+        callee.row.video.local_enabled, Disabled,
+        "peer enabling camera must never turn on local camera"
+    );
+
+    callee.set_video(true, 103)?;
+    assert_eq!(callee.row.video.local_enabled, Enabled);
+    Ok(())
+}
+
+#[test]
+fn initial_video_call_declined_at_answer_still_refuses_caller_forcing_receive()
+-> Result<(), SdkError> {
+    use ramflux_protocol::VideoFlag::{Disabled, Enabled};
+
+    let mut origin = LiveCall::outgoing(
+        ramflux_protocol::encode_base64url([17; 16]),
+        "thread".into(),
+        endpoint("alice", "a1"),
+        vec![endpoint("bob", "b1")],
+        true,
+        100,
+    )?;
+    origin.allow_media();
+    let mut callee = resolved_incoming(&origin.pending[0], endpoint("bob", "b1"), 100)?;
+    assert_eq!(origin.row.video.offered, Enabled);
+    callee.pending.clear();
+    callee.video.set_accept(false);
+    callee.answer(101)?;
+    origin.apply(&callee.pending[0], 101)?;
+    assert_eq!(origin.row.video.negotiated, Disabled);
+
+    origin.set_video(true, 102)?;
+    assert_eq!(
+        origin.row.video.negotiated, Disabled,
+        "caller cannot force negotiated video when callee explicitly declined initial video offer"
+    );
+    Ok(())
+}
+
 #[path = "native_tests.rs"]
 mod native;

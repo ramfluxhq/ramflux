@@ -109,9 +109,20 @@ pub(crate) async fn handle_gateway_submit(
         .await?;
         return Ok(());
     }
-    let mesh: serde_json::Value =
-        crate::submit_target::post(&context.router, decision, &envelope, submit.send_cost.as_ref())
-            .await?;
+    let forwarded_call = ramflux_node_core::ForwardedCallMetadata {
+        call_intent: submit.call_intent.as_deref().cloned(),
+        call_ref: submit.call_ref.clone(),
+        call_terminal: submit.call_terminal.clone(),
+    };
+    let call_meta = (!forwarded_call.is_empty()).then_some(forwarded_call);
+    let mesh: serde_json::Value = crate::submit_target::post(
+        &context.router,
+        decision,
+        &envelope,
+        submit.send_cost.as_ref(),
+        call_meta,
+    )
+    .await?;
     let response: ramflux_node_core::EnvelopeSubmitResponse = serde_json::from_value(mesh.clone())?;
     if matches!(response.outcome.as_str(), "online" | "offline_queued") {
         ramflux_node_core::call_signal_trace::event("gateway_routed", &envelope.envelope_id);
@@ -169,6 +180,16 @@ pub(crate) async fn finish_accepted_submit(
 ) -> anyhow::Result<bool> {
     if nack_refused_submit(send, &accepted.response.outcome).await? {
         return Ok(false);
+    }
+    if accepted.response.outcome == "forwarded" {
+        let _resolved = commit_owner_resolution(
+            send,
+            context,
+            runtime,
+            accepted.submit,
+            accepted.response.outcome.as_str(),
+        )
+        .await?;
     }
     if crate::submit_target::ack_home_forward(send, runtime, accepted.response, &accepted.envelope)
         .await?
@@ -262,6 +283,22 @@ pub(crate) async fn enforce_call_resolution(
             Ok(false)
         }
         Err(ramflux_node_core::NodeCoreError::InvalidConfiguration(reason))
+            if reason == ramflux_node_core::CALL_ALREADY_TERMINAL_REASON =>
+        {
+            tracing::debug!(
+                reason_tag = "already_terminal",
+                "gateway skipped non-terminal call control after terminal state"
+            );
+            write_gateway_handle(
+                send,
+                &ramflux_node_core::GatewayServerFrame::Nack {
+                    reason: ramflux_node_core::CALL_ALREADY_TERMINAL_REASON.to_owned(),
+                },
+            )
+            .await?;
+            Ok(false)
+        }
+        Err(ramflux_node_core::NodeCoreError::InvalidConfiguration(reason))
             if reason == "call resolution refused" =>
         {
             nack_call_resolution(send, "store_refused").await?;
@@ -281,7 +318,7 @@ pub(crate) async fn commit_owner_resolution(
     if submit.call_context.is_none() {
         return Ok(true);
     }
-    if !matches!(outcome, "online" | "offline_queued") {
+    if !matches!(outcome, "online" | "offline_queued" | "forwarded") {
         return Ok(true);
     }
     let (owned_runtime, owned_submit) = (runtime.clone(), submit.clone());
@@ -343,18 +380,31 @@ async fn check_submit_intent(
     let Some(intent) = submit.call_intent.as_deref() else {
         return Ok(CheckedSubmitIntent::Continue(None));
     };
-    let Some(owner) =
-        crate::lookup_target_owner_epoch(&context.router, &envelope.target_delivery_id).await
-    else {
-        nack_call_intent(send).await?;
-        return Ok(CheckedSubmitIntent::Answered);
+    let is_remote = matches!(
+        crate::submit_target::route_frame(&context.node_id, submit),
+        crate::submit_target::Route::Remote(_)
+    );
+    let (target_epoch, target_device) = if is_remote {
+        if intent.body.target_epoch == 0 || intent.body.target_device.is_empty() {
+            nack_call_intent(send).await?;
+            return Ok(CheckedSubmitIntent::Answered);
+        }
+        (intent.body.target_epoch, intent.body.target_device.clone())
+    } else {
+        let Some(owner) =
+            crate::lookup_target_owner_epoch(&context.router, &envelope.target_delivery_id).await
+        else {
+            nack_call_intent(send).await?;
+            return Ok(CheckedSubmitIntent::Answered);
+        };
+        (owner.device_epoch, owner.owner_device)
     };
     match crate::call_intent::verify_submission(
         runtime,
         envelope,
         intent,
-        owner.device_epoch,
-        &owner.owner_device,
+        target_epoch,
+        &target_device,
         ramflux_node_core::now_unix_seconds(),
     ) {
         Ok(verified) => Ok(CheckedSubmitIntent::Continue(Some(verified))),
@@ -428,7 +478,7 @@ async fn persist_accepted_intent(
     verified: Option<&crate::call_intent::VerifiedIntent>,
     outcome: &str,
 ) -> anyhow::Result<()> {
-    if !matches!(outcome, "online" | "offline_queued") {
+    if !matches!(outcome, "online" | "offline_queued" | "forwarded") {
         return Ok(());
     }
     let (Some(intent), Some(verified)) = (submit.call_intent.as_deref(), verified) else {
@@ -1030,7 +1080,7 @@ pub(super) fn elapsed_us(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-async fn dispatch_cancel_wake(
+pub(crate) async fn dispatch_cancel_wake(
     context: &GatewayQuicContext,
     intent: &ramflux_protocol::SignedCallIntentV1,
     start_digest: &str,

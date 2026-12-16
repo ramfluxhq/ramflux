@@ -53,6 +53,7 @@ struct SignedControl {
 enum ControlFailure {
     /// The session's gateway granted no call-resolution generation: no control can be submitted.
     NotNegotiated,
+    AlreadyTerminal,
     ResolutionRefused,
     ResolutionTimedOut,
     FreshHeadRequired,
@@ -95,6 +96,9 @@ fn outcome_of_control_send(
             if reason == CALL_RESOLUTION_NOT_NEGOTIATED =>
         {
             Some(ControlFailure::NotNegotiated)
+        }
+        Err(SdkError::GatewaySessionRejected(reason)) if reason == "call_already_terminal" => {
+            Some(ControlFailure::AlreadyTerminal)
         }
         Err(SdkError::GatewaySessionRejected(reason))
             if matches!(
@@ -376,6 +380,9 @@ async fn send_controls(
     .await;
     let outcome = outcome_of_control_send(&result);
     writer.apply(move |account| note_control_result(account, &plan, &outcome)).await?;
+    if outcome.failure == Some(ControlFailure::AlreadyTerminal) {
+        return Ok(false);
+    }
     result.map(|(sent, _, _)| sent)
 }
 
@@ -427,7 +434,7 @@ async fn deliver_control(
     .await?;
     call::signal_trace::envelope("material_done", &control.message.envelope_id);
     let route = control.target.federation.clone();
-    let extras = std::mem::replace(
+    let mut extras = std::mem::replace(
         &mut control.extras,
         crate::gateway::engine::CallSubmitExtras::from_intent(None),
     );
@@ -442,8 +449,8 @@ async fn deliver_control(
     );
     if route.is_some() {
         let route = federation::pinned_submit_route(writer, input_root, route).await?;
-        federation::submit_until(context, envelope, route, context.call_deadline(), true).await?;
-        return Ok(Delivered::Posted(None));
+        extras.target_node =
+            route.and_then(|r| (!r.target_node_id.is_empty()).then_some(r.target_node_id));
     }
     submit_home_control(context, envelope, deadline, extras).await
 }
@@ -515,6 +522,29 @@ fn note_control_result(
         }
     } else if outcome.success {
         // The control was not posted. Keep it pending so a hangup is retried.
+    } else if outcome.failure == Some(ControlFailure::AlreadyTerminal) {
+        next.pending
+            .retain(|c| !plan.original.pending.contains(c) || call::resolution_terminal(c).is_some());
+        if next.row.state != "ended" {
+            if next.local == next.caller
+                && next.row.answered_at.is_some()
+                && !plan.original.pending.is_empty()
+                && !plan.original.pending.iter().any(|c| c.callee == next.callee)
+            {
+                for control in &plan.original.pending {
+                    next.hold_media_for(&control.callee);
+                }
+            } else {
+                let reason = if next.row.answered_at.is_some() {
+                    "completed"
+                } else if next.local == next.caller {
+                    "cancelled"
+                } else {
+                    "missed"
+                };
+                next.finish(reason, now)?;
+            }
+        }
     } else if matches!(
         outcome.failure,
         Some(ControlFailure::NotNegotiated | ControlFailure::ResolutionRefused)
@@ -773,9 +803,7 @@ fn bind_pending_control(
     let epoch = pinned_epoch.or_else(|| {
         device_epochs.iter().find(|(id, _)| id == &target.device).map(|(_, epoch)| *epoch)
     });
-    let prepared = if target.federation.is_none()
-        && let Some(epoch) = epoch
-    {
+    let prepared = if let Some(epoch) = epoch {
         call::intent::bind_call_intent(
             account,
             &control,
@@ -1132,6 +1160,159 @@ mod tests {
             std::fs::remove_dir_all(sub_root)?;
         }
 
+        drop(state);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bind_pending_control_binds_signed_call_intent_for_remote_federation_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut state, id) =
+            crate::bus::dispatch::call::tests::fixture("call-remote-bind").await?;
+        let account = state.accounts.get_mut("alice").ok_or("account")?;
+        account.client.account_db()?.persist_client_record(
+            "conversation",
+            "thread",
+            &serde_json::json!({"id": "thread"}),
+        )?;
+
+        let peer_endpoint = ramflux_protocol::CallEndpoint {
+            principal_id: "bob".into(),
+            device_id: "bob-device".into(),
+            root_public_key: ramflux_crypto::public_key_base64url_from_seed(&[9; 32]),
+        };
+        let local = account.client.call_local_endpoint()?;
+        let now = now_unix_timestamp();
+        let outgoing_id = ramflux_protocol::encode_base64url([19; 16]);
+        let outgoing = LiveCall::outgoing(
+            outgoing_id.clone(),
+            "thread".into(),
+            local,
+            vec![peer_endpoint.clone()],
+            false,
+            now,
+        )?;
+        let invite = outgoing.pending.first().cloned().ok_or("missing outgoing invite")?;
+        account.client.voice_calls.insert(outgoing_id.clone(), outgoing);
+
+        let plan = prepare(account, &outgoing_id)?.ok_or("prepared")?.plan;
+        let peer_commitment =
+            crate::identity_root_public_key_commitment(&peer_endpoint.root_public_key)?;
+        let peer_identity =
+            account.client.device_identity_for_root(&peer_commitment, &peer_endpoint.device_id)?;
+        let remote_target = Target {
+            device: peer_endpoint.device_id.clone(),
+            identity: peer_identity,
+            delivery: "bob-delivery-remote".into(),
+            federation: Some(crate::bus::protocol::LocalBusFederationRoute {
+                source_node_id: "node-a.example".into(),
+                target_node_id: "node-b.example".into(),
+                required_capability: "opaque_delivery".into(),
+            }),
+            own: false,
+        };
+        let now_u64 = u64::try_from(now).unwrap_or(0);
+        let bound = bind_pending_control(
+            account,
+            &plan,
+            &[remote_target],
+            &[(peer_endpoint.device_id, 7)],
+            invite,
+            now_u64,
+        )?;
+
+        let intent = bound
+            .extras
+            .call_intent
+            .as_ref()
+            .ok_or("remote federation target must still bind SignedCallIntentV1")?;
+        assert_eq!(intent.body.action, ramflux_protocol::CallIntentAction::Start);
+        assert_eq!(intent.body.target_epoch, 7);
+        assert_eq!(bound.extras.call_ref.as_deref(), Some(intent.body.call_ref.as_str()));
+        assert!(bound.extras.start_digest.is_some(), "start_digest must be populated");
+
+        let _ = id;
+        drop(state);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn call_already_terminal_finishes_cleanly_without_signaling_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut state, id) =
+            crate::bus::dispatch::call::tests::fixture("call-already-terminal").await?;
+        let account = state.accounts.get_mut("alice").ok_or("account")?;
+        account.client.account_db()?.persist_client_record(
+            "conversation",
+            "thread",
+            &serde_json::json!({"id": "thread"}),
+        )?;
+
+        // Active call receiving "call_already_terminal" finishes as "completed" (never "failed").
+        let plan = prepare(account, &id)?.ok_or("prepared")?.plan;
+        let outcome = outcome_of_control_send(&Err(SdkError::GatewaySessionRejected(
+            "call_already_terminal".into(),
+        )));
+        assert_eq!(outcome.failure, Some(ControlFailure::AlreadyTerminal));
+        note_control_result(account, &plan, &outcome)?;
+        let ended = account.client.voice_calls.get(&id).ok_or("call")?;
+        assert_eq!(ended.row.state, "ended");
+        assert_eq!(ended.row.end_reason.as_deref(), Some("completed"));
+        assert_eq!(ended.row.failure_reason, None);
+
+        // Losing-sibling batch on an answered caller holds sibling media without ending selected call.
+        let (sib_root, mut sib_state, _sib_id) =
+            crate::bus::dispatch::call::tests::fixture("call-already-terminal-sibling").await?;
+        let sib_account = sib_state.accounts.get_mut("alice").ok_or("account")?;
+        sib_account.client.account_db()?.persist_client_record(
+            "conversation",
+            "thread",
+            &serde_json::json!({"id": "thread"}),
+        )?;
+        let local = sib_account.client.call_local_endpoint()?;
+        let winner = ramflux_protocol::CallEndpoint {
+            principal_id: "bob".into(),
+            device_id: "bob-1".into(),
+            root_public_key: ramflux_crypto::public_key_base64url_from_seed(&[9; 32]),
+        };
+        let loser = ramflux_protocol::CallEndpoint {
+            principal_id: "bob".into(),
+            device_id: "bob-2".into(),
+            root_public_key: ramflux_crypto::public_key_base64url_from_seed(&[9; 32]),
+        };
+        let now = now_unix_timestamp();
+        let multi_id = ramflux_protocol::encode_base64url([29; 16]);
+        let mut multi = LiveCall::outgoing(
+            multi_id.clone(),
+            "thread".into(),
+            local,
+            vec![winner.clone(), loser.clone()],
+            false,
+            now,
+        )?;
+        multi.allow_media();
+        multi.pending.clear();
+        multi.row.state = "active".into();
+        multi.row.answered_at = Some(now);
+        multi.callee = winner;
+        let mut sibling_ctrl =
+            multi.control(ramflux_protocol::CallAction::AnsweredElsewhere, now)?;
+        sibling_ctrl.callee = loser.clone();
+        multi.pending.push(sibling_ctrl);
+        sib_account.client.voice_calls.insert(multi_id.clone(), multi);
+        let sib_plan = prepare(sib_account, &multi_id)?.ok_or("sib prepared")?.plan;
+        note_control_result(sib_account, &sib_plan, &outcome)?;
+        let kept = sib_account.client.voice_calls.get(&multi_id).ok_or("multi call")?;
+        assert_eq!(
+            kept.row.state, "active",
+            "losing sibling AlreadyTerminal must not end the selected peer's active call"
+        );
+        assert!(kept.pending.is_empty(), "non-terminal sibling controls must be cleared");
+
+        drop(sib_state);
+        std::fs::remove_dir_all(sib_root)?;
         drop(state);
         std::fs::remove_dir_all(root)?;
         Ok(())

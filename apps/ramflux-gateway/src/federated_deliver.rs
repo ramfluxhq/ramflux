@@ -58,10 +58,138 @@ fn validate_request(request: &GatewayFederatedDeliverRequest) -> Result<(), &'st
     Ok(())
 }
 
+async fn admit_federated_call_metadata(
+    context: &Context,
+    request: &GatewayFederatedDeliverRequest,
+    call_meta: &ramflux_node_core::ForwardedCallMetadata,
+    owner: Option<&ramflux_node_core::DeliveryOwnerEpoch>,
+) {
+    if let Some(intent) = call_meta.call_intent.as_ref() {
+        if request.source_branch_public_key.is_empty() {
+            tracing::warn!("federated call intent missing source branch public key");
+            return;
+        }
+        let Some(owner) = owner else {
+            tracing::warn!("federated call intent missing target owner epoch");
+            return;
+        };
+        let input = crate::call_intent::IntentVerifyInput {
+            branch_public_key: &request.source_branch_public_key,
+            source_identity: &request.source_identity,
+            source_epoch: request.source_epoch,
+            envelope_id: &request.envelope.envelope_id,
+            target_delivery_id: &request.target_delivery_id,
+            delivery_class: request.envelope.delivery_class,
+            envelope_created_at: request.envelope.created_at,
+            envelope_ttl: request.envelope.ttl,
+            encrypted_payload_len: request.envelope.encrypted_payload.len(),
+            target_owner_epoch: owner.device_epoch,
+            owner_device: &owner.owner_device,
+        };
+        let verified = match crate::call_intent::verify_intent_fields(
+            &input,
+            intent,
+            ramflux_node_core::now_unix_seconds(),
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                tracing::warn!(%error, "federated call intent verification failed");
+                return;
+            }
+        };
+        let owned_intent = intent.clone();
+        let owned_digest = verified.start_digest.clone();
+        let owned_envelope_id = request.envelope.envelope_id.clone();
+        let owned_source_id = request.source_identity.clone();
+        let source_epoch = request.source_epoch;
+        let ciphertext = request.envelope.encrypted_payload.as_bytes().to_vec();
+        let admitted = crate::durable_work::run(&context.quic, None, move |quic| {
+            Ok(quic.store.admit_verified_call_intent_with_expiry(
+                &ramflux_node_core::CallIntentAdmission {
+                    signed: &owned_intent,
+                    start_digest: &owned_digest,
+                    envelope_id: &owned_envelope_id,
+                    source_identity: &owned_source_id,
+                    source_epoch,
+                    encrypted_invite: &ciphertext,
+                },
+                owned_intent.body.expires_at,
+            )?)
+        })
+        .await;
+        match admitted {
+            Ok(ramflux_node_core::CallIntentEffect::Cancelled { wake_id: Some(wake_id) }) => {
+                crate::session::dispatch_cancel_wake(
+                    &context.quic,
+                    intent,
+                    &verified.start_digest,
+                    &wake_id,
+                    intent.body.target_epoch,
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "federated call intent admission failed");
+            }
+        }
+    } else if let (Some(call_ref), Some(action)) =
+        (call_meta.call_ref.as_deref(), call_meta.call_terminal.as_deref())
+    {
+        let owned_source_id = request.source_identity.clone();
+        let source_epoch = request.source_epoch;
+        let owned_call_ref = call_ref.to_owned();
+        let owned_action = action.to_owned();
+        let applied = crate::durable_work::run(&context.quic, None, move |quic| {
+            let now = ramflux_node_core::now_unix_seconds();
+            let lookup = ramflux_node_core::WakeOwnerLookup {
+                owner_device: &owned_source_id,
+                owner_epoch: source_epoch,
+                wake_id: None,
+                call_ref: Some(&owned_call_ref),
+                now,
+            };
+            let wake_id = quic.store.apply_owner_terminal(&lookup, &owned_action)?;
+            let cancel = if let Some(wake_id) = wake_id {
+                quic.store.resolve_wake_for_owner(&lookup)?.and_then(|res| {
+                    ramflux_protocol::call_intent_digest(&res.signed_start)
+                        .ok()
+                        .map(|d| (res.signed_start, d, wake_id))
+                })
+            } else {
+                None
+            };
+            Ok(cancel)
+        })
+        .await;
+        match applied {
+            Ok(Some((start, digest, wake_id))) => {
+                crate::session::dispatch_cancel_wake(
+                    &context.quic,
+                    &start,
+                    &digest,
+                    &wake_id,
+                    start.body.target_epoch,
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "federated call terminal update failed");
+            }
+        }
+    }
+}
+
 async fn process_request(
     context: &Context,
     request: &GatewayFederatedDeliverRequest,
 ) -> anyhow::Result<GatewayFederatedDeliverResponse> {
+    let owner =
+        crate::lookup_target_owner_epoch(&context.quic.router, &request.target_delivery_id).await;
+    if let Some(call_meta) = request.call.as_ref() {
+        admit_federated_call_metadata(context, request, call_meta, owner.as_ref()).await;
+    }
     if request.outcome == "online"
         && let Some(inbox_seq) = request.inbox_seq.filter(|seq| *seq > 0)
     {
@@ -93,9 +221,7 @@ async fn process_request(
             });
         }
     }
-    let wake_dispatched = if let Some(owner) =
-        crate::lookup_target_owner_epoch(&context.quic.router, &request.target_delivery_id).await
-    {
+    let wake_dispatched = if let Some(owner) = owner {
         crate::session::dispatch_offline_wake(
             &context.quic,
             &request.source_identity,
@@ -275,10 +401,12 @@ mod tests {
         Ok(GatewayFederatedDeliverRequest {
             source_identity: "root_source_test~alice_phone".to_owned(),
             source_epoch: 1,
+            source_branch_public_key: String::new(),
             outcome: outcome.to_owned(),
             target_delivery_id: target.to_owned(),
             inbox_seq,
             envelope,
+            call: None,
         })
     }
 
@@ -523,5 +651,162 @@ mod tests {
             "non-durable envelope must be refused"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn federated_deliver_admits_call_intent_and_applies_remote_terminal() -> anyhow::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            use ramflux_node_core::test_support::notification_authority::{
+                NativeDevice, NativeScenario,
+            };
+
+            let temp = tempfile::TempDir::new()?;
+            let system = NativeScenario::new(temp.path())?;
+            let now = ramflux_node_core::now_unix_seconds();
+            let caller = NativeDevice::new("caller.example", 10, now)?;
+            let target = NativeDevice::new("callee.example", 30, now)?;
+            system.publish(&caller, now)?;
+            system.publish(&target, now)?;
+            let start = caller.call_start(&target, "fed-invite-1", 41, now)?;
+
+            let mut fixture = Fixture::new("fed-deliver-call-intent")?;
+            fixture.context.notify.endpoint = unused_loopback_http_endpoint()?;
+            fixture.context.store = Arc::clone(&system.gateway);
+
+            let mut envelope = crate::session::submit_fixtures::test_envelope(i64::try_from(now)?);
+            envelope.envelope_id = start.body.source_event_id.clone();
+            envelope.target_delivery_id = target.target.clone();
+            envelope.created_at = i64::try_from(start.body.created_at)?;
+
+            let inbound_start = GatewayFederatedDeliverRequest {
+                source_identity: caller.target.clone(),
+                source_epoch: 1,
+                source_branch_public_key: ramflux_protocol::encode_base64url(
+                    caller.branch.signing_key.verifying_key().to_bytes(),
+                ),
+                outcome: "offline_queued".to_owned(),
+                target_delivery_id: target.target.clone(),
+                inbox_seq: Some(11),
+                envelope,
+                call: Some(ramflux_node_core::ForwardedCallMetadata {
+                    call_intent: Some(start.clone()),
+                    call_ref: None,
+                    call_terminal: None,
+                }),
+            };
+
+            let target_owner = target.target.clone();
+            let task = tokio::spawn({
+                let quic = fixture.context.clone();
+                let req = inbound_start.clone();
+                async move {
+                    let ctx = Context { quic };
+                    process_request(&ctx, &req).await
+                }
+            });
+
+            let router_req = fixture.next().await?;
+            assert_eq!(
+                router_req.path,
+                format!("{}{}", ramflux_node_core::DELIVERY_OWNER_EPOCH_PREFIX, target_owner),
+                "expected delivery owner epoch lookup for federated call invite"
+            );
+            router_req
+                .respond
+                .send((200, serde_json::json!({"device_epoch": 1, "owner_device": target_owner})))
+                .map_err(|_| anyhow::anyhow!("router response channel closed"))?;
+
+            let response = task.await??;
+            assert_eq!(
+                response,
+                GatewayFederatedDeliverResponse { live_delivered: false, wake_dispatched: true },
+                "offline federated call invite must dispatch wake"
+            );
+            let grant = system.gateway.call_grant(
+                &caller.target,
+                1,
+                &start.body.source_event_id,
+                &target.target,
+                now,
+            )?;
+            assert!(
+                matches!(grant, ramflux_node_core::CallGrant::Wake { .. }),
+                "admitted federated Start intent must produce CallGrant::Wake, got {grant:?}"
+            );
+
+            // Caller gateway receiving federated call_terminal = "answer" transitions CALL_INTENT to Answered.
+            let caller_temp = tempfile::TempDir::new()?;
+            let caller_system = NativeScenario::new(caller_temp.path())?;
+            let digest = ramflux_protocol::call_intent_digest(&start)?;
+            caller_system.gateway.admit_verified_call_intent_with_expiry(
+                &ramflux_node_core::CallIntentAdmission {
+                    signed: &start,
+                    start_digest: &digest,
+                    envelope_id: &start.body.source_event_id,
+                    source_identity: &caller.target,
+                    source_epoch: 1,
+                    encrypted_invite: b"encrypted invite",
+                },
+                start.body.expires_at,
+            )?;
+
+            let mut caller_fixture = Fixture::new("fed-deliver-call-answer")?;
+            caller_fixture.context.notify.endpoint = unused_loopback_http_endpoint()?;
+            caller_fixture.context.store = Arc::clone(&caller_system.gateway);
+            let (send, _frames) = sink();
+            let _reg = caller_fixture
+                .context
+                .hub
+                .register(caller.target.clone(), "sess-caller".into(), send)
+                .await?;
+
+            let mut answer_envelope =
+                crate::session::submit_fixtures::test_envelope(i64::try_from(now)?);
+            answer_envelope.envelope_id = "fed-answer-1".to_owned();
+            answer_envelope.target_delivery_id = caller.target.clone();
+            let inbound_answer = GatewayFederatedDeliverRequest {
+                source_identity: target.target.clone(),
+                source_epoch: 1,
+                source_branch_public_key: ramflux_protocol::encode_base64url(
+                    target.branch.signing_key.verifying_key().to_bytes(),
+                ),
+                outcome: "online".to_owned(),
+                target_delivery_id: caller.target.clone(),
+                inbox_seq: Some(12),
+                envelope: answer_envelope,
+                call: Some(ramflux_node_core::ForwardedCallMetadata {
+                    call_intent: None,
+                    call_ref: Some(start.body.call_ref.clone()),
+                    call_terminal: Some("answer".to_owned()),
+                }),
+            };
+
+            let caller_ctx = Context { quic: caller_fixture.context.clone() };
+            let answer_resp = process_request(&caller_ctx, &inbound_answer).await?;
+            assert_eq!(
+                answer_resp,
+                GatewayFederatedDeliverResponse { live_delivered: true, wake_dispatched: false },
+                "online federated answer must live-deliver to caller"
+            );
+
+            let call_ctx = ramflux_protocol::CallSubmitContext {
+                version: 1,
+                session_id: "sess-caller".to_owned(),
+                session_generation: ramflux_protocol::encode_base64url([5_u8; 32]),
+                request_id: "req-1".to_owned(),
+                envelope_id: "fed-answer-1".to_owned(),
+                call_ref: start.body.call_ref.clone(),
+                start_digest: digest,
+            };
+            let resolution =
+                caller_system.gateway.resolve_call_context(&call_ctx, &caller.target, 1, now)?;
+            assert_eq!(
+                resolution.state,
+                ramflux_protocol::CallResolutionState::Answered,
+                "federated answer terminal must transition caller CALL_INTENT to Answered"
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
     }
 }

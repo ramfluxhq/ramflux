@@ -68,6 +68,7 @@ impl HomeNodeMigrationForwardPlan {
             required_capability: "opaque_delivery".to_owned(),
             envelope: self.envelope.clone(),
             send_cost: None,
+            call: None,
         }
     }
 }

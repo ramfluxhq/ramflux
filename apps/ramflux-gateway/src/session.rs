@@ -27,8 +27,8 @@ use submission::{
     own_device_fanout_session_rejection, reply_and_deliver_submitted,
 };
 pub(crate) use submission::{
-    dispatch_offline_wake, forward_deliver_on_local_miss, handle_gateway_own_device_fanout,
-    handle_gateway_submit,
+    dispatch_cancel_wake, dispatch_offline_wake, forward_deliver_on_local_miss,
+    handle_gateway_own_device_fanout, handle_gateway_submit,
 };
 
 pub(crate) const GATEWAY_FIRST_FRAME_TIMEOUT: std::time::Duration =

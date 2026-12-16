@@ -49,7 +49,8 @@ mod gateway_call_intent;
 #[path = "gateway_wake_dedup.rs"]
 mod gateway_wake_dedup;
 pub use gateway_call_intent::{
-    CallGrant, CallIntentAdmission, CallIntentEffect, WakeOwnerLookup, WakeResolution,
+    CALL_ALREADY_TERMINAL_REASON, CallGrant, CallIntentAdmission, CallIntentEffect,
+    WakeOwnerLookup, WakeResolution,
 };
 pub use gateway_wake_dedup::{
     WakeAdmitOutcome, WakeAdmitRequest, WakeDedupRecord, WakeDedupTerminal,
