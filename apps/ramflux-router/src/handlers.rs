@@ -2209,11 +2209,35 @@ mod tests {
         let root_seed = ramflux_crypto::blake3_256("ramflux.test.registration_root.v1", b"alice");
         let root = ramflux_crypto::create_identity_root("alice", root_seed);
         let anchor = ramflux_crypto::identity_root_commitment(&root.signing_key.verifying_key());
-        let legacy = state
+        let mut legacy = state
             .ordinary_device_manifest(&anchor, 1_760_000_011, &store)?
             .ok_or_else(|| anyhow::anyhow!("missing legacy manifest"))?;
         assert!(legacy.custody.is_none());
-        assert_eq!(manifest_device_count(&legacy), legacy.devices.len());
+        assert_eq!(manifest_device_count(&legacy), 0);
+
+        let registered = crate::router_runtime::tests::register_test_device_at(
+            &state,
+            "alice",
+            "alice_phone",
+            "target_alice",
+            1,
+            1_760_000_011,
+        )?;
+        let device = ramflux_crypto::create_device_branch("alice", "alice_phone", 1, [7_u8; 32]);
+        let key = ramflux_crypto::X25519KeyPair::from_seed([9_u8; 32]);
+        let bundle =
+            ramflux_crypto::create_prekey_bundle(&device, &key, "spk-1", &key, None, None)?;
+        legacy.devices.push(ramflux_node_core::DeviceManifestEntry {
+            principal_id: "alice".to_owned(),
+            principal_commitment: anchor.clone(),
+            device_id: "alice_phone".to_owned(),
+            device_epoch: 1,
+            branch_public_key: registered.branch_public_key,
+            target_delivery_id: "target_alice".to_owned(),
+            branch_proof: registered.proof,
+            prekey_bundle: bundle,
+            branch_authorized_event_id: "evt-1".to_owned(),
+        });
         assert_eq!(manifest_device_count(&legacy), 1);
 
         let mut native = legacy.clone();
@@ -2221,6 +2245,14 @@ mod tests {
         native.custody =
             Some(Box::new(test_custody_manifest(&anchor, &legacy.root_public_key, &["d1", "d2"])));
         assert_eq!(manifest_device_count(&native), 2);
+
+        let mut native_with_legacy = legacy;
+        native_with_legacy.custody = Some(Box::new(test_custody_manifest(
+            &anchor,
+            &native_with_legacy.root_public_key,
+            &["d1", "d2"],
+        )));
+        assert_eq!(manifest_device_count(&native_with_legacy), 2);
         Ok(())
     }
 
