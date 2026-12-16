@@ -406,10 +406,8 @@ async fn sponsor_begin_rolls_back_ceremony_on_relay_deliver_failure() -> TestRes
     let result = crate::bus::credentials::contract_tests::deadline(Box::pin(async {
         let mut rig = Box::pin(Rig::open()).await?;
         let node_key = ramflux_crypto::public_key_base64url_from_seed(&[7; 32]);
-        let failing_relay = Arc::new(FailingDeliverRelay {
-            inner: rig.relay.clone(),
-            calls: AtomicUsize::new(0),
-        });
+        let failing_relay =
+            Arc::new(FailingDeliverRelay { inner: rig.relay.clone(), calls: AtomicUsize::new(0) });
         rig.primary.wrap_transport_for_test(|_| failing_relay.clone());
         rig.primary.set_home_node(node_key.clone(), Some(ORIGIN.into()));
 

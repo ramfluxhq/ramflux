@@ -76,9 +76,7 @@ impl PairingTransport for MemoryRelay {
     ) -> BoxFut<Result<RendezvousOpened, SdkError>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {
-            held(&store)
-                .rendezvous_open(IpAddr::V4(Ipv4Addr::LOCALHOST), &open)
-                .map_err(relay_err)
+            held(&store).rendezvous_open(IpAddr::V4(Ipv4Addr::LOCALHOST), &open).map_err(relay_err)
         })
     }
     fn rendezvous_deliver(

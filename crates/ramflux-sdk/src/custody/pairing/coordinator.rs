@@ -21,7 +21,9 @@ use ramflux_protocol::custody::pairing::local_dto::{
 use ramflux_protocol::custody::pairing::native::{
     CreateSpec, Invitation, InviteToken, invitation_signing_bytes,
 };
-use ramflux_protocol::custody::pairing::relay::{Claim, Close, Poll, QueuedFrame, RelayFrame, Send};
+use ramflux_protocol::custody::pairing::relay::{
+    Claim, Close, Poll, QueuedFrame, RelayFrame, Send,
+};
 use ramflux_protocol::custody::pairing::{
     Commit, Common, ContextOffer, PairingWire, Reveal, RoleContext,
 };
@@ -39,8 +41,8 @@ mod attended_join;
 mod bus;
 mod qr_rendezvous;
 mod workflow;
-pub use bus::handle_bus;
 pub(crate) use bus::ceremony_role;
+pub use bus::handle_bus;
 #[cfg(test)]
 pub(crate) use registry::settle_actor_data_for_test;
 pub(crate) use registry::{

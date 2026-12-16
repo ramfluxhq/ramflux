@@ -158,16 +158,14 @@ pub(crate) fn release_event_stream_if_unused(root: &Path, account: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(&key);
-    let slot_live =
-        crate::custody::pairing::rendezvous::has_active_slot_canonical(&key.0, &key.1);
+    let slot_live = crate::custody::pairing::rendezvous::has_active_slot_canonical(&key.0, &key.1);
     if !actor_live && !slot_live {
         streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     }
 }
 
 pub(super) fn retire_actor_stream(key: &Key, stream: &EventStream) {
-    let slot_live =
-        crate::custody::pairing::rendezvous::has_active_slot_canonical(&key.0, &key.1);
+    let slot_live = crate::custody::pairing::rendezvous::has_active_slot_canonical(&key.0, &key.1);
     if !slot_live {
         stream.retire();
         streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(key);

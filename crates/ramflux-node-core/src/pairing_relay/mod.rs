@@ -40,16 +40,16 @@ pub use http::{
     handle_pairing_mesh, is_pairing_path, is_pairing_rendezvous_path, pairing_http_limits,
     pairing_status_line,
 };
-pub use rendezvous::{
-    MAX_RENDEZVOUS_PER_PREFIX, MAX_RENDEZVOUS_POLLS_PER_SEC, MAX_RENDEZVOUS_SLOTS,
-    RENDEZVOUS_LIFETIME_SECS,
-};
 pub use limits::{
     AllocatorStats, CLAIM_GRACE_MS, ENTRY_OVERHEAD, HOUR_MS, INVITATION_LIFETIME_SECS,
     ISSUED_RESERVE, LIVE_RESERVE, MAX_BACKING, MAX_CLAIMS, MAX_CLAIMS_PER_PREFIX, MAX_CLOSED,
     MAX_FRAME_BYTES, MAX_FRAMES_PER_DIRECTION, MAX_HOUR_ENTRIES, MAX_ISSUES_PER_HOUR,
     MAX_QUEUE_BYTES, MAX_SLOT_METADATA, MAX_SLOTS, MAX_SLOTS_PER_ACCOUNT, NodePairingClock,
     PairingClock, PairingRelayError, SLACK_BYTES, TestPairingClock, claim_source_prefixes,
+};
+pub use rendezvous::{
+    MAX_RENDEZVOUS_PER_PREFIX, MAX_RENDEZVOUS_POLLS_PER_SEC, MAX_RENDEZVOUS_SLOTS,
+    RENDEZVOUS_LIFETIME_SECS,
 };
 pub use store::{PairingRelayConfig, PairingRelayStore};
 pub use tls::{

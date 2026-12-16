@@ -156,14 +156,13 @@ impl QrRendezvousPayload {
         let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
         require((1..=MAX_QR_INPUT_BYTES).contains(&trimmed.len()), "rendezvous_qr")?;
         require(
-            !trimmed
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '\x7f'),
+            !trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\x7f'),
             "rendezvous_qr",
         )?;
         let encoded_prefixed = unwrap_qr_input(trimmed)?;
-        let encoded =
-            encoded_prefixed.strip_prefix(JOIN_QR_PREFIX).ok_or(WireError::Field("rendezvous_qr"))?;
+        let encoded = encoded_prefixed
+            .strip_prefix(JOIN_QR_PREFIX)
+            .ok_or(WireError::Field("rendezvous_qr"))?;
         let decoded = decode_base64url(encoded).map_err(|_| WireError::Field("rendezvous_qr"))?;
         require(
             (2..=Self::LIMIT).contains(&decoded.len()) && encode_base64url(&decoded) == encoded,

@@ -3,9 +3,7 @@
 
 //! Ephemeral joiner QR rendezvous relay slots (`<= 180s`, single-delivery, single-consume).
 use super::PairingRelayStore;
-use super::limits::{
-    PairingRelayError, claim_source_prefixes, constant_time_eq, token_hash, wire,
-};
+use super::limits::{PairingRelayError, claim_source_prefixes, constant_time_eq, token_hash, wire};
 use super::store::{admit, parse_id};
 use ramflux_crypto::random_32;
 use ramflux_protocol::custody::pairing::PairingWire;
@@ -39,8 +37,7 @@ pub(super) struct RendezvousRelay {
 
 impl RendezvousRelay {
     fn prune(&mut self, wall: u64, mono: u64) {
-        self.slots
-            .retain(|_, slot| wall < slot.expires_at && mono < slot.monotonic_deadline);
+        self.slots.retain(|_, slot| wall < slot.expires_at && mono < slot.monotonic_deadline);
     }
 
     fn prune_except(&mut self, wall: u64, mono: u64, keep: &[u8; 32]) {
@@ -170,10 +167,7 @@ impl PairingRelayStore {
             self.rendezvous.slots.remove(&rid);
             return Err(PairingRelayError::Expired);
         }
-        while slot
-            .poll_times
-            .front()
-            .is_some_and(|prior| now.mono.saturating_sub(*prior) >= 1_000)
+        while slot.poll_times.front().is_some_and(|prior| now.mono.saturating_sub(*prior) >= 1_000)
         {
             slot.poll_times.pop_front();
         }
@@ -280,9 +274,8 @@ mod tests {
             version: 2,
             joiner_ephemeral_pk: encode_base64url([1_u8; 32]),
         };
-        let opened: RendezvousOpened =
-            post_http(&store, PAIRING_RENDEZVOUS_OPEN_PATH, &open_req)?
-                .map_err(|f| format!("open failed: {}", f.code))?;
+        let opened: RendezvousOpened = post_http(&store, PAIRING_RENDEZVOUS_OPEN_PATH, &open_req)?
+            .map_err(|f| format!("open failed: {}", f.code))?;
 
         let bad_poll = RendezvousPoll {
             schema: "ramflux.pairing.RendezvousPoll.v2".into(),
@@ -290,13 +283,10 @@ mod tests {
             rendezvous_id: opened.rendezvous_id.clone(),
             poll_token: encode_base64url([99_u8; 32]),
         };
-        let wrong_ctx: Failure = post_http::<_, RendezvousPolled>(
-            &store,
-            PAIRING_RENDEZVOUS_POLL_PATH,
-            &bad_poll,
-        )?
-        .err()
-        .ok_or("test: wrong poll_token must fail")?;
+        let wrong_ctx: Failure =
+            post_http::<_, RendezvousPolled>(&store, PAIRING_RENDEZVOUS_POLL_PATH, &bad_poll)?
+                .err()
+                .ok_or("test: wrong poll_token must fail")?;
         assert_eq!(wrong_ctx.code, "WrongContext");
 
         let poll_req = RendezvousPoll {
@@ -305,9 +295,8 @@ mod tests {
             rendezvous_id: opened.rendezvous_id.clone(),
             poll_token: opened.poll_token.clone(),
         };
-        let waiting: RendezvousPolled =
-            post_http(&store, PAIRING_RENDEZVOUS_POLL_PATH, &poll_req)?
-                .map_err(|f| format!("waiting poll failed: {}", f.code))?;
+        let waiting: RendezvousPolled = post_http(&store, PAIRING_RENDEZVOUS_POLL_PATH, &poll_req)?
+            .map_err(|f| format!("waiting poll failed: {}", f.code))?;
         assert_eq!(waiting.state, "waiting");
 
         let deliver_req = RendezvousDeliver {
@@ -338,13 +327,10 @@ mod tests {
         assert_eq!(consumed.state, "delivered");
         assert_eq!(consumed.sealed_invite.as_deref(), Some(deliver_req.sealed_invite.as_str()));
 
-        let second_poll: Failure = post_http::<_, RendezvousPolled>(
-            &store,
-            PAIRING_RENDEZVOUS_POLL_PATH,
-            &poll_req,
-        )?
-        .err()
-        .ok_or("test: second poll after consume must return NotFound")?;
+        let second_poll: Failure =
+            post_http::<_, RendezvousPolled>(&store, PAIRING_RENDEZVOUS_POLL_PATH, &poll_req)?
+                .err()
+                .ok_or("test: second poll after consume must return NotFound")?;
         assert_eq!(second_poll.code, "NotFound");
 
         // Close is idempotent when already consumed.

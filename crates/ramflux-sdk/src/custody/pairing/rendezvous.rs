@@ -36,14 +36,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 type SlotKey = (PathBuf, String);
 
 enum SlotPhase {
-    Waiting {
-        keypair: RendezvousKeyPair,
-        poll_token: Zeroizing<String>,
-    },
-    Delivered {
-        token: Box<InviteToken>,
-        accept_expires_at: u64,
-    },
+    Waiting { keypair: RendezvousKeyPair, poll_token: Zeroizing<String> },
+    Delivered { token: Box<InviteToken>, accept_expires_at: u64 },
     Expired,
     Cancelled,
 }
@@ -370,9 +364,7 @@ fn apply_polled_delivery(slot: &SlotEntry, rid: &str, polled: &RendezvousPolled)
     let opened_token = match &inner.phase {
         SlotPhase::Waiting { keypair, .. } => {
             let origin_ok = polled.node_origin.as_deref() == Some(origin.as_str());
-            if origin_ok
-                && let Some(sealed_invite) = polled.sealed_invite.as_deref()
-            {
+            if origin_ok && let Some(sealed_invite) = polled.sealed_invite.as_deref() {
                 keypair
                     .open_invite_token(sealed_invite, rid, &node_key, &origin, slot_expires_at)
                     .ok()
@@ -470,9 +462,7 @@ pub(crate) async fn status_join_qr(
         }
         matches!(inner.phase, SlotPhase::Waiting { .. })
             && (inner.poller.is_none()
-                || inner
-                    .last_polled_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(350)))
+                || inner.last_polled_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(350)))
     };
     if should_poll {
         let _ = poll_slot_once(&entry).await;

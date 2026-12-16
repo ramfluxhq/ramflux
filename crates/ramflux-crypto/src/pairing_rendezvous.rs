@@ -47,10 +47,8 @@ impl RendezvousKeyPair {
         let seed = Zeroizing::new(crate::random_32()?);
         let (sk, pk) = <SuiteKem as Kem>::derive_keypair(seed.as_ref());
         let sk_bytes_raw = Zeroizing::new(sk.to_bytes());
-        let sk_arr: [u8; KEM_KEY_BYTES] = sk_bytes_raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| CryptoError::Pairing("InvalidInput"))?;
+        let sk_arr: [u8; KEM_KEY_BYTES] =
+            sk_bytes_raw.as_slice().try_into().map_err(|_| CryptoError::Pairing("InvalidInput"))?;
         let pk_b64 = encode_base64url(pk.to_bytes().as_slice());
         Ok(Self { sk_bytes: Zeroizing::new(sk_arr), pk_b64 })
     }
@@ -91,16 +89,11 @@ impl RendezvousKeyPair {
             .map_err(|_| CryptoError::Pairing("WrongContext"))?;
         let encapped = <SuiteKem as Kem>::EncappedKey::from_bytes(enc_bytes)
             .map_err(|_| CryptoError::Pairing("WrongContext"))?;
-        let mut ctx = setup_receiver::<SuiteAead, SuiteKdf, SuiteKem>(
-            &OpModeR::Base,
-            &sk,
-            &encapped,
-            &info,
-        )
-        .map_err(|_| CryptoError::Pairing("WrongContext"))?;
-        let plaintext = Zeroizing::new(
-            ctx.open(ct, &aad).map_err(|_| CryptoError::Pairing("WrongContext"))?,
-        );
+        let mut ctx =
+            setup_receiver::<SuiteAead, SuiteKdf, SuiteKem>(&OpModeR::Base, &sk, &encapped, &info)
+                .map_err(|_| CryptoError::Pairing("WrongContext"))?;
+        let plaintext =
+            Zeroizing::new(ctx.open(ct, &aad).map_err(|_| CryptoError::Pairing("WrongContext"))?);
         InviteToken::from_wire_bytes(&plaintext).map_err(|_| CryptoError::Pairing("WrongContext"))
     }
 }
@@ -118,9 +111,7 @@ pub fn seal_invite_token(
 ) -> Result<String, CryptoError> {
     invite_token.validate().map_err(|_| CryptoError::Pairing("InvalidInput"))?;
     let plaintext = Zeroizing::new(
-        invite_token
-            .to_wire_bytes()
-            .map_err(|_| CryptoError::Pairing("InvalidInput"))?,
+        invite_token.to_wire_bytes().map_err(|_| CryptoError::Pairing("InvalidInput"))?,
     );
     let pk_bytes = decode_b32(joiner_ephemeral_pk)?;
     let recipient_pk = <SuiteKem as Kem>::PublicKey::from_bytes(&pk_bytes)
@@ -158,10 +149,8 @@ fn decode_b32(value: &str) -> Result<[u8; KEM_KEY_BYTES], CryptoError> {
         return Err(CryptoError::Pairing("InvalidInput"));
     }
     let decoded = decode_base64url(value).map_err(|_| CryptoError::Pairing("InvalidInput"))?;
-    let bytes: [u8; KEM_KEY_BYTES] = decoded
-        .as_slice()
-        .try_into()
-        .map_err(|_| CryptoError::Pairing("InvalidInput"))?;
+    let bytes: [u8; KEM_KEY_BYTES] =
+        decoded.as_slice().try_into().map_err(|_| CryptoError::Pairing("InvalidInput"))?;
     if encode_base64url(bytes) != value {
         return Err(CryptoError::Pairing("InvalidInput"));
     }

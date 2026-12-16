@@ -98,11 +98,9 @@ pub fn handle_pairing_http(
         PAIRING_SEND_PATH => run(&mut store, body, |store, send: Send| store.send(&send)),
         PAIRING_POLL_PATH => run(&mut store, body, |store, poll: Poll| store.poll(&poll)),
         PAIRING_CLOSE_PATH => run(&mut store, body, |store, close: Close| store.close(&close)),
-        PAIRING_RENDEZVOUS_OPEN_PATH => {
-            run(&mut store, body, |store, open: RendezvousOpen| {
-                store.rendezvous_open(source, &open)
-            })
-        }
+        PAIRING_RENDEZVOUS_OPEN_PATH => run(&mut store, body, |store, open: RendezvousOpen| {
+            store.rendezvous_open(source, &open)
+        }),
         PAIRING_RENDEZVOUS_DELIVER_PATH => {
             run(&mut store, body, |store, deliver: RendezvousDeliver| {
                 store.rendezvous_deliver(&deliver)
