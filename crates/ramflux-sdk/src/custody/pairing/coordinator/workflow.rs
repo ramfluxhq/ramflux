@@ -243,23 +243,14 @@ impl PairingActor {
                 }
             }
             Payload::Published { operation_id, record_hash, device_set_epoch, recipient_ref } => {
-                let context = self.participant_context()?;
-                let hash = record_hash.clone();
-                block(self.full_runtime.clone(), move || {
-                    participant.install_enrollment(&context, &hash, device_set_epoch)
-                })
-                .await?;
-                self.with_ceremony_mut(|c| {
-                    c.phase = "locally_installed".into();
-                    c.record_hash = Some(record_hash.clone());
-                    c.record_epoch = Some(device_set_epoch);
-                    Ok(())
-                })?;
-                self.queue_channel(Payload::Installed {
+                self.apply_published(
+                    participant,
                     operation_id,
                     record_hash,
+                    device_set_epoch,
                     recipient_ref,
-                })?;
+                )
+                .await?;
             }
             Payload::Installed { operation_id, record_hash, .. } => {
                 let op = operation_id.clone();
@@ -300,6 +291,29 @@ impl PairingActor {
             _ => return Err(SdkError::PairingCode("WrongContext")),
         }
         Ok(())
+    }
+
+    async fn apply_published(
+        &mut self,
+        participant: Arc<LocalPairingParticipant>,
+        operation_id: String,
+        record_hash: String,
+        device_set_epoch: u64,
+        recipient_ref: DeviceRef,
+    ) -> Result<(), SdkError> {
+        let context = self.participant_context()?;
+        let hash = record_hash.clone();
+        block(self.full_runtime.clone(), move || {
+            participant.install_enrollment(&context, &hash, device_set_epoch)
+        })
+        .await?;
+        self.with_ceremony_mut(|c| {
+            c.phase = "locally_installed".into();
+            c.record_hash = Some(record_hash.clone());
+            c.record_epoch = Some(device_set_epoch);
+            Ok(())
+        })?;
+        self.queue_channel(Payload::Installed { operation_id, record_hash, recipient_ref })
     }
 
     pub(super) async fn publish_workflow(&mut self) -> Result<(), SdkError> {

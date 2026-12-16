@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) mod capability;
 pub(in crate::bus) mod events;
+pub(in crate::bus) mod home_node;
 pub(in crate::bus) mod qr_rendezvous;
 mod staged_resume;
 #[cfg(test)]
@@ -523,6 +524,7 @@ async fn install_new_recipient(
     if node.envelope().body.node_signing_public_key != invitation.node_key {
         return Err(SdkError::PairingCode("WrongContext"));
     }
+    home_node::save_pending_home_node(root, account_id, &node.envelope().body.node_id)?;
     let proof = FreshPairingNative::for_gateway(network, vault.clone(), gateway.clone());
     let runtime = tokio::runtime::Handle::current();
     let participant = Arc::new(LocalPairingParticipant {
@@ -603,6 +605,7 @@ pub(super) fn adopt_installed(
     state.active_account_id = Some(account_id.into());
     let account = state.accounts.get(account_id).ok_or(SdkError::CustodySetupInvalid)?;
     account.client.accept_pairing_declaration(&state.config.data_root, account_id, None)?;
+    home_node::clear_pending_home_node(&state.config.data_root, account_id);
     Ok(true)
 }
 

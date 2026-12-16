@@ -252,8 +252,9 @@ fn assert_refused_forward(
     assert_eq!(response.delivery.outcome, "rejected_security:delivery_mode_refused", "{entry}");
 }
 
-const CONTROL_FORWARD: &str = "itest HTTP operation failed: federation forward target node-a.example is local node node-a.example";
-const CONTROL_RECEIVE: &str = "itest HTTP operation failed: federation inbound target node-b.example is not local node node-a.example";
+const CONTROL_FORWARD: &str =
+    "HTTP operation failed: federation forward target node-a.example is local node node-a.example";
+const CONTROL_RECEIVE: &str = "HTTP operation failed: federation inbound target node-b.example is not local node node-a.example";
 
 fn assert_control_forward(
     entry: &str,

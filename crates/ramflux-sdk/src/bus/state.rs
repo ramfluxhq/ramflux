@@ -89,6 +89,7 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) head_refresh: super::couriers::head_refresh::RefreshState,
     pub(crate) branch_lease: super::account_runtime::branch_lease::State,
     pub(crate) layer_publish: super::couriers::layer_publish::LayerPublishState,
+    pub(crate) pairing_own_sync: super::account_runtime::pairing_own_sync::PairingOwnSyncState,
     pub(crate) mls_tick: super::dispatch::conversation_security::TickThrottle,
     pub(crate) last_command_replay: CommandReplay,
     pub(crate) client: RamfluxClient,
@@ -170,6 +171,10 @@ struct PersistedGatewayResume {
 impl LocalBusAccountState {
     pub(crate) const GATEWAY_RESUME_CHECKPOINT: &'static str = "gateway_session_resume.v1";
 
+    pub(crate) fn pairing_own_sync_blocks_head_renewal(&self) -> Result<bool, SdkError> {
+        self.pairing_own_sync.blocks_head_renewal(self.client.account_db()?)
+    }
+
     pub(crate) fn signal_task_courier(&self) {
         if let Some(wake) = &self.task_courier_wake {
             let _ = wake.try_send(());
@@ -190,6 +195,8 @@ impl LocalBusAccountState {
             head_refresh: super::couriers::head_refresh::RefreshState::default(),
             branch_lease: super::account_runtime::branch_lease::State::default(),
             layer_publish: super::couriers::layer_publish::LayerPublishState::default(),
+            pairing_own_sync:
+                super::account_runtime::pairing_own_sync::PairingOwnSyncState::default(),
             mls_tick: super::dispatch::conversation_security::TickThrottle::default(),
             last_command_replay: CommandReplay::Fresh,
             client,
@@ -261,6 +268,8 @@ impl LocalBusAccountState {
             head_refresh: super::couriers::head_refresh::RefreshState::default(),
             branch_lease: super::account_runtime::branch_lease::State::default(),
             layer_publish: super::couriers::layer_publish::LayerPublishState::default(),
+            pairing_own_sync:
+                super::account_runtime::pairing_own_sync::PairingOwnSyncState::default(),
             mls_tick: super::dispatch::conversation_security::TickThrottle::default(),
             last_command_replay: CommandReplay::Fresh,
             client,
