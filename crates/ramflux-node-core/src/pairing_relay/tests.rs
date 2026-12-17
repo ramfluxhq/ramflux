@@ -235,7 +235,7 @@ fn create_from_max(issued: &Issued, n: usize, wall: u64) -> Create {
 
 fn max_cipher_len(created: &Created, token: &str) -> usize {
     let mut lo = 16_usize;
-    let mut hi = 11_716_usize;
+    let mut hi = 16_400_usize;
     while lo < hi {
         let mid = lo.saturating_add(hi).saturating_add(1) / 2;
         if encoded_send_len(&send_cipher(created, token, 0, mid)) <= MAX_FRAME_BYTES {
@@ -843,7 +843,7 @@ fn frame_max_plus_minus(store: &mut PairingRelayStore) -> TestResult {
     let created = store.create(create_from(&issued, 26, WALL))?;
     let token = created.primary_token.clone();
     let mut lo = 16_usize;
-    let mut hi = 11_716_usize;
+    let mut hi = 16_400_usize;
     while lo < hi {
         let mid = lo.saturating_add(hi).saturating_add(1) / 2;
         if encoded_send_len(&send_cipher(&created, &token, 0, mid)) <= MAX_FRAME_BYTES {

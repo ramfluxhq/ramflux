@@ -88,8 +88,7 @@ fn primary_transfer_full_tamper_root_and_resume_binding() -> TestResult {
     let mut stage = db.create_full_stage_for_test(record, 604_900)?;
     let mut altered = manifest.clone();
     altered.manifest.chunks_root = h(99);
-    altered.source_signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&altered.manifest.signing_bytes()?, [7; 32]);
+    altered.source_signature = super::hybrid_sign(&altered.manifest.signing_bytes()?, 7)?;
     assert!(
         stage.retain_forward_manifest(&altered, &manifest.manifest.families).is_err(),
         "test: signed replacement root escaped the frozen manifest commitment"

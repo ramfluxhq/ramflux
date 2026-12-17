@@ -11,8 +11,12 @@ fn known_account(root: &Path, vault: &TestVault) -> TestResult<(BornAccount, Zer
     let phrase = RecoveryPhrase::from_entropy(&[0; 32])?;
     let master = MasterKey::from_phrase(&phrase)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([2; 32]));
-    let branch =
-        ramflux_crypto::create_device_branch(&input.principal_id, &input.device_id, 1, [3; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(
+        &input.principal_id,
+        &input.device_id,
+        1,
+        [3; 32],
+    );
     let now = crate::custody::network_now()?;
     let record = ramflux_crypto::custody::create_genesis(
         &master,

@@ -104,7 +104,7 @@ fn enroll_phone(
     now: u64,
 ) -> TestResult<Envelope<DeviceSet>> {
     let signer = primary(fixture)?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &current.body.principal_id,
         "phone",
         1,
@@ -119,8 +119,7 @@ fn enroll_phone(
         .clone();
     certificate.device_id = "phone".into();
     certificate.device_epoch = 1;
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(&agreement.public);
     certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
@@ -430,7 +429,7 @@ fn pins_refuse_rollback_fork_resurrection_and_key_rollback() -> TestResult {
         body.device_set_epoch = ramflux_protocol::custody::encode_epoch(range, revision + 1)?;
         body.previous_record_hash = Some(ramflux_protocol::custody::object_hash(&base)?);
         body.issued_at += 1;
-        let replacement = ramflux_crypto::create_device_branch(
+        let replacement = ramflux_crypto::create_custody_device_branch(
             &base.body.principal_id,
             &body.devices[0].device_id,
             body.devices[0].device_epoch,
@@ -438,8 +437,7 @@ fn pins_refuse_rollback_fork_resurrection_and_key_rollback() -> TestResult {
         );
         let mut certificate =
             body.devices[0].branch_certificate.as_ref().ok_or("test: certificate")?.body.clone();
-        certificate.branch_signing_public_key =
-            ramflux_protocol::encode_base64url(replacement.signing_key.verifying_key().as_bytes());
+        certificate.branch_signing_public_key = replacement.hybrid_public_key()?;
         certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
         let (signing, agreement) = ramflux_crypto::device_key_commitments(
             &certificate.branch_signing_public_key,

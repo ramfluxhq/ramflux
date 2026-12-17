@@ -149,9 +149,9 @@ fn pairing_abi_callback_shutdown_drains_host_use_and_discards_late_input() -> Te
         "test: shutdown returned with a host callback active"
     );
     assert!(
-        matches!(provider.provide(&metadata(root.path(), "unlock")?)?, CredentialOutcome::Refused)
-            && entered.try_recv().is_err(),
-        "test: stopped provider called host again"
+        matches!(provider.provide(&metadata(root.path(), "unlock")?)?, CredentialOutcome::Refused),
+        "test: stopped provider returned input after shutdown"
     );
+    assert!(entered.try_recv().is_err(), "test: stopped provider called host again");
     Ok(())
 }

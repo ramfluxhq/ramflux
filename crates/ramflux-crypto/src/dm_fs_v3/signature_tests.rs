@@ -179,12 +179,7 @@ fn native_prekey_signer_contract(signer: &dyn NativePrekeySigner, debug: &str) -
 }
 #[test]
 fn dm_fs_v3_all_native_prekey_signers_share_contract() -> Result {
-    let branch = crate::DeviceBranch {
-        principal_id: "fixture-principal".into(),
-        device_id: "fixture-device".into(),
-        device_epoch: 1,
-        signing_key: SigningKey::from_bytes(&[14; 32]),
-    };
+    let branch = crate::create_device_branch("fixture-principal", "fixture-device", 1, [14; 32]);
     let deterministic = DeterministicSigner(SigningKey::from_bytes(&[14; 32]));
     native_prekey_signer_contract(&branch, &format!("{branch:?}"))?;
     native_prekey_signer_contract(&deterministic, &format!("{deterministic:?}"))?;

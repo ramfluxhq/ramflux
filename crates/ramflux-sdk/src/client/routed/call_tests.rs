@@ -53,12 +53,20 @@ fn signed(sender: &Fixture, mut c: CallControl) -> Result<CallControl, SdkError>
         let created_at = u64::try_from(c.created_at).map_err(|_| invalid("test: call clock"))?;
         let entropy = ramflux_crypto::random_32()?;
         let reference = entropy.get(..16).ok_or_else(|| invalid("test: call reference entropy"))?;
+        let (signature_alg, signing_key_id) = if branch.is_custody() {
+            (
+                ramflux_protocol::WakeSignatureAlg::Ed25519MlDsa65,
+                ramflux_crypto::device_signing_key_commitment(
+                    branch.hybrid_public_key_bytes()?.as_slice(),
+                ),
+            )
+        } else {
+            (ramflux_protocol::WakeSignatureAlg::Ed25519, branch.public_key_base64url())
+        };
         let body = ramflux_protocol::CallIntentV1 {
             version: 1,
-            signing_key_id: ramflux_protocol::encode_base64url(
-                branch.signing_key.verifying_key().to_bytes(),
-            ),
-            signature_alg: ramflux_protocol::WakeSignatureAlg::Ed25519,
+            signing_key_id,
+            signature_alg,
             audience: ramflux_protocol::GATEWAY_CALL_INTENT_AUDIENCE.into(),
             sender_device: sender.client.call_device_identity(&c.caller)?.storage_key().into(),
             sender_epoch: branch.device_epoch,

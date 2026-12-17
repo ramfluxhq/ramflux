@@ -717,9 +717,7 @@ mod tests {
         let inbound_start = GatewayFederatedDeliverRequest {
             source_identity: setup.caller.target.clone(),
             source_epoch: 1,
-            source_branch_public_key: ramflux_protocol::encode_base64url(
-                setup.caller.branch.signing_key.verifying_key().to_bytes(),
-            ),
+            source_branch_public_key: setup.caller.branch.public_key_base64url(),
             outcome: "offline_queued".to_owned(),
             target_delivery_id: setup.target.target.clone(),
             inbox_seq: Some(11),
@@ -805,9 +803,7 @@ mod tests {
         let inbound_answer = GatewayFederatedDeliverRequest {
             source_identity: setup.target.target.clone(),
             source_epoch: 1,
-            source_branch_public_key: ramflux_protocol::encode_base64url(
-                setup.target.branch.signing_key.verifying_key().to_bytes(),
-            ),
+            source_branch_public_key: setup.target.branch.public_key_base64url(),
             outcome: "online".to_owned(),
             target_delivery_id: setup.caller.target.clone(),
             inbox_seq: Some(12),

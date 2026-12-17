@@ -74,7 +74,7 @@ impl FullSourceDeltaDraft {
         let signed =
             SourceManifest { manifest: self.manifest.clone(), source_signature: signature };
         signed.validate().map_err(|_| wrong())?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &signed.manifest.signing_bytes().map_err(|_| wrong())?,
             &signed.source_signature,
             &self.branch_key,

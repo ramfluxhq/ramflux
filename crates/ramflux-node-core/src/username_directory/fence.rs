@@ -8,7 +8,7 @@ mod refusal;
 
 const LEASE_MILLIS: u64 = 10_000;
 const CALL_MILLIS: u64 = 10_000;
-const MAX_RESPONSE_BYTES: usize = 8192;
+const MAX_RESPONSE_BYTES: usize = 16384;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

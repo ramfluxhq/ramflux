@@ -143,8 +143,8 @@
     "wire_schema.json": "a44de4832ada154138e3b23d5640279d3e3602095596bb407bc3f43c1c644b79",
     "wire_vectors.json": "c4e40872046cd30b8f4e087b909c9e67838ea8c57734eb85c8d881c2cba1384a",
     "crypto_vectors.json": "9b6b769441dd4f9e0b28c4049309cec7339fe745cfec9b97076004e44020406a",
-    "custody_vectors.json": "04cd0212ec5227bf6fc858f64f5c9dd4e7a5cc0ea0c2bfcebe05fd7604fd59bf",
-    "custody_live_vectors.json": "ad86a1d26b412963044527e3266e0aedd09d2ffe44d7de2ecb766141fd981b99",
+    "custody_vectors.json": "f6cd5400519bbd8ecb98fa3123d4384a152ab4693a1df90ce0083bef7bcbd2a0",
+    "custody_live_vectors.json": "0a9c1a7d0b5843c796084e8b5e9124d5c73456db0313f7c7cc0625a0397444a2",
     "oracle_requirements.txt": "c09fe6a6062d35797729ef474ffce91a70eb0e25f6fafffd64064fc31cbd29a0"
   },
   "coverage": {

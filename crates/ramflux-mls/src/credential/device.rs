@@ -4,24 +4,23 @@
 //! `0xF0D1` device credential, version 2.
 //!
 //! TLS-style encoding `{version = 2, account_anchor<V>, device_id<V>, device_epoch u64,
-//! device_set_epoch u64, device_signing_pk[32], cert_sig[64], device_chain<V>}`. The
-//! `device_chain` (rule V1, at most 4 KiB) is the master and branch certificate pair that ties
+//! device_set_epoch u64, device_signing_pk[1984], cert_sig[3373], device_chain<V>}`. The
+//! `device_chain` (rule V1, at most 24 KiB) is the master and branch certificate pair that ties
 //! the device key to the account anchor; it is verified purely (`ramflux_crypto::custody::
 //! verify_device_chain`: no clock, no directory). The device record itself is not in the
 //! credential: freshness (lease, revocation) is looked up through the directory-path
 //! [`DeviceAuthority`] (`authority.rs`), only where rule V allows a local check. `cert_sig` is
-//! the device (branch) signing key's Ed25519 signature
+//! the device (branch) signing key's composite hybrid (`Ed25519 + ML-DSA-65`) signature
 //! over `MLS_LEAF_CERT_V2 || u16 suite || leaf_signature_key || u16 len || anchor || u16 len ||
 //! device_id || u64 device_epoch` (the two variable fields are length-prefixed so the message is
 //! unambiguous), which binds the credential to exactly one leaf key and one device.
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use openmls::prelude::{Credential, CredentialType};
 use ramflux_crypto::custody::{
-    DeviceChainCapability, device_chain_principal_kind, verify_device_chain,
+    DeviceChainCapability, HybridVerifyingKey, device_chain_principal_kind, verify_device_chain,
 };
 use ramflux_protocol::PrincipalKind;
-use ramflux_protocol::custody::DeviceRef;
+use ramflux_protocol::custody::{DeviceRef, HYBRID_PUBLIC_KEY_BYTES, HYBRID_SIGNATURE_BYTES};
 use ramflux_protocol::decode_base64url;
 use ramflux_protocol::domain::{DEVICE_SIGNING_KEY_COMMITMENT, MLS_LEAF_CERT_V2};
 use tls_codec::{DeserializeBytes, Serialize, VLBytes};
@@ -41,7 +40,7 @@ pub trait DeviceCertSigner: Send + Sync {
     ///
     /// # Errors
     /// The key is unavailable or signing failed.
-    fn sign_cert(&self, message: &[u8]) -> Result<[u8; 64], MlsError>;
+    fn sign_cert(&self, message: &[u8]) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>, MlsError>;
 }
 
 /// The own device identity, issued by the account (part 0b).
@@ -54,8 +53,8 @@ pub struct DeviceIdentity {
     pub device_epoch: u64,
     /// Epoch of the device-set record the credential is built from.
     pub device_set_epoch: u64,
-    /// Device (branch) signing public key.
-    pub device_signing_pk: [u8; 32],
+    /// Device (branch) composite hybrid signing public key.
+    pub device_signing_pk: Box<[u8; HYBRID_PUBLIC_KEY_BYTES]>,
     /// Encoded V1 device chain (`ramflux_crypto::custody::encode_device_chain`).
     pub device_chain: Vec<u8>,
     /// Signer for the leaf certificate.
@@ -68,8 +67,8 @@ pub(crate) struct DeviceCredential {
     pub(crate) device_id: String,
     pub(crate) device_epoch: u64,
     pub(crate) device_set_epoch: u64,
-    pub(crate) device_signing_pk: [u8; 32],
-    pub(crate) cert_sig: [u8; 64],
+    pub(crate) device_signing_pk: Box<[u8; HYBRID_PUBLIC_KEY_BYTES]>,
+    pub(crate) cert_sig: Box<[u8; HYBRID_SIGNATURE_BYTES]>,
     pub(crate) device_chain: Vec<u8>,
 }
 
@@ -111,8 +110,8 @@ impl DeviceCredential {
         out.extend_from_slice(&vl(self.device_id.as_bytes())?);
         out.extend_from_slice(&self.device_epoch.to_be_bytes());
         out.extend_from_slice(&self.device_set_epoch.to_be_bytes());
-        out.extend_from_slice(&self.device_signing_pk);
-        out.extend_from_slice(&self.cert_sig);
+        out.extend_from_slice(self.device_signing_pk.as_slice());
+        out.extend_from_slice(self.cert_sig.as_slice());
         out.extend_from_slice(&vl(&self.device_chain)?);
         Ok(out)
     }
@@ -127,8 +126,8 @@ impl DeviceCredential {
         let (device_id, rest) = take_vl(rest)?;
         let (device_epoch, rest) = take_array::<8>(rest)?;
         let (device_set_epoch, rest) = take_array::<8>(rest)?;
-        let (device_signing_pk, rest) = take_array::<32>(rest)?;
-        let (cert_sig, rest) = take_array::<64>(rest)?;
+        let (device_signing_pk, rest) = take_boxed_array::<HYBRID_PUBLIC_KEY_BYTES>(rest)?;
+        let (cert_sig, rest) = take_boxed_array::<HYBRID_SIGNATURE_BYTES>(rest)?;
         let (device_chain, rest) = take_vl(rest)?;
         if device_chain.len() > MAX_DEVICE_CHAIN_BYTES {
             return Err(reject("device chain exceeds its byte budget"));
@@ -163,7 +162,7 @@ impl DeviceCredential {
             device_id: self.device_id.clone(),
             device_epoch: self.device_epoch,
             device_set_epoch: self.device_set_epoch,
-            device_signing_pk: self.device_signing_pk,
+            device_signing_pk: self.device_signing_pk.clone(),
             leaf_sig_pk: *leaf_signature_key,
             principal_kind,
             kp_hash: None,
@@ -189,6 +188,14 @@ fn take_array<const N: usize>(input: &[u8]) -> Result<([u8; N], &[u8]), MlsError
     Ok((array, rest))
 }
 
+fn take_boxed_array<const N: usize>(input: &[u8]) -> Result<(Box<[u8; N]>, &[u8]), MlsError> {
+    let (head, rest) =
+        input.split_at_checked(N).ok_or_else(|| reject("truncated device credential"))?;
+    let mut boxed = Box::new([0_u8; N]);
+    boxed.copy_from_slice(head);
+    Ok((boxed, rest))
+}
+
 /// Build the own credential for a fresh leaf signature key.
 ///
 /// # Errors
@@ -210,7 +217,7 @@ pub fn issue(
         device_id: identity.device_id.clone(),
         device_epoch: identity.device_epoch,
         device_set_epoch: identity.device_set_epoch,
-        device_signing_pk: identity.device_signing_pk,
+        device_signing_pk: identity.device_signing_pk.clone(),
         cert_sig,
         device_chain: identity.device_chain.clone(),
     }
@@ -243,14 +250,10 @@ pub(crate) fn verify(
     leaf_signature_key: &[u8; 32],
 ) -> Result<VerifiedMember, MlsError> {
     let credential = DeviceCredential::decode(content)?;
-    let signing_key = VerifyingKey::from_bytes(&credential.device_signing_pk)
+    let signing_key = HybridVerifyingKey::from_bytes(credential.device_signing_pk.as_slice())
         .map_err(|_| reject("device signing key"))?;
-    if signing_key.is_weak() {
-        return Err(reject("weak device signing key"));
-    }
-    let signature = Signature::from_bytes(&credential.cert_sig);
     signing_key
-        .verify_strict(
+        .verify(
             &cert_message(
                 DEFAULT_SUITE_CODE,
                 leaf_signature_key,
@@ -258,7 +261,7 @@ pub(crate) fn verify(
                 &credential.device_id,
                 credential.device_epoch,
             ),
-            &signature,
+            credential.cert_sig.as_slice(),
         )
         .map_err(|_| reject("leaf certificate signature"))?;
     let chain = verify_device_chain(
@@ -305,7 +308,7 @@ fn verify_directory(
     }
     let commitment = ramflux_crypto::blake3_256_base64url(
         DEVICE_SIGNING_KEY_COMMITMENT,
-        &credential.device_signing_pk,
+        credential.device_signing_pk.as_slice(),
     );
     if entry.signing_key_commitment != commitment {
         return Err(reject("device signing key does not match its commitment"));

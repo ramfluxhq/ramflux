@@ -163,10 +163,10 @@ impl HomeService {
         let root = call.history.home.record.account_anchor();
         let _permit = self.budgets.acquire(root)?;
         self.client.verify_history(root, &call.history)?;
-        let master = ramflux_crypto::verifying_key_from_base64url(
+        let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
             &call.history.home.authority.record.body.master_certificate.body.master_public_key,
         )?;
-        if ramflux_crypto::identity_root_commitment(&master) != *root {
+        if ramflux_crypto::custody::root_commitment(&master) != *root {
             return refuse("username master/root mismatch");
         }
         self.directory.enrol(root)?;
@@ -235,7 +235,7 @@ impl HomeService {
                 directory::CheckpointError::Directory(w::DirectoryCode::InvalidProfile).into()
             );
         }
-        let master = ramflux_crypto::verifying_key_from_base64url(
+        let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
             &native.master_certificate.body.master_public_key,
         )?;
         let operation_id = operation.body.operation_id.clone();

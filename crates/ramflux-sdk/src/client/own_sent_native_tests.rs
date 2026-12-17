@@ -27,7 +27,7 @@ async fn native_own_sent_admission_tracks_enrollment_scope_and_revocation() -> T
     let now = crate::custody::network_now()?;
     let current =
         ramflux_crypto::custody::verify_record(&native.publication.record, now, None, None)?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &own.manifest.principal_id,
         "sibling",
         1,
@@ -41,8 +41,7 @@ async fn native_own_sent_admission_tracks_enrollment_scope_and_revocation() -> T
         .body
         .clone();
     certificate.device_id = "sibling".into();
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(agreement.public);
     certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);

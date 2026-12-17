@@ -34,6 +34,17 @@ pub(super) fn unix_now() -> i64 {
     i64::try_from(ramflux_node_core::now_unix_seconds()).unwrap_or(i64::MAX)
 }
 
+fn sign_for_runtime(runtime: &crate::GatewaySessionRuntime, bytes: &[u8]) -> String {
+    let seed = signing_seed(runtime);
+    if runtime.branch_public_key.len() == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&seed)
+            .sign_infallible_base64url(bytes)
+    } else {
+        ramflux_crypto::sign_canonical_bytes_with_seed(bytes, seed)
+    }
+}
+
 /// A correctly signed ephemeral submit from the fixture session; `change` edits the envelope
 /// before it is signed, `tamper` edits the finished frame.
 pub(crate) fn submit(
@@ -56,10 +67,8 @@ pub(crate) fn submit(
         );
     });
     change(&mut envelope);
-    envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?,
-        signing_seed(runtime),
-    );
+    envelope.signed.signature =
+        sign_for_runtime(runtime, &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?);
     let signed_request = signed_request_for(runtime, &envelope, now)?;
     Ok(ramflux_node_core::GatewaySubmitFrame {
         call_context: None,
@@ -84,7 +93,8 @@ fn signed_request_for(
         ramflux_protocol::domain::ENVELOPE,
         &ramflux_protocol::canonical_json_bytes(envelope)?,
     );
-    resign_with(&mut request, signing_seed(runtime))?;
+    request.signed.signature =
+        sign_for_runtime(runtime, &ramflux_protocol::signed_bytes(&request)?);
     Ok(request)
 }
 

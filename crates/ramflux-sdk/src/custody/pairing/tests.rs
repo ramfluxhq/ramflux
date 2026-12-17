@@ -517,7 +517,8 @@ fn identity(device: &str, primary: bool, with_master: bool) -> PairingIdentity {
             device_id: device.into(),
             device_epoch: 1,
         },
-        master_public_key: with_master.then(|| encode_base64url([3u8; 32])),
+        master_public_key: with_master
+            .then(|| encode_base64url([3u8; ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES])),
         base_record_hash: encode_base64url([2u8; 32]),
         base_epoch: 1,
         is_primary: primary,

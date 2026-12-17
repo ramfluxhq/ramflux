@@ -27,7 +27,7 @@ use super::{
 use crate::SdkError;
 use crate::custody::memory_vault::MemoryPrimaryVault;
 use crate::custody::{AgentDecisionSigning, PrimaryVault};
-use ramflux_crypto::create_device_branch_from_seed;
+use ramflux_crypto::create_custody_device_branch_from_seed;
 use ramflux_crypto::custody::{
     CooperativeTransferInput, MasterKey, SelfSigningKey, cooperative_transfer_preserving_devices,
     verify_record,
@@ -152,7 +152,7 @@ fn new_primary(
     seeds[..32].copy_from_slice(&SIBLING_SIGNING_SEED);
     seeds[32..].copy_from_slice(&SIBLING_AGREEMENT_SEED);
     vault.store_branch(&branch_ref, &seeds)?;
-    let branch = create_device_branch_from_seed(
+    let branch = create_custody_device_branch_from_seed(
         HUMAN_PRINCIPAL,
         SIBLING_DEVICE,
         1,
@@ -165,7 +165,7 @@ fn new_primary(
         primary_ref,
         branch_ref,
         primary_public: successor.public_key(),
-        branch_public: encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+        branch_public: branch.hybrid_public_key()?,
         device: desktop_ref(fixture, SIBLING_DEVICE),
         store,
         _dir: dir,

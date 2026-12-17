@@ -220,7 +220,7 @@ impl Endpoint {
             b"ramflux.identity.custody_signed_prekey.v1",
         ));
         let signed = ramflux_crypto::X25519KeyPair::from_seed(*signed_seed);
-        let bundle = ramflux_crypto::create_prekey_bundle(
+        let bundle = ramflux_crypto::create_custody_prekey_bundle(
             &branch,
             &agreement,
             "custody-prekey-v1",

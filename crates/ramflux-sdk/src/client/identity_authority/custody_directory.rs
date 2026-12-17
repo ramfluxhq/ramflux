@@ -748,10 +748,7 @@ pub(super) fn verify_native_material(
         {
             return Err(invalid("custody prekey or delivery binding mismatch"));
         }
-        ramflux_crypto::verify_prekey_bundle(
-            &ramflux_crypto::verifying_key_from_base64url(&cert.branch_signing_public_key)?,
-            &bundle,
-        )?;
+        ramflux_crypto::verify_custody_prekey_bundle(&cert.branch_signing_public_key, &bundle)?;
     }
     Ok(())
 }

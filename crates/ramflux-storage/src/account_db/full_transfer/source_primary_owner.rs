@@ -6,7 +6,7 @@ use super::FullTransferStage;
 use crate::StorageError;
 use ramflux_protocol::custody::{DeviceSet, Envelope, object_hash};
 use rusqlite::OptionalExtension as _;
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS source_primary_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),primary_ref TEXT NOT NULL CHECK(length(primary_ref)=43),old_self_key TEXT NOT NULL CHECK(length(old_self_key)=43));";
+pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS source_primary_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),primary_ref TEXT NOT NULL CHECK(length(primary_ref)=43),old_self_key TEXT NOT NULL CHECK(length(old_self_key)=2646));";
 fn wrong() -> StorageError {
     StorageError::PairingField("WrongContext")
 }
@@ -46,7 +46,8 @@ impl FullTransferStage<'_> {
         }
         super::stage::raw32(reference)?;
         let public = base.body.master_certificate.body.self_signing_public_key.clone();
-        super::stage::raw32(&public)?;
+        ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&public)
+            .map_err(|_| wrong())?;
         self.connection.execute(
             "INSERT INTO source_primary_owner VALUES(1,?1,?2) ON CONFLICT(singleton) DO NOTHING",
             rusqlite::params![reference, public],
@@ -82,7 +83,8 @@ impl FullTransferStage<'_> {
             .optional()?;
         if let Some(owner) = &owner {
             super::stage::raw32(&owner.reference)?;
-            super::stage::raw32(&owner.public_key)?;
+            ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&owner.public_key)
+                .map_err(|_| wrong())?;
         }
         Ok(owner)
     }
@@ -109,7 +111,8 @@ impl crate::AccountDb {
             |row| Ok((row.get(0)?, FullSourcePrimaryOwner {reference:row.get(1)?,public_key:row.get(2)?})),
         )?;
         super::stage::raw32(&owner.reference)?;
-        super::stage::raw32(&owner.public_key)?;
+        ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&owner.public_key)
+            .map_err(|_| wrong())?;
         let source: ramflux_protocol::custody::DeviceRef = ramflux_protocol::parse_i_json(&source)?;
         if let Some(adoption) = self.pairing_adoption()? {
             let local: ramflux_protocol::custody::DeviceRef =

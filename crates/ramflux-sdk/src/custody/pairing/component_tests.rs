@@ -1097,13 +1097,8 @@ fn assert_foreign_census_refused(
             &manifest.manifest.account_anchor,
             &manifest.manifest.source_ref,
         )?;
-        foreign_census.source_signature = ramflux_protocol::encode_base64url(
-            ed25519_dalek::Signer::sign(
-                &branch.signing.signing_key,
-                &foreign_census.manifest.signing_bytes()?,
-            )
-            .to_bytes(),
-        );
+        foreign_census.source_signature =
+            branch.signing.sign_hybrid(&foreign_census.manifest.signing_bytes()?)?;
     }
     assert!(
         matches!(

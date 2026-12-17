@@ -4,7 +4,10 @@
 //! Reach signatures bind a certified primary, exact authority head and monotonic revision.
 use crate::{
     CryptoError,
-    custody::{SelfSigningKey, VerifiedRecord},
+    custody::{
+        HybridVerifyingKey, SelfSigningKey, VerifiedRecord, root_commitment,
+        verify_hybrid_signature,
+    },
 };
 use ramflux_protocol::{
     account_reach::{REACH_POLICY_DOMAIN, ReachPolicy, ReachPolicyBody},
@@ -20,19 +23,19 @@ pub fn verify_reach_policy(
 ) -> Result<(), CryptoError> {
     let body = &policy.body;
     let certificate = &authority.body.master_certificate;
-    let master = crate::verifying_key_from_base64url(&certificate.body.master_public_key)?;
-    if crate::identity_root_commitment(&master) != authority.body.account_anchor
+    let master = HybridVerifyingKey::from_base64url(&certificate.body.master_public_key)?;
+    if root_commitment(&master) != authority.body.account_anchor
         || certificate.body.account_anchor != authority.body.account_anchor
         || certificate.body.principal_id != authority.body.principal_id
     {
         return Err(CryptoError::IdentityAuthority("reach master mismatch"));
     }
-    crate::verify_canonical_signature(
+    verify_hybrid_signature(
         &signing_bytes(ramflux_protocol::domain::CUSTODY_MASTER_CERTIFICATE, &certificate.body)?,
         &certificate.signature,
         &certificate.body.master_public_key,
     )?;
-    crate::verify_canonical_signature(
+    verify_hybrid_signature(
         &signing_bytes(ramflux_protocol::domain::SIGNED_DEVICE_SET_V3, &authority.body)?,
         &authority.signature,
         &certificate.body.self_signing_public_key,
@@ -58,7 +61,7 @@ pub fn verify_reach_policy(
     {
         return Err(CryptoError::IdentityAuthority("invalid reach operation"));
     }
-    crate::verify_canonical_signature(
+    verify_hybrid_signature(
         &signing_bytes(REACH_POLICY_DOMAIN, body)?,
         &policy.signature,
         &authority.body.master_certificate.body.self_signing_public_key,
@@ -79,10 +82,7 @@ impl SelfSigningKey {
             return Err(CryptoError::IdentityAuthority("reach signer mismatch"));
         }
         let policy = Envelope {
-            signature: crate::sign_canonical_bytes_with_seed(
-                &signing_bytes(REACH_POLICY_DOMAIN, &body)?,
-                *self.vault_seed(),
-            ),
+            signature: self.sign_bytes(&signing_bytes(REACH_POLICY_DOMAIN, &body)?)?,
             body,
         };
         verify_reach_policy(&policy, authority)?;

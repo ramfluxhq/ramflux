@@ -121,6 +121,11 @@ pub const CUSTODY_PAIRING_CHANNEL_RESPONDER: &str = "ramflux.identity.pairing.ch
 pub const CUSTODY_PAIRING_EMOJI_SUITE: &str = "ramflux.identity.pairing.sas_emoji.v1";
 /// HKDF label of the 32-byte hybrid transfer PSK; the same bytes are the `AuthPSK` `psk_id`.
 pub const CUSTODY_PAIRING_TRANSFER_PSK: &str = "ramflux.identity.pairing.transfer_psk.v1";
+pub const ROOT_PUBLIC_KEY_COMMITMENT_V2: &str = "ramflux.identity.root_public_key.commitment.v2";
+pub const CUSTODY_HYBRID_SIG_ED25519: &str = "ramflux.custody.hybrid_sig.ed25519.v1";
+pub const CUSTODY_HYBRID_SIG_MLDSA65: &str = "ramflux.custody.hybrid_sig.mldsa65.v1";
+pub const CUSTODY_HYBRID_SIG_PK_BIND: &str = "ramflux.custody.hybrid_sig.pk_bind.v1";
+pub const CUSTODY_HYBRID_SIG_MSG: &str = "ramflux.custody.hybrid_sig.msg.v1";
 pub const CUSTODY_TRANSFER_HPKE_INFO: &str = "ramflux.identity.transfer.hpke_info.v1";
 pub const CUSTODY_TRANSFER_AAD: &str = "ramflux.identity.transfer.aad.v1";
 pub const CUSTODY_TRANSFER_HPKE: &str = "ramflux.identity.transfer.hpke.v1";
@@ -217,7 +222,7 @@ pub const LG_ELECT_V1: &str = "rf-lg-elect-v1";
 /// Large-group session open (`rf-lg-open-v1`) tag.
 pub const LG_OPEN_V1: &str = "rf-lg-open-v1";
 
-pub const ALL: [&str; 173] = [
+pub const ALL: [&str; 178] = [
     EVENT,
     TASK_EVENT,
     ENVELOPE,
@@ -391,6 +396,11 @@ pub const ALL: [&str; 173] = [
     LG_ELECT_V1,
     LG_OPEN_V1,
     CUSTODY_PAIRING_TRANSFER_PSK,
+    ROOT_PUBLIC_KEY_COMMITMENT_V2,
+    CUSTODY_HYBRID_SIG_ED25519,
+    CUSTODY_HYBRID_SIG_MLDSA65,
+    CUSTODY_HYBRID_SIG_PK_BIND,
+    CUSTODY_HYBRID_SIG_MSG,
 ];
 
 pub const USERNAME_BINDING: &str = "ramflux.identity.username_binding.v1";

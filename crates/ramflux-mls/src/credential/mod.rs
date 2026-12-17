@@ -101,8 +101,8 @@ pub struct VerifiedMember {
     pub device_epoch: u64,
     /// Device-set epoch the credential was built at.
     pub device_set_epoch: u64,
-    /// The device signing (branch) public key the credential carries.
-    pub device_signing_pk: [u8; 32],
+    /// The device signing (branch) composite hybrid public key the credential carries.
+    pub device_signing_pk: Box<[u8; ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES]>,
     /// The leaf signature key the credential is bound to.
     pub leaf_sig_pk: [u8; 32],
     /// `principal_kind` of the device chain's master certificate (the AI marker).

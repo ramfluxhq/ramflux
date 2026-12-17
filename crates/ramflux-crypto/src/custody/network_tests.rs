@@ -78,7 +78,7 @@ fn proof(mode: BindingMode) -> TestResult<Envelope<BranchProofV3>> {
         body.devices[0].branch_certificate.as_ref().ok_or("branch")?,
     )?;
     Ok(sign_branch_proof_v3(
-        &crate::create_device_branch("vector.example", "primary", 1, [3; 32]),
+        &crate::create_custody_device_branch("vector.example", "primary", 1, [3; 32]),
         BranchProofV3 {
             schema: domain::BRANCH_PROOF_V3.into(),
             version: 3,

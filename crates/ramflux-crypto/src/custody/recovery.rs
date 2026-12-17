@@ -60,10 +60,10 @@ pub fn recover_primary(
     certificate.issued_at = input.issued_at;
     certificate.cert_id = input.master_cert_id;
     let certificate = master.certify(certificate)?;
-    let signing = ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    let signing = branch.hybrid_public_key()?;
     let agreement_public = ramflux_protocol::encode_base64url(agreement.public);
     let (signing_key_commitment, agreement_key_commitment) =
-        crate::device_key_commitments(&signing, &agreement_public)?;
+        super::device_key_commitments(&signing, &agreement_public)?;
     let branch_certificate = primary.certify_branch(BranchCertificate {
         schema: ramflux_protocol::domain::CUSTODY_BRANCH_CERTIFICATE.into(),
         version: 1,
@@ -117,13 +117,10 @@ pub fn recover_primary(
         checkpoint.device_set_epoch = body.device_set_epoch;
         checkpoint.previous_checkpoint_hash = Some(object_hash(previous_checkpoint)?);
         checkpoint.issued_at = input.issued_at;
-        let signature = crate::sign_canonical_bytes_with_seed(
-            &ramflux_protocol::custody::signing_bytes(
-                ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT,
-                &checkpoint,
-            )?,
-            *primary.vault_seed(),
-        );
+        let signature = primary.sign_bytes(&ramflux_protocol::custody::signing_bytes(
+            ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT,
+            &checkpoint,
+        )?)?;
         body.revoked_device_checkpoint = Some(Envelope { body: checkpoint, signature });
     }
     primary.sign_record(body)

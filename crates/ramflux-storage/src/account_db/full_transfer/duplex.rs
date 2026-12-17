@@ -148,7 +148,7 @@ impl FullTransferStage<'_> {
         if raw32(manifest_chain_hash)? != chain {
             return Err(wrong());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &forward.data_verified_signing_bytes().map_err(|_| wrong())?,
             signature,
             &record.grant.branch_keys.destination,
@@ -231,7 +231,7 @@ impl FullTransferStage<'_> {
             if let Some(prior) = &previous {
                 member.verify_predecessor(prior).map_err(|_| wrong())?;
             }
-            ramflux_crypto::verify_canonical_signature(
+            ramflux_crypto::custody::verify_hybrid_signature(
                 &member.manifest.signing_bytes().map_err(|_| wrong())?,
                 &member.source_signature,
                 &record.grant.branch_keys.source,

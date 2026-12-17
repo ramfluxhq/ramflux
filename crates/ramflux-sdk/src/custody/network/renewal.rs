@@ -76,9 +76,7 @@ impl CustodyConnection<ramflux_transport::GatewayTcpTlsStream> {
                 &candidate.record.body.principal_id,
                 primary,
             )?;
-            if ramflux_protocol::encode_base64url(
-                credentials.signing.signing_key.verifying_key().to_bytes(),
-            ) != certificate.branch_signing_public_key
+            if credentials.signing.hybrid_public_key()? != certificate.branch_signing_public_key
                 || ramflux_protocol::encode_base64url(credentials.agreement.public)
                     != certificate.agreement_identity_public_key
             {

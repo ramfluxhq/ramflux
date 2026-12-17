@@ -218,7 +218,7 @@ fn same_root_senders(
     let primary = vault.primary_for_public_key(
         &account.record().body.master_certificate.body.self_signing_public_key,
     )?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &account.record().body.principal_id,
         "sibling",
         1,
@@ -235,8 +235,7 @@ fn same_root_senders(
         .ok_or("certificate")?;
     certificate.device_id = "sibling".into();
     certificate.device_epoch = 1;
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key = ramflux_protocol::encode_base64url(
         ramflux_crypto::X25519KeyPair::from_seed([42; 32]).public,
     );

@@ -110,7 +110,7 @@ impl FullTransferStage<'_> {
         if encode_base64url(chain.finish().map_err(|_| wrong())?) != *manifest_chain_hash {
             return Err(wrong());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &packet.data_verified_signing_bytes().map_err(|_| wrong())?,
             signature,
             &record.grant.branch_keys.destination,

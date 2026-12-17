@@ -725,9 +725,7 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
             .and_then(|device| device.branch_certificate.as_ref())
             .ok_or_else(invalid)?;
         if certificate.body.branch_signing_public_key
-            != ramflux_protocol::encode_base64url(
-                self.credentials.signing.signing_key.verifying_key().to_bytes(),
-            )
+            != self.credentials.signing.hybrid_public_key()?
         {
             return Err(binding_refused("prove", "branch_key"));
         }

@@ -373,7 +373,7 @@ impl RamfluxClient {
         } else {
             0
         };
-        let maximum = 2 * 1024 * 1024 + reserve;
+        let maximum = 4 * 1024 * 1024 + reserve;
         if serde_json::to_vec(&history)?.len() > maximum {
             return Err(crate::task_refusal::refused(
                 crate::TaskRefusalCode::TaskQuotaExhausted,

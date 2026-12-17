@@ -7,7 +7,12 @@ use crate::prelude::*;
 /// Checks immutable signature encoding independently of a possibly incomplete directory cache.
 pub(crate) fn wire_signature_error(entry: &GatewayInboxEntry) -> Option<SdkError> {
     match ramflux_protocol::decode_base64url(&entry.envelope.signed.signature) {
-        Ok(bytes) if bytes.len() == 64 => None,
+        Ok(bytes)
+            if bytes.len() == 64
+                || bytes.len() == ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES =>
+        {
+            None
+        }
         Ok(bytes) => {
             Some(SdkError::Crypto(ramflux_crypto::CryptoError::InvalidSignatureLength(bytes.len())))
         }

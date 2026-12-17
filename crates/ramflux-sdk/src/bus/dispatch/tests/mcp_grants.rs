@@ -588,9 +588,7 @@ fn sign_test_remote_grant(
     LocalBusMcpApprovalGrantRequest {
         approval_id: approval.approval_id,
         signed_by_device_id: branch.device_id.clone(),
-        signer_public_key: ramflux_protocol::encode_base64url(
-            branch.signing_key.verifying_key().to_bytes(),
-        ),
+        signer_public_key: branch.public_key_base64url(),
         signature,
     }
 }

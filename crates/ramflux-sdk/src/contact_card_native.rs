@@ -50,13 +50,17 @@ pub(crate) fn parse(input: &str, now: i64) -> Result<ContactCardBody, SdkError> 
 }
 
 fn parse_v3(input: &str, now: i64) -> Result<ContactCardBody, SdkError> {
-    if input.len() > MAX_CONTACT_CARD_V3_BYTES {
+    const MAX_ENCODED_CARD_V3_LEN: usize = (MAX_CONTACT_CARD_V3_BYTES * 4).div_ceil(3);
+    if input.len() > LINK_V3_PREFIX.len() + MAX_ENCODED_CARD_V3_LEN {
         return Err(ContactReason::InvalidCard.into());
     }
     let encoded = input
         .strip_prefix(CARD_V3_PREFIX)
         .or_else(|| input.strip_prefix(LINK_V3_PREFIX))
         .ok_or(ContactReason::InvalidCard)?;
+    if encoded.len() > MAX_ENCODED_CARD_V3_LEN {
+        return Err(ContactReason::InvalidCard.into());
+    }
     let bytes =
         ramflux_protocol::decode_base64url(encoded).map_err(|_| ContactReason::InvalidCard)?;
     let card: Envelope<ContactCardV3> =
@@ -426,13 +430,12 @@ mod tests {
         // A stolen old primary can name the public new head, but cannot replace its certificate.
         forged.body.authority_head_hash =
             ramflux_protocol::custody::object_hash(replacement.record())?;
-        forged.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-            &ramflux_protocol::custody::signing_bytes(
-                ramflux_protocol::custody::CONTACT_CARD_V3_DOMAIN,
-                &forged.body,
-            )?,
-            *old_key.vault_seed(),
-        );
+        forged.signature =
+            ramflux_crypto::custody::HybridSigningKey::from_seed(&old_key.vault_seed())?
+                .try_sign_base64url(&ramflux_protocol::custody::signing_bytes(
+                    ramflux_protocol::custody::CONTACT_CARD_V3_DOMAIN,
+                    &forged.body,
+                )?)?;
         let (text, _) = encode(&forged, i64::try_from(now)?)?;
         let parsed = crate::parse_contact_card(&text, i64::try_from(now)?)?;
         assert!(verify_native_card_head(Some(&parsed), &updated).is_err());

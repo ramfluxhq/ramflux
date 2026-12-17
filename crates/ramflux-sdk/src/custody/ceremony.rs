@@ -124,8 +124,7 @@ impl CreationCeremony {
         }
         let phrase = RecoveryPhrase::generate()?;
         let master = MasterKey::from_phrase(&phrase)?;
-        let public = ramflux_crypto::verifying_key_from_base64url(&master.public_key())?;
-        let anchor = ramflux_crypto::identity_root_commitment(&public);
+        let anchor = ramflux_crypto::custody::root_commitment_from_base64url(&master.public_key())?;
         if allocate_principal {
             input.principal_id = format!("principal-{anchor}");
         }
@@ -283,7 +282,7 @@ impl CreationCeremony {
         let primary = SelfSigningKey::generate()?;
         let signing = random()?;
         let agreement = random()?;
-        let branch = ramflux_crypto::create_device_branch_from_seed(
+        let branch = ramflux_crypto::create_custody_device_branch_from_seed(
             &self.input.principal_id,
             &self.input.device_id,
             1,

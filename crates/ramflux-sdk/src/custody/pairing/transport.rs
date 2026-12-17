@@ -31,7 +31,8 @@ use zeroize::Zeroizing;
 const POLL_SECS: u64 = 2;
 const CHUNK: usize = 8192;
 /// P06 relay body cap (`PAIRING_MAX_BODY_BYTES`).
-const MAX_BODY: usize = 16 * 1024;
+const MAX_BODY: usize = 32 * 1024;
+const _: () = assert!(MAX_BODY == Polled::LIMIT);
 /// P06 relay request timeout (`PAIRING_REQUEST_TIMEOUT`).
 pub(super) const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 
@@ -673,12 +674,14 @@ fn offer_or_reveal_chunks(
     bytes: &[u8],
     reveal: bool,
 ) -> Result<Vec<RelayFrame>, SdkError> {
-    if bytes.is_empty() || bytes.len() > 24_576 {
+    let max_bytes = if reveal { 32_768 } else { 24_576 };
+    let max_chunks = if reveal { 4 } else { 3 };
+    if bytes.is_empty() || bytes.len() > max_bytes {
         return Err(SdkError::PairingCode("InvalidInput"));
     }
     let total = u64::try_from(bytes.len()).map_err(|_| SdkError::PairingCode("InvalidInput"))?;
     let count = total.div_ceil(CHUNK as u64);
-    if count == 0 || count > 3 {
+    if count == 0 || count > max_chunks {
         return Err(SdkError::PairingCode("InvalidInput"));
     }
     let id = encode_base64url(object_id);
@@ -689,7 +692,8 @@ fn offer_or_reveal_chunks(
             .and_then(|i| i.checked_mul(CHUNK))
             .ok_or(SdkError::PairingCode("InvalidInput"))?;
         let end = (start + CHUNK).min(bytes.len());
-        let encoded = encode_base64url(&bytes[start..end]);
+        let slice = bytes.get(start..end).ok_or(SdkError::PairingCode("InvalidInput"))?;
+        let encoded = encode_base64url(slice);
         let frame = if reveal {
             RelayFrame::RevealChunk {
                 object_id: id.clone(),

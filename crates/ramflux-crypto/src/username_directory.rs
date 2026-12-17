@@ -5,6 +5,7 @@
 //! No seeds, keys, custody records or existing transcripts are created or exported here.
 //! Signature verification establishes key ownership; current heads, pins, time, replay and
 //! publication authorization remain the responsibility of the directory/home/client parts.
+use crate::custody::{HybridSigningKey, HybridVerifyingKey, root_commitment};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use ramflux_protocol::{domain, encode_base64url, username_directory as wire};
 use wire::{Signed, SigningBody, Wire};
@@ -20,8 +21,8 @@ pub enum Error {
     #[error("username center identity mismatch")]
     CenterId,
 }
-fn root_binding(key: &VerifyingKey, commitment: &str) -> Result<(), Error> {
-    if key.is_weak() || crate::identity_root_commitment(key) != commitment {
+fn root_binding(key: &HybridVerifyingKey, commitment: &str) -> Result<(), Error> {
+    if root_commitment(key) != commitment {
         return Err(Error::RootCommitment);
     }
     Ok(())
@@ -32,7 +33,24 @@ fn center_binding(actual: &str, pinned: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-fn sign<T: SigningBody>(key: &SigningKey, body: T) -> Result<Signed<T>, Error>
+fn sign_hybrid<T: SigningBody>(key: &HybridSigningKey, body: T) -> Result<Signed<T>, Error>
+where
+    Signed<T>: Wire,
+{
+    let signature = key.try_sign_base64url(&wire::signing_bytes(&body)?)?;
+    let result = Signed { body, signature };
+    wire::encode(&result)?;
+    Ok(result)
+}
+fn verify_hybrid<T: SigningBody>(key: &HybridVerifyingKey, signed: &Signed<T>) -> Result<(), Error>
+where
+    Signed<T>: Wire,
+{
+    wire::encode(signed)?;
+    key.verify_base64url(&wire::signing_bytes(&signed.body)?, &signed.signature)?;
+    Ok(())
+}
+fn sign_center<T: SigningBody>(key: &SigningKey, body: T) -> Result<Signed<T>, Error>
 where
     Signed<T>: Wire,
 {
@@ -41,7 +59,7 @@ where
     wire::encode(&result)?;
     Ok(result)
 }
-fn verify<T: SigningBody>(key: &VerifyingKey, signed: &Signed<T>) -> Result<(), Error>
+fn verify_center<T: SigningBody>(key: &VerifyingKey, signed: &Signed<T>) -> Result<(), Error>
 where
     Signed<T>: Wire,
 {
@@ -60,58 +78,65 @@ where
 /// # Errors
 /// Rejects invalid fields or a commitment unrelated to the signer.
 pub fn sign_binding(
-    key: &SigningKey,
+    key: &HybridSigningKey,
     body: wire::UsernameBindingBody,
 ) -> Result<wire::UsernameBinding, Error> {
-    root_binding(&key.verifying_key(), &body.principal_commitment)?;
-    sign(key, body)
+    root_binding(&key.verifying_key()?, &body.principal_commitment)?;
+    sign_hybrid(key, body)
 }
 /// Verify a binding against an independently authenticated root/master key.
 /// # Errors
 /// Rejects malformed bindings, root substitution and invalid signatures.
-pub fn verify_binding(key: &VerifyingKey, value: &wire::UsernameBinding) -> Result<(), Error> {
+pub fn verify_binding(
+    key: &HybridVerifyingKey,
+    value: &wire::UsernameBinding,
+) -> Result<(), Error> {
     root_binding(key, &value.body.principal_commitment)?;
-    verify(key, value)
+    verify_hybrid(key, value)
 }
 /// Sign a detached v2 profile without modifying the native `DeviceSet` profile.
 /// # Errors
 /// Rejects invalid fields or an unrelated signer.
 pub fn sign_profile(
-    key: &SigningKey,
+    key: &HybridSigningKey,
     body: wire::IdentityProfileV2Body,
 ) -> Result<wire::SignedIdentityProfileV2, Error> {
-    root_binding(&key.verifying_key(), &body.principal_commitment)?;
-    sign(key, body)
+    root_binding(&key.verifying_key()?, &body.principal_commitment)?;
+    sign_hybrid(key, body)
 }
 /// Verify a detached v2 profile against the authenticated root/master key.
 /// # Errors
 /// Rejects invalid fields, root substitution and invalid signatures.
 pub fn verify_profile(
-    key: &VerifyingKey,
+    key: &HybridVerifyingKey,
     value: &wire::SignedIdentityProfileV2,
 ) -> Result<(), Error> {
     root_binding(key, &value.body.principal_commitment)?;
-    verify(key, value)
+    verify_hybrid(key, value)
 }
 /// Sign a complete operation, including its signed binding and both `ProfileRef`s.
 /// # Errors
 /// Rejects malformed operations, unrelated roots or forged nested bindings.
 pub fn sign_operation(
-    key: &SigningKey,
+    key: &HybridSigningKey,
     body: wire::UsernameOperationBody,
 ) -> Result<wire::UsernameOperation, Error> {
-    root_binding(&key.verifying_key(), &body.principal_commitment)?;
+    let vk = key.verifying_key()?;
+    root_binding(&vk, &body.principal_commitment)?;
     if let Some(binding) = &body.binding {
-        verify_binding(&key.verifying_key(), binding)?;
+        verify_binding(&vk, binding)?;
     }
-    sign(key, body)
+    sign_hybrid(key, body)
 }
 /// Verify the operation and its nested binding under the same authenticated root.
 /// # Errors
 /// Rejects malformed operations, root substitution or either invalid signature.
-pub fn verify_operation(key: &VerifyingKey, value: &wire::UsernameOperation) -> Result<(), Error> {
+pub fn verify_operation(
+    key: &HybridVerifyingKey,
+    value: &wire::UsernameOperation,
+) -> Result<(), Error> {
     root_binding(key, &value.body.principal_commitment)?;
-    verify(key, value)?;
+    verify_hybrid(key, value)?;
     if let Some(binding) = &value.body.binding {
         verify_binding(key, binding)?;
     }
@@ -126,7 +151,7 @@ pub fn sign_receipt(
     body: wire::DirectoryReceiptBody,
 ) -> Result<wire::DirectoryReceipt, Error> {
     center_binding(&body.center_id, center)?;
-    sign(key, body)
+    sign_center(key, body)
 }
 /// Verify a receipt against an independently pinned center identity and key.
 /// # Errors
@@ -137,7 +162,7 @@ pub fn verify_receipt(
     value: &wire::DirectoryReceipt,
 ) -> Result<(), Error> {
     center_binding(&value.body.center_id, center)?;
-    verify(key, value)
+    verify_center(key, value)
 }
 /// Sign a resolve result with the existing center node key after publication authorization.
 /// # Errors
@@ -148,7 +173,7 @@ pub fn sign_resolve(
     body: wire::DirectoryResolveBody,
 ) -> Result<wire::DirectoryResolve, Error> {
     center_binding(&body.center_id, center)?;
-    sign(key, body)
+    sign_center(key, body)
 }
 /// Verify a resolve result against the pinned center; nonce/freshness are caller policy.
 /// # Errors
@@ -159,7 +184,7 @@ pub fn verify_resolve(
     value: &wire::DirectoryResolve,
 ) -> Result<(), Error> {
     center_binding(&value.body.center_id, center)?;
-    verify(key, value)
+    verify_center(key, value)
 }
 fn framed<T: Wire>(tag: &str, value: &T) -> Result<String, Error> {
     wire::encode(value)?;
@@ -214,8 +239,14 @@ mod tests {
     fn bytes(v: &Value, field: &str) -> Result<Vec<u8>, crate::CryptoError> {
         Ok(ramflux_protocol::decode_base64url(string(v, field))?)
     }
-    fn key(v: &Value, field: &str) -> Result<VerifyingKey, crate::CryptoError> {
+    fn is_center(kind: &str) -> bool {
+        matches!(kind, "DirectoryReceipt" | "DirectoryResolve")
+    }
+    fn center_key(v: &Value, field: &str) -> Result<VerifyingKey, crate::CryptoError> {
         crate::verifying_key_from_base64url(string(v, field))
+    }
+    fn user_key(v: &Value, field: &str) -> Result<HybridVerifyingKey, crate::CryptoError> {
+        HybridVerifyingKey::from_base64url(string(v, field))
     }
     fn mutation(value: &Value, case: &Value) -> Result<Value, &'static str> {
         let mut value = value.clone();
@@ -232,41 +263,73 @@ mod tests {
         *slot = case["replacement"].clone();
         Ok(value)
     }
-    fn verify_case(
-        kind: &str,
-        bytes: &[u8],
-        key: &VerifyingKey,
-        center: &str,
-    ) -> Result<(), Error> {
+    fn verify_case(kind: &str, bytes: &[u8], key_b64: &str, center: &str) -> Result<(), Error> {
         match kind {
-            "UsernameBinding" => verify_binding(key, &wire::decode(bytes)?),
-            "SignedIdentityProfileV2" => verify_profile(key, &wire::decode(bytes)?),
-            "UsernameOperation" => verify_operation(key, &wire::decode(bytes)?),
-            "DirectoryReceipt" => verify_receipt(key, center, &wire::decode(bytes)?),
-            "DirectoryResolve" => verify_resolve(key, center, &wire::decode(bytes)?),
+            "UsernameBinding" => {
+                let key = HybridVerifyingKey::from_base64url(key_b64)?;
+                verify_binding(&key, &wire::decode(bytes)?)
+            }
+            "SignedIdentityProfileV2" => {
+                let key = HybridVerifyingKey::from_base64url(key_b64)?;
+                verify_profile(&key, &wire::decode(bytes)?)
+            }
+            "UsernameOperation" => {
+                let key = HybridVerifyingKey::from_base64url(key_b64)?;
+                verify_operation(&key, &wire::decode(bytes)?)
+            }
+            "DirectoryReceipt" => {
+                let key = crate::verifying_key_from_base64url(key_b64)?;
+                verify_receipt(&key, center, &wire::decode(bytes)?)
+            }
+            "DirectoryResolve" => {
+                let key = crate::verifying_key_from_base64url(key_b64)?;
+                verify_resolve(&key, center, &wire::decode(bytes)?)
+            }
             _ => Err(Error::CenterId),
         }
     }
     fn sign_case(
         kind: &str,
         bytes: &[u8],
-        key: &SigningKey,
+        seed: &[u8; 32],
         center: &str,
     ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        macro_rules! signed_case {
-            ($ty:ty, $sign:ident $(,$center:expr)?) => {{
-                let value: $ty = wire::decode(bytes)?;
-                let transcript = wire::signing_bytes(&value.body)?;
-                let signed = $sign(key, $($center,)? value.body)?;
-                Ok((wire::encode(&signed)?, transcript))
-            }};
-        }
         match kind {
-            "UsernameBinding" => signed_case!(wire::UsernameBinding, sign_binding),
-            "SignedIdentityProfileV2" => signed_case!(wire::SignedIdentityProfileV2, sign_profile),
-            "UsernameOperation" => signed_case!(wire::UsernameOperation, sign_operation),
-            "DirectoryReceipt" => signed_case!(wire::DirectoryReceipt, sign_receipt, center),
-            "DirectoryResolve" => signed_case!(wire::DirectoryResolve, sign_resolve, center),
+            "UsernameBinding" => {
+                let key = HybridSigningKey::from_seed(seed)?;
+                let value: wire::UsernameBinding = wire::decode(bytes)?;
+                let transcript = wire::signing_bytes(&value.body)?;
+                let signed = sign_binding(&key, value.body)?;
+                Ok((wire::encode(&signed)?, transcript))
+            }
+            "SignedIdentityProfileV2" => {
+                let key = HybridSigningKey::from_seed(seed)?;
+                let value: wire::SignedIdentityProfileV2 = wire::decode(bytes)?;
+                let transcript = wire::signing_bytes(&value.body)?;
+                let signed = sign_profile(&key, value.body)?;
+                Ok((wire::encode(&signed)?, transcript))
+            }
+            "UsernameOperation" => {
+                let key = HybridSigningKey::from_seed(seed)?;
+                let value: wire::UsernameOperation = wire::decode(bytes)?;
+                let transcript = wire::signing_bytes(&value.body)?;
+                let signed = sign_operation(&key, value.body)?;
+                Ok((wire::encode(&signed)?, transcript))
+            }
+            "DirectoryReceipt" => {
+                let key = SigningKey::from_bytes(seed);
+                let value: wire::DirectoryReceipt = wire::decode(bytes)?;
+                let transcript = wire::signing_bytes(&value.body)?;
+                let signed = sign_receipt(&key, center, value.body)?;
+                Ok((wire::encode(&signed)?, transcript))
+            }
+            "DirectoryResolve" => {
+                let key = SigningKey::from_bytes(seed);
+                let value: wire::DirectoryResolve = wire::decode(bytes)?;
+                let transcript = wire::signing_bytes(&value.body)?;
+                let signed = sign_resolve(&key, center, value.body)?;
+                Ok((wire::encode(&signed)?, transcript))
+            }
             _ => Err(Error::CenterId),
         }
     }
@@ -276,17 +339,17 @@ mod tests {
         let cases = vectors["signatures"].as_array().ok_or("missing signatures")?;
         assert_eq!(cases.len(), 13);
         let center = string(&vectors, "center_id");
-        let alternate = key(&vectors, "alternate_key")?;
+        let alternate_user = HybridSigningKey::from_seed(&[31; 32])?.public_key_base64url();
+        let alternate_center = string(&vectors, "alternate_key");
         let mut negative_count = 0;
         for case in cases {
             let name = string(case, "name");
             let kind = string(case, "type");
             let data = string(case, "wire").as_bytes();
-            let public = key(case, "key")?;
-            verify_case(kind, data, &public, center)?;
+            let public = string(case, "key");
+            verify_case(kind, data, public, center)?;
             let seed: [u8; 32] = bytes(case, "seed")?.try_into().map_err(|_| "seed length")?;
-            let signer = SigningKey::from_bytes(&seed);
-            let (document, transcript) = sign_case(kind, data, &signer, center)?;
+            let (document, transcript) = sign_case(kind, data, &seed, center)?;
             assert_eq!(document, data, "signature golden {name}");
             assert_eq!(transcript, bytes(case, "preimage")?, "complete transcript {name}");
             let value: Value = serde_json::from_slice(data)?;
@@ -295,29 +358,32 @@ mod tests {
                 let body = mutation(&value["body"], change)?;
                 let changed =
                     ramflux_protocol::custody::signing_bytes(string(case, "domain"), &body)?;
+                let check = if is_center(kind) {
+                    crate::verify_canonical_signature(&changed, string(&value, "signature"), public)
+                } else {
+                    crate::custody::verify_hybrid_signature(
+                        &changed,
+                        string(&value, "signature"),
+                        public,
+                    )
+                };
                 assert!(
-                    matches!(
-                        crate::verify_canonical_signature(
-                            &changed,
-                            string(&value, "signature"),
-                            string(case, "key")
-                        ),
-                        Err(crate::CryptoError::VerifyFailed)
-                    ),
+                    matches!(check, Err(crate::CryptoError::VerifyFailed)),
                     "unbound {name}: {}",
                     change["path"]
                 );
                 negative_count += 1;
             }
-            let wrong = verify_case(kind, data, &alternate, center);
-            if matches!(kind, "DirectoryReceipt" | "DirectoryResolve") {
+            let alternate = if is_center(kind) { alternate_center } else { &alternate_user };
+            let wrong = verify_case(kind, data, alternate, center);
+            if is_center(kind) {
                 assert!(
                     matches!(wrong, Err(Error::Crypto(crate::CryptoError::VerifyFailed))),
                     "center key substitution {name}"
                 );
                 assert!(
                     matches!(
-                        verify_case(kind, data, &public, "other.example"),
+                        verify_case(kind, data, public, "other.example"),
                         Err(Error::CenterId)
                     ),
                     "center identity substitution {name}"
@@ -326,13 +392,17 @@ mod tests {
                 assert!(matches!(wrong, Err(Error::RootCommitment)), "root substitution {name}");
             }
             let mut forged = value.clone();
-            forged["signature"] = Value::String(encode_base64url([0_u8; 64]));
+            forged["signature"] = Value::String(if is_center(kind) {
+                encode_base64url([0_u8; 64])
+            } else {
+                encode_base64url([0_u8; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES])
+            });
             assert!(
                 matches!(
                     verify_case(
                         kind,
                         &ramflux_protocol::canonical_json_bytes(&forged)?,
-                        &public,
+                        public,
                         center
                     ),
                     Err(Error::Crypto(crate::CryptoError::VerifyFailed))
@@ -343,14 +413,20 @@ mod tests {
                 "ramflux.wrong.domain.v1",
                 &value["body"],
             )?;
-            assert!(matches!(
+            let domain_check = if is_center(kind) {
                 crate::verify_canonical_signature(
                     &wrong_domain,
                     string(&value, "signature"),
-                    string(case, "key")
-                ),
-                Err(crate::CryptoError::VerifyFailed)
-            ));
+                    public,
+                )
+            } else {
+                crate::custody::verify_hybrid_signature(
+                    &wrong_domain,
+                    string(&value, "signature"),
+                    public,
+                )
+            };
+            assert!(matches!(domain_check, Err(crate::CryptoError::VerifyFailed)));
         }
         assert!(negative_count == 224, "every signed field has a negative vector");
         assert!(wire::enabled(), "complete username CLI/service path is activated");
@@ -377,7 +453,7 @@ mod tests {
             if string(case, "mode") == "raw" {
                 let raw = bytes(case, "raw")?;
                 let actual = if name == "root_commitment" {
-                    crate::identity_root_commitment(&key(&vectors, "root_key")?)
+                    root_commitment(&user_key(&vectors, "root_key")?)
                 } else {
                     avatar_hash(&raw)
                 };
@@ -428,7 +504,10 @@ mod tests {
             ramflux_protocol::identity_profile_signing_bytes(&legacy)?,
             bytes(&vectors["legacy"], "preimage")?
         );
-        crate::verify_identity_profile(&key(&vectors, "root_key")?, &legacy)?;
+        crate::verify_identity_profile(
+            &SigningKey::from_bytes(&[17; 32]).verifying_key(),
+            &legacy,
+        )?;
         Ok(())
     }
     #[test]
@@ -495,7 +574,11 @@ mod tests {
             ("/body/binding/body/node", json!("other.example"), "VerifyFailed"),
             ("/body/binding/body/principal_commitment", json!(other), "binding"),
             ("/body/binding/body/epoch", json!(m - 2), "binding"),
-            ("/body/binding/signature", json!(encode_base64url([0_u8; 64])), "VerifyFailed"),
+            (
+                "/body/binding/signature",
+                json!(encode_base64url([0_u8; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES])),
+                "VerifyFailed",
+            ),
             ("/body/discoverable", json!(true), "VerifyFailed"),
             ("/body/issued_at", json!(m - 10_000_012), "expires_at"),
             ("/body/expires_at", json!(m - 10_000_000 + 289), "expires_at"),
@@ -563,7 +646,7 @@ mod tests {
                 let result = verify_case(
                     string(case, "type"),
                     &ramflux_protocol::canonical_json_bytes(&value)?,
-                    &key(case, "key")?,
+                    string(case, "key"),
                     string(&vectors, "center_id"),
                 );
                 let matched = match &result {
@@ -590,22 +673,21 @@ mod tests {
         let case =
             cases.iter().find(|v| string(v, "name") == "operation").ok_or("missing operation")?;
         let mut operation: wire::UsernameOperation = wire::decode(string(case, "wire").as_bytes())?;
-        let public = key(&vectors, "root_key")?;
-        let signer = SigningKey::from_bytes(&[17; 32]);
+        let public = user_key(&vectors, "root_key")?;
+        let signer = HybridSigningKey::from_seed(&[17; 32])?;
         operation.body.binding.as_mut().ok_or("missing binding")?.signature =
-            encode_base64url([0_u8; 64]);
+            encode_base64url([0_u8; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]);
         assert!(matches!(
             sign_operation(&signer, operation.body.clone()),
             Err(Error::Crypto(crate::CryptoError::VerifyFailed))
         ));
         // A valid outer root signature must never hide an invalid nested binding signature.
-        operation.signature =
-            encode_base64url(signer.sign(&wire::signing_bytes(&operation.body)?).to_bytes());
+        operation.signature = signer.try_sign_base64url(&wire::signing_bytes(&operation.body)?)?;
         assert!(matches!(
             verify_operation(&public, &operation),
             Err(Error::Crypto(crate::CryptoError::VerifyFailed))
         ));
-        let wrong = SigningKey::from_bytes(&[31; 32]);
+        let wrong = HybridSigningKey::from_seed(&[31; 32])?;
         let binding = operation.body.binding.as_ref().ok_or("missing binding")?;
         assert!(matches!(sign_binding(&wrong, binding.body.clone()), Err(Error::RootCommitment)));
         let profile: wire::SignedIdentityProfileV2 =
@@ -616,15 +698,13 @@ mod tests {
             let c =
                 cases.iter().find(|v| string(v, "type") == kind).ok_or("missing center record")?;
             assert!(matches!(
-                sign_case(kind, string(c, "wire").as_bytes(), &wrong, "other.example"),
+                sign_case(kind, string(c, "wire").as_bytes(), &[31; 32], "other.example"),
                 Err(Error::CenterId)
             ));
         }
-        let weak = VerifyingKey::from_bytes(&[0_u8; 32])?;
-        assert!(matches!(
-            verify_profile(&weak, &wire::decode(string(&cases[0], "wire").as_bytes())?),
-            Err(Error::RootCommitment)
-        ));
+        let mut weak_bytes = *wrong.public_key_bytes();
+        weak_bytes[..32].fill(0);
+        assert!(HybridVerifyingKey::from_bytes(&weak_bytes).is_err());
         Ok(())
     }
 
@@ -634,12 +714,14 @@ mod tests {
         let cases = vectors["signatures"].as_array().ok_or("missing signature fixtures")?;
         let weak = VerifyingKey::from_bytes(&[0_u8; 32])?;
         assert!(weak.is_weak());
+        let weak_b64 = encode_base64url(weak.to_bytes());
         for kind in ["DirectoryReceipt", "DirectoryResolve"] {
             let case =
                 cases.iter().find(|c| string(c, "type") == kind).ok_or("missing center record")?;
             let data = string(case, "wire").as_bytes();
-            verify_case(kind, data, &key(case, "key")?, string(&vectors, "center_id"))?;
-            let result = verify_case(kind, data, &weak, string(&vectors, "center_id"));
+            let _ = center_key(case, "key")?;
+            verify_case(kind, data, string(case, "key"), string(&vectors, "center_id"))?;
+            let result = verify_case(kind, data, &weak_b64, string(&vectors, "center_id"));
             assert!(
                 matches!(result, Err(Error::Crypto(crate::CryptoError::VerifyFailed))),
                 "{kind} must reject weak center keys"

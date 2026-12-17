@@ -78,8 +78,7 @@ pub(super) fn event_in(
     Ok(event.with_signature(signature)?)
 }
 fn decode(bytes: &[u8]) -> Result<TaskEvent, SdkError> {
-    let public =
-        ramflux_protocol::encode_base64url(device().signing_key.verifying_key().to_bytes());
+    let public = device().public_key_base64url();
     RamfluxClient::decode_generated_task_event(
         bytes,
         &TaskSigner {
@@ -194,7 +193,7 @@ fn typed_task_carrier_binds_every_outer_field_and_native_signature() -> TestResu
     let native = event(body_variants().remove(0))?;
     let bytes = client.encode_generated_task_carrier(native, "message".into())?;
     let carrier = client.decode_generated_task_carrier(&bytes)?;
-    let key = ramflux_protocol::encode_base64url(device().signing_key.verifying_key().to_bytes());
+    let key = device().public_key_base64url();
     let mut unsigned = carrier.clone();
     unsigned.signature.clear();
     let domain = b"ramflux.message.typed.TaskCarrier.v1";
@@ -203,7 +202,7 @@ fn typed_task_carrier_binds_every_outer_field_and_native_signature() -> TestResu
     expected.extend(domain);
     expected.extend(u32::try_from(body.len())?.to_be_bytes());
     expected.extend(body);
-    ramflux_crypto::verify_canonical_signature(&expected, &carrier.signature, &key)?;
+    ramflux_crypto::verify_device_transport_signature(&expected, &carrier.signature, &key)?;
     for index in 0..8 {
         let mut changed = carrier.clone();
         match index {
@@ -341,7 +340,7 @@ fn generated_approval_preserves_native_grant_signature_and_rejects_every_grant_f
     };
     let mapped = super::approval::native_request(decision.request.as_ref().ok_or("request")?)?;
     assert_eq!(canonical_json_bytes(&mapped.grant_body)?, canonical_json_bytes(&native)?);
-    let public = encode_base64url(device().signing_key.verifying_key().to_bytes());
+    let public = device().public_key_base64url();
     ramflux_crypto::verify_device_branch_signature(
         &public,
         &native,

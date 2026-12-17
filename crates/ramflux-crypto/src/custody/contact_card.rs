@@ -46,6 +46,12 @@ pub fn verify_contact_card_v3(card: &Envelope<ContactCardV3>, now: u64) -> Resul
         || body.expires_at <= body.issued_at
         || body.expires_at.saturating_sub(body.issued_at) > 30 * 24 * 60 * 60
         || body.devices.len() > ramflux_protocol::custody::MAX_ROSTER
+        || body
+            .devices
+            .iter()
+            .filter(|device| device.status == ramflux_protocol::DeviceSetStatus::Active)
+            .count()
+            > ramflux_protocol::custody::MAX_ACTIVE_DEVICES
         || ramflux_protocol::normalize_profile_display_name(&body.display_name)?
             != body.display_name
         || ramflux_protocol::canonical_json_bytes(card)?.len() > MAX_CONTACT_CARD_V3_BYTES
@@ -80,10 +86,10 @@ impl SelfSigningKey {
             return Err(validate::reject("native contact card authority mismatch"));
         }
         let card = Envelope {
-            signature: crate::sign_canonical_bytes_with_seed(
-                &ramflux_protocol::custody::signing_bytes(CONTACT_CARD_V3_DOMAIN, &body)?,
-                *self.vault_seed(),
-            ),
+            signature: self.sign_bytes(&ramflux_protocol::custody::signing_bytes(
+                CONTACT_CARD_V3_DOMAIN,
+                &body,
+            )?)?,
             body,
         };
         verify_contact_card_v3(&card, now)?;

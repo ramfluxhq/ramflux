@@ -234,7 +234,7 @@ impl NativeUsernameRequest {
         let limit = if matches!(self.action, NativeUsernameAction::RelationshipReport { .. }) {
             512 * 1024
         } else {
-            16384
+            65536
         };
         need(crate::canonical_json_bytes(self)?.len() <= limit, "native_request_size")?;
         self.center.validate()?;
@@ -242,7 +242,7 @@ impl NativeUsernameRequest {
             let declaration = crate::canonical_json_bytes(declaration)?;
             crate::home_migration::decode::<
                 crate::home_migration::Signed<crate::home_migration::HomeDeclarationV1>,
-            >(&declaration, 8192)
+            >(&declaration, crate::home_migration::MAX_MESSAGE_BYTES)
             .map_err(|_| super::CodecError::Field("home_declaration"))?;
         }
         match &self.action {
@@ -264,7 +264,7 @@ impl NativeUsernameRequest {
                 need(!operation_id.is_empty() && operation_id.len() <= 256, "reply_operation")
             }
             NativeUsernameAction::ReachSet { policy } => {
-                need(crate::canonical_json_bytes(policy)?.len() <= 2048, "reach_policy_size")
+                need(crate::canonical_json_bytes(policy)?.len() <= 16384, "reach_policy_size")
             }
             NativeUsernameAction::RelationshipReport { accepted, blocked, decisions, .. } => {
                 need(

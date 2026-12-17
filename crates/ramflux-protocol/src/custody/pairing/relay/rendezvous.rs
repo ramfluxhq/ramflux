@@ -73,14 +73,14 @@ impl std::fmt::Debug for RendezvousDeliver {
 }
 
 impl PairingWire for RendezvousDeliver {
-    const LIMIT: usize = 16_384;
+    const LIMIT: usize = 32_768;
     fn validate(&self) -> Result<()> {
         header(&self.schema, self.version, "RendezvousDeliver")?;
         b32(&self.rendezvous_id, "rendezvous_id")?;
         integer(self.expires_at, "expires_at")?;
         require(self.expires_at >= 1, "expires_at")?;
         validate_https_origin(&self.node_origin)?;
-        raw(&self.sealed_invite, 48, 11_264, "sealed_invite")?;
+        raw(&self.sealed_invite, 48, 24_576, "sealed_invite")?;
         budget(self, Self::LIMIT)
     }
 }
@@ -148,7 +148,7 @@ impl std::fmt::Debug for RendezvousPolled {
 }
 
 impl PairingWire for RendezvousPolled {
-    const LIMIT: usize = 16_384;
+    const LIMIT: usize = 32_768;
     fn validate(&self) -> Result<()> {
         header(&self.schema, self.version, "RendezvousPolled")?;
         b32(&self.rendezvous_id, "rendezvous_id")?;
@@ -163,7 +163,7 @@ impl PairingWire for RendezvousPolled {
                 validate_https_origin(origin)?;
                 let sealed =
                     self.sealed_invite.as_deref().ok_or(WireError::Field("sealed_invite"))?;
-                raw(sealed, 48, 11_264, "sealed_invite")?;
+                raw(sealed, 48, 24_576, "sealed_invite")?;
             }
             _ => return Err(WireError::Field("state")),
         }

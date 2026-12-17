@@ -9,8 +9,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const MAX_COMMON_BYTES: usize = 15_872;
-pub const MAX_ROLE_BYTES: usize = 20_480;
+pub const MAX_COMMON_BYTES: usize = 24 * 1024;
+pub const MAX_ROLE_BYTES: usize = 32 * 1024;
 pub const MAX_TRANSCRIPT_BYTES: usize = 2 * MAX_ROLE_BYTES + 512;
 pub mod channel;
 pub mod context_v3;
@@ -54,6 +54,20 @@ fn b32(value: &str, field: &'static str) -> Result<()> {
         zeroize::Zeroizing::new(decode_base64url(value).map_err(|_| WireError::Field(field))?);
     let canonical = zeroize::Zeroizing::new(encode_base64url(decoded.as_slice()));
     require(decoded.len() == 32 && canonical.as_str() == value, field)
+}
+pub(super) fn hybrid_pk(value: &str, field: &'static str) -> Result<()> {
+    require(value.len() == super::HYBRID_PUBLIC_KEY_BASE64URL_LEN, field)?;
+    let decoded =
+        zeroize::Zeroizing::new(decode_base64url(value).map_err(|_| WireError::Field(field))?);
+    let canonical = zeroize::Zeroizing::new(encode_base64url(decoded.as_slice()));
+    require(decoded.len() == super::HYBRID_PUBLIC_KEY_BYTES && canonical.as_str() == value, field)
+}
+pub(super) fn hybrid_sig(value: &str, field: &'static str) -> Result<()> {
+    require(value.len() == super::HYBRID_SIGNATURE_BASE64URL_LEN, field)?;
+    let decoded =
+        zeroize::Zeroizing::new(decode_base64url(value).map_err(|_| WireError::Field(field))?);
+    let canonical = zeroize::Zeroizing::new(encode_base64url(decoded.as_slice()));
+    require(decoded.len() == super::HYBRID_SIGNATURE_BYTES && canonical.as_str() == value, field)
 }
 fn integer(value: u64, field: &'static str) -> Result<()> {
     require(value <= MAX_SAFE_JSON_INTEGER, field)
@@ -216,11 +230,11 @@ impl PairingWire for Common {
         for (v, field) in [
             (&self.invitation_id, "invitation_id"),
             (&self.account_anchor, "account_anchor"),
-            (&self.master_public_key, "master_public_key"),
             (&self.record_hash, "record_hash"),
         ] {
             b32(v, field)?;
         }
+        hybrid_pk(&self.master_public_key, "master_public_key")?;
         integer(self.issuer_seq, "issuer_seq")?;
         require(self.issuer_seq >= 1, "issuer_seq")?;
         integer(self.device_set_epoch, "device_set_epoch")?;
@@ -318,11 +332,8 @@ impl PairingWire for RoleContext {
         self.common.validate()?;
         reference(&self.device_ref)?;
         require(self.device_ref.account_anchor == self.common.account_anchor, "device_anchor")?;
-        for (v, f) in [
-            (&self.branch_key, "branch_key"),
-            (&self.agreement_key, "agreement_key"),
-            (&self.sas_key, "sas_key"),
-        ] {
+        hybrid_pk(&self.branch_key, "branch_key")?;
+        for (v, f) in [(&self.agreement_key, "agreement_key"), (&self.sas_key, "sas_key")] {
             b32(v, f)?;
         }
         require(
@@ -423,7 +434,7 @@ pub struct ContextOffer {
     pub kem_encapsulation_key: String,
 }
 impl PairingWire for ContextOffer {
-    const LIMIT: usize = 16_384;
+    const LIMIT: usize = MAX_COMMON_BYTES;
     fn normalize(&mut self) {
         self.common.normalize();
     }
@@ -464,7 +475,7 @@ pub struct Reveal {
     pub context: RoleContext,
 }
 impl PairingWire for Reveal {
-    const LIMIT: usize = 24_576;
+    const LIMIT: usize = MAX_ROLE_BYTES;
     fn normalize(&mut self) {
         self.context.normalize();
     }

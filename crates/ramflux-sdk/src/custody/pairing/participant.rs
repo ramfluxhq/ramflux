@@ -11,7 +11,6 @@ use super::{
     HeadKind, HeadWrite, Installation, NodeHeadPersist, PairingAuthorityQuery, PublishedHead,
 };
 use crate::{RamfluxClient, SdkError, custody};
-use ed25519_dalek::Signer;
 use ramflux_protocol::custody::pairing::channel::EnrollmentBody;
 use ramflux_protocol::custody::pairing::native::Invitation;
 use ramflux_protocol::custody::pairing::{PairingWire, Transcript};
@@ -335,9 +334,7 @@ impl LocalPairingParticipant {
         };
         let branch = self.vault.load_branch(&vault_ref, &reference.account_anchor, reference)?;
         Ok((
-            ramflux_protocol::encode_base64url(
-                branch.signing.signing_key.verifying_key().to_bytes(),
-            ),
+            branch.signing.hybrid_public_key()?,
             ramflux_protocol::encode_base64url(branch.agreement.public),
         ))
     }
@@ -380,11 +377,7 @@ impl LocalPairingParticipant {
         let bytes = request
             .signing_bytes(authorization.role())
             .map_err(|error| super::transport::wire(&error))?;
-        let sign = |branch: &custody::BranchCredentials| {
-            Ok(ramflux_protocol::encode_base64url(
-                branch.signing.signing_key.sign(&bytes).to_bytes(),
-            ))
-        };
+        let sign = |branch: &custody::BranchCredentials| Ok(branch.signing.sign_hybrid(&bytes)?);
         if let Some(unlocked) = unlocked {
             unlocked.require_unlocked()?;
             self.with_full_branch_vault(&local.device_ref, &local.branch_key, sign)
@@ -507,9 +500,7 @@ impl LocalPairingParticipant {
             message_layer,
         };
         body.validate().map_err(|error| super::transport::wire(&error))?;
-        let signature = ramflux_protocol::encode_base64url(
-            branch.signing.signing_key.sign(&signing_bytes(&body.schema, &body)?).to_bytes(),
-        );
+        let signature = branch.signing.sign_hybrid(&signing_bytes(&body.schema, &body)?)?;
         let proposal = Envelope { body, signature };
         self.save_context(context, &proposal)?;
         Ok(proposal)

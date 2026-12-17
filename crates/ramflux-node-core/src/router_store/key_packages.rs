@@ -38,7 +38,7 @@ pub const FETCHES_PER_IP_10_MIN: usize = 60;
 /// Fetches per authenticated anchor per 10 minutes.
 pub const FETCHES_PER_ANCHOR_10_MIN: usize = 120;
 /// Devices answered by one fetch.
-pub const FETCH_DEVICES_MAX: usize = 64;
+pub const FETCH_DEVICES_MAX: usize = 16;
 const FETCH_WINDOW_SECS: u64 = 600;
 const HOUR_SECS: u64 = 3_600;
 const DAY_SECS: u64 = 86_400;

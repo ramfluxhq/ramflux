@@ -22,7 +22,7 @@ pub const PAIRING_RENDEZVOUS_DELIVER_PATH: &str = "/client/pairing/v1/rendezvous
 pub const PAIRING_RENDEZVOUS_POLL_PATH: &str = "/client/pairing/v1/rendezvous/poll";
 pub const PAIRING_RENDEZVOUS_CLOSE_PATH: &str = "/client/pairing/v1/rendezvous/close";
 pub const PAIRING_MAX_HEADER_BYTES: usize = 16 * 1024;
-pub const PAIRING_MAX_BODY_BYTES: usize = 16 * 1024;
+pub const PAIRING_MAX_BODY_BYTES: usize = 32 * 1024;
 pub const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pairing header/body/deadline. Ordinary public traffic keeps the existing 8KiB/64KiB/10s caps.

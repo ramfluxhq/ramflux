@@ -62,14 +62,14 @@ fn every_interleaved_oneof_has_a_field_order_encoder() -> TestResult {
 fn byte_limits_accept_the_cap_and_reject_one_more() -> TestResult {
     let mut caps = vec![
         ("Thumbnail".to_owned(), "encoded_image", 16 * 1024),
-        ("Service".to_owned(), "native_authority_proof", 8 * 1024),
+        ("Service".to_owned(), "native_authority_proof", 32 * 1024),
     ];
     let pool = descriptors()?;
     for message in pool.all_messages().filter(|m| m.name().starts_with("Native")) {
         if message.get_field_by_name("canonical").is_some() {
             let cap = match message.name() {
                 "NativeCustodyManifest" => MAX_INNER_BYTES,
-                _ => 8 * 1024,
+                _ => 32 * 1024,
             };
             caps.push((message.name().to_owned(), "canonical", cap));
         }
@@ -109,21 +109,23 @@ fn byte_limits_accept_the_cap_and_reject_one_more() -> TestResult {
         );
     }
     // Known fields reach the complete delivery caps without hitting a nested cap.
-    for name in ["Task", "Surface"] {
-        for size in [30_720, 30_721] {
-            let bytes = if name == "Task" {
-                blob(16, &blob(7, &vec![b'x'; size - 9]))
-            } else {
-                blob(18, &blob(2, &blob(4, &vec![b'x'; size - 13])))
-            };
+    for (name, cap) in [("Task", 458_752), ("Surface", 458_752)] {
+        for size in [cap, cap + 1] {
+            let bytes = (12..=25)
+                .find_map(|overhead| {
+                    let body = blob(1, &blob(1, &vec![b'x'; size - overhead]));
+                    let candidate = if name == "Task" {
+                        blob(19, &blob(1, &blob(3, &body)))
+                    } else {
+                        blob(16, &blob(5, &body))
+                    };
+                    (candidate.len() == size).then_some(candidate)
+                })
+                .expect("test: exact delivery boundary frame");
             assert_eq!(bytes.len(), size);
             assert_eq!(
                 scan_message(name, &bytes, 2),
-                if size == 30_720 {
-                    Ok(ScanOutcome::Supported)
-                } else {
-                    Err(ValidationError::Limit)
-                },
+                if size == cap { Ok(ScanOutcome::Supported) } else { Err(ValidationError::Limit) },
                 "{name}"
             );
         }

@@ -57,7 +57,7 @@ impl FullTransferStage<'_> {
         )
     }
     pub(super) fn source_published_candidate_hash(&self) -> Result<String, StorageError> {
-        let (base,candidate):(Vec<u8>,Vec<u8>)=self.connection.query_row("SELECT base_record,candidate FROM full_preservation WHERE singleton=1 AND length(base_record)<=524288 AND length(candidate)<=524288",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
+        let (base,candidate):(Vec<u8>,Vec<u8>)=self.connection.query_row("SELECT base_record,candidate FROM full_preservation WHERE singleton=1 AND length(base_record)<=1048576 AND length(candidate)<=1048576",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
         let base: Envelope<DeviceSet> = ramflux_protocol::parse_i_json(&base)?;
         let candidate: Envelope<DeviceSet> = ramflux_protocol::parse_i_json(&candidate)?;
         // Historical signed input is an integrity operand after publication, never
@@ -78,7 +78,7 @@ impl FullTransferStage<'_> {
         let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = self
             .connection
             .query_row(
-                "SELECT base_record,candidate,bytes FROM full_preservation WHERE singleton=1 AND length(base_record)<=524288 AND length(candidate)<=524288 AND length(bytes)<=11700",
+                "SELECT base_record,candidate,bytes FROM full_preservation WHERE singleton=1 AND length(base_record)<=1048576 AND length(candidate)<=1048576 AND length(bytes)<=16384",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -167,8 +167,8 @@ impl FullTransferStage<'_> {
         now: u64,
     ) -> Result<(), StorageError> {
         self.require_io()?;
-        let old:Vec<u8>=self.connection.query_row("SELECT base_record FROM full_preservation WHERE singleton=1 AND length(base_record)<=524288",[],|row|row.get(0))?;
-        let previous: Envelope<DeviceSet> = ramflux_protocol::custody::decode(&old, 524_288)?;
+        let old:Vec<u8>=self.connection.query_row("SELECT base_record FROM full_preservation WHERE singleton=1 AND length(base_record)<=1048576",[],|row|row.get(0))?;
+        let previous: Envelope<DeviceSet> = ramflux_protocol::custody::decode(&old, 1_048_576)?;
         self.retained_destination_after_native_ack(&previous, candidate, now)?.ok_or_else(wrong)?;
         Ok(())
     }
@@ -186,7 +186,7 @@ impl FullTransferStage<'_> {
         let bytes: Option<Vec<u8>> = self
             .connection
             .query_row(
-                "SELECT bytes FROM full_preservation WHERE singleton=1 AND length(bytes)<=11700",
+                "SELECT bytes FROM full_preservation WHERE singleton=1 AND length(bytes)<=16384",
                 [],
                 |row| row.get(0),
             )
@@ -215,7 +215,7 @@ impl FullTransferStage<'_> {
         now: u64,
     ) -> Result<(), StorageError> {
         let prior: Option<(Vec<u8>,Vec<u8>,Vec<u8>)> = self.connection.query_row(
-            "SELECT base_record,candidate,bytes FROM full_preservation WHERE singleton=1 AND length(base_record)<=524288 AND length(candidate)<=524288 AND length(bytes)<=11700",
+            "SELECT base_record,candidate,bytes FROM full_preservation WHERE singleton=1 AND length(base_record)<=1048576 AND length(candidate)<=1048576 AND length(bytes)<=16384",
             [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).optional()?;
         let Some((base, proposed, bytes)) = prior else { return Ok(()) };
@@ -260,8 +260,8 @@ impl FullTransferStage<'_> {
         let old = canonical_json_bytes(previous)?;
         let candidate_bytes = canonical_json_bytes(candidate)?;
         let bytes = canonical_json_bytes(signed)?;
-        if old.len() > 524_288
-            || candidate_bytes.len() > 524_288
+        if old.len() > 1_048_576
+            || candidate_bytes.len() > 1_048_576
             || bytes.len() > PreservationFull::LIMIT
         {
             return Err(wrong());
@@ -327,7 +327,7 @@ impl FullTransferStage<'_> {
         {
             return Err(wrong());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &ramflux_protocol::custody::signing_bytes(&body.schema, body)?,
             &signed.signature,
             &previous.body.master_certificate.body.self_signing_public_key,

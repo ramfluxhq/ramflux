@@ -26,6 +26,8 @@ def ref(prefix='r', size=128):
     return dict(account_anchor=b(1), device_id=escaped_id(index,size,8), device_epoch=U)
 def signed(body):
     return dict(body=body, signature=b(7, 64))
+def hybrid_signed(body):
+    return dict(body=body, signature=b(7, 3373))
 def canon(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -46,10 +48,10 @@ objects['Update_installed'] = prepared
 objects['Update_terminal'] = terminal
 objects['EnrollmentBodyMax'] = dict(schema='ramflux.identity.pairing.enrollment.v1', version=1,
     invitation_id=b(1), transcript_hash=b(2), base_record_hash=b(3), base_epoch=U,
-    recipient_ref=ref(), branch_signing_key=b(4), agreement_key=b(5), requested_role='secondary',
+    recipient_ref=ref(), branch_signing_key=b(4, 1984), agreement_key=b(5), requested_role='secondary',
     capabilities=CAPS, lease_expires_at=U, display_name=name,
     # SECONDARY-LAYER-01: the recipient's branch-signed declaration, named for recipient_ref.
-    message_layer=dict(declaration=dict(device=ref(), max_layer=3, declaration_sequence=U, issued_at=U-300, expires_at=U), branch_signature=b(7, 64)))
+    message_layer=dict(declaration=dict(device=ref(), max_layer=3, declaration_sequence=U, issued_at=U-300, expires_at=U), branch_signature=b(7, 3373)))
 objects['PreservationBodyMax'] = dict(schema='ramflux.identity.transfer.preserve.v1', version=1,
     transfer_id=b(1), transcript_hash=b(2), old_record_hash=b(3), new_record_hash=b(4),
     destination_ref=ref(), recipient_mode='existing', policy='preserve_all_existing', expires_at=U)
@@ -66,7 +68,7 @@ payload = dict(schema='ramflux.identity.transfer.payload.v1', version=1, transfe
     pending_erasure=[ref(f'{i:03}') for i in range(256)],
     optional_data_keys=[dict(key_id=escaped_id(i,256), purpose='attachment', key=b(i)) for i in range(32)])
 objects['TransferPayload'] = payload
-for kind, total, count in [('hpke',819200,100), ('candidate',524288,64)]:
+for kind, total, count in [('hpke',819200,100), ('candidate',1048576,128)]:
     objects['Channel_'+kind] = obj('Channel', invitation_id=b(1), transcript_hash=b(2), payload=dict(kind='artifact_chunk', object_kind=kind, object_id=b(1), index=count-1, count=count, total_bytes=total, bytes=b(1,8192)))
 # Reach the complete HPKE envelope cap independently. Vary only a valid Ref id's
 # JSON escaping to land on a base64 ciphertext length that exactly fills 819200.
@@ -74,7 +76,7 @@ for escaped in range(129):
     sender = ref('p')
     sender['device_id'] = '"'*escaped + 'x'*(128-escaped)
     binding = dict(schema='ramflux.identity.transfer_binding.v1', version=1, transfer_id=b(1), transcript_hash=b(2), current_record_hash=b(3), device_set_epoch=U, sender_device_ref=sender, sender_hpke_key=b(8), recipient_hpke_key=b(9), issued_at=U-300, expires_at=U)
-    hpke = dict(schema='ramflux.identity.transfer.hpke.v1', version=1, transfer_id=b(1), transcript_hash=b(2), current_record_hash=b(3), device_set_epoch=U, sender_binding=signed(binding), enc=b(10), ciphertext='')
+    hpke = dict(schema='ramflux.identity.transfer.hpke.v1', version=1, transfer_id=b(1), transcript_hash=b(2), current_record_hash=b(3), device_set_epoch=U, sender_binding=hybrid_signed(binding), enc=b(10), ciphertext='')
     cipher_chars = 819200 - len(canon(hpke).encode())
     residue = cipher_chars % 4
     if residue == 0:

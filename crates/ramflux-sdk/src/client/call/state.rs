@@ -129,8 +129,9 @@ pub(super) fn invalid(message: &str) -> SdkError {
 }
 impl LiveCall {
     pub(crate) fn pin_peer(&mut self, peer: CallEndpoint, key: String) -> Result<(), SdkError> {
-        if !ramflux_protocol::decode_base64url(&key).is_ok_and(|k| k.len() == 32)
-            || self.peer_keys.get(&peer).is_some_and(|old| *old != key)
+        if !ramflux_protocol::decode_base64url(&key).is_ok_and(|k| {
+            matches!(k.len(), 32 | ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES)
+        }) || self.peer_keys.get(&peer).is_some_and(|old| *old != key)
         {
             return Err(invalid("call device key changed; start a fresh call"));
         }

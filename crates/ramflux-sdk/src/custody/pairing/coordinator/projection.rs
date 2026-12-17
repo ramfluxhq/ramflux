@@ -94,9 +94,7 @@ pub(super) fn build_context(
         role: role.as_str().into(),
         common: common.clone(),
         device_ref,
-        branch_key: encode_base64url(
-            ed25519_dalek::SigningKey::from_bytes(&branch).verifying_key().to_bytes(),
-        ),
+        branch_key: ramflux_crypto::custody::HybridSigningKey::from_seed(&branch)?.public_key(),
         agreement_key: encode_base64url(X25519KeyPair::from_seed(agree).public),
         sas_key: encode_base64url(X25519KeyPair::from_seed_ref(sas_secret).public),
         hpke_key: None,

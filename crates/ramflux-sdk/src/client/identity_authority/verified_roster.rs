@@ -68,7 +68,7 @@ impl VerifiedLayerRoster {
                     account_anchor: body.account_anchor.clone(),
                     device_id: entry.device_id.clone(),
                     device_epoch: entry.device_epoch,
-                    signing_public: decode_key(&certificate.branch_signing_public_key)?,
+                    signing_public: decode_signing_key(&certificate.branch_signing_public_key)?,
                     agreement_public: decode_key(&certificate.agreement_identity_public_key)?,
                     layer,
                 })
@@ -91,6 +91,10 @@ pub(crate) struct VerifiedMediaDevice {
     pub signing_public: [u8; 32],
     pub agreement_public: [u8; 32],
     pub layer: u32,
+}
+
+fn decode_signing_key(text: &str) -> Option<[u8; 32]> {
+    Some(ramflux_crypto::custody::HybridVerifyingKey::from_base64url(text).ok()?.ed25519_bytes())
 }
 
 fn decode_key(text: &str) -> Option<[u8; 32]> {

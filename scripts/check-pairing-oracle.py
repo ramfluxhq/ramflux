@@ -40,7 +40,7 @@ def generate():
         assert hashlib.sha256((REF / name).read_bytes()).hexdigest() == digest, name
     common = dict(schema='ramflux.pairing.Common.v2', version=2,
                   invitation_id=b64(bytes([1])*32), issuer_seq=1,
-                  account_anchor=b64(bytes([2])*32), master_public_key=b64(bytes([3])*32),
+                  account_anchor=b64(bytes([2])*32), master_public_key=b64(bytes([3])*1984),
                   record_hash=b64(bytes([4])*32), device_set_epoch=4294967297,
                   principal_kind='human', sas_suite='ramflux.identity.pairing.sas_emoji.v1',
                   hpke_suite=None, purpose='enroll', requested_role='secondary',
@@ -52,7 +52,7 @@ def generate():
     def role(name, n, kem):
         return dict(schema='ramflux.pairing.RoleContext.v2',version=2,role=name,common=common,
                     device_ref=dict(account_anchor=common['account_anchor'],device_id=name,device_epoch=1),
-                    branch_key=b64(bytes([n])*32),agreement_key=b64(bytes([n+1])*32),
+                    branch_key=b64(bytes([n])*1984),agreement_key=b64(bytes([n+1])*32),
                     sas_key=b64(bytes([n+2])*32),hpke_key=None,display_name='Vector '+name,
                     kem=kem)
     initiator=role('initiator',5,{'ml_kem_768_encapsulation_key':b64(bytes([14])*1184)})

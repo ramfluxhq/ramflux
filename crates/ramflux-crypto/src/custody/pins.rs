@@ -394,6 +394,15 @@ fn prune_evidence(pin: &mut AccountPin, retained_conflict: Option<u64>) -> Resul
 
 fn validate_transition(pin: &AccountPin, record: &VerifiedRecord) -> Result<(), CryptoError> {
     let body = &record.envelope().body;
+    if body
+        .devices
+        .iter()
+        .filter(|device| device.status == ramflux_protocol::DeviceSetStatus::Active)
+        .count()
+        > ramflux_protocol::custody::MAX_ACTIVE_DEVICES
+    {
+        return Err(reject("custody active device capacity exceeded"));
+    }
     if body.devices.len() > ramflux_protocol::custody::MAX_ENROLLMENT_ROSTER {
         for device in body
             .devices

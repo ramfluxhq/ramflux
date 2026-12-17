@@ -97,8 +97,11 @@ fn clock_delta(tx: u64, time: u64) -> wire::CheckpointDelta {
     }
 }
 fn reserve(tx: u64) -> Result<(String, wire::CheckpointDelta)> {
-    let signer = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
-    let root_id = ramflux_crypto::identity_root_commitment(&signer.verifying_key());
+    let signer = ramflux_crypto::custody::HybridSigningKey::from_seed(&[17; 32])
+        .map_err(ramflux_crypto::username_directory::Error::from)?;
+    let root_id = ramflux_crypto::custody::root_commitment(
+        &signer.verifying_key().map_err(ramflux_crypto::username_directory::Error::from)?,
+    );
     let mut operation_id = [0; 32];
     operation_id[..8].copy_from_slice(&tx.to_be_bytes());
     let operation_id = ramflux_protocol::encode_base64url(operation_id);

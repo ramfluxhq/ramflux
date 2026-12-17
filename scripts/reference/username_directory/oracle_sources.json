@@ -15,8 +15,8 @@
     "AVATAR_CONTENT": "ramflux.identity.avatar_content.v1"
   },
   "sha256": {
-    "schema.json": "198c077aeb0dd434d36095ece4b64b962835d0181a6f24aa1925954e17d268f6",
-    "wire_vectors.json": "bafa7cdd2725b7162ccdd2c5e0539d6bcb915fbab0cea2097316d94548835a83",
-    "codec_oracle.py": "0cb86065a5a5d8e7a6c33b0497991e2b6fda148c02538eaeb36e138f2806ba41"
+    "schema.json": "66cf2b0ee87181a1596dd5e374e1d5b9be29d0aec144255fd6c01ac0617a3014",
+    "wire_vectors.json": "4a9cbb7aa8c85c2718a30ae0e10577d8f348dc6cf876188caba85b46c5564be1",
+    "codec_oracle.py": "7117e461d110653b889607731cec10510a3f2fd5f68761b9416c28a1c4ab92d1"
   }
 }

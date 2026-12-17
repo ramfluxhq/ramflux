@@ -1407,7 +1407,7 @@ pub(crate) fn verify_gateway_session_signed_request<T: serde::Serialize>(
         anyhow::bail!("signed request body hash mismatch");
     }
     let signed_request_bytes = ramflux_protocol::signed_bytes(signed_request)?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &signed_request_bytes,
         &signed_request.signed.signature,
         &runtime.branch_public_key,

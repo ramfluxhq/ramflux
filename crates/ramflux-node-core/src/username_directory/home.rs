@@ -6,7 +6,7 @@ use super::{
     CenterPin, CheckpointError, Result, canonical, fixed, require, storage,
     transitions::{after, ensure},
 };
-use ed25519_dalek::VerifyingKey;
+use ramflux_crypto::custody::HybridVerifyingKey;
 use ramflux_crypto::username_directory as crypto;
 use ramflux_protocol::username_directory::{self as w, DirectoryCode as Code};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -251,7 +251,7 @@ impl HomeDirectory {
     /// Refuses stale floors, concurrent edits, invalid signatures and avatar candidates.
     pub fn begin(
         &self,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         operation: w::UsernameOperation,
         profile: Option<w::SignedIdentityProfileV2>,
         now: u64,
@@ -402,7 +402,7 @@ impl HomeDirectory {
         &self,
         root: &str,
         live: LiveHomeRevalidation,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         now: u64,
     ) -> Result<HomeProfileView> {
         self.read_profile(root, live, master, now, true)?
@@ -417,7 +417,7 @@ impl HomeDirectory {
         &self,
         root: &str,
         live: LiveHomeRevalidation,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         now: u64,
     ) -> Result<Option<HomeProfileView>> {
         self.read_profile(root, live, master, now, false)
@@ -427,7 +427,7 @@ impl HomeDirectory {
         &self,
         root: &str,
         live: LiveHomeRevalidation,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         now: u64,
         require_lookup: bool,
     ) -> Result<Option<HomeProfileView>> {
@@ -672,7 +672,7 @@ impl HomeDirectory {
                 .get(key.as_str())
                 .map_err(storage)?
                 .map(|bytes| {
-                    require(bytes.value().len() <= 16384, "home_intent_size")?;
+                    require(bytes.value().len() <= 65536, "home_intent_size")?;
                     let old: HomeIntent = serde_json::from_slice(bytes.value())?;
                     Ok::<_, CheckpointError>(old.operation == committed.operation)
                 })
@@ -706,7 +706,7 @@ fn read_root(
         .get(root)
         .map_err(storage)?
         .map(|v| {
-            require(v.value().len() <= 32768, "home_record_size")?;
+            require(v.value().len() <= 131_072, "home_record_size")?;
             let row: HomeRoot = serde_json::from_slice(v.value())?;
             require(canonical(&row)? == v.value(), "home_record_canonical")?;
             Ok(row)
@@ -716,7 +716,7 @@ fn read_root(
 
 fn put_root(table: &mut redb::Table<&str, &[u8]>, root: &str, state: &HomeRoot) -> Result<()> {
     let bytes = canonical(state)?;
-    ensure(bytes.len() <= 32768, Code::Capacity)?;
+    ensure(bytes.len() <= 131_072, Code::Capacity)?;
     table.insert(root, bytes.as_slice()).map_err(storage)?;
     Ok(())
 }
@@ -729,7 +729,7 @@ fn restrictive(op: &w::UsernameOperation) -> bool {
 }
 
 fn verify_candidate(
-    master: &VerifyingKey,
+    master: &HybridVerifyingKey,
     op: &w::UsernameOperation,
     profile: &w::SignedIdentityProfileV2,
 ) -> Result<()> {

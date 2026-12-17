@@ -173,7 +173,7 @@ impl FullTransferStage<'_> {
         {
             return Err(mismatch());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &body.signing_bytes().map_err(|_| mismatch())?,
             &manifest.source_signature,
             &record.grant.branch_keys.destination,
@@ -208,10 +208,8 @@ mod tests {
     };
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     fn sign(manifest: &mut SourceManifest, seed: u8) -> Result<(), Box<dyn std::error::Error>> {
-        manifest.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-            &manifest.manifest.signing_bytes()?,
-            [seed; 32],
-        );
+        manifest.source_signature =
+            super::super::stage_tests::hybrid_sign(&manifest.manifest.signing_bytes()?, seed)?;
         Ok(())
     }
     #[test]

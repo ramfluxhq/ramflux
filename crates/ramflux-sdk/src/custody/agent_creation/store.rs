@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 
-/// Upper bound on one record file. A plan is at most a few kilobytes.
-const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// Upper bound on one record file. Includes committed born-hybrid agent records and receipts.
+const MAX_RECORD_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Persisted state of one request. `plan_b64` and `decision_b64` are canonical bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +240,12 @@ impl AgentCreationStore {
         check_consistency(record)?;
         check_account_id(record)?;
         let bytes = serde_json::to_vec(record).map_err(|_| SdkError::CustodySetupInvalid)?;
+        let Ok(len) = u64::try_from(bytes.len()) else {
+            return Err(SdkError::CustodySetupInvalid);
+        };
+        if len > MAX_RECORD_BYTES {
+            return Err(SdkError::CustodySetupInvalid);
+        }
         write_json_atomic(&self.dir, &format!("{}.json", record.request_id), &bytes)
     }
 

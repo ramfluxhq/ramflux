@@ -117,7 +117,7 @@ fn authenticate(
     {
         return Err(invalid("native consent transport root mismatch"));
     }
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::custody::verify_hybrid_signature(
         &ramflux_protocol::custody::signing_bytes(
             ramflux_protocol::domain::CONTACT_REQUEST_V2,
             &carrier.consent.body,
