@@ -67,12 +67,24 @@ pub(crate) fn verify_native_card_head(
         {
             return Err(ContactReason::ManifestInvalid.into());
         }
+        let expected_kind =
+            crate::contact_card_native::principal_kind_str(record.body.principal_kind);
+        if record.body.principal_kind != record.body.master_certificate.body.principal_kind
+            || card.kind_asserted.as_deref() != Some(expected_kind)
+        {
+            return Err(ContactReason::ManifestInvalid.into());
+        }
         let epoch = record.body.device_set_epoch;
         if epoch < chain.epoch
             || (epoch == chain.epoch
                 && ramflux_protocol::custody::object_hash(record)? != chain.head_hash)
         {
             return Err(ContactReason::AuthorityStale.into());
+        }
+        if epoch == chain.epoch
+            && card.display_name.as_deref() != Some(record.body.profile.display_name.as_str())
+        {
+            return Err(ContactReason::ManifestInvalid.into());
         }
     }
     Ok(())
@@ -370,16 +382,13 @@ pub(crate) struct ContactResolution<'a> {
     pub directory_base: Option<&'a str>,
 }
 
-async fn resolve_directory_manifest(
+pub(crate) async fn fetch_directory_manifest_by_root(
     gateway: &GatewaySessionConfig,
-    engine: &mut impl GatewaySessionAccess,
-    root_hint: Option<&str>,
-    selector: &str,
+    root: &str,
     directory_base: Option<&str>,
 ) -> Result<SdkDeviceManifestResponse, SdkError> {
     let started = std::time::Instant::now();
     let manifest = if let Some(base) = directory_base {
-        let root = root_hint.ok_or(ContactReason::UnknownPrincipal)?;
         crate::prekey::http_async::get::<Option<SdkDeviceManifestResponse>>(
             base,
             &format!("/mvp1/device-manifest/{root}"),
@@ -387,13 +396,27 @@ async fn resolve_directory_manifest(
         )
         .await
         .map_err(lookup_failure)?
-    } else if let Some(root) = root_hint {
+    } else {
         sdk_gateway_get_json(gateway, &format!("/mvp1/device-manifest/{root}"))
             .await
             .map_err(lookup_failure)?
-    } else {
-        engine.fetch_principal_manifest(selector).await.map_err(lookup_failure)?
     };
+    Ok(manifest.ok_or(ContactReason::UnknownPrincipal)?.fetched_from(started))
+}
+
+async fn resolve_directory_manifest(
+    gateway: &GatewaySessionConfig,
+    engine: &mut impl GatewaySessionAccess,
+    root_hint: Option<&str>,
+    selector: &str,
+    directory_base: Option<&str>,
+) -> Result<SdkDeviceManifestResponse, SdkError> {
+    if directory_base.is_some() || root_hint.is_some() {
+        let root = root_hint.ok_or(ContactReason::UnknownPrincipal)?;
+        return fetch_directory_manifest_by_root(gateway, root, directory_base).await;
+    }
+    let started = std::time::Instant::now();
+    let manifest = engine.fetch_principal_manifest(selector).await.map_err(lookup_failure)?;
     Ok(manifest.ok_or(ContactReason::UnknownPrincipal)?.fetched_from(started))
 }
 

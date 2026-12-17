@@ -190,6 +190,7 @@ async fn install_source(
         device_id: device_id.into(),
         device_epoch: device.device_epoch,
     };
+    account.client.account_db()?.recover_pairing()?;
     let primary = if let Some(request) = resume {
         retained_data_role(account.client.account_db()?, request, &reference, record)?
     } else {

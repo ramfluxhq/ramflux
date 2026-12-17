@@ -56,7 +56,6 @@ impl PairingActor {
                 | SdkError::PassphrasePolicy(_)
                 | SdkError::CustodyVaultUnavailable
                 | SdkError::CustodyVault(_)
-                | SdkError::CustodyAccountConflict
         );
         if setup_refused
             && self.ceremony.as_ref().is_some_and(|c| {

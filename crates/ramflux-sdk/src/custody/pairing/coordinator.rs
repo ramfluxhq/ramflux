@@ -60,7 +60,7 @@ pub(crate) use registry::{
 };
 pub use registry::{install_actor, remove_actor, remove_actor_and_drain};
 
-const LIVE_CAP: usize = 3;
+pub(super) const LIVE_CAP: usize = 3;
 const _: () = assert!(LIVE_CAP >= 1);
 const SYNC_STEPS: u32 = 64;
 
@@ -756,7 +756,9 @@ impl PairingActor {
         self.actor_generation = self.actor_generation.saturating_add(1);
         // A previous cancel may already have dropped the full owner and returned the
         // frontend database. Lock still retires memory; it must not repeat that DB loan.
-        if self.ceremony.as_ref().is_some_and(|c| c.full.is_some() || c.cleanup == "pending") {
+        if self.ceremony.as_ref().is_some_and(|c| {
+            c.full.is_some() || c.cleanup == "pending" || self.local_writer.is_some()
+        }) {
             self.retire_owned_runtime().await;
             self.with_ceremony_mut(|c| {
                 c.phase = "cancelled".into();
@@ -1541,7 +1543,61 @@ impl PairingActor {
                         .is_some_and(full::FullCeremony::has_candidate_or_publication)
             })
             .map(|c| (c.operation_id.clone(), c.invitation.account_anchor.clone()));
-        let close = self.ceremony.as_mut().map(|c| {
+        let ordinary_terminal = self
+            .ceremony
+            .as_ref()
+            .filter(|c| {
+                !terminal(&c.phase)
+                    && full_terminal.is_none()
+                    && unpublished_new_recipient.is_none()
+            })
+            .map(|c| c.operation_id.clone());
+        let close = self.close_ceremony_for_fail(phase, code);
+        if let Some(participant) = &self.participant {
+            participant.provider.cancel();
+        }
+        if let Some(epoch) = epoch {
+            epoch.abort_and_drain().await;
+        }
+        if let Some(stream) = stream {
+            stream.abort_and_drain().await;
+        }
+        self.full_runtime.drain_local_jobs().await;
+        self.full_runtime.drain_local_work();
+        // Full owners/caches/readers were cancelled above, before waiting for the DB loan.
+        // Preserve candidate and stage metadata even when publication might have escaped.
+        let durable_terminal = self.persist_full_data_terminal(full_terminal, phase).await;
+        let ordinary_terminal = self.persist_ordinary_terminal(ordinary_terminal, phase).await;
+        let cleaned_unpublished =
+            if let Some((operation_id, account_anchor)) = unpublished_new_recipient {
+                self.cleanup_unpublished_new_recipient(operation_id, account_anchor).await
+            } else {
+                Ok(false)
+            };
+        if let Some((origin, close)) = close {
+            let _ = self.transport.close(origin, close).await;
+            if let Some(c) = self.ceremony.as_mut() {
+                c.token.zeroize();
+            }
+        }
+        let terminal_cleaned = durable_terminal?;
+        let ordinary_cleaned = ordinary_terminal?;
+        let unpublished_cleaned = cleaned_unpublished?;
+        if (terminal_cleaned || ordinary_cleaned || unpublished_cleaned)
+            && let Some(c) = &mut self.ceremony
+        {
+            c.cleanup = "done".into();
+        }
+        self.actor_generation = self.actor_generation.saturating_add(1);
+        self.status_update()
+    }
+
+    fn close_ceremony_for_fail(
+        &mut self,
+        phase: &str,
+        code: &'static str,
+    ) -> Option<(String, Close)> {
+        self.ceremony.as_mut().map(|c| {
             match &mut c.sas {
                 SasHold::Pending(pending) => pending.cleanup(),
                 SasHold::Established(sas) => sas.cleanup(),
@@ -1570,39 +1626,7 @@ impl PairingActor {
                     reason: close_reason(code),
                 },
             )
-        });
-        if let Some(epoch) = epoch {
-            epoch.abort_and_drain().await;
-        }
-        if let Some(stream) = stream {
-            stream.abort_and_drain().await;
-        }
-        self.full_runtime.drain_local_jobs().await;
-        self.full_runtime.drain_local_work();
-        // Full owners/caches/readers were cancelled above, before waiting for the DB loan.
-        // Preserve candidate and stage metadata even when publication might have escaped.
-        let durable_terminal = self.persist_full_data_terminal(full_terminal, phase).await;
-        let cleaned_unpublished =
-            if let Some((operation_id, account_anchor)) = unpublished_new_recipient {
-                self.cleanup_unpublished_new_recipient(operation_id, account_anchor).await
-            } else {
-                Ok(false)
-            };
-        if let Some((origin, close)) = close {
-            let _ = self.transport.close(origin, close).await;
-            if let Some(c) = self.ceremony.as_mut() {
-                c.token.zeroize();
-            }
-        }
-        let terminal_cleaned = durable_terminal?;
-        let unpublished_cleaned = cleaned_unpublished?;
-        if (terminal_cleaned || unpublished_cleaned)
-            && let Some(c) = &mut self.ceremony
-        {
-            c.cleanup = "done".into();
-        }
-        self.actor_generation = self.actor_generation.saturating_add(1);
-        self.status_update()
+        })
     }
 
     async fn cleanup_unpublished_new_recipient(
@@ -1617,20 +1641,26 @@ impl PairingActor {
             let can_discard = {
                 let mut slot =
                     participant.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let retained = match slot.as_ref() {
-                    Some(db) => {
-                        let mut has_full_stage = false;
-                        for row in db.pairing_live_rows()? {
-                            if row.full_stage_reference()?.is_some() {
-                                has_full_stage = true;
-                                break;
-                            }
+                let retained = if let Some(db) = slot.as_ref() {
+                    let mut has_full_stage = false;
+                    for row in db.pairing_live_rows()? {
+                        if row.full_stage_reference()?.is_some() {
+                            has_full_stage = true;
+                            break;
                         }
-                        db.pairing_head()?.is_some()
-                            || db.pairing_adoption()?.is_some()
-                            || has_full_stage
                     }
-                    None => false,
+                    db.pairing_head()?.is_some()
+                        || db.pairing_adoption()?.is_some()
+                        || has_full_stage
+                } else {
+                    let account_dir =
+                        participant.root.join("accounts").join(&participant.account_id);
+                    account_dir.join("account.db").try_exists()?
+                        || match std::fs::read_dir(&account_dir) {
+                            Ok(mut entries) => entries.next().transpose()?.is_some(),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(error) => return Err(error.into()),
+                        }
                 };
                 if retained {
                     false

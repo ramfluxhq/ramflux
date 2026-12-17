@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CONTACT_CARD_V3_DOMAIN: &str = "ramflux.contact.card.v3";
 pub const MAX_CONTACT_CARD_V3_BYTES: usize = 1024 * 1024;
-pub const MAX_CONTACT_CARD_V4_BYTES: usize = 2953;
+pub const MAX_CONTACT_CARD_V4_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -121,17 +121,92 @@ impl RecipientKeyStaging for LocalPairingParticipant {
 }
 
 impl LocalPairingParticipant {
-    pub(crate) fn next_generation(&self) -> Result<u64, SdkError> {
+    pub(crate) fn prepare_next_generation(&self, recover_idle: bool) -> Result<u64, SdkError> {
         let slot = self.db.lock().map_err(|_| SdkError::PairingCode("Busy"))?;
-        Ok(match slot.as_ref() {
-            Some(db) => db.pairing_floor()?.map_or(1, |row| row.next_generation),
-            None => 1,
-        })
+        match slot.as_ref() {
+            Some(db) => self.prepare_next_generation_in(db, recover_idle),
+            None => Ok(1),
+        }
     }
 
-    pub(crate) fn next_generation_in(&self, db: &AccountDb) -> Result<u64, SdkError> {
+    pub(crate) fn prepare_next_generation_in(
+        &self,
+        db: &AccountDb,
+        recover_idle: bool,
+    ) -> Result<u64, SdkError> {
         self.full_selected_db(db, None)?;
+        if recover_idle {
+            db.recover_pairing()?;
+        }
+        if db.pairing_live_rows()?.len() >= super::coordinator::LIVE_CAP {
+            return Err(SdkError::PairingCode("Busy"));
+        }
         Ok(db.pairing_floor()?.map_or(1, |row| row.next_generation))
+    }
+
+    pub(crate) fn mark_ordinary_terminal(
+        &self,
+        operation: &str,
+        phase: &str,
+    ) -> Result<bool, SdkError> {
+        let slot = self.db.lock().map_err(|_| SdkError::PairingCode("Busy"))?;
+        let Some(db) = slot.as_ref() else {
+            return Ok(false);
+        };
+        self.mark_ordinary_terminal_in(db, operation, phase)
+    }
+
+    pub(crate) fn mark_ordinary_terminal_in(
+        &self,
+        db: &AccountDb,
+        operation: &str,
+        phase: &str,
+    ) -> Result<bool, SdkError> {
+        self.full_selected_db(db, None)?;
+        let Some(live) =
+            db.pairing_live_rows()?.into_iter().find(|row| row.operation_id == operation)
+        else {
+            return Ok(false);
+        };
+        if live.full_stage_reference()?.is_some()
+            || db.pairing_terminal_rows()?.iter().any(|stored| stored.operation_id == operation)
+        {
+            return Ok(false);
+        }
+        let head = db.pairing_head()?;
+        if let Some(head) = &head
+            && (head.operation_id != operation || head.state != "prepared")
+        {
+            return Ok(false);
+        }
+        let valid_live_phase = match live.phase.as_str() {
+            "invited" | "commitments" | "revealed" | "sas_pending" | "mutually_confirmed"
+            | "proposal_pending" | "cancelled" | "expired" | "rejected" => true,
+            "prepared" => head.is_some(),
+            _ => false,
+        };
+        if !valid_live_phase {
+            return Ok(false);
+        }
+        let outcome = match phase {
+            "expired" => "expired",
+            "rejected" => "rejected",
+            _ => "cancelled",
+        };
+        let terminal = ramflux_storage::TerminalRow {
+            account_id: live.account_id,
+            operation_id: live.operation_id,
+            invitation_id: live.invitation_id,
+            issuer_seq: live.issuer_seq,
+            local_seq: live.local_seq,
+            generation: live.generation,
+            outcome: outcome.into(),
+            record_hash: None,
+            finished_at: custody::network_now()?,
+            cleanup: "done".into(),
+        };
+        db.commit_pairing_terminal_cleanup(&terminal)?;
+        Ok(true)
     }
 
     pub(crate) fn finish_install(
@@ -374,7 +449,13 @@ impl LocalPairingParticipant {
                 next_generation: generation.checked_add(1).ok_or(SdkError::PairingCode("Busy"))?,
             },
             &live,
-        )?;
+        )
+        .map_err(|error| match error {
+            ramflux_storage::StorageError::PairingField("live_cap") => {
+                SdkError::PairingCode("Busy")
+            }
+            other => other.into(),
+        })?;
         Ok(())
     }
 

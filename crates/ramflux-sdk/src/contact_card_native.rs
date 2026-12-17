@@ -31,7 +31,7 @@ pub(crate) fn encode(
 }
 
 pub(crate) fn encode_v4(card: &ContactCardV4, now: i64) -> Result<(String, String), SdkError> {
-    let encoded = ramflux_protocol::encode_base64url(ramflux_protocol::canonical_json_bytes(card)?);
+    let encoded = ramflux_protocol::encode_base64url(encode_v4_bytes(card)?);
     let qr_card = format!("{CARD_V4_PREFIX}{encoded}");
     let link = format!("{LINK_V4_PREFIX}{encoded}");
     if qr_card.len().max(link.len()) > MAX_CONTACT_CARD_V4_BYTES {
@@ -111,28 +111,13 @@ fn parse_v4(input: &str, now: i64) -> Result<ContactCardBody, SdkError> {
         .ok_or(ContactReason::InvalidCard)?;
     let bytes =
         ramflux_protocol::decode_base64url(encoded).map_err(|_| ContactReason::InvalidCard)?;
-    if ramflux_protocol::encode_base64url(&bytes) != encoded {
-        return Err(ContactReason::InvalidCard.into());
-    }
-    let card: ContactCardV4 = ramflux_protocol::custody::decode(&bytes, MAX_CONTACT_CARD_V4_BYTES)
-        .map_err(|_| ContactReason::InvalidCard)?;
-    if ramflux_protocol::canonical_json_bytes(&card)? != bytes {
-        return Err(ContactReason::InvalidCard.into());
-    }
-    let _clock = u64::try_from(now).map_err(|_| ContactReason::InvalidCard)?;
-    if card.version != 4
-        || !canonical_32b(&card.account_anchor)
-        || !canonical_32b(&card.master_certificate_hash)
-        || !canonical_32b(&card.authority_head_hash)
-        || card.authority_epoch == 0
-        || card.authority_epoch > ramflux_protocol::MAX_SAFE_JSON_INTEGER
-        || card.node_key_fingerprint.len() != 64
-        || !card.node_key_fingerprint.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        || ramflux_protocol::normalize_profile_display_name(&card.display_name).ok().as_deref()
-            != Some(card.display_name.as_str())
+    if bytes.len() > MAX_CONTACT_CARD_V4_BYTES
+        || ramflux_protocol::encode_base64url(&bytes) != encoded
     {
         return Err(ContactReason::InvalidCard.into());
     }
+    let card = decode_v4_bytes(&bytes)?;
+    let _clock = u64::try_from(now).map_err(|_| ContactReason::InvalidCard)?;
     let body = ContactCardBody {
         version: 3,
         principal_id: card.principal_id,
@@ -154,14 +139,205 @@ fn parse_v4(input: &str, now: i64) -> Result<ContactCardBody, SdkError> {
     Ok(body)
 }
 
-fn canonical_32b(value: &str) -> bool {
-    value.len() == 43
-        && ramflux_protocol::decode_base64url(value).is_ok_and(|bytes| {
-            bytes.len() == 32 && ramflux_protocol::encode_base64url(&bytes) == value
-        })
+fn encode_v4_bytes(card: &ContactCardV4) -> Result<Vec<u8>, ContactReason> {
+    if card.version != 4
+        || card.authority_epoch == 0
+        || card.authority_epoch > ramflux_protocol::MAX_SAFE_JSON_INTEGER
+        || card.issued_at > ramflux_protocol::MAX_SAFE_JSON_INTEGER
+        || card.expires_at > ramflux_protocol::MAX_SAFE_JSON_INTEGER
+        || ramflux_protocol::normalize_profile_display_name(&card.display_name).ok().as_deref()
+            != Some(card.display_name.as_str())
+    {
+        return Err(ContactReason::InvalidCard);
+    }
+    let kind_byte = match card.principal_kind {
+        ramflux_protocol::PrincipalKind::Human => 1_u8,
+        ramflux_protocol::PrincipalKind::HeadlessAi => 2_u8,
+        ramflux_protocol::PrincipalKind::Bot => 3_u8,
+        ramflux_protocol::PrincipalKind::Workflow => 4_u8,
+    };
+    let anchor = decode_canonical_32b(&card.account_anchor).ok_or(ContactReason::InvalidCard)?;
+    let master_cert =
+        decode_canonical_32b(&card.master_certificate_hash).ok_or(ContactReason::InvalidCard)?;
+    let head = decode_canonical_32b(&card.authority_head_hash).ok_or(ContactReason::InvalidCard)?;
+    let fingerprint =
+        decode_lowercase_hex_32b(&card.node_key_fingerprint).ok_or(ContactReason::InvalidCard)?;
+    let mut out = Vec::with_capacity(256);
+    out.push(4_u8);
+    out.push(kind_byte);
+    out.extend_from_slice(&anchor);
+    out.extend_from_slice(&master_cert);
+    out.extend_from_slice(&head);
+    out.extend_from_slice(&fingerprint);
+    out.extend_from_slice(&card.authority_epoch.to_be_bytes());
+    out.extend_from_slice(&card.issued_at.to_be_bytes());
+    out.extend_from_slice(&card.expires_at.to_be_bytes());
+    write_len_str(&mut out, &card.principal_id, 1, 256)?;
+    write_len_str(&mut out, &card.node_url, 1, 512)?;
+    write_len_str(&mut out, &card.display_name, 0, 256)?;
+    Ok(out)
 }
 
-const fn principal_kind_str(kind: ramflux_protocol::PrincipalKind) -> &'static str {
+fn decode_v4_bytes(bytes: &[u8]) -> Result<ContactCardV4, ContactReason> {
+    let mut reader = ByteReader { bytes, offset: 0 };
+    if reader.read_u8() != Some(4) {
+        return Err(ContactReason::InvalidCard);
+    }
+    let principal_kind = match reader.read_u8() {
+        Some(1) => ramflux_protocol::PrincipalKind::Human,
+        Some(2) => ramflux_protocol::PrincipalKind::HeadlessAi,
+        Some(3) => ramflux_protocol::PrincipalKind::Bot,
+        Some(4) => ramflux_protocol::PrincipalKind::Workflow,
+        _ => return Err(ContactReason::InvalidCard),
+    };
+    let account_anchor = ramflux_protocol::encode_base64url(
+        reader.read_array::<32>().ok_or(ContactReason::InvalidCard)?,
+    );
+    let master_certificate_hash = ramflux_protocol::encode_base64url(
+        reader.read_array::<32>().ok_or(ContactReason::InvalidCard)?,
+    );
+    let authority_head_hash = ramflux_protocol::encode_base64url(
+        reader.read_array::<32>().ok_or(ContactReason::InvalidCard)?,
+    );
+    let node_key_fingerprint =
+        encode_lowercase_hex_32b(&reader.read_array::<32>().ok_or(ContactReason::InvalidCard)?);
+    let authority_epoch = reader.read_u64_be().ok_or(ContactReason::InvalidCard)?;
+    let issued_at = reader.read_u64_be().ok_or(ContactReason::InvalidCard)?;
+    let expires_at = reader.read_u64_be().ok_or(ContactReason::InvalidCard)?;
+    if authority_epoch == 0
+        || authority_epoch > ramflux_protocol::MAX_SAFE_JSON_INTEGER
+        || issued_at > ramflux_protocol::MAX_SAFE_JSON_INTEGER
+        || expires_at > ramflux_protocol::MAX_SAFE_JSON_INTEGER
+    {
+        return Err(ContactReason::InvalidCard);
+    }
+    let principal_id = reader.read_str(1, 256).ok_or(ContactReason::InvalidCard)?;
+    let node_url = reader.read_str(1, 512).ok_or(ContactReason::InvalidCard)?;
+    let display_name = reader.read_str(0, 256).ok_or(ContactReason::InvalidCard)?;
+    if reader.offset != bytes.len()
+        || ramflux_protocol::normalize_profile_display_name(&display_name).ok().as_deref()
+            != Some(display_name.as_str())
+    {
+        return Err(ContactReason::InvalidCard);
+    }
+    let card = ContactCardV4 {
+        version: 4,
+        principal_id,
+        account_anchor,
+        principal_kind,
+        master_certificate_hash,
+        authority_head_hash,
+        authority_epoch,
+        node_url,
+        node_key_fingerprint,
+        display_name,
+        issued_at,
+        expires_at,
+    };
+    if encode_v4_bytes(&card)? != bytes {
+        return Err(ContactReason::InvalidCard);
+    }
+    Ok(card)
+}
+
+fn write_len_str(
+    out: &mut Vec<u8>,
+    value: &str,
+    min_len: usize,
+    max_len: usize,
+) -> Result<(), ContactReason> {
+    if value.len() < min_len || value.len() > max_len {
+        return Err(ContactReason::InvalidCard);
+    }
+    let len = u16::try_from(value.len()).map_err(|_| ContactReason::InvalidCard)?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+struct ByteReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl ByteReader<'_> {
+    fn read_u8(&mut self) -> Option<u8> {
+        let byte = *self.bytes.get(self.offset)?;
+        self.offset = self.offset.checked_add(1)?;
+        Some(byte)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let end = self.offset.checked_add(N)?;
+        let slice = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        slice.try_into().ok()
+    }
+
+    fn read_u16_be(&mut self) -> Option<u16> {
+        self.read_array::<2>().map(u16::from_be_bytes)
+    }
+
+    fn read_u64_be(&mut self) -> Option<u64> {
+        self.read_array::<8>().map(u64::from_be_bytes)
+    }
+
+    fn read_str(&mut self, min_len: usize, max_len: usize) -> Option<String> {
+        let len = usize::from(self.read_u16_be()?);
+        if len < min_len || len > max_len {
+            return None;
+        }
+        let end = self.offset.checked_add(len)?;
+        let slice = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        std::str::from_utf8(slice).ok().map(str::to_owned)
+    }
+}
+
+fn decode_canonical_32b(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 43 {
+        return None;
+    }
+    let bytes = ramflux_protocol::decode_base64url(value).ok()?;
+    if ramflux_protocol::encode_base64url(&bytes) != value {
+        return None;
+    }
+    bytes.try_into().ok()
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_lowercase_hex_32b(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let raw = hex.as_bytes();
+    let mut out = [0_u8; 32];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let base = index.checked_mul(2)?;
+        let hi = hex_nibble(*raw.get(base)?)?;
+        let lo = hex_nibble(*raw.get(base.checked_add(1)?)?)?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn encode_lowercase_hex_32b(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub(crate) const fn principal_kind_str(kind: ramflux_protocol::PrincipalKind) -> &'static str {
     match kind {
         ramflux_protocol::PrincipalKind::Human => "human",
         ramflux_protocol::PrincipalKind::HeadlessAi => "headless_ai",

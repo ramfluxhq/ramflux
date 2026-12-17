@@ -294,6 +294,144 @@ async fn accept_and_finish_sas(
     Err("test: QR rendezvous ceremony did not reach completed".into())
 }
 
+async fn assert_primary_cancel_cycles_retire_live(rig: &mut Rig) -> TestResult {
+    for _ in 0..3 {
+        let begun_cycle = rig.primary.begin(test_begin(rig.now, None)).await?;
+        let Outcome::Begin { value: begun_cycle } = begun_cycle.outcome else {
+            return Err("test: expected BeginResult on cancel cycle".into());
+        };
+        rig.primary
+            .cancel(&ramflux_protocol::custody::pairing::local_dto::Cancel {
+                schema: "ramflux.pairing.Cancel.v2".into(),
+                version: 2,
+                operation_id: begun_cycle.operation_id,
+                generation: rig.primary.actor_generation(),
+            })
+            .await?;
+    }
+    rig.clock.advance_ms(10_001);
+    let slot = rig.participant_a.db.lock().map_err(|_| "test: participant_a mutex")?;
+    let db = slot.as_ref().ok_or("test: participant_a db")?;
+    assert!(
+        db.pairing_live_rows()?.is_empty(),
+        "test: cancelled ordinary ceremonies must be retired from pairing_live"
+    );
+    assert_eq!(
+        db.pairing_terminal_rows()?.len(),
+        3,
+        "test: cancelled ordinary ceremonies must record terminal cleanup rows"
+    );
+    Ok(())
+}
+
+fn assert_cancelled_recipient_cleaned(joiner_root: &Path, account_id: &str) -> TestResult {
+    assert!(
+        !crate::custody::account_exists(joiner_root, account_id)?,
+        "test: cancelling unpublished new recipient must remove custody_accounts directory"
+    );
+    assert!(
+        !joiner_root.join("accounts").join(account_id).exists(),
+        "test: cancelling unpublished new recipient must remove accounts directory"
+    );
+    assert!(
+        !joiner_root.join("vault").join(format!("{account_id}.key")).exists(),
+        "test: cancelling unpublished new recipient must remove file vault secret"
+    );
+    assert_eq!(
+        std::fs::read_dir(joiner_root.join("branch-vault"))?.count(),
+        0,
+        "test: cancelling unpublished new recipient must remove staged vault entries"
+    );
+    assert_eq!(
+        crate::bus::pairing::home_node::load_pending_home_node(joiner_root, account_id)?,
+        None,
+        "test: cancelling unpublished new recipient must clear pending home node"
+    );
+    assert!(
+        matches!(
+            ramflux_storage::AccountIndex::open(joiner_root)?.account(account_id),
+            Err(ramflux_storage::StorageError::AccountNotFound(_))
+        ),
+        "test: cancelling unpublished new recipient must release AccountIndex reservation"
+    );
+    Ok(())
+}
+
+fn assert_empty_pending_preserves_existing_index(
+    joiner_root: &Path,
+    anchor: &str,
+    vault: &DiskVault,
+) -> TestResult {
+    let existing_id = "existing-guarded";
+    ramflux_storage::AccountIndex::open(joiner_root)?.reserve_account(existing_id, anchor)?;
+    crate::bus::pairing::home_node::save_pending_home_node(
+        joiner_root,
+        existing_id,
+        "keep.example",
+    )?;
+    crate::custody::pairing::recipient::cleanup_unpublished_new_recipient(
+        joiner_root,
+        existing_id,
+        &encode_base64url([0xdd; 32]),
+        anchor,
+        vault,
+    )?;
+    assert!(
+        ramflux_storage::AccountIndex::open(joiner_root)?.account(existing_id).is_ok(),
+        "test: empty-pending cleanup must never remove an existing AccountIndex row"
+    );
+    assert_eq!(
+        crate::bus::pairing::home_node::load_pending_home_node(joiner_root, existing_id)?
+            .as_deref(),
+        Some("keep.example"),
+        "test: empty-pending cleanup must preserve pending home node when AccountIndex row exists"
+    );
+    Ok(())
+}
+
+fn seed_crashed_live_cap_rows(
+    rig: &Rig,
+    template: &ramflux_protocol::custody::Envelope<
+        ramflux_protocol::custody::pairing::native::Invitation,
+    >,
+) -> TestResult {
+    let base_gen = {
+        let slot = rig.participant_a.db.lock().map_err(|_| "test: participant_a mutex")?;
+        let db = slot.as_ref().ok_or("test: participant_a db")?;
+        db.pairing_floor()?.map_or(1, |row| row.next_generation)
+    };
+    let make_invite = |tag: u8| -> StepResult<_> {
+        let mut body = template.body.clone();
+        body.request_id = encode_base64url([tag; 32]);
+        body.invitation_id = encode_base64url([tag.wrapping_add(0x40); 32]);
+        body.issuer_seq = u64::from(tag);
+        let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+            &ramflux_protocol::custody::pairing::native::invitation_signing_bytes(&body)?,
+            [7; 32],
+        );
+        Ok(ramflux_protocol::custody::Envelope { body, signature })
+    };
+    for offset in 0..3_u64 {
+        let tag = u8::try_from(0x21 + offset)?;
+        rig.participant_a.record_invitation(&make_invite(tag)?, base_gen + offset)?;
+    }
+    assert!(
+        matches!(
+            rig.participant_a.record_invitation(&make_invite(0x29)?, base_gen + 3),
+            Err(SdkError::PairingCode("Busy"))
+        ),
+        "test: hitting LIVE_CAP = 3 must map to typed PairingCode(\"Busy\")"
+    );
+    let slot = rig.participant_a.db.lock().map_err(|_| "test: participant_a mutex")?;
+    let db = slot.as_ref().ok_or("test: participant_a db")?;
+    assert_eq!(
+        db.pairing_live_rows()?.len(),
+        3,
+        "test: simulated legacy crash must populate LIVE_CAP = 3 rows before self-heal"
+    );
+    Ok(())
+}
+
 async fn run_e2e() -> TestResult {
     let mut rig = Box::pin(Rig::open()).await?;
     let node_key = ramflux_crypto::public_key_base64url_from_seed(&[7; 32]);
@@ -303,6 +441,8 @@ async fn run_e2e() -> TestResult {
     let config = PairingConfig { enabled: true, extra_root_ca_pem: None };
     let joiner_root = tempfile::tempdir()?;
     let account_id = "qr-joiner";
+
+    Box::pin(assert_primary_cancel_cycles_retire_live(&mut rig)).await?;
 
     let (aborted, aborted_join) =
         Box::pin(open_and_deliver_qr(&mut rig, joiner_root.path(), account_id, &config, &nodes))
@@ -324,6 +464,20 @@ async fn run_e2e() -> TestResult {
         std::fs::read_dir(joiner_root.path().join("branch-vault"))?.count() >= 2,
         "test: staged new recipient must populate branch and device-unlock vault items"
     );
+    let template_invite = aborted.invite_token.invitation.clone();
+    let anchor = &template_invite.body.account_anchor;
+    let guarded_vault = DiskVault::open(joiner_root.path().join("branch-vault"))?;
+    crate::custody::pairing::recipient::cleanup_unpublished_new_recipient(
+        joiner_root.path(),
+        account_id,
+        &encode_base64url([0xee; 32]),
+        anchor,
+        &guarded_vault,
+    )?;
+    assert!(
+        crate::custody::account_exists(joiner_root.path(), account_id)?,
+        "test: mismatched expected_operation_id must not discard staged recipient"
+    );
     first_joiner
         .cancel(&ramflux_protocol::custody::pairing::local_dto::Cancel {
             schema: "ramflux.pairing.Cancel.v2".into(),
@@ -340,36 +494,23 @@ async fn run_e2e() -> TestResult {
             generation: rig.primary.actor_generation(),
         })
         .await?;
-    assert!(
-        !crate::custody::account_exists(joiner_root.path(), account_id)?,
-        "test: cancelling unpublished new recipient must remove custody_accounts directory"
-    );
-    assert!(
-        !joiner_root.path().join("accounts").join(account_id).exists(),
-        "test: cancelling unpublished new recipient must remove accounts directory"
-    );
-    assert!(
-        !joiner_root.path().join("vault").join(format!("{account_id}.key")).exists(),
-        "test: cancelling unpublished new recipient must remove file vault secret"
-    );
-    assert_eq!(
-        std::fs::read_dir(joiner_root.path().join("branch-vault"))?.count(),
-        0,
-        "test: cancelling unpublished new recipient must remove staged vault entries"
-    );
-    assert_eq!(
-        crate::bus::pairing::home_node::load_pending_home_node(joiner_root.path(), account_id)?,
-        None,
-        "test: cancelling unpublished new recipient must clear pending home node"
-    );
-    assert!(
-        matches!(
-            ramflux_storage::AccountIndex::open(joiner_root.path())?.account(account_id),
-            Err(ramflux_storage::StorageError::AccountNotFound(_))
-        ),
-        "test: cancelling unpublished new recipient must release AccountIndex reservation"
-    );
+    {
+        let slot = rig.participant_a.db.lock().map_err(|_| "test: participant_a mutex")?;
+        let db = slot.as_ref().ok_or("test: participant_a db")?;
+        assert!(
+            db.pairing_live_rows()?.is_empty(),
+            "test: 4th cancelled begin must leave pairing_live empty"
+        );
+        assert_eq!(
+            db.pairing_terminal_rows()?.len(),
+            4,
+            "test: 4th cancelled begin must record 4th terminal row"
+        );
+    }
+    assert_cancelled_recipient_cleaned(joiner_root.path(), account_id)?;
     drop(first_joiner);
+    assert_empty_pending_preserves_existing_index(joiner_root.path(), anchor, &guarded_vault)?;
+    seed_crashed_live_cap_rows(&rig, &template_invite)?;
 
     let (begun, join) =
         Box::pin(open_and_deliver_qr(&mut rig, joiner_root.path(), account_id, &config, &nodes))

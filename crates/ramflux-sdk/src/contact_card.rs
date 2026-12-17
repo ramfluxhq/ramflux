@@ -209,6 +209,11 @@ fn http_card_host_allowed(url: &reqwest::Url) -> bool {
 }
 
 /// Verifies either a text card or its link form without trusting display metadata.
+///
+/// Compact `v4` cards (`version == 3` with `root_public_key.is_empty()`) carry no offline
+/// signature; they are hash-pinned introductions authenticated upon online `CustodyManifest`
+/// fetch (`verify_native_authority` + `verify_native_card_head`).
+///
 /// # Errors
 /// Returns typed contact errors for size, schema, expiry or signature failures.
 pub fn parse_contact_card(input: &str, now: i64) -> Result<ContactCardBody, SdkError> {

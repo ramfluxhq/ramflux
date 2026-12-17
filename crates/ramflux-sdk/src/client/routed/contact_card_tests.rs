@@ -320,6 +320,34 @@ fn resigned_native_card(
     .0)
 }
 
+fn encode_v4_for_record(
+    record: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
+    url: &str,
+    fingerprint: &str,
+    now: u64,
+) -> Result<String, SdkError> {
+    Ok(crate::contact_card_native::encode_v4(
+        &ramflux_protocol::custody::ContactCardV4 {
+            version: 4,
+            principal_id: record.body.principal_id.clone(),
+            account_anchor: record.body.account_anchor.clone(),
+            principal_kind: record.body.principal_kind,
+            master_certificate_hash: ramflux_protocol::custody::object_hash(
+                &record.body.master_certificate,
+            )?,
+            authority_head_hash: ramflux_protocol::custody::object_hash(record)?,
+            authority_epoch: record.body.device_set_epoch,
+            node_url: url.into(),
+            node_key_fingerprint: fingerprint.into(),
+            display_name: record.body.profile.display_name.clone(),
+            issued_at: now,
+            expires_at: now.saturating_add(7 * 24 * 60 * 60),
+        },
+        i64::try_from(now).map_err(|_| invalid("clock"))?,
+    )?
+    .0)
+}
+
 #[tokio::test]
 async fn a_card_for_another_home_node_pins_that_home() -> Result<(), SdkError> {
     let mut a = crate::client::native_test_support::Fixture::named("alice", "alice", "alice")
@@ -333,6 +361,15 @@ async fn a_card_for_another_home_node_pins_that_home() -> Result<(), SdkError> {
     let home = Origin::new(&directory).await?;
     let foreign =
         Origin::with_manifests(&directory, "foreign.test", directory.records.clone()).await?;
+    let mut tampered = a.manifest.clone();
+    tampered.custody.as_mut().ok_or_else(|| invalid("custody"))?.publication.record.signature =
+        ramflux_protocol::encode_base64url([0; 64]);
+    let unverified = Origin::with_manifests(
+        &directory,
+        "unverified.test",
+        Arc::new(std::sync::Mutex::new(vec![tampered])),
+    )
+    .await?;
     let vault = a.vault.clone();
     let mut s = born_state(&mut a, &mut b, &directory)?;
     s.config.custody_vault = Some(vault);
@@ -343,10 +380,55 @@ async fn a_card_for_another_home_node_pins_that_home() -> Result<(), SdkError> {
         exported["card"].as_str().ok_or_else(|| invalid("card"))?,
         now_unix_timestamp(),
     )?;
-    let card = resigned_native_card(&s, "alice", &foreign.url, &body.node.key_fingerprint)?;
-    let added = call(&mut s, "bob", "contact.add", json!({"card":card})).await?;
+    let now_u64 = crate::custody::network_now()?;
+    let alice_record = s
+        .accounts
+        .get("alice")
+        .ok_or_else(|| invalid("alice"))?
+        .client
+        .born_v3_account
+        .as_ref()
+        .ok_or_else(|| invalid("native"))?
+        .record()
+        .clone();
+    // Seed an accepted contact without home_node_id so pin_accepted_card is exercised directly.
+    {
+        let bob_client = &s.accounts.get("bob").ok_or_else(|| invalid("bob"))?.client;
+        bob_client.persist_root_verified_directory(
+            &directory.records.lock().map_err(|_| invalid("mutex"))?[0],
+        )?;
+        bob_client.establish_friend_link(
+            "pre-accepted-alice",
+            &bob_client.contact_own_commitment()?,
+            &body.root_commitment,
+        )?;
+    }
+    let forged_v4 =
+        encode_v4_for_record(&alice_record, &unverified.url, &body.node.key_fingerprint, now_u64)?;
+    assert!(
+        call(&mut s, "bob", "contact.add", json!({"card":forged_v4})).await.is_err(),
+        "unsigned v4 card pointing at a node without a verified CustodyManifest must not pin home_node_id"
+    );
+    assert!(
+        s.accounts
+            .get("bob")
+            .ok_or_else(|| invalid("bob"))?
+            .client
+            .account_db()?
+            .client_record("identity", "alice")?
+            .ok_or_else(|| invalid("identity"))?
+            .get("home_node_id")
+            .is_none(),
+        "refused unsigned v4 card must leave home_node_id unpinned"
+    );
+    let valid_v4 =
+        encode_v4_for_record(&alice_record, &foreign.url, &body.node.key_fingerprint, now_u64)?;
+    let added = call(&mut s, "bob", "contact.add", json!({"card":valid_v4})).await?;
     assert_eq!(added["contact"]["principal_id"], "alice");
-    assert!(foreign.requests.load(Ordering::SeqCst) >= 1, "signed home record was not fetched");
+    assert!(
+        foreign.requests.load(Ordering::SeqCst) >= 2,
+        "both discovery and manifest must be fetched"
+    );
     let client = &s.accounts.get("bob").ok_or_else(|| invalid("bob"))?.client;
     let identity = client
         .account_db()?

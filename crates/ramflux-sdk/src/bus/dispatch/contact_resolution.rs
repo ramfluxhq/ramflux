@@ -269,6 +269,21 @@ async fn pin_accepted_card(
     if recorded_home.as_deref().is_some_and(|recorded| recorded != verified.node_id) {
         return Err(ContactReason::RootConflict.into());
     }
+    if card.version == 3 && card.root_public_key.is_empty() {
+        let manifest = crate::client::contact_resolution::fetch_directory_manifest_by_root(
+            &verified.gateway,
+            &card.root_commitment,
+            verified.directory_base.as_deref(),
+        )
+        .await?;
+        if manifest.principal_id != selector {
+            return Err(ContactReason::UnknownPrincipal.into());
+        }
+        crate::client::contact_resolution::verify_native_card_head(Some(card), &manifest)?;
+        local_bus_account(state, account_id)?
+            .client
+            .verify_device_manifest(&manifest, &card.root_commitment)?;
+    }
     let account = local_bus_account_mut(state, account_id)?;
     account.client.pin_verified_card_home(
         selector,

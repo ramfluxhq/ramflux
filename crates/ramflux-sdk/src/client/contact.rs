@@ -28,6 +28,19 @@ impl RamfluxClient {
         verify_device_manifest(&manifest, expected_identity_commitment)
     }
 
+    pub(crate) fn verify_device_manifest(
+        &self,
+        manifest: &SdkDeviceManifestResponse,
+        expected_identity_commitment: &str,
+    ) -> Result<(), SdkError> {
+        verify_device_manifest(manifest, expected_identity_commitment)
+            .map_err(|_| SdkError::ContactInput(crate::ContactReason::ManifestInvalid))?;
+        if let Some(native) = &manifest.custody {
+            self.check_custody_manifest_pins(native, expected_identity_commitment)?;
+        }
+        Ok(())
+    }
+
     /// # Errors
     /// Returns an error when no account DB is unlocked or the friend link cannot be stored.
     pub fn establish_friend_link(

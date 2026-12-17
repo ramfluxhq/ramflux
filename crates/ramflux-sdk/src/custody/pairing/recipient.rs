@@ -426,7 +426,11 @@ fn write_floor_live(
             next_generation: generation.checked_add(1).ok_or(SdkError::PairingCode("Busy"))?,
         },
         &live,
-    )?;
+    )
+    .map_err(|error| match error {
+        ramflux_storage::StorageError::PairingField("live_cap") => SdkError::PairingCode("Busy"),
+        other => other.into(),
+    })?;
     Ok(())
 }
 
