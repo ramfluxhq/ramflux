@@ -51,6 +51,31 @@ impl RamfluxClient {
         verify_native_authority(manifest, expected, crate::custody::network_now()?)
     }
 
+    pub(crate) fn check_custody_manifest_pins(
+        &self,
+        manifest: &CustodyManifest,
+        expected: &str,
+    ) -> Result<(), SdkError> {
+        let verified = verify_native_authority(manifest, expected, crate::custody::network_now()?)?;
+        let Some(db) = self.active_account_db.as_ref() else {
+            return Ok(());
+        };
+        let Some(mut probed) = db.load_actor_state::<RetainedAuthority>(&key(expected)?)? else {
+            return Ok(());
+        };
+        let outcome = probed
+            .pins
+            .observe_with_previous(
+                &verified,
+                probed.publication.as_ref().map(|publication| &publication.record),
+            )
+            .map_err(|_| SdkError::ContactInput(crate::ContactReason::AuthorityStale))?;
+        if matches!(outcome, PinOutcome::Fenced(_)) {
+            return Err(crate::ContactReason::AuthorityStale.into());
+        }
+        Ok(())
+    }
+
     /// Record candidate pins inside the caller's transaction. The public authority file and
     /// the principal pin stay unchanged until that transaction commits.
     /// # Errors

@@ -132,6 +132,10 @@ fn pending_path(root: &Path, account_id: &str) -> PathBuf {
     root.join("device-label-pending").join(format!("{name}.json"))
 }
 
+pub(crate) fn clear_pending_declaration(root: &Path, account_id: &str) {
+    let _ = std::fs::remove_file(pending_path(root, account_id));
+}
+
 fn refused(reason: &str) -> SdkError {
     SdkError::LocalBus(reason.to_owned())
 }

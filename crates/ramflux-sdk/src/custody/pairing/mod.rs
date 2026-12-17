@@ -45,8 +45,9 @@ pub use coordinator::{
     pairing_enabled, remove_actor, remove_actor_and_drain, validate_head_advance,
 };
 pub(crate) use coordinator::{
-    PairingEventSubscription, bus_body, install_actor_with_writer, pairing_event_stream,
-    rebase_idle_actor, service_frontend, take_installed_recipient, work_signal,
+    PairingEventSubscription, bus_body, can_replace_staging_actor, install_actor_with_writer,
+    pairing_event_stream, rebase_idle_actor, service_frontend, take_installed_recipient,
+    work_signal,
 };
 pub use install_gate::{Admission, ReopenGate, reopen};
 pub use install_store::{Install, decode, encode, write_installed, write_pending};

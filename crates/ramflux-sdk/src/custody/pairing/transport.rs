@@ -33,7 +33,7 @@ const CHUNK: usize = 8192;
 /// P06 relay body cap (`PAIRING_MAX_BODY_BYTES`).
 const MAX_BODY: usize = 16 * 1024;
 /// P06 relay request timeout (`PAIRING_REQUEST_TIMEOUT`).
-pub(super) const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 
 type BoxFut<T> = Pin<Box<dyn Future<Output = T> + std::marker::Send>>;
 
@@ -563,6 +563,7 @@ impl HttpRelay {
             .no_proxy()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8))
             .timeout(REQUEST_DEADLINE)
             .pool_max_idle_per_host(1)
             .pool_idle_timeout(POOL_IDLE);

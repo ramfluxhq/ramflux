@@ -219,6 +219,23 @@ pub(crate) async fn rebase_idle_actor(
 pub(crate) fn work_signal(root: &Path, account: &str) -> Option<Arc<tokio::sync::Notify>> {
     find(root, account).ok().map(|entry| entry.work.clone())
 }
+/// True when no actor owns `(root, account)` or the installed staging actor is terminal/idle and
+/// holds no frontend writer, tail job, or recovered full-transfer installation.
+pub(crate) async fn can_replace_staging_actor(root: &Path, account: &str) -> bool {
+    let Ok(entry) = find(root, account) else { return true };
+    if entry.require_live().is_err() {
+        return true;
+    }
+    if entry.writer.lock().map_or(true, |writer| writer.is_some()) {
+        return false;
+    }
+    let actor = entry.actor.lock().await;
+    actor.local_writer.is_none()
+        && actor.tail_jobs.is_empty()
+        && actor.recovered_installation.is_none()
+        && actor.recovered_tail_status.is_none()
+        && actor.ceremony.as_ref().is_none_or(|c| super::terminal(&c.phase))
+}
 pub(crate) fn service_frontend(
     root: &Path,
     account: &str,

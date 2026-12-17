@@ -15,17 +15,22 @@ use ramflux_protocol::custody::pairing::channel::{Channel, ChannelContext, Paylo
 impl PairingActor {
     pub(super) async fn refresh_generation(&mut self) -> Result<(), SdkError> {
         if let Some(participant) = self.participant.clone() {
+            let recover_idle = self.ceremony.as_ref().is_none_or(|c| super::terminal(&c.phase))
+                && self.tail_jobs.is_empty()
+                && self.recovered_installation.is_none()
+                && self.recovered_tail_status.is_none();
             let runtime = self.full_runtime.clone();
             if let Some(writer) = &self.local_writer {
-                let generation =
-                    writer.request(move |db| participant.next_generation_in(db)).await?;
+                let generation = writer
+                    .request(move |db| participant.prepare_next_generation_in(db, recover_idle))
+                    .await?;
                 self.actor_generation = self.actor_generation.max(generation);
                 return Ok(());
             }
             self.actor_generation = self.actor_generation.max(
                 block(self.full_runtime.clone(), move || {
                     let _local = runtime.local_work()?;
-                    let generation = participant.next_generation()?;
+                    let generation = participant.prepare_next_generation(recover_idle)?;
                     runtime.require_live()?;
                     Ok(generation)
                 })

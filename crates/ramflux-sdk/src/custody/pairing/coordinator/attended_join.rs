@@ -2,13 +2,19 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Keep the initiating private input window alive until the recipient actually stages.
-use super::{Join, LocalResult, PairingActor, SdkError, terminal};
+use super::{Join, LocalResult, PairingActor, PairingRole, SdkError, terminal};
 impl PairingActor {
     pub(in crate::custody::pairing) async fn join_attended(
         &mut self,
         join: Join,
     ) -> Result<LocalResult, SdkError> {
-        let mut result = Box::pin(self.join(join)).await?;
+        let mut result = match Box::pin(self.join(join)).await {
+            Ok(result) => result,
+            Err(error) => {
+                self.retire_failed_attended_new_join(&error).await;
+                return Err(error);
+            }
+        };
         // Direct protocol-only actors have no local credential operation to complete.
         if self.recipient_stage.is_none() {
             return Ok(result);
@@ -33,7 +39,33 @@ impl PairingActor {
                 deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(500)),
             )
             .await;
-            result = Box::pin(self.sync_relay()).await?;
+            result = match Box::pin(self.sync_relay()).await {
+                Ok(result) => result,
+                Err(error) => {
+                    self.retire_failed_attended_new_join(&error).await;
+                    return Err(error);
+                }
+            };
+        }
+    }
+
+    async fn retire_failed_attended_new_join(&mut self, error: &SdkError) {
+        let setup_refused = matches!(
+            error,
+            SdkError::PairingCode("credential_input_refused" | "VaultUnavailable")
+                | SdkError::PassphrasePolicy(_)
+                | SdkError::CustodyVaultUnavailable
+                | SdkError::CustodyVault(_)
+        );
+        if setup_refused
+            && self.ceremony.as_ref().is_some_and(|c| {
+                !terminal(&c.phase)
+                    && c.role == PairingRole::Responder
+                    && c.invitation.recipient_mode == "new"
+                    && c.commitment_ref.is_none()
+            })
+        {
+            let _ = self.fail("cancelled", "Retired").await;
         }
     }
 }

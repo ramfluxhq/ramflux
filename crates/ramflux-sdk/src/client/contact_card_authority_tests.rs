@@ -212,9 +212,69 @@ async fn post_revocation_card_refuses_an_older_same_certificate_manifest() -> Te
             "a same-epoch fork must be refused"
         );
         // The exact head and any later head are accepted.
-        verify_native_card_head(Some(&card), &manifest_at(&peer, &revoked)?)?;
+        let exact_manifest = manifest_at(&peer, &revoked)?;
+        verify_native_card_head(Some(&card), &exact_manifest)?;
+        let mut wrong_kind = card.clone();
+        wrong_kind.kind_asserted = Some("bot".into());
+        assert!(
+            matches!(
+                verify_native_card_head(Some(&wrong_kind), &exact_manifest),
+                Err(SdkError::ContactInput(ContactReason::ManifestInvalid))
+            ),
+            "test: mismatched kind_asserted must be refused as ManifestInvalid"
+        );
+        let mut wrong_name = card.clone();
+        wrong_name.display_name = Some("Spoofed display name".into());
+        assert!(
+            matches!(
+                verify_native_card_head(Some(&wrong_name), &exact_manifest),
+                Err(SdkError::ContactInput(ContactReason::ManifestInvalid))
+            ),
+            "test: same-epoch display_name mismatch must be refused as ManifestInvalid"
+        );
         let later = renamed(&peer, &revoked, "Later name", true)?;
         verify_native_card_head(Some(&card), &manifest_at(&peer, &later)?)?;
+        let mut unsigned_v4 = wrong_name;
+        unsigned_v4.root_public_key.clear();
+        unsigned_v4.kind_asserted = Some("bot".into());
+        let mut verified_identity = serde_json::json!({
+            "kind_verified": true,
+            "display_name": "Later name",
+            "kind_asserted": "human",
+        });
+        peer.client.decorate_contact_identity(
+            &serde_json::json!({}),
+            &mut verified_identity,
+            Some(&unsigned_v4),
+            false,
+        )?;
+        assert_eq!(
+            verified_identity["display_name"], "Later name",
+            "test: decorate_contact_identity must never overwrite verified display_name"
+        );
+        assert_eq!(
+            verified_identity["kind_asserted"], "human",
+            "test: decorate_contact_identity must never overwrite verified kind_asserted"
+        );
+        let mut unverified_identity = serde_json::json!({
+            "kind_verified": false,
+            "display_name": "Original",
+            "kind_asserted": "human",
+        });
+        peer.client.decorate_contact_identity(
+            &serde_json::json!({}),
+            &mut unverified_identity,
+            Some(&unsigned_v4),
+            false,
+        )?;
+        assert_eq!(
+            unverified_identity["display_name"], "Original",
+            "test: unsigned v4 card must never overwrite display_name"
+        );
+        assert_eq!(
+            unverified_identity["kind_asserted"], "human",
+            "test: unsigned v4 card must never overwrite kind_asserted"
+        );
         Ok(())
     })
     .await

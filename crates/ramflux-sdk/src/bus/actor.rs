@@ -591,7 +591,7 @@ impl AccountActor {
             .is_ok_and(|readers| readers.as_ref().is_some_and(AccountReaders::networking_not_live))
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    pub(in crate::bus) fn is_open(&self) -> bool {
         self.readers.lock().is_ok_and(|readers| readers.is_some())
     }
 
