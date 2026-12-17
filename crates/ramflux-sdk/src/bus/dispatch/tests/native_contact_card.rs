@@ -35,9 +35,38 @@ async fn native_ordinary_card_export_and_import_selector_keep_the_master_anchor(
     };
     let response = export(&state, "native-card").await?.response_body;
     let text = response["card"].as_str().ok_or("card")?;
+    let link = response["link"].as_str().ok_or("link")?;
+    let qr_card = response["qr_card"].as_str().ok_or("qr_card")?;
+    assert!(text.starts_with("ramflux-card:v3:"), "test: card must remain v3 offline format");
+    assert!(link.starts_with("ramflux://contact/v4/"), "test: link must use compact v4 format");
+    assert!(qr_card.starts_with("ramflux-card:v4:"), "test: qr_card must use compact v4 format");
+    assert!(
+        qr_card.len() <= ramflux_protocol::custody::MAX_CONTACT_CARD_V4_BYTES,
+        "test: qr_card must fit QR budget, got {} chars",
+        qr_card.len()
+    );
     let parsed = crate::parse_contact_card(text, i64::try_from(now)?)?;
     assert_eq!(parsed.root_commitment, anchor);
     assert_eq!(parsed.version, 3);
+    for compact in [link, qr_card] {
+        let parsed_v4 = crate::parse_contact_card(compact, i64::try_from(now)?)?;
+        assert_eq!(parsed_v4.version, 3, "test: parsed v4 card projects native v3 body");
+        assert_eq!(parsed_v4.root_commitment, anchor, "test: v4 anchor mismatch");
+        assert!(parsed_v4.root_public_key.is_empty(), "test: v4 omits inline master key");
+        assert_eq!(
+            parsed_v4.native_authority.as_ref().map(|a| (
+                &a.head_hash,
+                a.epoch,
+                &a.master_certificate_hash
+            )),
+            parsed.native_authority.as_ref().map(|a| (
+                &a.head_hash,
+                a.epoch,
+                &a.master_certificate_hash
+            )),
+            "test: v4 hash pins must match full v3 card"
+        );
+    }
     let account = local_bus_account(&state, "native-card")?;
     assert!(account.client.identity_root.is_none());
     let mut request = LocalBusFrame::request(

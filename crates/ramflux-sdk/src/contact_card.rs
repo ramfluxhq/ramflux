@@ -140,10 +140,8 @@ pub(crate) fn valid_principal(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:@~-".contains(&b))
 }
 
-pub(crate) fn validate(body: &ContactCardBody, now: i64) -> Result<(), SdkError> {
-    if body.version != 1
-        || body.native_authority.is_some()
-        || !valid_principal(&body.principal_id)
+pub(crate) fn validate_metadata(body: &ContactCardBody, now: i64) -> Result<(), SdkError> {
+    if !valid_principal(&body.principal_id)
         || body.issued_at > now.saturating_add(60)
         || body.expires_at <= body.issued_at
         || body.expires_at.saturating_sub(body.issued_at) > 30 * 24 * 60 * 60
@@ -179,6 +177,14 @@ pub(crate) fn validate(body: &ContactCardBody, now: i64) -> Result<(), SdkError>
     if body.expires_at <= now {
         return Err(ContactReason::CardExpired.into());
     }
+    Ok(())
+}
+
+pub(crate) fn validate(body: &ContactCardBody, now: i64) -> Result<(), SdkError> {
+    if body.version != 1 || body.native_authority.is_some() {
+        return Err(ContactReason::InvalidCard.into());
+    }
+    validate_metadata(body, now)?;
     if identity_root_public_key_commitment(&body.root_public_key).ok().as_deref()
         != Some(body.root_commitment.as_str())
     {

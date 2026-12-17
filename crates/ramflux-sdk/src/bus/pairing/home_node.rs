@@ -22,7 +22,7 @@ fn pending_path(root: &Path, account_id: &str) -> PathBuf {
     root.join("pairing-home-node").join(format!("{name}.json"))
 }
 
-pub(in crate::bus) fn save_pending_home_node(
+pub(crate) fn save_pending_home_node(
     root: &Path,
     account_id: &str,
     node_id: &str,
@@ -58,7 +58,7 @@ pub(in crate::bus) fn save_pending_home_node(
     result
 }
 
-pub(in crate::bus) fn load_pending_home_node(
+pub(crate) fn load_pending_home_node(
     root: &Path,
     account_id: &str,
 ) -> Result<Option<String>, SdkError> {
@@ -81,7 +81,7 @@ pub(in crate::bus) fn load_pending_home_node(
     Ok(Some(row.node_id))
 }
 
-pub(in crate::bus) fn clear_pending_home_node(root: &Path, account_id: &str) {
+pub(crate) fn clear_pending_home_node(root: &Path, account_id: &str) {
     let _ = std::fs::remove_file(pending_path(root, account_id));
 }
 

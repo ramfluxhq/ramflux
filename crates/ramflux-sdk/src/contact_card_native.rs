@@ -3,28 +3,59 @@
 
 //! Native portable cards retain the master anchor and certified primary provenance.
 use crate::{ContactCardBody, ContactNode, ContactReason, SdkError};
-use ramflux_protocol::custody::{ContactCardV3, Envelope, MAX_CONTACT_CARD_V3_BYTES};
+use ramflux_protocol::custody::{
+    ContactCardV3, ContactCardV4, Envelope, MAX_CONTACT_CARD_V3_BYTES, MAX_CONTACT_CARD_V4_BYTES,
+};
+
+const CARD_V3_PREFIX: &str = "ramflux-card:v3:";
+const LINK_V3_PREFIX: &str = "ramflux://contact/v3/";
+const CARD_V4_PREFIX: &str = "ramflux-card:v4:";
+const LINK_V4_PREFIX: &str = "ramflux://contact/v4/";
 
 pub(crate) fn is_native(input: &str) -> bool {
-    input.starts_with("ramflux-card:v3:") || input.starts_with("ramflux://contact/v3/")
+    input.starts_with(CARD_V3_PREFIX)
+        || input.starts_with(LINK_V3_PREFIX)
+        || input.starts_with(CARD_V4_PREFIX)
+        || input.starts_with(LINK_V4_PREFIX)
 }
+
 pub(crate) fn encode(
     card: &Envelope<ContactCardV3>,
     now: i64,
 ) -> Result<(String, String), SdkError> {
     let encoded = ramflux_protocol::encode_base64url(ramflux_protocol::canonical_json_bytes(card)?);
-    let text = format!("ramflux-card:v3:{encoded}");
-    let link = format!("ramflux://contact/v3/{encoded}");
+    let text = format!("{CARD_V3_PREFIX}{encoded}");
+    let link = format!("{LINK_V3_PREFIX}{encoded}");
     parse(&text, now)?;
     Ok((text, link))
 }
+
+pub(crate) fn encode_v4(card: &ContactCardV4, now: i64) -> Result<(String, String), SdkError> {
+    let encoded = ramflux_protocol::encode_base64url(ramflux_protocol::canonical_json_bytes(card)?);
+    let qr_card = format!("{CARD_V4_PREFIX}{encoded}");
+    let link = format!("{LINK_V4_PREFIX}{encoded}");
+    if qr_card.len().max(link.len()) > MAX_CONTACT_CARD_V4_BYTES {
+        return Err(ContactReason::InvalidCard.into());
+    }
+    parse(&qr_card, now)?;
+    parse(&link, now)?;
+    Ok((qr_card, link))
+}
+
 pub(crate) fn parse(input: &str, now: i64) -> Result<ContactCardBody, SdkError> {
+    if input.starts_with(CARD_V4_PREFIX) || input.starts_with(LINK_V4_PREFIX) {
+        return parse_v4(input, now);
+    }
+    parse_v3(input, now)
+}
+
+fn parse_v3(input: &str, now: i64) -> Result<ContactCardBody, SdkError> {
     if input.len() > MAX_CONTACT_CARD_V3_BYTES {
         return Err(ContactReason::InvalidCard.into());
     }
     let encoded = input
-        .strip_prefix("ramflux-card:v3:")
-        .or_else(|| input.strip_prefix("ramflux://contact/v3/"))
+        .strip_prefix(CARD_V3_PREFIX)
+        .or_else(|| input.strip_prefix(LINK_V3_PREFIX))
         .ok_or(ContactReason::InvalidCard)?;
     let bytes =
         ramflux_protocol::decode_base64url(encoded).map_err(|_| ContactReason::InvalidCard)?;
@@ -51,10 +82,7 @@ pub(crate) fn parse(input: &str, now: i64) -> Result<ContactCardBody, SdkError> 
         },
         display_name: Some(card.body.display_name),
         kind_asserted: Some(
-            serde_json::to_value(card.body.master_certificate.body.principal_kind)?
-                .as_str()
-                .ok_or(ContactReason::InvalidCard)?
-                .into(),
+            principal_kind_str(card.body.master_certificate.body.principal_kind).into(),
         ),
         issued_at: i64::try_from(card.body.issued_at).map_err(|_| ContactReason::InvalidCard)?,
         expires_at: i64::try_from(card.body.expires_at).map_err(|_| ContactReason::InvalidCard)?,
@@ -71,6 +99,75 @@ pub(crate) fn parse(input: &str, now: i64) -> Result<ContactCardBody, SdkError> 
         )?,
     });
     Ok(body)
+}
+
+fn parse_v4(input: &str, now: i64) -> Result<ContactCardBody, SdkError> {
+    if input.len() > MAX_CONTACT_CARD_V4_BYTES {
+        return Err(ContactReason::InvalidCard.into());
+    }
+    let encoded = input
+        .strip_prefix(CARD_V4_PREFIX)
+        .or_else(|| input.strip_prefix(LINK_V4_PREFIX))
+        .ok_or(ContactReason::InvalidCard)?;
+    let bytes =
+        ramflux_protocol::decode_base64url(encoded).map_err(|_| ContactReason::InvalidCard)?;
+    if ramflux_protocol::encode_base64url(&bytes) != encoded {
+        return Err(ContactReason::InvalidCard.into());
+    }
+    let card: ContactCardV4 = ramflux_protocol::custody::decode(&bytes, MAX_CONTACT_CARD_V4_BYTES)
+        .map_err(|_| ContactReason::InvalidCard)?;
+    if ramflux_protocol::canonical_json_bytes(&card)? != bytes {
+        return Err(ContactReason::InvalidCard.into());
+    }
+    let _clock = u64::try_from(now).map_err(|_| ContactReason::InvalidCard)?;
+    if card.version != 4
+        || !canonical_32b(&card.account_anchor)
+        || !canonical_32b(&card.master_certificate_hash)
+        || !canonical_32b(&card.authority_head_hash)
+        || card.authority_epoch == 0
+        || card.authority_epoch > ramflux_protocol::MAX_SAFE_JSON_INTEGER
+        || card.node_key_fingerprint.len() != 64
+        || !card.node_key_fingerprint.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || ramflux_protocol::normalize_profile_display_name(&card.display_name).ok().as_deref()
+            != Some(card.display_name.as_str())
+    {
+        return Err(ContactReason::InvalidCard.into());
+    }
+    let body = ContactCardBody {
+        version: 3,
+        principal_id: card.principal_id,
+        root_commitment: card.account_anchor,
+        root_public_key: String::new(),
+        node: ContactNode { url: card.node_url, key_fingerprint: card.node_key_fingerprint },
+        display_name: Some(card.display_name),
+        kind_asserted: Some(principal_kind_str(card.principal_kind).into()),
+        issued_at: i64::try_from(card.issued_at).map_err(|_| ContactReason::InvalidCard)?,
+        expires_at: i64::try_from(card.expires_at).map_err(|_| ContactReason::InvalidCard)?,
+        native_authority: Some(crate::contact_card::ContactCardAuthority {
+            reach: None,
+            head_hash: card.authority_head_hash,
+            epoch: card.authority_epoch,
+            master_certificate_hash: card.master_certificate_hash,
+        }),
+    };
+    crate::contact_card::validate_metadata(&body, now)?;
+    Ok(body)
+}
+
+fn canonical_32b(value: &str) -> bool {
+    value.len() == 43
+        && ramflux_protocol::decode_base64url(value).is_ok_and(|bytes| {
+            bytes.len() == 32 && ramflux_protocol::encode_base64url(&bytes) == value
+        })
+}
+
+const fn principal_kind_str(kind: ramflux_protocol::PrincipalKind) -> &'static str {
+    match kind {
+        ramflux_protocol::PrincipalKind::Human => "human",
+        ramflux_protocol::PrincipalKind::HeadlessAi => "headless_ai",
+        ramflux_protocol::PrincipalKind::Bot => "bot",
+        ramflux_protocol::PrincipalKind::Workflow => "workflow",
+    }
 }
 
 #[cfg(test)]

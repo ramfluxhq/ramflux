@@ -3,7 +3,9 @@
 
 //! Recipient J0/J1: own branch vault and data-store passphrase, no master/SS.
 
+mod cleanup;
 mod existing_frontend;
+pub(crate) use cleanup::cleanup_unpublished_new_recipient;
 pub(crate) use existing_frontend::ExistingFrontendUnlock;
 
 use super::coordinator::verify_invitation;
@@ -128,8 +130,14 @@ pub(crate) fn stage_new_for_generation(
 ) -> Result<StagedRecipient, SdkError> {
     verify_invitation(request.invitation)?;
     let reservation = reserve_new(request)?;
-    let credential = setup_secret(request, &reservation.reservation_id)?;
-    commit_new(request, reservation, &credential, client, generation)
+    let result = setup_secret(request, &reservation.reservation_id).and_then(|credential| {
+        commit_new(request, reservation.clone(), &credential, client, generation)
+    });
+    if result.is_err() {
+        drop(client.active_account_db.take());
+        cleanup::rollback_failed_stage_new(request, &reservation);
+    }
+    result
 }
 
 /// Existing-target J0/J1: original password, branch and data refs, zero setup callbacks.
@@ -350,10 +358,11 @@ fn commit_vault_and_db(
 ) -> Result<(), SdkError> {
     crate::passphrase::admit_new_passphrase(passphrase)?;
     request.vault.preflight()?;
-    let mut written = false;
+    let mut branch_written = false;
+    let mut device_unlock_written = false;
     let outcome = (|| {
         request.vault.store_branch(&staged.branch_vault_ref, &secrets.branch)?;
-        written = true;
+        branch_written = true;
         let _ = BranchCredentials::from_vault_seeds(
             &staged.recipient_ref.account_anchor,
             &staged.recipient_ref,
@@ -366,6 +375,7 @@ fn commit_vault_and_db(
             request.account_id,
             crate::client::device_unlock::DeviceSecret::Create,
         )?;
+        device_unlock_written = true;
         client.seal_new_account_data(
             request.account_id,
             &staged.recipient_ref.account_anchor,
@@ -383,7 +393,14 @@ fn commit_vault_and_db(
         Ok(())
     })();
     if outcome.is_err() {
-        abort_owned(request.vault, &staged.branch_vault_ref, written);
+        drop(client.active_account_db.take());
+        abort_owned(request.vault, &staged.branch_vault_ref, branch_written);
+        if device_unlock_written {
+            let _ = crate::client::device_unlock::delete_device_secret(
+                request.vault,
+                request.account_id,
+            );
+        }
     }
     outcome
 }

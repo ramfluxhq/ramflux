@@ -304,6 +304,73 @@ async fn run_e2e() -> TestResult {
     let joiner_root = tempfile::tempdir()?;
     let account_id = "qr-joiner";
 
+    let (aborted, aborted_join) =
+        Box::pin(open_and_deliver_qr(&mut rig, joiner_root.path(), account_id, &config, &nodes))
+            .await?;
+    crate::bus::pairing::home_node::save_pending_home_node(
+        joiner_root.path(),
+        account_id,
+        "relay.example",
+    )?;
+    let mut first_joiner =
+        build_qr_joiner(&rig, joiner_root.path(), account_id, config.clone(), aborted_join)?;
+    let _ =
+        Box::pin(drive_joiner_to_sas(&mut rig, &mut first_joiner, &aborted.operation_id)).await?;
+    assert!(
+        crate::custody::account_exists(joiner_root.path(), account_id)?,
+        "test: staged new recipient must reserve custody directory before cancel"
+    );
+    assert!(
+        std::fs::read_dir(joiner_root.path().join("branch-vault"))?.count() >= 2,
+        "test: staged new recipient must populate branch and device-unlock vault items"
+    );
+    first_joiner
+        .cancel(&ramflux_protocol::custody::pairing::local_dto::Cancel {
+            schema: "ramflux.pairing.Cancel.v2".into(),
+            version: 2,
+            operation_id: aborted.operation_id.clone(),
+            generation: first_joiner.actor_generation(),
+        })
+        .await?;
+    rig.primary
+        .cancel(&ramflux_protocol::custody::pairing::local_dto::Cancel {
+            schema: "ramflux.pairing.Cancel.v2".into(),
+            version: 2,
+            operation_id: aborted.operation_id,
+            generation: rig.primary.actor_generation(),
+        })
+        .await?;
+    assert!(
+        !crate::custody::account_exists(joiner_root.path(), account_id)?,
+        "test: cancelling unpublished new recipient must remove custody_accounts directory"
+    );
+    assert!(
+        !joiner_root.path().join("accounts").join(account_id).exists(),
+        "test: cancelling unpublished new recipient must remove accounts directory"
+    );
+    assert!(
+        !joiner_root.path().join("vault").join(format!("{account_id}.key")).exists(),
+        "test: cancelling unpublished new recipient must remove file vault secret"
+    );
+    assert_eq!(
+        std::fs::read_dir(joiner_root.path().join("branch-vault"))?.count(),
+        0,
+        "test: cancelling unpublished new recipient must remove staged vault entries"
+    );
+    assert_eq!(
+        crate::bus::pairing::home_node::load_pending_home_node(joiner_root.path(), account_id)?,
+        None,
+        "test: cancelling unpublished new recipient must clear pending home node"
+    );
+    assert!(
+        matches!(
+            ramflux_storage::AccountIndex::open(joiner_root.path())?.account(account_id),
+            Err(ramflux_storage::StorageError::AccountNotFound(_))
+        ),
+        "test: cancelling unpublished new recipient must release AccountIndex reservation"
+    );
+    drop(first_joiner);
+
     let (begun, join) =
         Box::pin(open_and_deliver_qr(&mut rig, joiner_root.path(), account_id, &config, &nodes))
             .await?;

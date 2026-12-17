@@ -415,51 +415,7 @@ pub(super) async fn export(
         if agent_retired {
             return Err(SdkError::AgentCreationRefused("agent_retired"));
         }
-        let now = crate::custody::network_now()?;
-        let current =
-            crate::custody::load_account_after_install(&state.config.data_root, id, now).await?;
-        if current.record() != native.record() || current.branch_pending() {
-            return Err(SdkError::NetworkingPending);
-        }
-        // A restored archive's reach floor may be older than the home's; never export it first.
-        if crate::account_reach::sync_pending(
-            account.client.account_db()?,
-            &current.record().body.account_anchor,
-        )? {
-            return Err(crate::account_reach::sync_refusal());
-        }
-        let body = ramflux_protocol::custody::ContactCardV3 {
-            reach: account.client.account_db()?.load_actor_state(&format!(
-                "reach/floor/{}",
-                current.record().body.account_anchor
-            ))?,
-            version: 3,
-            principal_id: current.record().body.principal_id.clone(),
-            account_anchor: current.record().body.account_anchor.clone(),
-            master_public_key: current
-                .record()
-                .body
-                .master_certificate
-                .body
-                .master_public_key
-                .clone(),
-            master_certificate: current.record().body.master_certificate.clone(),
-            authority_head_hash: ramflux_protocol::custody::object_hash(current.record())?,
-            authority_epoch: current.record().body.device_set_epoch,
-            devices: current.record().body.devices.clone(),
-            node_url: profile.discovery_origin().map_err(|_| ContactReason::HomeProfileStale)?,
-            node_key_fingerprint: crate::contact_node_fingerprint(&profile.node_public_key)?,
-            display_name: current.record().body.profile.display_name.clone(),
-            issued_at: now,
-            expires_at: now.saturating_add(7 * 24 * 60 * 60),
-        };
-        let card = current.sign_contact_card(
-            super::super::custody_setup::primary_provider(&state.config).as_ref(),
-            body,
-            now,
-        )?;
-        let (card, link) = crate::contact_card_native::encode(&card, now_unix_timestamp())?;
-        return Ok(local_bus_ok(json!({"card":card,"link":link})));
+        return export_native_card(state, id, &profile, native).await;
     }
     let root = account.client.identity_root.as_ref().ok_or(SdkError::IdentityRootMissing)?;
     let identity = account
@@ -490,6 +446,76 @@ pub(super) async fn export(
         now,
     )?;
     Ok(local_bus_ok(json!({"card":card,"link":link})))
+}
+
+async fn export_native_card(
+    state: &LocalBusDaemonState,
+    id: &str,
+    profile: &crate::NodeProfile,
+    native: &crate::custody::BornAccount,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let account = local_bus_account(state, id)?;
+    let now = crate::custody::network_now()?;
+    let current =
+        crate::custody::load_account_after_install(&state.config.data_root, id, now).await?;
+    if current.record() != native.record() || current.branch_pending() {
+        return Err(SdkError::NetworkingPending);
+    }
+    // A restored archive's reach floor may be older than the home's; never export it first.
+    if crate::account_reach::sync_pending(
+        account.client.account_db()?,
+        &current.record().body.account_anchor,
+    )? {
+        return Err(crate::account_reach::sync_refusal());
+    }
+    let authority_head_hash = ramflux_protocol::custody::object_hash(current.record())?;
+    let node_url = profile.discovery_origin().map_err(|_| ContactReason::HomeProfileStale)?;
+    let node_key_fingerprint = crate::contact_node_fingerprint(&profile.node_public_key)?;
+    let expires_at = now.saturating_add(7 * 24 * 60 * 60);
+    let v4 = ramflux_protocol::custody::ContactCardV4 {
+        version: 4,
+        principal_id: current.record().body.principal_id.clone(),
+        account_anchor: current.record().body.account_anchor.clone(),
+        principal_kind: current.record().body.principal_kind,
+        master_certificate_hash: ramflux_protocol::custody::object_hash(
+            &current.record().body.master_certificate,
+        )?,
+        authority_head_hash: authority_head_hash.clone(),
+        authority_epoch: current.record().body.device_set_epoch,
+        node_url: node_url.clone(),
+        node_key_fingerprint: node_key_fingerprint.clone(),
+        display_name: current.record().body.profile.display_name.clone(),
+        issued_at: now,
+        expires_at,
+    };
+    let body = ramflux_protocol::custody::ContactCardV3 {
+        reach: account
+            .client
+            .account_db()?
+            .load_actor_state(&format!("reach/floor/{}", current.record().body.account_anchor))?,
+        version: 3,
+        principal_id: current.record().body.principal_id.clone(),
+        account_anchor: current.record().body.account_anchor.clone(),
+        master_public_key: current.record().body.master_certificate.body.master_public_key.clone(),
+        master_certificate: current.record().body.master_certificate.clone(),
+        authority_head_hash,
+        authority_epoch: current.record().body.device_set_epoch,
+        devices: current.record().body.devices.clone(),
+        node_url,
+        node_key_fingerprint,
+        display_name: current.record().body.profile.display_name.clone(),
+        issued_at: now,
+        expires_at,
+    };
+    let signed = current.sign_contact_card(
+        super::super::custody_setup::primary_provider(&state.config).as_ref(),
+        body,
+        now,
+    )?;
+    let ts = now_unix_timestamp();
+    let (card, _) = crate::contact_card_native::encode(&signed, ts)?;
+    let (qr_card, link) = crate::contact_card_native::encode_v4(&v4, ts)?;
+    Ok(local_bus_ok(json!({"card":card,"link":link,"qr_card":qr_card})))
 }
 
 struct Selection {

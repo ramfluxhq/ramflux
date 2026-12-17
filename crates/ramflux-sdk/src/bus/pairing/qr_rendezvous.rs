@@ -95,8 +95,17 @@ impl Supervisor {
     ) -> Result<ActorResponse, SdkError> {
         let account_id = request_account_id(request)?;
         crate::custody::valid_id(account_id)?;
-        if self.accounts.borrow().contains_key(account_id)
+        if self
+            .accounts
+            .borrow()
+            .get(account_id)
+            .is_some_and(crate::bus::actor::AccountActor::is_open)
             || crate::custody::account_exists(&self.config.data_root, account_id)?
+            || !crate::custody::pairing::can_replace_staging_actor(
+                &self.config.data_root,
+                account_id,
+            )
+            .await
         {
             return Err(SdkError::PairingCode("WrongContext"));
         }

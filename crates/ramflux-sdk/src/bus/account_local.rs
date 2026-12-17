@@ -48,12 +48,17 @@ pub(super) fn attach_from_state(row: &mut serde_json::Value) {
     attach_picker_fields(row, locked);
 }
 
-/// `{id, display_name, locked}` for every detail row. An app-locked source row also
-/// copies `engaged`. No secret fields.
+/// `{id, display_name, locked}` for every usable detail row. Incomplete or failed pre-authority
+/// reservations stay in `account_details` for diagnostics and are excluded from the picker.
+/// An app-locked source row also copies `engaged`. No secret fields.
 #[must_use]
 pub(super) fn picker(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
     rows.iter()
-        .filter(|row| !row_id(row).is_empty())
+        .filter(|row| {
+            !row_id(row).is_empty()
+                && row.get("setup_incomplete").and_then(serde_json::Value::as_bool) != Some(true)
+                && row.get("setup_failed").and_then(serde_json::Value::as_bool) != Some(true)
+        })
         .map(|row| {
             let mut account = serde_json::json!({
                 "id": row_id(row),

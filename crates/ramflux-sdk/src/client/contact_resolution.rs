@@ -116,7 +116,8 @@ impl RamfluxClient {
         }
         if let Some(card) = card
             && (card.root_commitment != root
-                || crate::identity_root_public_key_commitment(&card.root_public_key)? != root)
+                || (!(card.version == 3 && card.root_public_key.is_empty())
+                    && crate::identity_root_public_key_commitment(&card.root_public_key)? != root))
         {
             return Err(ContactReason::RootConflict.into());
         }
