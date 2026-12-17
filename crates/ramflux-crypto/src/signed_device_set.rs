@@ -29,6 +29,9 @@ pub fn device_key_commitments(
     signing: &str,
     agreement: &str,
 ) -> Result<(String, String), CryptoError> {
+    if signing.len() == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN {
+        return crate::custody::device_key_commitments(signing, agreement);
+    }
     let (signing, agreement) = validate_public_keys(signing, agreement)?;
     Ok((
         crate::blake3_256_base64url(

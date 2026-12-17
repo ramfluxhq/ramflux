@@ -85,7 +85,7 @@ fn check_resolution(
     let now = crate::now_unix_seconds()?;
     let center = ramflux_crypto::verifying_key_from_base64url(&pin.public_key)?;
     crypto::verify_resolve(&center, &pin.id, resolve)?;
-    let key = ramflux_crypto::verifying_key_from_base64url(master)?;
+    let key = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(master)?;
     crypto::verify_binding(&key, binding)?;
     if resolve.body.request_nonce != nonce
         || resolve.body.issued_at > now
@@ -100,7 +100,7 @@ fn check_resolution(
         || resolve.body.epoch != binding.body.epoch
         || resolve.body.principal_commitment != binding.body.principal_commitment
         || resolve.body.binding_hash != crypto::binding_hash(binding)?
-        || ramflux_crypto::identity_root_commitment(&key) != resolve.body.principal_commitment
+        || ramflux_crypto::custody::root_commitment(&key) != resolve.body.principal_commitment
     {
         return refuse("username resolution tuple mismatch");
     }
@@ -188,7 +188,8 @@ impl HomeService {
         {
             return refuse("username profile home evidence mismatch");
         }
-        let master = ramflux_crypto::verifying_key_from_base64url(&master_public_key)?;
+        let master =
+            ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&master_public_key)?;
         crypto::verify_profile(&master, &view.profile)?;
         crypto::verify_operation(&master, &view.operation)?;
         check_native_profile(&history.home.authority.record.body, &view.profile)?;
@@ -250,7 +251,7 @@ impl HomeService {
         if self.directory.reach_commit(root)?.map(Box::new) != request.reach {
             return refuse("username reach changed; resolve again");
         }
-        let master = ramflux_crypto::verifying_key_from_base64url(master_public)?;
+        let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(master_public)?;
         // The pinned resolve and current native history establish this home's root.
         // Even a lost home store must retain the live floor before refusing missing bytes.
         self.directory.enrol(root)?;

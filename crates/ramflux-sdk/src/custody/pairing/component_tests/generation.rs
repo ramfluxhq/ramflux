@@ -380,7 +380,7 @@ async fn prove_source_preservation(
         "A approved a candidate with a substituted SAS-bound B key"
     );
     let signed = preserve_observed_candidate(rig, publication.clone()).await?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::custody::verify_hybrid_signature(
         &ramflux_protocol::custody::signing_bytes(&signed.body.schema, &signed.body)?,
         &signed.signature,
         &old.publication.record.body.master_certificate.body.self_signing_public_key,

@@ -2,13 +2,15 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Schema, key, lease and complete-record validation before authority is pinned.
+use super::hybrid_sig::HybridVerifyingKey;
 use crate::CryptoError;
 use ed25519_dalek::{Signature, VerifyingKey};
 use ramflux_protocol::{
     MAX_SAFE_JSON_INTEGER, PrincipalKind,
     custody::{
         BranchCertificate, CustodyKind, DeviceRef, DeviceSet, Envelope,
-        GENESIS_BRANCH_CAPABILITIES, LayerDeclaration, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS,
+        GENESIS_BRANCH_CAPABILITIES, HYBRID_PUBLIC_KEY_BYTES, HYBRID_SIGNATURE_BYTES,
+        LayerDeclaration, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS,
         MAX_LAYER_DECLARATION_VALIDITY_SECONDS, MAX_MESSAGE_LAYER, MAX_RECORD_BYTES, MAX_ROSTER,
         MESSAGE_LAYER_FLOOR, MasterCertificate, MigrationState, SignedLayerDeclaration,
         decode_epoch, encode_epoch, object_hash, section_hashes, signing_bytes,
@@ -30,13 +32,59 @@ pub(super) fn bytes(value: &str, count: usize) -> Result<Vec<u8>, CryptoError> {
     }
     Ok(raw)
 }
-pub(super) fn key(value: &str) -> Result<VerifyingKey, CryptoError> {
+pub(super) fn key(value: &str) -> Result<HybridVerifyingKey, CryptoError> {
+    let raw = bytes(value, HYBRID_PUBLIC_KEY_BYTES)?;
+    HybridVerifyingKey::from_bytes(&raw).map_err(|_| reject("invalid custody key"))
+}
+pub(super) fn ed25519_key(value: &str) -> Result<VerifyingKey, CryptoError> {
     let raw: [u8; 32] = bytes(value, 32)?.try_into().map_err(|_| reject("invalid custody key"))?;
     let key = VerifyingKey::from_bytes(&raw).map_err(|_| reject("invalid custody key"))?;
     if key.is_weak() {
         return Err(reject("weak custody signing key"));
     }
     Ok(key)
+}
+/// Compute the born-v3 `v2` account anchor over a validated 1,984-byte composite hybrid master key.
+#[must_use]
+pub fn root_commitment(master: &HybridVerifyingKey) -> String {
+    crate::blake3_256_base64url(domain::ROOT_PUBLIC_KEY_COMMITMENT_V2, master.as_bytes())
+}
+/// Compute the born-v3 `v2` account anchor over raw 1,984-byte composite hybrid master key bytes.
+///
+/// # Errors
+/// Rejects non-1,984-byte inputs, weak `Ed25519` keys, or invalid `ML-DSA-65` encodings.
+pub fn root_commitment_from_bytes(master_bytes: &[u8]) -> Result<String, CryptoError> {
+    let vk = HybridVerifyingKey::from_bytes(master_bytes)?;
+    Ok(root_commitment(&vk))
+}
+/// Compute the born-v3 `v2` account anchor from a canonical base64url 1,984-byte master public key.
+///
+/// # Errors
+/// Rejects non-canonical base64url, classical 32-byte keys, or invalid composite keys.
+pub fn root_commitment_from_base64url(master_public_key: &str) -> Result<String, CryptoError> {
+    let vk = key(master_public_key)?;
+    Ok(root_commitment(&vk))
+}
+/// Commit to a born-v3 1,984-byte composite hybrid branch signing key and 32-byte contributory
+/// X25519 agreement key using separate domains.
+///
+/// # Errors
+/// Rejects malformed, non-canonical, classical 32-byte, or non-contributory public keys.
+pub fn device_key_commitments(
+    signing: &str,
+    agreement: &str,
+) -> Result<(String, String), CryptoError> {
+    let signing_vk = key(signing)?;
+    let agreement_raw: [u8; 32] =
+        bytes(agreement, 32)?.try_into().map_err(|_| reject("invalid agreement key"))?;
+    let probe = x25519_dalek::StaticSecret::from([0x57; 32]);
+    if !probe.diffie_hellman(&x25519_dalek::PublicKey::from(agreement_raw)).was_contributory() {
+        return Err(reject("non-contributory agreement key"));
+    }
+    Ok((
+        crate::blake3_256_base64url(domain::DEVICE_SIGNING_KEY_COMMITMENT, signing_vk.as_bytes()),
+        crate::blake3_256_base64url(domain::DEVICE_AGREEMENT_KEY_COMMITMENT, &agreement_raw),
+    ))
 }
 pub(super) fn id(value: &str) -> Result<(), CryptoError> {
     if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
@@ -69,6 +117,14 @@ fn optional_hash(value: Option<&str>) -> Result<(), CryptoError> {
     Ok(())
 }
 pub(super) fn signature<T: Serialize>(
+    key: &HybridVerifyingKey,
+    tag: &str,
+    envelope: &Envelope<T>,
+) -> Result<(), CryptoError> {
+    let raw = bytes(&envelope.signature, HYBRID_SIGNATURE_BYTES)?;
+    key.verify(&signing_bytes(tag, &envelope.body)?, &raw).map_err(|_| CryptoError::VerifyFailed)
+}
+pub(super) fn ed25519_signature<T: Serialize>(
     key: &VerifyingKey,
     tag: &str,
     envelope: &Envelope<T>,
@@ -88,7 +144,7 @@ pub(super) fn master_body(body: &MasterCertificate) -> Result<(), CryptoError> {
     let master = key(&body.master_public_key)?;
     key(&body.self_signing_public_key)?;
     if body.master_public_key == body.self_signing_public_key
-        || crate::identity_root_commitment(&master) != body.account_anchor
+        || root_commitment(&master) != body.account_anchor
     {
         return Err(reject("custody master anchor or independent-key mismatch"));
     }
@@ -120,10 +176,7 @@ pub(super) fn branch_body(body: &BranchCertificate) -> Result<(), CryptoError> {
     bytes(&body.cert_id, 32)?;
     id(&body.device_id)?;
     positive(body.device_epoch)?;
-    crate::device_key_commitments(
-        &body.branch_signing_public_key,
-        &body.agreement_identity_public_key,
-    )?;
+    device_key_commitments(&body.branch_signing_public_key, &body.agreement_identity_public_key)?;
     time(body.not_before)?;
     time(body.expires_at)?;
     let duration = body
@@ -246,7 +299,7 @@ fn roster(body: &DeviceSet) -> Result<(), CryptoError> {
                         body.issued_at,
                     )?;
                 }
-                let (signing, agreement) = crate::device_key_commitments(
+                let (signing, agreement) = device_key_commitments(
                     &b.branch_signing_public_key,
                     &b.agreement_identity_public_key,
                 )?;
@@ -308,12 +361,8 @@ pub(crate) fn message_layer_declaration(
     if declaration.max_layer < MESSAGE_LAYER_FLOOR || declaration.max_layer > MAX_MESSAGE_LAYER {
         return Err(reject("message-layer declaration below the active floor or unsupported"));
     }
-    let signature = Signature::from_slice(&bytes(&signed.branch_signature, 64)?)
-        .map_err(|_| reject("invalid message-layer branch signature"))?;
+    let raw = bytes(&signed.branch_signature, HYBRID_SIGNATURE_BYTES)?;
     key(&branch_certificate.branch_signing_public_key)?
-        .verify_strict(
-            &signing_bytes(domain::CUSTODY_MESSAGE_LAYER_DECLARATION, declaration)?,
-            &signature,
-        )
+        .verify(&signing_bytes(domain::CUSTODY_MESSAGE_LAYER_DECLARATION, declaration)?, &raw)
         .map_err(|_| reject("message-layer branch signature verification failed"))
 }

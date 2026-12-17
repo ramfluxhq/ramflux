@@ -48,7 +48,7 @@ impl PairingWire for GrantSignedFull {
     const LIMIT: usize = 8192;
     fn validate(&self) -> Result<()> {
         require(self.kind == "grant_signed_full" && self.profile == PROFILE, "profile")?;
-        signature(&self.destination_signature)?;
+        super::super::super::hybrid_sig(&self.destination_signature, "signature")?;
         budget(self, Self::LIMIT)
     }
 }

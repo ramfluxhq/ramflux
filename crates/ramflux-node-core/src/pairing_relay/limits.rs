@@ -32,9 +32,9 @@ pub const MAX_POLLS_PER_SEC: usize = 2;
 /// Queued complete frames per direction.
 pub const MAX_FRAMES_PER_DIRECTION: usize = 2;
 /// One Send/Polled body.
-pub const MAX_FRAME_BYTES: usize = 16_384;
-/// Two directions × two 16KiB frames.
-pub const MAX_QUEUE_BYTES: usize = 65_536;
+pub const MAX_FRAME_BYTES: usize = 32_768;
+/// Two directions × two 32KiB frames.
+pub const MAX_QUEUE_BYTES: usize = 131_072;
 /// Descriptor 16000 + ticket 2048 + fixed ids/digests 3456.
 pub const MAX_SLOT_METADATA: usize = 21_504;
 /// Issued slot without a descriptor: ticket + fixed state (annex F bound, not a dummy buffer).
@@ -56,10 +56,10 @@ pub const ENTRY_OVERHEAD: usize = 64;
 /// expires with its original invitation lifetime. Live slots still expire and prune
 /// independently. This is accepted allocator policy.
 pub const MAX_CLOSED: usize = MAX_SLOTS * MAX_ISSUES_PER_HOUR;
-/// Total retained relay backing. Cap uses the accountant; 5832704 is the annex F plan total.
+/// Total retained relay backing. Cap uses the accountant; 10027008 is the annex F plan total.
 pub const MAX_BACKING: usize = MAX_SLOTS * LIVE_RESERVE + SLACK_BYTES;
 
-const _: () = assert!(MAX_BACKING == 5_832_704);
+const _: () = assert!(MAX_BACKING == 10_027_008);
 const _: () = assert!(ISSUED_RESERVE < LIVE_RESERVE);
 const _: () = assert!(MAX_CLOSED == 640);
 

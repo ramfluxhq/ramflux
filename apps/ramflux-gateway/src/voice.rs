@@ -246,10 +246,18 @@ fn validate_authority(
         recipient_entry.device_epoch
     };
     anyhow::ensure!(epoch == runtime.device_epoch, "voice session epoch changed");
-    let actor_root = ramflux_crypto::verifying_key_from_base64url(&actor.root_public_key)?;
+    let actor_commitment = if actor.root_public_key.len()
+        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        let vk =
+            ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&actor.root_public_key)?;
+        ramflux_crypto::custody::root_commitment(&vk)
+    } else {
+        let actor_root = ramflux_crypto::verifying_key_from_base64url(&actor.root_public_key)?;
+        ramflux_crypto::identity_root_commitment(&actor_root)
+    };
     anyhow::ensure!(
-        runtime.source_identity.root_commitment()
-            == ramflux_crypto::identity_root_commitment(&actor_root)
+        runtime.source_identity.root_commitment() == actor_commitment
             && runtime.source_identity.device_id() == actor.device_id,
         "voice session root mismatch"
     );
@@ -267,7 +275,7 @@ fn validate_authority(
                     .is_ok_and(|id| id.len() == 16),
             "voice consent deadline or lease id invalid"
         );
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &ramflux_protocol::voice_lease_consent_bytes(consent)?,
             &consent.signature,
             recipient_key,

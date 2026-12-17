@@ -258,7 +258,9 @@ pub(crate) fn object_relay_chunk_cipher_hash(
 /// Base64url of the branch device's Ed25519 public key (the owner/signer identity for v3 payloads).
 #[allow(dead_code)]
 fn branch_v3_public_key(branch: &DeviceBranch) -> String {
-    ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
+    branch.hybrid_public_key().unwrap_or_else(|_| {
+        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
+    })
 }
 
 /// Signs canonical v3 signing bytes with the branch device key, yielding a detached signature that
@@ -460,7 +462,7 @@ pub(crate) fn verify_recipient_object_access_grant(
         ));
     }
     // The ultimate authenticity check: the owner signature over the canonical grant bytes.
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &ramflux_protocol::object_access_grant_signing_bytes(grant)?,
         &grant.owner_signature,
         &grant.owner_public_key,

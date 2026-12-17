@@ -154,8 +154,7 @@ impl LocalPairingParticipant {
             &current.envelope().body.principal_id,
             &scope.install.recipient_ref,
         )?;
-        if encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-            != context.responder.branch_key
+        if branch.signing.hybrid_public_key()? != context.responder.branch_key
             || encode_base64url(branch.agreement.public) != context.responder.agreement_key
         {
             return Err(wrong());

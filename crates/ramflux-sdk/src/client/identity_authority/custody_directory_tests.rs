@@ -15,7 +15,7 @@ fn manifest_for(
 ) -> TestResult<CustodyManifest> {
     let (reference, credentials) = account.credentials(vault, "primary", now)?;
     let signed = ramflux_crypto::X25519KeyPair::random()?;
-    let bundle = ramflux_crypto::create_prekey_bundle(
+    let bundle = ramflux_crypto::create_custody_prekey_bundle(
         &credentials.signing,
         &credentials.agreement,
         "native-signed",
@@ -311,7 +311,7 @@ async fn own_floor_allows_still_authorized_device_on_sibling_addition_and_blocks
     )?;
     let current =
         ramflux_crypto::custody::verify_record(&native.publication.record, now, None, None)?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &fixture.manifest.principal_id,
         "tablet",
         1,
@@ -325,8 +325,7 @@ async fn own_floor_allows_still_authorized_device_on_sibling_addition_and_blocks
         .body
         .clone();
     cert.device_id = "tablet".into();
-    cert.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+    cert.branch_signing_public_key = branch.hybrid_public_key()?;
     cert.agreement_identity_public_key = ramflux_protocol::encode_base64url(&agreement.public);
     cert.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
     let layer = ramflux_crypto::custody::sign_enrollment_layer(&branch, &cert)?;

@@ -224,6 +224,43 @@ pub fn sign_with_device_branch<T: Serialize>(
     Ok(encode_base64url(signature.to_bytes()))
 }
 
+/// Verify an `Ed25519` data-plane transport signature (such as post-handoff gateway frames,
+/// call/voice controls, device labels, task envelopes, or surface carriers) against a certified
+/// branch public key, supporting both Born-v3 composite hybrid branch keys (validating the full
+/// 1,984-byte key before extracting its non-weak `Ed25519` component) and 32-byte `Ed25519` keys.
+///
+/// Custody, identity, pairing, full-transfer, MLS `0xF0D1`, agent, avatar, home-migration, and
+/// username-directory verifiers MUST NOT call this helper.
+///
+/// # Errors
+/// Returns an error when key decoding/validation, signature decoding, or strict `Ed25519`
+/// verification fails.
+pub fn verify_device_transport_signature(
+    canonical: &[u8],
+    signature_base64url: &str,
+    branch_public_key_base64url: &str,
+) -> Result<(), CryptoError> {
+    if branch_public_key_base64url.len()
+        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        let signature_bytes = decode_base64url(signature_base64url)?;
+        if encode_base64url(&signature_bytes) != signature_base64url {
+            return Err(CryptoError::VerifyFailed);
+        }
+        let signature_array: [u8; 64] = signature_bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| CryptoError::InvalidSignatureLength(bytes.len()))?;
+        let signature = Signature::from_bytes(&signature_array);
+        let hybrid_vk =
+            crate::custody::HybridVerifyingKey::from_base64url(branch_public_key_base64url)?;
+        return hybrid_vk
+            .ed25519_verifying_key()
+            .verify_strict(canonical, &signature)
+            .map_err(|_err| CryptoError::VerifyFailed);
+    }
+    verify_canonical_signature(canonical, signature_base64url, branch_public_key_base64url)
+}
+
 /// # Errors
 /// Returns an error when canonicalization or signature verification fails.
 pub fn verify_device_branch_signature<T: Serialize>(
@@ -232,7 +269,7 @@ pub fn verify_device_branch_signature<T: Serialize>(
     signature_base64url: &str,
 ) -> Result<(), CryptoError> {
     let canonical = ramflux_protocol::canonical_json_bytes(value)?;
-    verify_canonical_signature(&canonical, signature_base64url, device_public_key_base64url)
+    verify_device_transport_signature(&canonical, signature_base64url, device_public_key_base64url)
 }
 
 /// # Errors

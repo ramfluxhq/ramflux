@@ -2,9 +2,8 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Narrow data-resume signer: weak ordinary-unlock liveness, no parked frontend DB loan.
-use super::{LocalPairingParticipant, SdkError, custody, encode_base64url, wrong};
+use super::{LocalPairingParticipant, SdkError, custody, wrong};
 use crate::custody::pairing::FullResumeProofSigningRequest;
-use ed25519_dalek::Signer as _;
 use ramflux_crypto::custody::pairing::{FullResumeTrust, PairingRole};
 use ramflux_protocol::custody::DeviceRef;
 use ramflux_storage::FullLocalUnlockGuard;
@@ -51,12 +50,10 @@ impl FullProofSigner {
             &self.reference,
         )?;
         self.require_live()?;
-        if encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-            != self.branch_key
-        {
+        if branch.signing.hybrid_public_key()? != self.branch_key {
             return Err(wrong());
         }
-        let signature = encode_base64url(branch.signing.signing_key.sign(&bytes).to_bytes());
+        let signature = branch.signing.sign_hybrid(&bytes)?;
         self.require_live()?;
         Ok(signature)
     }

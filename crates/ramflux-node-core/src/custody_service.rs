@@ -464,8 +464,6 @@ pub(crate) fn validate_bundle(
     let cert = authority.authorize(reference, capability, now).map_err(invalid)?;
     let bytes = ramflux_protocol::canonical_json_bytes(value).map_err(invalid)?;
     let bundle: ramflux_crypto::PrekeyBundle = decode(&bytes, 64 * 1024).map_err(invalid)?;
-    let key = ramflux_crypto::verifying_key_from_base64url(&cert.branch_signing_public_key)
-        .map_err(invalid)?;
     if bundle.device_id != reference.device_id
         || bundle.device_epoch != reference.device_epoch
         || bundle.identity_commitment != authority.envelope().body.principal_id
@@ -476,7 +474,8 @@ pub(crate) fn validate_bundle(
     {
         return Err(CustodyRefusal::InvalidInput);
     }
-    ramflux_crypto::verify_prekey_bundle(&key, &bundle).map_err(invalid)
+    ramflux_crypto::verify_custody_prekey_bundle(&cert.branch_signing_public_key, &bundle)
+        .map_err(invalid)
 }
 
 impl CustodyService {

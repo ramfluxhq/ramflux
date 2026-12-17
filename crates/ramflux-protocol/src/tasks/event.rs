@@ -132,6 +132,19 @@ impl TaskEvent {
         if signer.principal_id.is_empty() || self.0.signed.signing_key_id != signer.signing_key_id {
             return Err(TaskReject::WrongSigner);
         }
+        if signer.public_key_base64url.len() == crate::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN {
+            let decoded = crate::decode_base64url(signer.public_key_base64url)
+                .map_err(|_| TaskReject::InvalidSignature)?;
+            if decoded.len() != crate::custody::HYBRID_PUBLIC_KEY_BYTES
+                || crate::encode_base64url(&decoded) != signer.public_key_base64url
+            {
+                return Err(TaskReject::InvalidSignature);
+            }
+            let ed_slice = decoded.get(..32).ok_or(TaskReject::InvalidSignature)?;
+            let ed_key = crate::encode_base64url(ed_slice);
+            return verify_signed_fields(self, &self.0.signed, &ed_key)
+                .map_err(|_| TaskReject::InvalidSignature);
+        }
         verify_signed_fields(self, &self.0.signed, signer.public_key_base64url)
             .map_err(|_| TaskReject::InvalidSignature)
     }

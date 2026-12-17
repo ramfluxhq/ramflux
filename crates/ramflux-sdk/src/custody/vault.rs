@@ -492,7 +492,7 @@ impl BranchCredentials {
 
     pub(crate) fn prekey_bundle(&self) -> Result<ramflux_crypto::PrekeyBundle, SdkError> {
         let signed = ramflux_crypto::X25519KeyPair::from_seed(*self.signed_prekey_seed());
-        Ok(ramflux_crypto::create_prekey_bundle(
+        Ok(ramflux_crypto::create_custody_prekey_bundle(
             &self.signing,
             &self.agreement,
             "custody-prekey-v1",
@@ -519,7 +519,7 @@ impl BranchCredentials {
         signing.copy_from_slice(&seeds[..32]);
         agreement.copy_from_slice(&seeds[32..]);
         Ok(Self {
-            signing: ramflux_crypto::create_device_branch(
+            signing: ramflux_crypto::create_custody_device_branch(
                 principal,
                 &device.device_id,
                 device.device_epoch,

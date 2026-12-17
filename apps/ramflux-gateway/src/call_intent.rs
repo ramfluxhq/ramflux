@@ -194,8 +194,19 @@ pub(crate) fn verify_intent_fields(
     let source_created = u64::try_from(input.envelope_created_at).unwrap_or(u64::MAX);
     let source_expires = source_created.saturating_add(u64::from(input.envelope_ttl));
     let start = matches!(signed.body.action, CallIntentAction::Start);
+    let expected_key_id = if input.branch_public_key.len()
+        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        ramflux_protocol::encode_base64url(
+            ramflux_crypto::custody::HybridVerifyingKey::from_base64url(input.branch_public_key)
+                .map_err(|_source| anyhow::anyhow!("call intent rejected"))?
+                .ed25519_bytes(),
+        )
+    } else {
+        input.branch_public_key.to_owned()
+    };
     if signed.body.audience != GATEWAY_CALL_INTENT_AUDIENCE
-        || signed.body.signing_key_id != input.branch_public_key
+        || signed.body.signing_key_id != expected_key_id
         || signed.body.sender_device != input.source_identity
         || signed.body.sender_epoch != input.source_epoch
         || signed.body.target_delivery_id != input.target_delivery_id
@@ -208,8 +219,12 @@ pub(crate) fn verify_intent_fields(
     }
     let bytes = call_intent_signing_bytes(&signed.body)
         .map_err(|_source| anyhow::anyhow!("call intent rejected"))?;
-    ramflux_crypto::verify_canonical_signature(&bytes, &signed.signature, input.branch_public_key)
-        .map_err(|_source| anyhow::anyhow!("call intent rejected"))?;
+    ramflux_crypto::verify_device_transport_signature(
+        &bytes,
+        &signed.signature,
+        input.branch_public_key,
+    )
+    .map_err(|_source| anyhow::anyhow!("call intent rejected"))?;
     let start_digest = match signed.body.action {
         CallIntentAction::Start => {
             if signed.body.source_event_id != input.envelope_id {

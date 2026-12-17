@@ -18,10 +18,8 @@ fn signed(
     let mut body = challenge.template.clone();
     body.role = who.into();
     Ok(Envelope {
-        signature: ramflux_crypto::sign_canonical_bytes_with_seed(
-            &body.signing_bytes()?,
-            [seed; 32],
-        ),
+        signature: ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[seed; 32])
+            .try_sign_base64url(&body.signing_bytes()?)?,
         body,
     })
 }
@@ -92,8 +90,8 @@ pub(super) fn prove_resume(
     assert_eq!(locked(relay)?.stats().full, 0);
     let mut altered = destination.clone();
     altered.body.nonce = encode_base64url([90; 32]);
-    altered.signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&altered.body.signing_bytes()?, [37; 32]);
+    altered.signature = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[37; 32])
+        .try_sign_base64url(&altered.body.signing_bytes()?)?;
     assert!(matches!(
         locked(relay)?.submit_full_resume(&altered, &admission),
         Err(crate::pairing_relay::PairingRelayError::WrongContext)

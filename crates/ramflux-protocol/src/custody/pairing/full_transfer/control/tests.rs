@@ -30,7 +30,7 @@ fn ready() -> FullControlPayload {
                 data_verified_hash: h(8),
                 target_restrictions_root: h(9),
             },
-            signature: crate::encode_base64url([10; 64]),
+            signature: crate::encode_base64url([10; crate::custody::HYBRID_SIGNATURE_BYTES]),
         }),
     }
 }

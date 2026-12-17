@@ -80,10 +80,10 @@ impl SelfSigningKey {
             return Err(validate::reject("native contact card authority mismatch"));
         }
         let card = Envelope {
-            signature: crate::sign_canonical_bytes_with_seed(
-                &ramflux_protocol::custody::signing_bytes(CONTACT_CARD_V3_DOMAIN, &body)?,
-                *self.vault_seed(),
-            ),
+            signature: self.sign_bytes(&ramflux_protocol::custody::signing_bytes(
+                CONTACT_CARD_V3_DOMAIN,
+                &body,
+            )?)?,
             body,
         };
         verify_contact_card_v3(&card, now)?;

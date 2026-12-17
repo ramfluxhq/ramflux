@@ -102,7 +102,7 @@ impl LocalPairingParticipant {
     ) -> Result<HeadWrite, SdkError> {
         self.full_selected_db(db, Some(&context.invitation.body.account_anchor))?;
         let p = &proposal.body;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &signing_bytes(&p.schema, p)?,
             &proposal.signature,
             &p.branch_signing_key,

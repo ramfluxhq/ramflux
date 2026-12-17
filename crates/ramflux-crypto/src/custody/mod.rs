@@ -27,11 +27,18 @@ pub use pins::{
 };
 mod anchor;
 mod device_chain;
+pub mod hybrid_sig;
 mod validate;
+pub use crate::{create_custody_device_branch, create_custody_device_branch_from_seed};
 pub use anchor::validate_native_account_anchor;
 pub use device_chain::{
     DeviceChain, DeviceChainCapability, MAX_DEVICE_CHAIN_BYTES, VerifiedDeviceChain,
     device_chain_principal_kind, encode_device_chain, verify_device_chain,
+};
+pub use hybrid_sig::{HybridSigningKey, HybridVerifyingKey, verify_hybrid_signature};
+pub use validate::{
+    device_key_commitments, root_commitment, root_commitment_from_base64url,
+    root_commitment_from_bytes,
 };
 mod verify;
 pub use agent_master::{

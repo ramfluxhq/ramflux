@@ -7,7 +7,9 @@ use crate::{
     CryptoError,
     custody::{
         VerifiedNodeRecord, VerifiedRecord,
-        validate::{bytes, id, key, positive, reject, signature, time},
+        validate::{
+            bytes, ed25519_key, ed25519_signature, id, key, positive, reject, signature, time,
+        },
     },
 };
 use ramflux_protocol::{
@@ -274,8 +276,8 @@ fn verify_proxy_acceptance(
         ],
         "proxy audience or issuance interval mismatch",
     )?;
-    let signing_key = key(&descriptor.public_key).predicate("receipt_signing_key")?;
-    signature(&signing_key, domain::CUSTODY_RELAY_ACCEPTANCE, receipt)
+    let signing_key = ed25519_key(&descriptor.public_key).predicate("receipt_signing_key")?;
+    ed25519_signature(&signing_key, domain::CUSTODY_RELAY_ACCEPTANCE, receipt)
         .predicate("receipt_signature")
 }
 fn receipt_binding(

@@ -67,7 +67,8 @@ pub use home_node_migration::{
 };
 pub use identity::{
     BranchProofAdmission, BranchProofDocument, DeviceBranch, DeviceRevocationReplayGuard,
-    IdentityRoot, create_device_branch, create_device_branch_from_seed, create_identity_root,
+    IdentityRoot, create_custody_device_branch, create_custody_device_branch_from_seed,
+    create_device_branch, create_device_branch_from_seed, create_identity_root,
     verify_branch_proof, verifying_key_from_base64url,
 };
 pub use kdf::{
@@ -86,8 +87,9 @@ pub use key_verification::{
     verify_kt_leaf_signature, verify_kt_tree_head,
 };
 pub use prekey::{
-    PrekeyBundle, X25519KeyPair, create_prekey_bundle, create_prekey_bundle_with_lineage,
-    verify_prekey_bundle, verify_prekey_bundle_with_lineage,
+    PrekeyBundle, X25519KeyPair, create_custody_prekey_bundle, create_prekey_bundle,
+    create_prekey_bundle_with_lineage, verify_custody_prekey_bundle, verify_prekey_bundle,
+    verify_prekey_bundle_with_lineage,
 };
 pub use recovery::{
     RecoveryQuorumMemberKind, RecoveryShare, create_recovery_quorum, recover_secret_from_quorum,
@@ -110,7 +112,7 @@ pub use signing::{
     sign_protocol_object, sign_protocol_object_with_device_branch, sign_protocol_object_with_seed,
     sign_with_device_branch, verify_canonical_signature, verify_canonical_signature_with_timings,
     verify_canonical_signatures_batch, verify_canonical_signatures_batch_single_key,
-    verify_device_branch_signature, verify_fixture_signature,
+    verify_device_branch_signature, verify_device_transport_signature, verify_fixture_signature,
 };
 pub use x3dh::{
     BootstrapTranscriptInput, X3dhInitiatorInput, X3dhOutput, X3dhRecipientInput,

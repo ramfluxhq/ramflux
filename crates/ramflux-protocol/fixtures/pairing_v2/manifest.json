@@ -21,8 +21,8 @@
   "profile": "device_pairing_v2",
   "oracle": "scripts/check-pairing-oracle.py",
   "secrets": "synthetic only",
-  "custody_control_sha256": "400efa43d0ba3b9262ff3ccc141fc60eec777cb9c0ac7015b3f9422ae233da87",
-  "oracle_sha256": "574db0ca8a0b2e9c2779d286d197dcfa6500a9c3223c41d7511e1b2d17d09282",
+  "custody_control_sha256": "9aa08fb441593ab289a50c7319e474f1d6ec7b3c8d497ffc9ab6f2dfb91fb8ff",
+  "oracle_sha256": "72ce6c996822f167e3050264c72742d63ea026dcdd422aee8a8e0a5097645e7f",
   "adapter_sha256": "996cfcee105a5a051a768582bbb5e731dd90df9f16b1939b884ee1012d6edd20",
   "openssl": {
     "version": "3.6.2",

@@ -59,8 +59,7 @@ fn verify_keys_and_record(
     let cert = verified.authorize(&install.recipient_ref, "register", now)?;
     let branch =
         vault.load_branch(&install.branch_vault_ref, &body.principal_id, &install.recipient_ref)?;
-    if ramflux_protocol::encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-        != cert.branch_signing_public_key
+    if branch.signing.hybrid_public_key()? != cert.branch_signing_public_key
         || ramflux_protocol::encode_base64url(branch.agreement.public)
             != cert.agreement_identity_public_key
     {

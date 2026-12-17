@@ -7,7 +7,7 @@ use super::{
     observe, verify_candidate,
 };
 use crate::username_directory::{CheckpointError, Result};
-use ed25519_dalek::VerifyingKey;
+use ramflux_crypto::custody::HybridVerifyingKey;
 use ramflux_protocol::username_directory::{self as w, DirectoryCode as Code};
 
 impl HomeDirectory {
@@ -17,7 +17,7 @@ impl HomeDirectory {
     /// Refuses a noncurrent tuple, invalid signatures, substituted home, or floor regression.
     pub fn recover_committed(
         &self,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         candidate: HomeIntent,
         live: LiveHomeRevalidation,
         now: u64,

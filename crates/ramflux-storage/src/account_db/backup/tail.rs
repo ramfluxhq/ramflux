@@ -36,7 +36,8 @@ impl AccountDb {
             return Err(wrong());
         }
         b32(owner.reference())?;
-        b32(owner.public_key())?;
+        ramflux_crypto::custody::HybridVerifyingKey::from_base64url(owner.public_key())
+            .map_err(|_| wrong())?;
         let primary_ref = owner.reference().to_owned();
         let old_self_key = owner.public_key().to_owned();
         b32(stage_id)?;

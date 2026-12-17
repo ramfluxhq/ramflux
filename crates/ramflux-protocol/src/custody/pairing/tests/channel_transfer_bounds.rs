@@ -19,7 +19,7 @@ fn hash() -> String {
 
 #[allow(clippy::needless_pass_by_value)] // JSON builders deliberately take owned fixture values.
 fn signed(value: Value) -> Value {
-    json!({"body":value,"signature":encode_base64url([7;64])})
+    json!({"body":value,"signature":encode_base64url([7; crate::custody::HYBRID_SIGNATURE_BYTES])})
 }
 
 fn obj(name: &str, mut value: Value) -> Value {
@@ -457,7 +457,7 @@ fn channel_contexts(all: &Value) -> TestResult {
         "capabilities":enrollment_common["capabilities"],
         "lease_expires_at":enrollment_common["lease_expires_at"],
         "display_name":source["responder"]["display_name"],
-        "message_layer":{"declaration":{"device":source["responder"]["device_ref"],"max_layer":1,"declaration_sequence":1,"issued_at":1,"expires_at":2},"branch_signature":encode_base64url([7u8; 64])}
+        "message_layer":{"declaration":{"device":source["responder"]["device_ref"],"max_layer":1,"declaration_sequence":1,"issued_at":1,"expires_at":2},"branch_signature":encode_base64url([7u8; crate::custody::HYBRID_SIGNATURE_BYTES])}
     }));
     let enrollment = channel(
         enrollment_common,
@@ -483,7 +483,7 @@ fn channel_contexts(all: &Value) -> TestResult {
         ),
         (
             "/payload/proposal/body/branch_signing_key",
-            json!(encode_base64url([2; 32])),
+            json!(encode_base64url([2; crate::custody::HYBRID_PUBLIC_KEY_BYTES])),
             "proposal_context",
         ),
         (

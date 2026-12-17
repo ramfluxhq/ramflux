@@ -31,11 +31,21 @@ const AGENT_SEED: u8 = 40;
 const REQUEST_ID: &str = "agent-request-1";
 
 fn human_branch() -> ramflux_crypto::DeviceBranch {
-    ramflux_crypto::create_device_branch(HUMAN_PRINCIPAL, "primary", 1, [HUMAN_SEED + 2; 32])
+    ramflux_crypto::create_custody_device_branch(
+        HUMAN_PRINCIPAL,
+        "primary",
+        1,
+        [HUMAN_SEED + 2; 32],
+    )
 }
 
 fn agent_branch() -> ramflux_crypto::DeviceBranch {
-    ramflux_crypto::create_device_branch(AGENT_PRINCIPAL, "primary", 1, [AGENT_SEED + 2; 32])
+    ramflux_crypto::create_custody_device_branch(
+        AGENT_PRINCIPAL,
+        "primary",
+        1,
+        [AGENT_SEED + 2; 32],
+    )
 }
 
 fn agent_record(human_primary: DeviceRef) -> Result<Envelope<DeviceSet>> {
@@ -66,7 +76,7 @@ const DESKTOP_DEVICE: &str = "secondary-desktop";
 fn enroll_desktop(human: &mut Driver) -> Result {
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([HUMAN_SEED + 1; 32]));
     let current = verify_record(&human.publication.record, NOW, None, None)?;
-    let desktop_branch = ramflux_crypto::create_device_branch(
+    let desktop_branch = ramflux_crypto::create_custody_device_branch(
         HUMAN_PRINCIPAL,
         DESKTOP_DEVICE,
         1,
@@ -80,8 +90,7 @@ fn enroll_desktop(human: &mut Driver) -> Result {
         .body
         .clone();
     certificate.device_id = DESKTOP_DEVICE.into();
-    certificate.branch_signing_public_key =
-        encode_base64url(desktop_branch.signing_key.verifying_key().as_bytes());
+    certificate.branch_signing_public_key = desktop_branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key = encode_base64url(&agreement.public);
     certificate.cert_id = encode_base64url([HUMAN_SEED + 8; 32]);
     let message_layer =
@@ -323,7 +332,8 @@ fn plan_refusal_cases(
     record: &Envelope<DeviceSet>,
 ) -> Result<Vec<(&'static str, CustodyProofAction, CustodyRefusal)>> {
     let other_anchor = encode_base64url([0x77; 32]);
-    let other_key = encode_base64url([0x99; 32]);
+    let other_key = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[0x99; 32])
+        .public_key_base64url();
     let other_head = encode_base64url([0x55; 32]);
     let mut wrong_anchor = fx.plan.clone();
     wrong_anchor.agent_anchor = other_anchor.clone();

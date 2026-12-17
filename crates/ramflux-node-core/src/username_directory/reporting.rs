@@ -214,9 +214,7 @@ impl DirectoryAuthority {
                     epoch: reporter.history.epoch(),
                     hash: reporter.history.hash().into(),
                     home: reporter.home.clone(),
-                    master_public_key: ramflux_protocol::encode_base64url(
-                        reporter.master.to_bytes(),
-                    ),
+                    master_public_key: reporter.master.to_base64url(),
                     service: reporter.service.clone(),
                 };
                 retain_service(&mut meta, &reporter)?;

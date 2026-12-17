@@ -248,7 +248,7 @@ impl RamfluxClient {
                 .ok_or_else(|| invalid("surface signer key missing"))?
                 .to_owned()
         };
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &carrier.typed_signing()?,
             &carrier.signature,
             &public,

@@ -24,12 +24,7 @@ struct Caller {
 
 fn caller() -> Result<Caller, Box<dyn std::error::Error>> {
     let root = ramflux_crypto::create_identity_root("principal-call", [9_u8; 32]);
-    let branch = ramflux_crypto::DeviceBranch {
-        principal_id: "principal-call".to_owned(),
-        device_id: "phone".to_owned(),
-        device_epoch: 3,
-        signing_key: ed25519_dalek::SigningKey::from_bytes(&[5_u8; 32]),
-    };
+    let branch = ramflux_crypto::create_device_branch("principal-call", "phone", 3, [5_u8; 32]);
     let key_id = ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
     let sender = ramflux_crypto::RootQualifiedDeviceRef::for_owned_device(&root, &branch)?;
     let callee = ramflux_crypto::RootQualifiedDeviceRef::for_owned_account_device(&root, "tablet")?;

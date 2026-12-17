@@ -239,7 +239,7 @@ impl<'a> Negotiation<'a> {
         };
         proof.validate().map_err(|error| wire(&error))?;
         // Refuse a broken/private provider before giving the node any signing output.
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &proof.proof.body.signing_bytes().map_err(|error| wire(&error))?,
             &proof.proof.signature,
             &self.own_branch_key,

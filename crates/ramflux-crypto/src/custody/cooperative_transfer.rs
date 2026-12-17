@@ -73,7 +73,7 @@ pub fn cooperative_transfer_preserving_devices(
                 && branch.principal_kind == body.principal_kind
                 && body.devices.len() < MAX_ENROLLMENT_ROSTER =>
         {
-            let (signing_key_commitment, agreement_key_commitment) = crate::device_key_commitments(
+            let (signing_key_commitment, agreement_key_commitment) = super::device_key_commitments(
                 &branch.branch_signing_public_key,
                 &branch.agreement_identity_public_key,
             )?;
@@ -121,13 +121,10 @@ pub fn cooperative_transfer_preserving_devices(
         checkpoint.device_set_epoch = body.device_set_epoch;
         checkpoint.previous_checkpoint_hash = Some(object_hash(previous)?);
         checkpoint.issued_at = input.issued_at;
-        let signature = crate::sign_canonical_bytes_with_seed(
-            &ramflux_protocol::custody::signing_bytes(
-                ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT,
-                &checkpoint,
-            )?,
-            *primary.vault_seed(),
-        );
+        let signature = primary.sign_bytes(&ramflux_protocol::custody::signing_bytes(
+            ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT,
+            &checkpoint,
+        )?)?;
         body.revoked_device_checkpoint = Some(Envelope { body: checkpoint, signature });
     }
     primary.sign_record(body)
@@ -255,7 +252,7 @@ impl SelfSigningKey {
     {
         self.check_preservation_candidate(previous, candidate, &body, now)?;
         let signature =
-            self.sign_bytes(&ramflux_protocol::custody::signing_bytes(&body.schema, &body)?);
+            self.sign_bytes(&ramflux_protocol::custody::signing_bytes(&body.schema, &body)?)?;
         Ok(Envelope { body, signature })
     }
 
@@ -277,7 +274,7 @@ impl SelfSigningKey {
         body.validate().map_err(|_| reject("full cooperative preservation body"))?;
         self.check_preservation_candidate(previous, candidate, &body.candidate_context(), now)?;
         let signature =
-            self.sign_bytes(&ramflux_protocol::custody::signing_bytes(&body.schema, &body)?);
+            self.sign_bytes(&ramflux_protocol::custody::signing_bytes(&body.schema, &body)?)?;
         Ok(Envelope { body, signature })
     }
 

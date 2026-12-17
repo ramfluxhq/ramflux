@@ -1032,8 +1032,7 @@ pub(crate) fn validate_maintenance_source(
         &account.record().body.principal_id,
         &reference,
     )?;
-    if ramflux_protocol::encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-        != certificate.body.branch_signing_public_key
+    if branch.signing.hybrid_public_key()? != certificate.body.branch_signing_public_key
         || ramflux_protocol::encode_base64url(branch.agreement.public)
             != certificate.body.agreement_identity_public_key
     {

@@ -73,7 +73,7 @@ pub(super) fn rotate(owner: &Fixture, target: &Fixture) -> TestResult<SdkDeviceM
     let mut certificate = entry.branch_certificate.as_ref().ok_or("certificate")?.body.clone();
     certificate.device_epoch += 1;
     certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &owner.manifest.principal_id,
         &target.config.device_id,
         certificate.device_epoch,
@@ -81,8 +81,7 @@ pub(super) fn rotate(owner: &Fixture, target: &Fixture) -> TestResult<SdkDeviceM
     );
     let agreement = ramflux_crypto::X25519KeyPair::from_seed(ramflux_crypto::random_32()?);
     let signed = ramflux_crypto::X25519KeyPair::from_seed(ramflux_crypto::random_32()?);
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(agreement.public);
     let commitments = ramflux_crypto::device_key_commitments(
@@ -102,7 +101,7 @@ pub(super) fn rotate(owner: &Fixture, target: &Fixture) -> TestResult<SdkDeviceM
         .ok_or("advertisement")?;
     advertised.device_ref.device_epoch = entry.device_epoch;
     advertised.message_layer = entry.message_layer.clone();
-    advertised.prekey_bundle = serde_json::to_value(ramflux_crypto::create_prekey_bundle(
+    advertised.prekey_bundle = serde_json::to_value(ramflux_crypto::create_custody_prekey_bundle(
         &branch, &agreement, "rotated", &signed, None, None,
     )?)?;
     native.publication.record = primary.sign_record(body)?;

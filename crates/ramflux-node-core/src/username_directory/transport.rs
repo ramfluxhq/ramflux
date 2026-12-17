@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 // One bounded historical custody record accompanies a signed reach policy in addition to
 // the existing home history. The complete frame remains below the private 2 MiB frame cap.
-pub const MAX_EVIDENCE_BYTES: usize =
-    1024 * 1024 + ramflux_protocol::custody::MAX_RECORD_BYTES + 8192;
+pub const MAX_EVIDENCE_BYTES: usize = ramflux_protocol::home_migration::MAX_RESOLVE_BYTES
+    + ramflux_protocol::custody::MAX_RECORD_BYTES
+    + 16 * 1024;
 pub const MAX_REPORT_BYTES: usize = MAX_EVIDENCE_BYTES + 16 * 1024;
 pub const REPORT_PROOF_DOMAIN: &str = "ramflux.identity.username_reporting_home.v1";
 
@@ -129,7 +130,7 @@ pub struct ReportingChannel<'a> {
 pub struct VerifiedReporter {
     pub(crate) root: String,
     pub(crate) home: String,
-    pub(crate) master: ed25519_dalek::VerifyingKey,
+    pub(crate) master: ramflux_crypto::custody::HybridVerifyingKey,
     pub(crate) history: ramflux_crypto::home_migration::VerifiedHome,
     pub(crate) nonce: String,
     pub(crate) expires_at: u64,
@@ -247,7 +248,7 @@ pub fn verify_reporting_request(
             && verified.home() == (channel.node_id, channel.node_key),
         "home_terminal",
     )?;
-    let master = ramflux_crypto::verifying_key_from_base64url(
+    let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
         &verified.evidence().authority.record.body.master_certificate.body.master_public_key,
     )
     .map_err(|_| CheckpointError::Refused("master_key"))?;

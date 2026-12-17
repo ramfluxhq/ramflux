@@ -254,6 +254,10 @@ pub(crate) enum TopUpOutcome {
     NotYetAvailable,
 }
 
+/// Most one-time `KeyPackages` sent in a single gateway JSON frame so born-hybrid `0xF0D1`
+/// packages (`~34.5 KiB` base64url each) keep every publish frame well below `1 MiB`.
+const PUBLISH_FRAME_ONE_TIME_MAX: usize = 16;
+
 /// Ask the node what it holds and publish what the plan asks for.
 ///
 /// # Errors
@@ -272,15 +276,30 @@ pub(crate) async fn top_up<K: MlsKv>(
     if plan.is_empty() {
         return Ok(TopUpOutcome::Sufficient);
     }
-    let request = mint(mls, plan)?;
-    match access.publish_key_packages(request).await {
-        Ok(KeyPackagePublishOutcome::Stored { status }) => Ok(TopUpOutcome::Published(status)),
-        Ok(KeyPackagePublishOutcome::Refused { code }) => {
-            Err(SdkError::Mls { code: code.code(), detail: format!("publish refused: {code:?}") })
+    let mut remaining = plan.one_time.min(PUBLISH_ONE_TIME_MAX);
+    let mut include_last_resort = plan.last_resort;
+    let mut last_status = None;
+    while remaining > 0 || include_last_resort {
+        let chunk = remaining.min(PUBLISH_FRAME_ONE_TIME_MAX);
+        let request = mint(mls, TopUpPlan { one_time: chunk, last_resort: include_last_resort })?;
+        remaining -= chunk;
+        include_last_resort = false;
+        match access.publish_key_packages(request).await {
+            Ok(KeyPackagePublishOutcome::Stored { status }) => last_status = Some(status),
+            Ok(KeyPackagePublishOutcome::Refused { code }) => {
+                return Err(SdkError::Mls {
+                    code: code.code(),
+                    detail: format!("publish refused: {code:?}"),
+                });
+            }
+            Err(error) if is_not_yet_available(&error) => return Ok(TopUpOutcome::NotYetAvailable),
+            Err(error) => return Err(error),
         }
-        Err(error) if is_not_yet_available(&error) => Ok(TopUpOutcome::NotYetAvailable),
-        Err(error) => Err(error),
     }
+    let Some(status) = last_status else {
+        return Ok(TopUpOutcome::Sufficient);
+    };
+    Ok(TopUpOutcome::Published(status))
 }
 
 /// How a fetch ended.

@@ -42,12 +42,10 @@ fn source<'a>(
         census_hash: base.manifest.census_hash,
         destination_ref: base.manifest.destination_ref,
         manifest_chain_hash: encode_base64url(chain.finish()?),
-        signature: encode_base64url([0; 64]),
+        signature: encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]),
     };
-    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &packet.data_verified_signing_bytes()?,
-        [8; 32],
-    );
+    let signature =
+        super::super::stage_tests::hybrid_sign(&packet.data_verified_signing_bytes()?, 8)?;
     if let DataPacket::DataVerified { signature: slot, .. } = &mut packet {
         *slot = signature;
     }
@@ -97,10 +95,10 @@ fn pairing_full_source_successor_releases_writer_and_replays_exact_cut_after_uns
     assert_eq!(replay.manifest(), first.manifest(), "unsigned local loss recut later A data");
     assert!(
         first
-            .signed_manifest(ramflux_crypto::sign_canonical_bytes_with_seed(
+            .signed_manifest(super::super::stage_tests::hybrid_sign(
                 &first.manifest().signing_bytes()?,
-                [8; 32]
-            ))
+                8
+            )?)
             .is_err()
     );
     drop(key);

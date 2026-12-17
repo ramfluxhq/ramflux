@@ -23,7 +23,7 @@ type SuiteKdf = HkdfSha256;
 type SuiteAead = ChaCha20Poly1305;
 
 pub const RENDEZVOUS_HPKE_DOMAIN: &[u8] = b"ramflux.pairing.rendezvous.v2\0";
-pub const MAX_SEALED_INVITE_RAW_BYTES: usize = 11_264;
+pub const MAX_SEALED_INVITE_RAW_BYTES: usize = 24_576;
 const MIN_SEALED_INVITE_RAW_BYTES: usize = 48;
 const KEM_KEY_BYTES: usize = 32;
 

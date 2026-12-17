@@ -153,13 +153,12 @@ mod tests {
         // A stolen old primary can name the public new head, but cannot replace its certificate.
         forged.body.authority_head_hash =
             ramflux_protocol::custody::object_hash(replacement.record())?;
-        forged.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-            &ramflux_protocol::custody::signing_bytes(
-                ramflux_protocol::custody::CONTACT_CARD_V3_DOMAIN,
-                &forged.body,
-            )?,
-            *old_key.vault_seed(),
-        );
+        forged.signature =
+            ramflux_crypto::custody::HybridSigningKey::from_seed(&old_key.vault_seed())?
+                .try_sign_base64url(&ramflux_protocol::custody::signing_bytes(
+                    ramflux_protocol::custody::CONTACT_CARD_V3_DOMAIN,
+                    &forged.body,
+                )?)?;
         let (text, _) = encode(&forged, i64::try_from(now)?)?;
         let parsed = crate::parse_contact_card(&text, i64::try_from(now)?)?;
         assert!(verify_native_card_head(Some(&parsed), &updated).is_err());

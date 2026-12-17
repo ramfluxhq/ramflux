@@ -722,7 +722,7 @@ impl CustodyService {
         {
             return Err(CustodyRefusal::InvalidInput);
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &ramflux_protocol::signed_bytes(ack).map_err(invalid)?,
             &ack.signed.signature,
             branch_key,
@@ -910,7 +910,7 @@ fn accept_session_request(
     {
         return Err(CustodyRefusal::InvalidInput);
     }
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &ramflux_protocol::signed_bytes(request).map_err(invalid)?,
         &request.signed.signature,
         signing_key,

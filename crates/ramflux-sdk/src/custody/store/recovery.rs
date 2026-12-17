@@ -290,7 +290,7 @@ fn replacement_branch(
                 device_epoch: 1,
             },
         )?;
-        seeds[..32].copy_from_slice(&credentials.signing.signing_key.to_bytes());
+        seeds[..32].copy_from_slice(&*credentials.signing.authority_seed()?);
         seeds[32..].copy_from_slice(&credentials.agreement.secret.to_bytes());
     } else {
         seeds[..32].copy_from_slice(&*crate::custody::random()?);
@@ -300,7 +300,7 @@ fn replacement_branch(
     let agreement = Zeroizing::new(seeds[32..].try_into().map_err(|_| invalid())?);
     Ok((
         device.clone(),
-        ramflux_crypto::create_device_branch(
+        ramflux_crypto::create_custody_device_branch(
             &current.record().body.principal_id,
             &device,
             1,

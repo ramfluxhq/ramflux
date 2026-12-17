@@ -651,9 +651,9 @@ pub fn invite_guardian(
         inviter_principal_id: branch.principal_id.clone(),
         inviter_device_id: branch.device_id.clone(),
         inviter_device_epoch: branch.device_epoch,
-        inviter_device_public_key_base64url: ramflux_protocol::encode_base64url(
-            branch.signing_key.verifying_key().to_bytes(),
-        ),
+        inviter_device_public_key_base64url: branch.hybrid_public_key().unwrap_or_else(|_| {
+            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
+        }),
         guardian_principal_id: guardian_principal_id.to_owned(),
         recovery_quorum_id: recovery_quorum_id.to_owned(),
         share: SdkGuardianRecoveryShare {
@@ -705,9 +705,9 @@ pub fn accept_guardian_invite(
         guardian_principal_id: branch.principal_id.clone(),
         guardian_device_id: branch.device_id.clone(),
         guardian_device_epoch: branch.device_epoch,
-        guardian_device_public_key_base64url: ramflux_protocol::encode_base64url(
-            branch.signing_key.verifying_key().to_bytes(),
-        ),
+        guardian_device_public_key_base64url: branch.hybrid_public_key().unwrap_or_else(|_| {
+            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
+        }),
         recovery_quorum_id: invite.recovery_quorum_id.clone(),
         accepted_at: now,
         signed: sdk_device_signed_fields(&branch.device_id, ""),
@@ -741,7 +741,7 @@ pub fn accept_guardian_invite(
 /// # Errors
 /// Returns an error when canonical verification fails.
 pub fn verify_guardian_accept(accept: &SdkGuardianAcceptMessage) -> Result<(), SdkError> {
-    Ok(ramflux_crypto::verify_canonical_signature(
+    Ok(ramflux_crypto::verify_device_transport_signature(
         &super::routed::native_control::guardian::accept_transcript(accept)?,
         &accept.signed.signature,
         &accept.guardian_device_public_key_base64url,
@@ -757,7 +757,7 @@ fn verify_guardian_invite(invite: &SdkGuardianInviteMessage) -> Result<(), SdkEr
             "guardian invite member kind is not guardian_share".to_owned(),
         ));
     }
-    Ok(ramflux_crypto::verify_canonical_signature(
+    Ok(ramflux_crypto::verify_device_transport_signature(
         &super::routed::native_control::guardian::invite_transcript(invite)?,
         &invite.signed.signature,
         &invite.inviter_device_public_key_base64url,
@@ -893,7 +893,7 @@ fn validate_recovery_approval_against_quorum(
         return Err(SdkError::LocalBus("recovery approval member kind mismatch".to_owned()));
     }
     let signed_bytes = ramflux_protocol::signed_bytes(context)?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &signed_bytes,
         &approval.signature,
         &member.public_key_base64url,

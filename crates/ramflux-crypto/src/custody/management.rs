@@ -43,10 +43,7 @@ pub fn sign_enrollment_layer(
         &declaration,
     )
     .map_err(|_| reject("message-layer declaration signing bytes"))?;
-    Ok(SignedLayerDeclaration {
-        branch_signature: crate::sign_canonical_bytes_with_device_branch(&bytes, branch),
-        declaration,
-    })
+    Ok(SignedLayerDeclaration { branch_signature: branch.sign_hybrid(&bytes)?, declaration })
 }
 
 /// Verify a recipient's enrollment declaration against the exact certificate it will join with.
@@ -163,7 +160,7 @@ impl SelfSigningKey {
             branch,
             now,
         )?;
-        let (signing, agreement) = crate::device_key_commitments(
+        let (signing, agreement) = super::device_key_commitments(
             &branch.branch_signing_public_key,
             &branch.agreement_identity_public_key,
         )?;

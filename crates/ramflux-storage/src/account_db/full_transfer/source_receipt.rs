@@ -150,7 +150,7 @@ impl FullTransferStage<'_> {
         if chain.finish().map_err(|_| mismatch())? != raw32(manifest_chain_hash)? {
             return Err(mismatch());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &packet.data_verified_signing_bytes().map_err(|_| mismatch())?,
             signature,
             &record.grant.branch_keys.destination,
@@ -210,7 +210,7 @@ impl FullTransferStage<'_> {
         };
         let manifest = self.forward_manifest(&hash)?;
         let record = self.resume_record()?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &manifest.manifest.signing_bytes().map_err(|_| mismatch())?,
             &manifest.source_signature,
             &record.grant.branch_keys.source,

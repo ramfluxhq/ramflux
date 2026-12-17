@@ -272,7 +272,7 @@ impl RamfluxClient {
             return Err(invalid("task approval sender or recipient is not a task endpoint"));
         }
         let public = self.task_signer_key(&packet.principal, &packet.device)?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &packet.signing_bytes()?,
             &packet.signature,
             &public,

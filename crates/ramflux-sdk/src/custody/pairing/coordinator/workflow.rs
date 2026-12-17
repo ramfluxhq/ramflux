@@ -5,8 +5,7 @@
 
 use super::{
     ApprovalState, Arc, Close, DeviceRef, PairingActor, PairingRole, PairingWire, RelayFrame,
-    SasHold, SdkError, Zeroize, decode_base64url, encode_base64url, verify_canonical_signature,
-    wire,
+    SasHold, SdkError, Zeroize, decode_base64url, encode_base64url, wire,
 };
 use crate::custody::pairing::{LocalPairingParticipant, ParticipantContext};
 use ramflux_protocol::custody::object_hash;
@@ -205,7 +204,7 @@ impl PairingActor {
         match channel.payload {
             Payload::Enrollment { proposal } => {
                 let body = &proposal.body;
-                verify_canonical_signature(
+                ramflux_crypto::custody::verify_hybrid_signature(
                     &ramflux_protocol::custody::signing_bytes(&body.schema, body)?,
                     &proposal.signature,
                     &body.branch_signing_key,

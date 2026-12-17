@@ -268,6 +268,121 @@ pub fn verify_prekey_bundle_with_lineage(
     )
 }
 
+/// Build and hybrid-sign a born-v3 [`PrekeyBundle`] bound to the branch's 1,984-byte composite
+/// hybrid public key and 3,373-byte composite hybrid signature.
+///
+/// # Errors
+/// Returns an error when canonicalization or hybrid signing fails.
+pub fn create_custody_prekey_bundle(
+    device_branch: &DeviceBranch,
+    identity_key: &X25519KeyPair,
+    signed_prekey_id: &str,
+    signed_prekey: &X25519KeyPair,
+    one_time_prekey_id: Option<String>,
+    one_time_prekey: Option<[u8; 32]>,
+) -> Result<PrekeyBundle, CryptoError> {
+    let hybrid = device_branch.hybrid_signing_key()?;
+    let public = hybrid.public_key_base64url();
+    let one_time_prekey_ids = one_time_prekey_id.clone().into_iter().collect::<Vec<_>>();
+    let one_time_prekey_x25519_public =
+        one_time_prekey.iter().copied().map(encode_base64url).collect::<Vec<_>>();
+    let body = PrekeyBundleSigningBody {
+        schema: ramflux_protocol::domain::X3DH_PREKEY_BUNDLE,
+        identity_commitment: &device_branch.principal_id,
+        device_id: &device_branch.device_id,
+        device_epoch: device_branch.device_epoch,
+        device_identity_key_id: &format!("device:{}", device_branch.device_id),
+        device_identity_ed25519_public: &public,
+        device_agreement_x25519_public: &encode_base64url(identity_key.public),
+        signed_prekey_id,
+        signed_prekey_x25519_public: &encode_base64url(signed_prekey.public),
+        signed_prekey_created_at: 0,
+        signed_prekey_expires_at: 0,
+        one_time_prekey_ids: &one_time_prekey_ids,
+        one_time_prekey_x25519_public: &one_time_prekey_x25519_public,
+        prekey_bundle_counter: 0,
+        capability_scope: &["dm.x3dh".to_owned()],
+    };
+    let canonical = ramflux_protocol::canonical_json_bytes(&body)?;
+    let signature = hybrid.try_sign_base64url(&canonical)?;
+    Ok(PrekeyBundle {
+        schema: ramflux_protocol::domain::X3DH_PREKEY_BUNDLE.to_owned(),
+        identity_commitment: device_branch.principal_id.clone(),
+        device_id: device_branch.device_id.clone(),
+        device_epoch: device_branch.device_epoch,
+        device_identity_key_id: format!("device:{}", device_branch.device_id),
+        device_identity_ed25519_public: public,
+        device_agreement_x25519_public: identity_key.public,
+        identity_key: identity_key.public,
+        signed_prekey_id: signed_prekey_id.to_owned(),
+        signed_prekey_x25519_public: signed_prekey.public,
+        signed_prekey: signed_prekey.public,
+        signed_prekey_created_at: 0,
+        signed_prekey_expires_at: 0,
+        one_time_prekey_ids,
+        one_time_prekey_x25519_public: one_time_prekey.iter().copied().collect(),
+        one_time_prekey_id,
+        one_time_prekey,
+        prekey_bundle_counter: 0,
+        capability_scope: vec!["dm.x3dh".to_owned()],
+        signature_by_device_identity: signature.clone(),
+        signature_by_lineage: signature.clone(),
+        signature,
+    })
+}
+
+/// Strictly verify a born-v3 [`PrekeyBundle`] under a 1,984-byte composite hybrid branch public
+/// key (`Ed25519 + ML-DSA-65`). Classical 32B/64B keys or signatures are rejected.
+///
+/// # Errors
+/// Returns an error when key parsing, canonicalization, or hybrid signature verification fails.
+pub fn verify_custody_prekey_bundle(
+    hybrid_public_key_base64url: &str,
+    bundle: &PrekeyBundle,
+) -> Result<(), CryptoError> {
+    let vk = crate::custody::HybridVerifyingKey::from_base64url(hybrid_public_key_base64url)?;
+    let one_time_prekey_x25519_public = if bundle.one_time_prekey_x25519_public.is_empty() {
+        bundle.one_time_prekey.iter().copied().map(encode_base64url).collect::<Vec<_>>()
+    } else {
+        bundle
+            .one_time_prekey_x25519_public
+            .iter()
+            .copied()
+            .map(encode_base64url)
+            .collect::<Vec<_>>()
+    };
+    let one_time_prekey_ids = if bundle.one_time_prekey_ids.is_empty() {
+        bundle.one_time_prekey_id.clone().into_iter().collect::<Vec<_>>()
+    } else {
+        bundle.one_time_prekey_ids.clone()
+    };
+    let body = PrekeyBundleSigningBody {
+        schema: &bundle.schema,
+        identity_commitment: &bundle.identity_commitment,
+        device_id: &bundle.device_id,
+        device_epoch: bundle.device_epoch,
+        device_identity_key_id: &bundle.device_identity_key_id,
+        device_identity_ed25519_public: &bundle.device_identity_ed25519_public,
+        device_agreement_x25519_public: &encode_base64url(bundle.device_agreement_x25519_public),
+        signed_prekey_id: &bundle.signed_prekey_id,
+        signed_prekey_x25519_public: &encode_base64url(bundle.signed_prekey_x25519_public),
+        signed_prekey_created_at: bundle.signed_prekey_created_at,
+        signed_prekey_expires_at: bundle.signed_prekey_expires_at,
+        one_time_prekey_ids: &one_time_prekey_ids,
+        one_time_prekey_x25519_public: &one_time_prekey_x25519_public,
+        prekey_bundle_counter: bundle.prekey_bundle_counter,
+        capability_scope: &bundle.capability_scope,
+    };
+    let canonical = ramflux_protocol::canonical_json_bytes(&body)?;
+    let device_signature = if bundle.signature_by_device_identity.is_empty() {
+        &bundle.signature
+    } else {
+        &bundle.signature_by_device_identity
+    };
+    vk.verify_base64url(&canonical, device_signature)?;
+    vk.verify_base64url(&canonical, &bundle.signature_by_lineage)
+}
+
 fn prekey_schema() -> String {
     ramflux_protocol::domain::X3DH_PREKEY_BUNDLE.to_owned()
 }
