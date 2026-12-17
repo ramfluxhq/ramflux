@@ -111,7 +111,7 @@ impl RamfluxClient {
             view["last_action_id"].clone()
         };
         view["actions"] = json!(actions);
-        if serde_json::to_vec(&view)?.len() > 512 * 1024 {
+        if serde_json::to_vec(&view)?.len() > 1024 * 1024 {
             return Err(invalid("surface response budget exceeded; select one action"));
         }
         Ok(view)

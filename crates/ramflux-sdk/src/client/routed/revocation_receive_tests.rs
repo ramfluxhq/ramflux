@@ -223,9 +223,7 @@ impl Case {
             state: self.state.clone(),
             queued: VecDeque::new(),
             entry: self.entry.clone(),
-            device_public_key: ramflux_crypto::public_key_base64url_from_seed(
-                &(branch.signing_key.to_bytes()),
-            ),
+            device_public_key: branch.public_key_base64url(),
         };
         let engine = GatewaySessionEngine::with_test_transport(self.b.config()?, Box::new(wire));
         let root = self.b.client.own_account_anchor()?;
