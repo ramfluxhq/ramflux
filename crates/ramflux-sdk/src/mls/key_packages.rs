@@ -26,7 +26,7 @@ pub(crate) const REFILL_TARGET: usize = 50;
 /// Largest `KeyPackage` the node accepts or a fetch hands out.
 pub(crate) const KEY_PACKAGE_MAX_BYTES: usize = 64 * 1024;
 /// Most devices one fetch answer may name.
-pub(crate) const FETCH_DEVICES_MAX: usize = 64;
+pub(crate) const FETCH_DEVICES_MAX: usize = 16;
 
 /// Base64url form of binary fields in the JSON frames.
 pub(crate) mod b64 {

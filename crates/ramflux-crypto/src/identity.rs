@@ -42,14 +42,27 @@ impl Drop for IdentityRoot {
 
 impl ZeroizeOnDrop for IdentityRoot {}
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct DeviceBranch {
     pub principal_id: String,
     pub device_id: String,
     pub device_epoch: u64,
     pub signing_key: SigningKey,
     custody_seed: Option<Box<Zeroizing<[u8; 32]>>>,
+    hybrid_key: Option<Box<crate::custody::HybridSigningKey>>,
 }
+
+impl PartialEq for DeviceBranch {
+    fn eq(&self, other: &Self) -> bool {
+        self.principal_id == other.principal_id
+            && self.device_id == other.device_id
+            && self.device_epoch == other.device_epoch
+            && self.signing_key == other.signing_key
+            && self.custody_seed == other.custody_seed
+    }
+}
+
+impl Eq for DeviceBranch {}
 
 impl fmt::Debug for DeviceBranch {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -70,6 +83,7 @@ impl Zeroize for DeviceBranch {
             (**seed).zeroize();
         }
         self.custody_seed = None;
+        self.hybrid_key = None;
     }
 }
 
@@ -82,6 +96,37 @@ impl Drop for DeviceBranch {
 impl ZeroizeOnDrop for DeviceBranch {}
 
 impl DeviceBranch {
+    /// Whether this branch carries a born-v3 32-byte composite hybrid custody seed.
+    #[must_use]
+    pub const fn is_custody(&self) -> bool {
+        self.custody_seed.is_some()
+    }
+
+    /// Canonical unpadded base64url public key advertised for this branch:
+    /// 2,646-char (1,984-byte) composite `Ed25519 + ML-DSA-65` key when [`Self::is_custody`],
+    /// or 43-char (32-byte) `Ed25519` key for legacy non-custody synthetic branches.
+    #[must_use]
+    pub fn public_key_base64url(&self) -> String {
+        if let Some(hybrid) = &self.hybrid_key {
+            hybrid.public_key_base64url()
+        } else {
+            encode_base64url(self.signing_key.verifying_key().to_bytes())
+        }
+    }
+
+    /// Deterministically sign `message` with this branch's authority key:
+    /// 4,498-char (3,373-byte) composite `Ed25519 + ML-DSA-65` signature when [`Self::is_custody`],
+    /// or 86-char (64-byte) `Ed25519` signature for legacy non-custody synthetic branches.
+    #[must_use]
+    pub fn sign_infallible_base64url(&self, message: &[u8]) -> String {
+        if let Some(hybrid) = &self.hybrid_key {
+            hybrid.sign_infallible_base64url(message)
+        } else {
+            use ed25519_dalek::Signer as _;
+            encode_base64url(self.signing_key.sign(message).to_bytes())
+        }
+    }
+
     /// Zeroizing 32-byte authority seed for born-v3 hybrid custody derivation.
     ///
     /// # Errors
@@ -98,6 +143,9 @@ impl DeviceBranch {
     /// # Errors
     /// Rejects non-custody device branches or HKDF expansion failure.
     pub fn hybrid_signing_key(&self) -> Result<crate::custody::HybridSigningKey, CryptoError> {
+        if let Some(hybrid) = &self.hybrid_key {
+            return Ok((**hybrid).clone());
+        }
         let seed = self.authority_seed()?;
         crate::custody::HybridSigningKey::from_seed(&seed)
     }
@@ -109,9 +157,13 @@ impl DeviceBranch {
     pub fn hybrid_public_key_bytes(
         &self,
     ) -> Result<Box<[u8; ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES]>, CryptoError> {
-        let sk = self.hybrid_signing_key()?;
         let mut out = Box::new([0_u8; ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES]);
-        out.copy_from_slice(sk.public_key_bytes());
+        if let Some(hybrid) = &self.hybrid_key {
+            out.copy_from_slice(hybrid.public_key_bytes());
+        } else {
+            let sk = self.hybrid_signing_key()?;
+            out.copy_from_slice(sk.public_key_bytes());
+        }
         Ok(out)
     }
 
@@ -120,6 +172,9 @@ impl DeviceBranch {
     /// # Errors
     /// Rejects non-custody device branches.
     pub fn hybrid_public_key(&self) -> Result<String, CryptoError> {
+        if let Some(hybrid) = &self.hybrid_key {
+            return Ok(hybrid.public_key_base64url());
+        }
         Ok(self.hybrid_signing_key()?.public_key_base64url())
     }
 
@@ -128,6 +183,9 @@ impl DeviceBranch {
     /// # Errors
     /// Rejects non-custody device branches or `ML-DSA-65` signing failure.
     pub fn sign_hybrid(&self, message: &[u8]) -> Result<String, CryptoError> {
+        if let Some(hybrid) = &self.hybrid_key {
+            return hybrid.try_sign_base64url(message);
+        }
         self.hybrid_signing_key()?.try_sign_base64url(message)
     }
 }
@@ -159,11 +217,13 @@ pub fn verifying_key_from_base64url(value: &str) -> Result<VerifyingKey, CryptoE
 }
 
 #[must_use]
-pub fn create_identity_root(principal_id: &str, seed: [u8; 32]) -> IdentityRoot {
+pub fn create_identity_root(principal_id: &str, mut seed: [u8; 32]) -> IdentityRoot {
+    let signing_key = SigningKey::from_bytes(&seed);
+    seed.zeroize();
     IdentityRoot {
         principal_id: principal_id.to_owned(),
         root_key_id: format!("root:{principal_id}"),
-        signing_key: SigningKey::from_bytes(&seed),
+        signing_key,
     }
 }
 
@@ -172,9 +232,11 @@ pub fn create_device_branch(
     principal_id: &str,
     device_id: &str,
     device_epoch: u64,
-    seed: [u8; 32],
+    mut seed: [u8; 32],
 ) -> DeviceBranch {
-    create_device_branch_from_seed(principal_id, device_id, device_epoch, &seed)
+    let branch = create_device_branch_from_seed(principal_id, device_id, device_epoch, &seed);
+    seed.zeroize();
+    branch
 }
 
 /// Build a device branch without transferring the caller's seed by value.
@@ -191,19 +253,23 @@ pub fn create_device_branch_from_seed(
         device_epoch,
         signing_key: SigningKey::from_bytes(seed),
         custody_seed: None,
+        hybrid_key: None,
     }
 }
 
-/// Build a born-v3 device branch whose classical data-plane `signing_key` matches the `Ed25519`
+/// Build a born-v3 device branch whose classical media `signing_key` matches the `Ed25519`
 /// component of its composite hybrid custody public key while retaining the 32-byte authority seed.
 #[must_use]
 pub fn create_custody_device_branch(
     principal_id: &str,
     device_id: &str,
     device_epoch: u64,
-    seed: [u8; 32],
+    mut seed: [u8; 32],
 ) -> DeviceBranch {
-    create_custody_device_branch_from_seed(principal_id, device_id, device_epoch, &seed)
+    let branch =
+        create_custody_device_branch_from_seed(principal_id, device_id, device_epoch, &seed);
+    seed.zeroize();
+    branch
 }
 
 /// Borrowed-seed constructor for [`create_custody_device_branch`].
@@ -214,14 +280,15 @@ pub fn create_custody_device_branch_from_seed(
     device_epoch: u64,
     seed: &[u8; 32],
 ) -> DeviceBranch {
-    let ed_seed = crate::custody::hybrid_sig::derive_ed25519_seed(seed)
-        .unwrap_or_else(|_| Zeroizing::new(*seed));
+    let hybrid = crate::custody::HybridSigningKey::from_seed_infallible(seed);
+    let signing_key = hybrid.ed25519_signing_key().clone();
     DeviceBranch {
         principal_id: principal_id.to_owned(),
         device_id: device_id.to_owned(),
         device_epoch,
-        signing_key: SigningKey::from_bytes(&ed_seed),
+        signing_key,
         custody_seed: Some(Box::new(Zeroizing::new(*seed))),
+        hybrid_key: Some(Box::new(hybrid)),
     }
 }
 

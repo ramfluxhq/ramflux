@@ -304,9 +304,17 @@ fn publish_file(
         .map_err(crate::SdkError::from)?;
     let identity = target.client.owned_device_identity()?;
     let bundle = target.client.load_x3dh_private_state(&identity)?.bundle;
-    let signing_public =
+    let signing_public = if bundle.device_identity_ed25519_public.len()
+        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
+            &bundle.device_identity_ed25519_public,
+        )?
+        .ed25519_bytes()
+    } else {
         ramflux_crypto::verifying_key_from_base64url(&bundle.device_identity_ed25519_public)?
-            .to_bytes();
+            .to_bytes()
+    };
     let device = MediaDevice {
         account_anchor: identity.root_commitment().into(),
         device_id: identity.device_id().into(),

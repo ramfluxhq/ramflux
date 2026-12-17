@@ -45,7 +45,7 @@ async fn exchange(
     response_size: usize,
     budget: Duration,
 ) -> TestResult<(bool, bool)> {
-    const MAX_RESPONSE: usize = 66_000;
+    const MAX_RESPONSE: usize = 2_300_000;
     if response_size > MAX_RESPONSE {
         return Err("test: response fixture exceeds its bound".into());
     }
@@ -149,8 +149,8 @@ async fn real_mtls_authority_pins_instance_and_enforces_control_and_read_caps() 
             "read response incorrectly used the smaller control cap"
         );
         assert!(
-            !exchange(read, identity, 66_000, Duration::from_secs(3)).await?.0,
-            "read response exceeded its original-byte 64 KiB cap"
+            !exchange(read, identity, 2_230_000, Duration::from_secs(3)).await?.0,
+            "read response exceeded its original-byte authority read cap"
         );
         assert!(
             !exchange(read, identity, 0, Duration::from_millis(150)).await?.0,

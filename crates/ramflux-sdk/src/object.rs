@@ -255,19 +255,17 @@ pub(crate) fn object_relay_chunk_cipher_hash(
 // `verify_canonical_signature`. They do NOT mint gateway certificates or relay tokens (those are
 // gateway-issued) and do NOT wire any HTTP/QUIC transport.
 
-/// Base64url of the branch device's Ed25519 public key (the owner/signer identity for v3 payloads).
+/// Base64url of the branch device's authority public key (composite hybrid for born-v3 custody).
 #[allow(dead_code)]
 fn branch_v3_public_key(branch: &DeviceBranch) -> String {
-    branch.hybrid_public_key().unwrap_or_else(|_| {
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
-    })
+    branch.public_key_base64url()
 }
 
 /// Signs canonical v3 signing bytes with the branch device key, yielding a detached signature that
-/// `ramflux_crypto::verify_canonical_signature` accepts under the branch public key.
+/// `ramflux_crypto::verify_device_transport_signature` accepts under the branch public key.
 #[allow(dead_code)]
 fn sign_v3_canonical_bytes(branch: &DeviceBranch, bytes: &[u8]) -> String {
-    ramflux_crypto::sign_canonical_bytes_with_seed(bytes, branch.signing_key.to_bytes())
+    ramflux_crypto::sign_canonical_bytes_with_device_branch(bytes, branch)
 }
 
 /// Builds and owner-signs a v3 [`ramflux_protocol::ObjectAccessGrant`] authorizing a Get/Ack grantee.
@@ -541,8 +539,7 @@ pub(crate) fn build_v3_get_token_issue_body(
         "ramflux.object_access_grant.binding.v3",
         &grant_bytes,
     );
-    let requester_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    let requester_public_key = branch_v3_public_key(branch);
     Ok(SdkRelayTokenV3IssueBody {
         requester_device_id: branch.device_id.clone(),
         requester_device_hash: recipient_device_hash(identity),
@@ -986,8 +983,7 @@ mod tests {
     #[test]
     fn v3_grant_and_pop_builders_sign_and_bind() -> Result<(), SdkError> {
         let branch = ramflux_crypto::create_device_branch("principal_a", "device_a", 1, [7u8; 32]);
-        let public_key =
-            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+        let public_key = branch.public_key_base64url();
 
         // Grant: the owner signature verifies over the protocol canonical signing bytes, and the
         // owner identity/version binding fields are populated.
@@ -1007,7 +1003,7 @@ mod tests {
         assert_eq!(grant.owner_signing_key_id, "device_a");
         assert_eq!(grant.version, ramflux_protocol::OBJECT_RELAY_V3_PROOF_VERSION);
         assert_ne!(grant.owner_signature, "");
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &ramflux_protocol::object_access_grant_signing_bytes(&grant)?,
             &grant.owner_signature,
             &grant.owner_public_key,
@@ -1016,7 +1012,7 @@ mod tests {
         let mut tampered = grant.clone();
         tampered.capabilities = vec![ramflux_protocol::ObjectRelayCapability::Put];
         assert!(
-            ramflux_crypto::verify_canonical_signature(
+            ramflux_crypto::verify_device_transport_signature(
                 &ramflux_protocol::object_access_grant_signing_bytes(&tampered)?,
                 &tampered.owner_signature,
                 &tampered.owner_public_key,
@@ -1040,7 +1036,7 @@ mod tests {
         assert_eq!(pop.signer_public_key, public_key);
         assert_eq!(pop.token_id, "tok_v3");
         assert_eq!(pop.body_hash, "body_hash_v3");
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &ramflux_protocol::requester_pop_signing_bytes(&pop)?,
             &pop.signature,
             &pop.signer_public_key,
@@ -1049,7 +1045,7 @@ mod tests {
         let mut tampered_pop = pop.clone();
         tampered_pop.body_hash = "forged".to_owned();
         assert!(
-            ramflux_crypto::verify_canonical_signature(
+            ramflux_crypto::verify_device_transport_signature(
                 &ramflux_protocol::requester_pop_signing_bytes(&tampered_pop)?,
                 &tampered_pop.signature,
                 &tampered_pop.signer_public_key,
@@ -1307,10 +1303,18 @@ mod tests {
 
     #[test]
     fn v3_sdk_builders_sign_shared_protocol_payloads() -> Result<(), SdkError> {
-        let branch =
-            ramflux_crypto::create_device_branch("principal-v3", "device-v3", 7, [0x31; 32]);
-        let public_key =
-            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+        let branch = ramflux_crypto::create_custody_device_branch(
+            "principal-v3",
+            "device-v3",
+            7,
+            [0x31; 32],
+        );
+        let public_key = branch.public_key_base64url();
+        assert_eq!(
+            public_key.len(),
+            ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN,
+            "born-v3 object proofs must advertise the 2,646-char composite key"
+        );
         let grant = build_signed_object_access_grant(
             &branch,
             "object-v3".to_owned(),
@@ -1320,7 +1324,12 @@ mod tests {
             1_000,
             1_300,
         )?;
-        ramflux_crypto::verify_canonical_signature(
+        assert_eq!(
+            grant.owner_signature.len(),
+            ramflux_protocol::custody::HYBRID_SIGNATURE_BASE64URL_LEN,
+            "born-v3 object access grant must carry a 4,498-char composite signature"
+        );
+        ramflux_crypto::verify_device_transport_signature(
             &ramflux_protocol::object_access_grant_signing_bytes(&grant)?,
             &grant.owner_signature,
             &public_key,
@@ -1337,7 +1346,12 @@ mod tests {
             1_000,
             1_060,
         )?;
-        ramflux_crypto::verify_canonical_signature(
+        assert_eq!(
+            pop.signature.len(),
+            ramflux_protocol::custody::HYBRID_SIGNATURE_BASE64URL_LEN,
+            "born-v3 requester PoP must carry a 4,498-char composite signature"
+        );
+        ramflux_crypto::verify_device_transport_signature(
             &ramflux_protocol::requester_pop_signing_bytes(&pop)?,
             &pop.signature,
             &public_key,
@@ -1356,7 +1370,12 @@ mod tests {
             1_000,
             1_060,
         )?;
-        ramflux_crypto::verify_canonical_signature(
+        assert_eq!(
+            proof.owner_signature.len(),
+            ramflux_protocol::custody::HYBRID_SIGNATURE_BASE64URL_LEN,
+            "born-v3 owner authorization proof must carry a 4,498-char composite signature"
+        );
+        ramflux_crypto::verify_device_transport_signature(
             &ramflux_protocol::owner_authorization_proof_signing_bytes(&proof)?,
             &proof.owner_signature,
             &public_key,

@@ -75,8 +75,7 @@ pub(crate) fn timeline_id(carrier: &carrier::Carrier) -> Result<String, SdkError
 pub(crate) mod tests;
 
 /// Conservative budget for nested encrypted JSON frames, including born-hybrid custody manifests.
-pub(crate) const MAX_DELIVERY_BYTES: usize =
-    (ramflux_transport::MAX_GATEWAY_FRAME_BYTES - 64 * 1024) / 6;
+pub(crate) const MAX_DELIVERY_BYTES: usize = 448 * 1024;
 pub(crate) fn check_delivery_size(bytes: usize) -> Result<(), SdkError> {
     if bytes > MAX_DELIVERY_BYTES {
         return Err(SdkError::TaskDeliveryTooLarge { bytes, limit: MAX_DELIVERY_BYTES });

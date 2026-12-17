@@ -50,7 +50,7 @@ pub fn sign_canonical_bytes_with_seed(bytes: &[u8], seed: [u8; 32]) -> String {
 
 #[must_use]
 pub fn sign_canonical_bytes_with_device_branch(bytes: &[u8], branch: &DeviceBranch) -> String {
-    encode_base64url(branch.signing_key.sign(bytes).to_bytes())
+    branch.sign_infallible_base64url(bytes)
 }
 
 fn protocol_signing_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, CryptoError> {
@@ -86,12 +86,15 @@ pub fn sign_protocol_object_with_seed<T: Serialize>(
 }
 
 /// # Errors
-/// Returns an error when the signed fields cannot be canonicalized.
+/// Returns an error when the signed fields cannot be canonicalized or hybrid signing fails.
 pub fn sign_protocol_object_with_device_branch<T: Serialize>(
     device_branch: &DeviceBranch,
     value: &T,
 ) -> Result<String, CryptoError> {
     let canonical = protocol_signing_bytes(value)?;
+    if device_branch.is_custody() {
+        return device_branch.sign_hybrid(&canonical);
+    }
     let signature = device_branch.signing_key.sign(&canonical);
     Ok(encode_base64url(signature.to_bytes()))
 }
@@ -214,27 +217,29 @@ pub fn verify_canonical_signatures_batch_single_key(
 }
 
 /// # Errors
-/// Returns an error when the value cannot be canonicalized.
+/// Returns an error when the value cannot be canonicalized or hybrid signing fails.
 pub fn sign_with_device_branch<T: Serialize>(
     device_branch: &DeviceBranch,
     value: &T,
 ) -> Result<String, CryptoError> {
     let canonical = ramflux_protocol::canonical_json_bytes(value)?;
+    if device_branch.is_custody() {
+        return device_branch.sign_hybrid(&canonical);
+    }
     let signature = device_branch.signing_key.sign(&canonical);
     Ok(encode_base64url(signature.to_bytes()))
 }
 
-/// Verify an `Ed25519` data-plane transport signature (such as post-handoff gateway frames,
-/// call/voice controls, device labels, task envelopes, or surface carriers) against a certified
-/// branch public key, supporting both Born-v3 composite hybrid branch keys (validating the full
-/// 1,984-byte key before extracting its non-weak `Ed25519` component) and 32-byte `Ed25519` keys.
+/// Verify a branch signature over `canonical` against a certified branch public key.
 ///
-/// Custody, identity, pairing, full-transfer, MLS `0xF0D1`, agent, avatar, home-migration, and
-/// username-directory verifiers MUST NOT call this helper.
+/// When `branch_public_key_base64url` is a 1,984-byte (2,646-char) born-v3 composite hybrid key,
+/// strictly verifies a full 3,373-byte (4,498-char) `Ed25519 + ML-DSA-65` composite signature
+/// (rejecting any 64-byte classical signature). Legacy 32-byte `Ed25519` keys verify strict 64-byte
+/// `Ed25519` signatures.
 ///
 /// # Errors
-/// Returns an error when key decoding/validation, signature decoding, or strict `Ed25519`
-/// verification fails.
+/// Returns an error when key decoding/validation, signature decoding, or signature verification
+/// fails.
 pub fn verify_device_transport_signature(
     canonical: &[u8],
     signature_base64url: &str,
@@ -243,20 +248,11 @@ pub fn verify_device_transport_signature(
     if branch_public_key_base64url.len()
         == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
     {
-        let signature_bytes = decode_base64url(signature_base64url)?;
-        if encode_base64url(&signature_bytes) != signature_base64url {
-            return Err(CryptoError::VerifyFailed);
-        }
-        let signature_array: [u8; 64] = signature_bytes
-            .try_into()
-            .map_err(|bytes: Vec<u8>| CryptoError::InvalidSignatureLength(bytes.len()))?;
-        let signature = Signature::from_bytes(&signature_array);
-        let hybrid_vk =
-            crate::custody::HybridVerifyingKey::from_base64url(branch_public_key_base64url)?;
-        return hybrid_vk
-            .ed25519_verifying_key()
-            .verify_strict(canonical, &signature)
-            .map_err(|_err| CryptoError::VerifyFailed);
+        return crate::custody::verify_hybrid_signature(
+            canonical,
+            signature_base64url,
+            branch_public_key_base64url,
+        );
     }
     verify_canonical_signature(canonical, signature_base64url, branch_public_key_base64url)
 }

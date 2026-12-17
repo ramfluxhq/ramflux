@@ -246,9 +246,8 @@ fn validate_authority(
         recipient_entry.device_epoch
     };
     anyhow::ensure!(epoch == runtime.device_epoch, "voice session epoch changed");
-    let actor_commitment = if actor.root_public_key.len()
-        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
-    {
+    let actor_manifest = if actor == &scope.caller { caller } else { recipient };
+    let actor_commitment = if actor_manifest.custody.is_some() {
         let vk =
             ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&actor.root_public_key)?;
         ramflux_crypto::custody::root_commitment(&vk)

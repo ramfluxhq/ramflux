@@ -107,7 +107,7 @@ impl Surface {
                 )
                 .map_err(error)?;
             let bytes = ramflux_protocol::canonical_json_bytes(&value).map_err(error)?;
-            if bytes.len() > 65536 {
+            if bytes.len() > 2 * 1024 * 1024 + 131_072 {
                 return Err(NodeCoreError::PayloadTooLarge);
             }
             decode(&bytes)
@@ -182,7 +182,7 @@ impl Surface {
                             .map_err(error)?;
                         let bytes =
                             ramflux_protocol::canonical_json_bytes(&value).map_err(error)?;
-                        if bytes.len() > 65536 {
+                        if bytes.len() > 2 * 1024 * 1024 + 131_072 {
                             return Err(NodeCoreError::PayloadTooLarge);
                         }
                         decode(&bytes)

@@ -22,6 +22,14 @@ pub struct DeviceSetSigningInput {
 pub fn identity_root_commitment(root: &VerifyingKey) -> String {
     crate::blake3_256_base64url("ramflux.identity.root_public_key.commitment.v1", &root.to_bytes())
 }
+/// Commit to a raw device signing public key using the canonical signing-key commitment domain.
+#[must_use]
+pub fn device_signing_key_commitment(signing_public_key_bytes: &[u8]) -> String {
+    crate::blake3_256_base64url(
+        ramflux_protocol::domain::DEVICE_SIGNING_KEY_COMMITMENT,
+        signing_public_key_bytes,
+    )
+}
 /// Commit to canonical, valid device signing/agreement keys using separate domains.
 /// # Errors
 /// Rejects malformed or weak public keys.

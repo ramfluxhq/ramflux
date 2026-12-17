@@ -64,7 +64,11 @@ fn generated_certificates_preserve_fields_and_use_typed_executor_signature() -> 
         transcript.extend(u32::try_from(body.len())?.to_be_bytes());
         transcript.extend(body);
         let public = client.task_signer_key("human", "device")?;
-        ramflux_crypto::verify_canonical_signature(&transcript, &decoded.signature, &public)?;
+        ramflux_crypto::verify_device_transport_signature(
+            &transcript,
+            &decoded.signature,
+            &public,
+        )?;
         let mut round_trip = native_certificate(&decoded)?;
         assert_eq!(
             native.signature, decoded.signature,

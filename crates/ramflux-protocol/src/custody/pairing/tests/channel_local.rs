@@ -288,7 +288,7 @@ fn channel_cases(transcript_value: &Value, common_value: &Value) -> TestResult {
     ] {
         exact::<Channel>(&make(p))?;
     }
-    for (kind, total, count) in [("hpke", 819_200, 100), ("candidate", 524_288, 64)] {
+    for (kind, total, count) in [("hpke", 819_200, 100), ("candidate", 1_048_576, 128)] {
         for index in [0, count - 1] {
             let v = make(
                 json!({"kind":"artifact_chunk","object_kind":kind,"object_id":digest_value,"index":index,"count":count,"total_bytes":total,"bytes":encode_base64url(vec![1;8192])}),

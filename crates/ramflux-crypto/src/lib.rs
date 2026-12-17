@@ -34,8 +34,9 @@ pub use identity_binding::{
     verify_root_bound_branch_proof, verify_root_bound_key_authorization,
 };
 pub use signed_device_set::{
-    DeviceSetSigningInput, device_key_commitments, identity_root_commitment, sign_device_set,
-    sign_device_set_with_profile, validate_device_set_transition, verify_signed_device_set,
+    DeviceSetSigningInput, device_key_commitments, device_signing_key_commitment,
+    identity_root_commitment, sign_device_set, sign_device_set_with_profile,
+    validate_device_set_transition, verify_signed_device_set,
 };
 mod kdf;
 mod key_verification;

@@ -8,7 +8,7 @@ use ramflux_protocol::{
     custody::{DeviceSet, Envelope, object_hash, pairing::full_transfer::FullControlPayload},
 };
 use zeroize::{Zeroize, Zeroizing};
-const CANDIDATE_BYTES: usize = 524_288;
+const CANDIDATE_BYTES: usize = 1_048_576;
 const PART_BYTES: usize = 8192;
 fn wrong() -> SdkError {
     SdkError::PairingCode("WrongContext")

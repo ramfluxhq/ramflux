@@ -398,8 +398,7 @@ async fn attach_native(
     runtime.device_id = "primary".into();
     runtime.principal_id = account.config.principal_id.clone();
     runtime.target_delivery_id = account.config.target_delivery_id.clone();
-    runtime.branch_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    runtime.branch_public_key = branch.public_key_base64url();
     runtime.call_session_generation = Some(ramflux_protocol::encode_base64url([27; 32]));
     runtime.session_push = Some(incarnation.clone());
     let (to_gateway, input) = mpsc::channel(4);

@@ -85,9 +85,7 @@ pub(super) fn grant(f: &Fixture) -> Result<LocalMcpGrantRecord, SdkError> {
             expires_at: body.expires_at,
         },
         signed_by_device_id: d.device_id.clone(),
-        signer_public_key: ramflux_protocol::encode_base64url(
-            d.signing_key.verifying_key().to_bytes(),
-        ),
+        signer_public_key: d.public_key_base64url(),
         signature: ramflux_crypto::sign_with_device_branch(d, &body)?,
         signing_body: body,
         confirmation_mode: "remote_app".into(),
@@ -212,8 +210,7 @@ fn a_forged_grant_key_or_changed_arguments_cannot_become_a_task_decision() -> Te
     let mut g = grant(&f)?;
     let d = f.agent.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
     g.signed_by_device_id = d.device_id.clone();
-    g.signer_public_key =
-        ramflux_protocol::encode_base64url(d.signing_key.verifying_key().to_bytes());
+    g.signer_public_key = d.public_key_base64url();
     g.signature = ramflux_crypto::sign_with_device_branch(d, &g.signing_body)?;
     store(&f, &g)?;
     assert!(

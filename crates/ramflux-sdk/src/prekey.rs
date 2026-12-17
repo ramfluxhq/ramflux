@@ -187,11 +187,10 @@ where
 }
 
 fn native_directory_request(
-    config: &GatewaySessionConfig,
+    _config: &GatewaySessionConfig,
     request: &ramflux_transport::GatewayQuicRequest,
 ) -> bool {
-    config.custody.is_some()
-        && request.method == "GET"
+    request.method == "GET"
         && (request.path.starts_with("/mvp1/device-manifest/")
             || request.path.starts_with(ramflux_protocol::custody::CUSTODY_HISTORY_PATH_PREFIX))
 }

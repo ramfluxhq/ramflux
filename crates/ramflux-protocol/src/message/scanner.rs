@@ -147,9 +147,7 @@ fn message_limits(
     if depth > MAX_DEPTH {
         return Err(ValidationError::Limit);
     }
-    if (descriptor.name() == "Task" && bytes.len() > 163_840)
-        || (descriptor.name() == "Surface" && bytes.len() > 30_720)
-    {
+    if (descriptor.name() == "Task" || descriptor.name() == "Surface") && bytes.len() > 458_752 {
         return Err(ValidationError::Limit);
     }
     if descriptor.name() == "MediaRef" {
@@ -240,7 +238,7 @@ fn scan_field(
                 ("OwnGroupDeviceExchange", "join_pk") => 2048,
                 ("Thumbnail", "encoded_image") => 16 * 1024,
                 ("OwnGroupDeviceExchange", "key_package" | "roster" | "join_request") => 64 * 1024,
-                ("CallControl", "call_start") => 8 * 1024,
+                ("CallControl", "call_start") => 12 * 1024,
                 (_, "native_authority_proof") => 32 * 1024,
                 ("NativeCustodyManifest", "canonical") => super::validation::MAX_INNER_BYTES,
                 (name, "canonical") if name.starts_with("Native") => 32 * 1024,

@@ -553,7 +553,7 @@ impl RamfluxClient {
                 &branch.principal_id,
                 &branch.device_id,
                 branch.device_epoch.to_string(),
-                ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+                branch.public_key_base64url(),
             )
         });
         let removal_nonce: Option<String> =

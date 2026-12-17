@@ -90,7 +90,7 @@ pub(super) fn generated_intent_and_ack_round_trip_all_fields_and_bind_typed_sign
     transcript.extend(domain);
     transcript.extend(u32::try_from(body.len())?.to_be_bytes());
     transcript.extend(body);
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &transcript,
         &signed.signature,
         &client.task_signer_key("human", "device")?,

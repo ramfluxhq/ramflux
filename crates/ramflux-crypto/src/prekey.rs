@@ -125,6 +125,16 @@ pub fn create_prekey_bundle(
     one_time_prekey_id: Option<String>,
     one_time_prekey: Option<[u8; 32]>,
 ) -> Result<PrekeyBundle, CryptoError> {
+    if device_branch.is_custody() {
+        return create_custody_prekey_bundle(
+            device_branch,
+            identity_key,
+            signed_prekey_id,
+            signed_prekey,
+            one_time_prekey_id,
+            one_time_prekey,
+        );
+    }
     create_prekey_bundle_with_lineage(
         device_branch,
         &device_branch.signing_key,

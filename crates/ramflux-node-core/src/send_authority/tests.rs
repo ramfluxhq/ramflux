@@ -162,9 +162,7 @@ fn custodian_change_fences_native_participant_owner_during_lookup() -> TestResul
     system.route(&participant, "participant-token", now)?;
     let body = ramflux_protocol::WakeV2 {
         version: 2,
-        signing_key_id: ramflux_protocol::encode_base64url(
-            participant.branch.signing_key.verifying_key().to_bytes(),
-        ),
+        signing_key_id: ramflux_crypto::public_key_base64url_from_seed(&[81; 32]),
         signature_alg: ramflux_protocol::WakeSignatureAlg::Ed25519,
         audience: ramflux_protocol::NOTIFY_WAKE_AUDIENCE.into(),
         action: ramflux_protocol::WakeAction::Enqueue,
@@ -177,9 +175,9 @@ fn custodian_change_fences_native_participant_owner_during_lookup() -> TestResul
         expires_at: now + 60,
         call_intent_digest: None,
     };
-    let signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
         &ramflux_protocol::wake_signing_bytes(&body)?,
-        &participant.branch,
+        [81; 32],
     );
     let signed = ramflux_protocol::SignedWakeV2 { body, signature };
     system.notify.claim_signed_wake(&signed, now + 60)?;
@@ -309,9 +307,9 @@ fn restarted_notify_refuses_preboot_call_even_with_new_wake_identity() -> TestRe
     };
     let system = NativeScenario::new(temp.path())?;
     signed.body.wake_id = ramflux_protocol::encode_base64url([74; 16]);
-    signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+    signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
         &ramflux_protocol::wake_signing_bytes(&signed.body)?,
-        &caller.branch,
+        [73; 32],
     );
     assert!(
         system.notify.claim_signed_wake(&signed, signed.body.expires_at).is_err(),
@@ -343,9 +341,9 @@ fn restarted_notify_refuses_preboot_call_even_with_new_wake_identity() -> TestRe
         &target.target,
         &signed.body.wake_id,
     )?;
-    signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+    signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
         &ramflux_protocol::wake_signing_bytes(&signed.body)?,
-        &caller.branch,
+        [73; 32],
     );
     assert!(
         system.notify.claim_signed_wake(&signed, signed.body.expires_at)?.is_some(),

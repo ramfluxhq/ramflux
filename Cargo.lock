@@ -4809,6 +4809,7 @@ dependencies = [
  "icu_plurals",
  "insta",
  "jsonschema",
+ "ml-dsa",
  "pbjson",
  "prost",
  "prost-reflect",

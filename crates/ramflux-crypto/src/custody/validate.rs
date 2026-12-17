@@ -10,7 +10,7 @@ use ramflux_protocol::{
     custody::{
         BranchCertificate, CustodyKind, DeviceRef, DeviceSet, Envelope,
         GENESIS_BRANCH_CAPABILITIES, HYBRID_PUBLIC_KEY_BYTES, HYBRID_SIGNATURE_BYTES,
-        LayerDeclaration, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS,
+        LayerDeclaration, MASTER_SCOPES, MAX_ACTIVE_DEVICES, MAX_BRANCH_LEASE_SECONDS,
         MAX_LAYER_DECLARATION_VALIDITY_SECONDS, MAX_MESSAGE_LAYER, MAX_RECORD_BYTES, MAX_ROSTER,
         MESSAGE_LAYER_FLOOR, MasterCertificate, MigrationState, SignedLayerDeclaration,
         decode_epoch, encode_epoch, object_hash, section_hashes, signing_bytes,
@@ -257,6 +257,7 @@ fn roster(body: &DeviceSet) -> Result<(), CryptoError> {
     let cert_hash = object_hash(&body.master_certificate)?;
     let signer = key(&cert.self_signing_public_key)?;
     let mut previous: Option<&str> = None;
+    let mut active_devices = 0_usize;
     for device in &body.devices {
         id(&device.device_id)?;
         positive(device.device_epoch)?;
@@ -274,6 +275,10 @@ fn roster(body: &DeviceSet) -> Result<(), CryptoError> {
                 None,
                 Some(branch),
             ) => {
+                active_devices = active_devices.saturating_add(1);
+                if active_devices > MAX_ACTIVE_DEVICES {
+                    return Err(reject("custody active device capacity exceeded"));
+                }
                 let b = &branch.body;
                 branch_body(b)?;
                 if b.account_anchor != body.account_anchor

@@ -43,7 +43,7 @@ fn ack_refusal(
     let signed = ramflux_protocol::signed_bytes(ack).ok();
     match signed {
         Some(bytes)
-            if ramflux_crypto::verify_canonical_signature(
+            if ramflux_crypto::verify_device_transport_signature(
                 &bytes,
                 &ack.signed.signature,
                 device_public_key,

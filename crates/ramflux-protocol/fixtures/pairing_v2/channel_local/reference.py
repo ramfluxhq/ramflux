@@ -68,7 +68,7 @@ payload = dict(schema='ramflux.identity.transfer.payload.v1', version=1, transfe
     pending_erasure=[ref(f'{i:03}') for i in range(256)],
     optional_data_keys=[dict(key_id=escaped_id(i,256), purpose='attachment', key=b(i)) for i in range(32)])
 objects['TransferPayload'] = payload
-for kind, total, count in [('hpke',819200,100), ('candidate',524288,64)]:
+for kind, total, count in [('hpke',819200,100), ('candidate',1048576,128)]:
     objects['Channel_'+kind] = obj('Channel', invitation_id=b(1), transcript_hash=b(2), payload=dict(kind='artifact_chunk', object_kind=kind, object_id=b(1), index=count-1, count=count, total_bytes=total, bytes=b(1,8192)))
 # Reach the complete HPKE envelope cap independently. Vary only a valid Ref id's
 # JSON escaping to land on a base64 ciphertext length that exactly fills 819200.

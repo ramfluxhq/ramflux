@@ -8,8 +8,8 @@ use crate::CryptoError;
 use ramflux_protocol::{
     DeviceSetStatus, PrincipalKind,
     custody::{
-        BranchCertificate, Device, DeviceRef, DeviceSet, Envelope, MAX_ENROLLMENT_ROSTER,
-        MigrationState, decode_epoch, encode_epoch, object_hash,
+        BranchCertificate, Device, DeviceRef, DeviceSet, Envelope, MAX_ACTIVE_DEVICES,
+        MAX_ENROLLMENT_ROSTER, MigrationState, decode_epoch, encode_epoch, object_hash,
     },
 };
 
@@ -71,7 +71,13 @@ pub fn cooperative_transfer_preserving_devices(
                 && branch.device_epoch == input.destination.device_epoch
                 && branch.account_anchor == body.account_anchor
                 && branch.principal_kind == body.principal_kind
-                && body.devices.len() < MAX_ENROLLMENT_ROSTER =>
+                && body.devices.len() < MAX_ENROLLMENT_ROSTER
+                && body
+                    .devices
+                    .iter()
+                    .filter(|device| device.status == DeviceSetStatus::Active)
+                    .count()
+                    < MAX_ACTIVE_DEVICES =>
         {
             let (signing_key_commitment, agreement_key_commitment) = super::device_key_commitments(
                 &branch.branch_signing_public_key,
@@ -94,22 +100,7 @@ pub fn cooperative_transfer_preserving_devices(
         }
         _ => return Err(reject("cooperative transfer destination is not an active owned branch")),
     }
-    for device in &mut body.devices {
-        if device.status != DeviceSetStatus::Active {
-            continue;
-        }
-        let certificate = device
-            .branch_certificate
-            .as_ref()
-            .ok_or_else(|| reject("cooperative transfer missing branch certificate"))?;
-        let mut branch = certificate.body.clone();
-        if input.issued_at < branch.not_before || input.issued_at >= branch.expires_at {
-            return Err(reject("cooperative transfer requires current branch leases"));
-        }
-        branch.master_certificate_hash.clone_from(&master_hash);
-        branch.cert_id = ramflux_protocol::encode_base64url(*super::random_secret()?);
-        device.branch_certificate = Some(primary.certify_branch(branch)?);
-    }
+    recertify_active_devices(&mut body.devices, primary, &master_hash, input.issued_at)?;
     body.devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
     body.device_set_epoch = encode_epoch(range, 1)?;
     body.previous_record_hash = Some(object_hash(prior)?);
@@ -128,6 +119,31 @@ pub fn cooperative_transfer_preserving_devices(
         body.revoked_device_checkpoint = Some(Envelope { body: checkpoint, signature });
     }
     primary.sign_record(body)
+}
+
+fn recertify_active_devices(
+    devices: &mut [Device],
+    primary: &SelfSigningKey,
+    master_hash: &str,
+    issued_at: u64,
+) -> Result<(), CryptoError> {
+    for device in devices {
+        if device.status != DeviceSetStatus::Active {
+            continue;
+        }
+        let certificate = device
+            .branch_certificate
+            .as_ref()
+            .ok_or_else(|| reject("cooperative transfer missing branch certificate"))?;
+        let mut branch = certificate.body.clone();
+        if issued_at < branch.not_before || issued_at >= branch.expires_at {
+            return Err(reject("cooperative transfer requires current branch leases"));
+        }
+        master_hash.clone_into(&mut branch.master_certificate_hash);
+        branch.cert_id = ramflux_protocol::encode_base64url(*super::random_secret()?);
+        device.branch_certificate = Some(primary.certify_branch(branch)?);
+    }
+    Ok(())
 }
 
 /// Independently check the complete roster and denial policy before the old primary approves.

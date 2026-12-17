@@ -215,8 +215,7 @@ impl Payload {
                 b32(object_id, "object_id")?;
                 let max = match object_kind.as_str() {
                     "hpke" => 819_200,
-                    "candidate" => 524_288,
-                    "retained_floors" => 1_048_576,
+                    "candidate" | "retained_floors" => 1_048_576,
                     _ => return Err(WireError::Field("object_kind")),
                 };
                 require(*total_bytes > 0 && *total_bytes <= max, "total_bytes")?;

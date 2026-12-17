@@ -89,9 +89,9 @@ pub(crate) fn charge(
     let (max_units, max_bytes) = if root == reservation::system_root() {
         (8192, 32 * 1024 * 1024)
     } else if slot.is_some() {
-        if notify { (16, 64 * 1024) } else { (48, 192 * 1024) }
+        if notify { (16, 128 * 1024) } else { (48, 384 * 1024) }
     } else {
-        (2048, 8 * 1024 * 1024)
+        (2048, 32 * 1024 * 1024)
     };
     if total_units > max_units || total_bytes > max_bytes {
         return Err(SendAuthorityError::Capacity);

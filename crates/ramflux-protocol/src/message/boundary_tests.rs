@@ -109,16 +109,19 @@ fn byte_limits_accept_the_cap_and_reject_one_more() -> TestResult {
         );
     }
     // Known fields reach the complete delivery caps without hitting a nested cap.
-    for (name, cap) in [("Task", 163_840), ("Surface", 30_720)] {
+    for (name, cap) in [("Task", 458_752), ("Surface", 458_752)] {
         for size in [cap, cap + 1] {
-            let bytes = if name == "Task" {
-                let payload_len = size - 10;
-                let inner = blob(7, &vec![b'x'; payload_len]);
-                let outer = blob(16, &inner);
-                if outer.len() == size { outer } else { blob(16, &blob(7, &vec![b'x'; size - 9])) }
-            } else {
-                blob(18, &blob(2, &blob(4, &vec![b'x'; size - 13])))
-            };
+            let bytes = (12..=25)
+                .find_map(|overhead| {
+                    let body = blob(1, &blob(1, &vec![b'x'; size - overhead]));
+                    let candidate = if name == "Task" {
+                        blob(19, &blob(1, &blob(3, &body)))
+                    } else {
+                        blob(16, &blob(5, &body))
+                    };
+                    (candidate.len() == size).then_some(candidate)
+                })
+                .expect("test: exact delivery boundary frame");
             assert_eq!(bytes.len(), size);
             assert_eq!(
                 scan_message(name, &bytes, 2),

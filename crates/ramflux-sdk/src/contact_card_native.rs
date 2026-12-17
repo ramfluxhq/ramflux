@@ -19,13 +19,17 @@ pub(crate) fn encode(
     Ok((text, link))
 }
 pub(crate) fn parse(input: &str, now: i64) -> Result<ContactCardBody, SdkError> {
-    if input.len() > MAX_CONTACT_CARD_V3_BYTES {
+    const MAX_ENCODED_CARD_V3_LEN: usize = (MAX_CONTACT_CARD_V3_BYTES * 4).div_ceil(3);
+    if input.len() > "ramflux://contact/v3/".len() + MAX_ENCODED_CARD_V3_LEN {
         return Err(ContactReason::InvalidCard.into());
     }
     let encoded = input
         .strip_prefix("ramflux-card:v3:")
         .or_else(|| input.strip_prefix("ramflux://contact/v3/"))
         .ok_or(ContactReason::InvalidCard)?;
+    if encoded.len() > MAX_ENCODED_CARD_V3_LEN {
+        return Err(ContactReason::InvalidCard.into());
+    }
     let bytes =
         ramflux_protocol::decode_base64url(encoded).map_err(|_| ContactReason::InvalidCard)?;
     let card: Envelope<ContactCardV3> =

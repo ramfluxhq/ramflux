@@ -169,16 +169,7 @@ pub fn verify_sender_signature<T: Serialize>(
         return Err(ProtocolError::SignatureVerificationFailed);
     }
     if pk_bytes.len() == crate::custody::HYBRID_PUBLIC_KEY_BYTES {
-        let Some(ed_bytes) = pk_bytes.first_chunk::<32>() else {
-            return Err(ProtocolError::InvalidPublicKeyLength(pk_bytes.len()));
-        };
-        let vk = ed25519_dalek::VerifyingKey::from_bytes(ed_bytes)
-            .map_err(|_| ProtocolError::SignatureVerificationFailed)?;
-        if vk.is_weak() {
-            return Err(ProtocolError::SignatureVerificationFailed);
-        }
-        let ed_key = encode_base64url(ed_bytes);
-        crate::verify_canonical_signature(&transcript.bytes, signature, &ed_key)?;
+        crate::verify_hybrid_signature(&transcript.bytes, signature, public_key)?;
     } else {
         crate::verify_canonical_signature(&transcript.bytes, signature, public_key)?;
     }

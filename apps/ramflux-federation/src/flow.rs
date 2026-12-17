@@ -1427,7 +1427,8 @@ mod tests {
         let now = ramflux_node_core::now_unix_seconds();
         let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[70; 32])?)?;
         let primary = SelfSigningKey::from_vault_seed(&zeroize::Zeroizing::new([71; 32]));
-        let branch = ramflux_crypto::create_device_branch("forward-sender", "primary", 1, [72; 32]);
+        let branch =
+            ramflux_crypto::create_custody_device_branch("forward-sender", "primary", 1, [72; 32]);
         let agreement = ramflux_crypto::X25519KeyPair::from_seed([73; 32]);
         let record = create_genesis(
             &master,

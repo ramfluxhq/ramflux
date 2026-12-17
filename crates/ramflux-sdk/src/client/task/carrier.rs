@@ -164,9 +164,7 @@ impl RamfluxClient {
             && local.principal_id == principal
             && local.device_id == device
         {
-            return Ok(local.hybrid_public_key().unwrap_or_else(|_| {
-                ramflux_protocol::encode_base64url(local.signing_key.verifying_key().to_bytes())
-            }));
+            return Ok(local.public_key_base64url());
         }
         let identity = self.peer_device_identity(principal, device)?;
         self.require_cached_root_authority(purpose, &identity)?;

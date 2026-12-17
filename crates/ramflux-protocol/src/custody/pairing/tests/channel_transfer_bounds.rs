@@ -7,7 +7,7 @@ use crate::custody::pairing::channel::*;
 
 const MAX_CHUNK: usize = 8192;
 const MAX_HPKE: u64 = 819_200;
-const MAX_CANDIDATE: u64 = 524_288;
+const MAX_CANDIDATE: u64 = 1_048_576;
 const OPERATION_ID: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI";
 const PROPOSAL_HASH: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM";
 const RECORD_HASH: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
@@ -362,7 +362,7 @@ fn channel_chunk_bounds(all: &Value) -> TestResult {
     let fixture_values = fixture()?;
     for (key, object_kind, total, count) in [
         ("Channel_hpke", "hpke", MAX_HPKE, 100_u64),
-        ("Channel_candidate", "candidate", MAX_CANDIDATE, 64_u64),
+        ("Channel_candidate", "candidate", MAX_CANDIDATE, 128_u64),
     ] {
         let value = independent::<Channel>(all, key)?;
         let typed = decode_value::<Channel>(&value)?;

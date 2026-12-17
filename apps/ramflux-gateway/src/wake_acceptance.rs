@@ -547,8 +547,7 @@ fn native_owner_call(
         ramflux_crypto::RootQualifiedDeviceRef::from_custody_record(&source_record, "primary")?;
     let callee =
         ramflux_crypto::RootQualifiedDeviceRef::from_custody_record(&target_record, "primary")?;
-    let key_id =
-        ramflux_protocol::encode_base64url(source.branch.signing_key.verifying_key().to_bytes());
+    let key_id = source.branch.public_key_base64url();
     Ok((scenario, Caller { branch: source.branch, key_id, sender, callee }, start))
 }
 

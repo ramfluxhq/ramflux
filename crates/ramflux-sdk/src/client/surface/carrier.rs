@@ -237,7 +237,7 @@ impl RamfluxClient {
         }
         let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
         let public = if device == local.device_id && principal == local.principal_id {
-            ramflux_protocol::encode_base64url(local.signing_key.verifying_key().to_bytes())
+            local.public_key_base64url()
         } else {
             let record = self.surface_signer_record(principal, device)?;
             if record["principal_id"] != principal {

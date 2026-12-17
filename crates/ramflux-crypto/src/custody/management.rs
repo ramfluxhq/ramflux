@@ -10,8 +10,9 @@ use crate::CryptoError;
 use ramflux_protocol::{
     DeviceSetStatus,
     custody::{
-        BranchCertificate, Device, DeviceRef, DeviceSet, Envelope, MAX_ENROLLMENT_ROSTER,
-        MigrationState, SignedLayerDeclaration, decode_epoch, encode_epoch, object_hash,
+        BranchCertificate, Device, DeviceRef, DeviceSet, Envelope, MAX_ACTIVE_DEVICES,
+        MAX_ENROLLMENT_ROSTER, MigrationState, SignedLayerDeclaration, decode_epoch, encode_epoch,
+        object_hash,
     },
 };
 
@@ -144,7 +145,9 @@ impl SelfSigningKey {
     ) -> Result<Envelope<DeviceSet>, CryptoError> {
         let mut body = Self::next_body_at_revision(current, now, revision)?;
         let branch = &certificate.body;
+        let active = body.devices.iter().filter(|d| d.status == DeviceSetStatus::Active).count();
         if body.devices.len() >= MAX_ENROLLMENT_ROSTER
+            || active >= MAX_ACTIVE_DEVICES
             || current.revoked_ids().contains(&branch.device_id)
             || body.devices.iter().any(|d| d.device_id == branch.device_id)
         {

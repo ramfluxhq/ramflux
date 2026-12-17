@@ -9,7 +9,7 @@ use ramflux_crypto::custody::{
     GenesisInput, MasterKey, RecoveryPhrase, SelfSigningKey, branch_exporter_hash, create_genesis,
     sign_branch_proof_v3, sign_proxy_acceptance, verify_record,
 };
-use ramflux_crypto::{X25519KeyPair, create_device_branch, random_32};
+use ramflux_crypto::{X25519KeyPair, random_32};
 use ramflux_node_core::NodeHttpRequest;
 use ramflux_node_core::pairing_relay::{PairingClock, PairingRelayStore, TestPairingClock};
 use ramflux_protocol::custody::pairing::local_dto::{
@@ -777,7 +777,8 @@ impl PrimaryProver {
         let seed = 10_u8;
         let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[seed; 32])?)?;
         let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
-        let branch = create_device_branch("alice", "primary", 1, [seed + 2; 32]);
+        let branch =
+            ramflux_crypto::create_custody_device_branch("alice", "primary", 1, [seed + 2; 32]);
         let agreement = X25519KeyPair::from_seed([seed + 3; 32]);
         let genesis = create_genesis(
             &master,
@@ -793,7 +794,8 @@ impl PrimaryProver {
                 external_human_primary: None,
             },
         )?;
-        let secondary_branch = create_device_branch("alice", "secondary", 1, [seed + 6; 32]);
+        let secondary_branch =
+            ramflux_crypto::create_custody_device_branch("alice", "secondary", 1, [seed + 6; 32]);
         let secondary_agreement = X25519KeyPair::from_seed([seed + 7; 32]);
         let record =
             enroll_secondary(&primary, &genesis, &secondary_branch, &secondary_agreement, seed)?;
@@ -948,7 +950,7 @@ fn enroll_secondary(
 ) -> TestResult<ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>> {
     let now = genesis.body.issued_at;
     let current = verify_record(genesis, now, None, None)?;
-    let signing = encode_base64url(secondary.signing_key.verifying_key().to_bytes());
+    let signing = secondary.public_key_base64url();
     let agreement_public = encode_base64url(agreement.public);
     let body = BranchCertificate {
         schema: ramflux_protocol::domain::CUSTODY_BRANCH_CERTIFICATE.into(),

@@ -76,7 +76,7 @@ fn bound_message(pk_bind: &[u8; 32], message: &[u8]) -> Vec<u8> {
 fn mldsa_keygen_boxed(
     mldsa_seed: &[u8; 32],
 ) -> (Box<ml_dsa::SigningKey<MlDsa65>>, Box<[u8; MLDSA65_PUBLIC_KEY_BYTES]>) {
-    let seed_arr: ml_dsa::Seed = (*mldsa_seed).into();
+    let seed_arr = Zeroizing::new(ml_dsa::Seed::from(*mldsa_seed));
     let sk = Box::new(ml_dsa::SigningKey::<MlDsa65>::from_seed(&seed_arr));
     let encoded_vk = sk.verifying_key().encode();
     let mut pk_box = Box::new([0_u8; MLDSA65_PUBLIC_KEY_BYTES]);
@@ -94,6 +94,19 @@ fn mldsa_try_sign_boxed(
     let mut out = Box::new([0_u8; MLDSA65_SIGNATURE_BYTES]);
     out.copy_from_slice(encoded.as_slice());
     Ok(out)
+}
+
+#[inline(never)]
+fn mldsa_sign_infallible_boxed(
+    sk: &ml_dsa::SigningKey<MlDsa65>,
+    bound_msg: &[u8],
+) -> Box<[u8; MLDSA65_SIGNATURE_BYTES]> {
+    let mut out = Box::new([0_u8; MLDSA65_SIGNATURE_BYTES]);
+    if let Ok(sig) = sk.expanded_key().sign_deterministic(bound_msg, &[]) {
+        let encoded = sig.encode();
+        out.copy_from_slice(encoded.as_slice());
+    }
+    out
 }
 
 #[inline(never)]
@@ -124,7 +137,7 @@ fn mldsa_verify(
 struct HybridSigningKeyInner {
     seed: Zeroizing<[u8; 32]>,
     ed25519: ed25519_dalek::SigningKey,
-    mldsa: Box<ml_dsa::SigningKey<MlDsa65>>,
+    mldsa: Option<Box<ml_dsa::SigningKey<MlDsa65>>>,
     public_key: Box<[u8; HYBRID_PUBLIC_KEY_BYTES]>,
     pk_bind: [u8; 32],
 }
@@ -150,8 +163,7 @@ impl Zeroize for HybridSigningKey {
     fn zeroize(&mut self) {
         self.inner.seed.zeroize();
         self.inner.ed25519 = ed25519_dalek::SigningKey::from_bytes(&[0_u8; 32]);
-        let zero_seed: ml_dsa::Seed = [0_u8; 32].into();
-        *self.inner.mldsa = ml_dsa::SigningKey::<MlDsa65>::from_seed(&zero_seed);
+        self.inner.mldsa = None;
     }
 }
 
@@ -201,7 +213,7 @@ impl HybridSigningKey {
             inner: Box::new(HybridSigningKeyInner {
                 seed: Zeroizing::new(*authority_seed),
                 ed25519,
-                mldsa,
+                mldsa: Some(mldsa),
                 public_key,
                 pk_bind,
             }),
@@ -254,9 +266,10 @@ impl HybridSigningKey {
         &self,
         message: &[u8],
     ) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>, CryptoError> {
+        let mldsa = self.inner.mldsa.as_deref().ok_or(CryptoError::VerifyFailed)?;
         let m_prime = bound_message(&self.inner.pk_bind, message);
         let ed_sig = self.inner.ed25519.sign(&m_prime).to_bytes();
-        let pq_sig = mldsa_try_sign_boxed(&self.inner.mldsa, &m_prime)?;
+        let pq_sig = mldsa_try_sign_boxed(mldsa, &m_prime)?;
         let mut sig = Box::new([0_u8; HYBRID_SIGNATURE_BYTES]);
         if let Some((ed_dst, pq_dst)) = sig.split_first_chunk_mut::<ED25519_SIGNATURE_BYTES>() {
             *ed_dst = ed_sig;
@@ -273,6 +286,29 @@ impl HybridSigningKey {
         let sig = self.try_sign(message)?;
         Ok(encode_base64url(sig.as_slice()))
     }
+
+    /// Deterministically sign `message` without `Result` using FIPS 204 `sign_deterministic` with
+    /// empty context `&[]` (`ctx.len() == 0 <= 255`), returning the 3,373-byte composite signature.
+    #[must_use]
+    pub fn sign_infallible(&self, message: &[u8]) -> Box<[u8; HYBRID_SIGNATURE_BYTES]> {
+        let m_prime = bound_message(&self.inner.pk_bind, message);
+        let ed_sig = self.inner.ed25519.sign(&m_prime).to_bytes();
+        let mut sig = Box::new([0_u8; HYBRID_SIGNATURE_BYTES]);
+        if let Some((ed_dst, pq_dst)) = sig.split_first_chunk_mut::<ED25519_SIGNATURE_BYTES>() {
+            *ed_dst = ed_sig;
+            if let Some(mldsa) = self.inner.mldsa.as_deref() {
+                let pq_sig = mldsa_sign_infallible_boxed(mldsa, &m_prime);
+                pq_dst.copy_from_slice(pq_sig.as_slice());
+            }
+        }
+        sig
+    }
+
+    /// Deterministically sign `message` and return canonical unpadded base64url (4,498 chars).
+    #[must_use]
+    pub fn sign_infallible_base64url(&self, message: &[u8]) -> String {
+        encode_base64url(self.sign_infallible(message).as_slice())
+    }
 }
 
 #[derive(Clone)]
@@ -286,7 +322,16 @@ struct HybridVerifyingKeyInner {
 /// Validated 1,984-byte composite `Ed25519 + ML-DSA-65` verifying key.
 #[derive(Clone)]
 pub struct HybridVerifyingKey {
-    inner: Box<HybridVerifyingKeyInner>,
+    inner: std::sync::Arc<HybridVerifyingKeyInner>,
+}
+
+const VERIFYING_KEY_CACHE_CAP: usize = 16;
+
+thread_local! {
+    static BYTES_VK_CACHE: std::cell::RefCell<std::collections::VecDeque<HybridVerifyingKey>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static B64_VK_CACHE: std::cell::RefCell<std::collections::VecDeque<(String, HybridVerifyingKey)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 impl fmt::Debug for HybridVerifyingKey {
@@ -318,6 +363,11 @@ impl HybridVerifyingKey {
         if bytes.len() != HYBRID_PUBLIC_KEY_BYTES {
             return Err(CryptoError::InvalidPublicKeyLength(bytes.len()));
         }
+        if let Some(hit) = BYTES_VK_CACHE.with(|cell| {
+            cell.borrow().iter().find(|vk| vk.inner.encoded.as_slice() == bytes).cloned()
+        }) {
+            return Ok(hit);
+        }
         let Some((ed_bytes, pq_slice)) = bytes.split_first_chunk::<ED25519_PUBLIC_KEY_BYTES>()
         else {
             return Err(CryptoError::InvalidPublicKeyLength(bytes.len()));
@@ -334,7 +384,22 @@ impl HybridVerifyingKey {
         let mut encoded = Box::new([0_u8; HYBRID_PUBLIC_KEY_BYTES]);
         encoded.copy_from_slice(bytes);
         let pk_bind = compute_pk_bind(&encoded);
-        Ok(Self { inner: Box::new(HybridVerifyingKeyInner { ed25519, mldsa, encoded, pk_bind }) })
+        let vk = Self {
+            inner: std::sync::Arc::new(HybridVerifyingKeyInner {
+                ed25519,
+                mldsa,
+                encoded,
+                pk_bind,
+            }),
+        };
+        BYTES_VK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= VERIFYING_KEY_CACHE_CAP {
+                cache.pop_front();
+            }
+            cache.push_back(vk.clone());
+        });
+        Ok(vk)
     }
 
     /// Decode and strictly validate a canonical unpadded base64url composite public key.
@@ -346,11 +411,24 @@ impl HybridVerifyingKey {
             let decoded_len = decode_base64url(text)?.len();
             return Err(CryptoError::InvalidPublicKeyLength(decoded_len));
         }
+        if let Some(hit) = B64_VK_CACHE
+            .with(|cell| cell.borrow().iter().find(|(k, _)| k == text).map(|(_, vk)| vk.clone()))
+        {
+            return Ok(hit);
+        }
         let bytes = decode_base64url(text)?;
         if bytes.len() != HYBRID_PUBLIC_KEY_BYTES || encode_base64url(&bytes) != text {
             return Err(CryptoError::VerifyFailed);
         }
-        Self::from_bytes(&bytes)
+        let vk = Self::from_bytes(&bytes)?;
+        B64_VK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= VERIFYING_KEY_CACHE_CAP {
+                cache.pop_front();
+            }
+            cache.push_back((text.to_owned(), vk.clone()));
+        });
+        Ok(vk)
     }
 
     /// Raw 1,984-byte composite public key bytes.

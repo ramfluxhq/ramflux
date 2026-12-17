@@ -651,9 +651,7 @@ pub fn invite_guardian(
         inviter_principal_id: branch.principal_id.clone(),
         inviter_device_id: branch.device_id.clone(),
         inviter_device_epoch: branch.device_epoch,
-        inviter_device_public_key_base64url: branch.hybrid_public_key().unwrap_or_else(|_| {
-            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
-        }),
+        inviter_device_public_key_base64url: branch.public_key_base64url(),
         guardian_principal_id: guardian_principal_id.to_owned(),
         recovery_quorum_id: recovery_quorum_id.to_owned(),
         share: SdkGuardianRecoveryShare {
@@ -705,9 +703,7 @@ pub fn accept_guardian_invite(
         guardian_principal_id: branch.principal_id.clone(),
         guardian_device_id: branch.device_id.clone(),
         guardian_device_epoch: branch.device_epoch,
-        guardian_device_public_key_base64url: branch.hybrid_public_key().unwrap_or_else(|_| {
-            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
-        }),
+        guardian_device_public_key_base64url: branch.public_key_base64url(),
         recovery_quorum_id: invite.recovery_quorum_id.clone(),
         accepted_at: now,
         signed: sdk_device_signed_fields(&branch.device_id, ""),

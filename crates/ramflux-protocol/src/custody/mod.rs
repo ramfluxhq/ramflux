@@ -30,6 +30,8 @@ pub const HYBRID_SIGNATURE_BYTES: usize = 64 + 3309;
 /// Canonical unpadded base64url character length of [`HYBRID_SIGNATURE_BYTES`].
 pub const HYBRID_SIGNATURE_BASE64URL_LEN: usize = 4498;
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+/// Maximum simultaneously active devices in a born-v3 `DeviceSet`.
+pub const MAX_ACTIVE_DEVICES: usize = 8;
 pub const MAX_ROSTER: usize = 1024;
 pub const REVOCATION_RESERVE: usize = 64;
 pub const MAX_ENROLLMENT_ROSTER: usize = MAX_ROSTER - REVOCATION_RESERVE;

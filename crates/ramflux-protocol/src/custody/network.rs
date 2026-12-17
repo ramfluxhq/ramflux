@@ -12,7 +12,7 @@ use crate::agent_profile::AgentProfileEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MAX_CUSTODY_FRAME_BYTES: usize = 6 * 1024 * 1024;
+pub const MAX_CUSTODY_FRAME_BYTES: usize = 5 * 1024 * 1024;
 pub const CUSTODY_RPC_PATH: &str = "/v3/custody/rpc";
 pub const CUSTODY_REQUEST_PATH: &str = "/v3/custody/session";
 /// Exact public historical authority lookup, scoped to delayed contact consent.

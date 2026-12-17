@@ -50,14 +50,14 @@ pub(crate) fn bytes(c: &CallControl) -> Result<zeroize::Zeroizing<Vec<u8>>, SdkE
     let bytes = zeroize::Zeroizing::new(
         crate::client::generated_call::native::from_native(c)?.encode_to_vec(),
     );
-    if bytes.len() > 16384 {
+    if bytes.len() > 32768 {
         return Err(invalid("control byte budget"));
     }
     Ok(bytes)
 }
 #[cfg(test)]
 fn decode(body: &[u8]) -> Result<Option<CallControl>, SdkError> {
-    if body.len() > 16384 {
+    if body.len() > 32768 {
         return Err(invalid("control byte budget"));
     }
     if g::validation::scan_message("Call", body, g::registry::COMPILED_LAYER).is_err() {
@@ -288,17 +288,19 @@ impl RamfluxClient {
                         HeadUse::NewAuthorization,
                         &self.owned_device_identity()?,
                     )?;
-                    let expected_key_id = if key.len()
+                    let (expected_alg, expected_key_id) = if key.len()
                         == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
                     {
-                        ramflux_protocol::encode_base64url(
-                            ramflux_crypto::custody::HybridVerifyingKey::from_base64url(key)?
-                                .ed25519_bytes(),
+                        let vk = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(key)?;
+                        (
+                            ramflux_protocol::WakeSignatureAlg::Ed25519MlDsa65,
+                            ramflux_crypto::device_signing_key_commitment(vk.as_bytes()),
                         )
                     } else {
-                        key.to_owned()
+                        (ramflux_protocol::WakeSignatureAlg::Ed25519, key.to_owned())
                     };
                     if start.body.action != ramflux_protocol::CallIntentAction::Start
+                        || start.body.signature_alg != expected_alg
                         || start.body.signing_key_id != expected_key_id
                         || start.body.sender_device != origin.storage_key()
                         || Some(start.body.sender_epoch)
