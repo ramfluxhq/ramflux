@@ -34,7 +34,7 @@ const CHAIN_DOMAIN: &[u8] = b"rf-lg-entry-chain-v1";
 const MAX_BODY: usize = 16 * 1024;
 const MAX_ENTRIES_PER_READ: usize = 64;
 const MAX_ADMIN_CHAIN: usize = 64;
-const MAX_KEY_PACKAGE: usize = 16 * 1024;
+const MAX_KEY_PACKAGE: usize = 64 * 1024;
 const MAX_JOIN_SEALED: usize = 64 * 1024;
 const MAX_JOIN_AUTH: usize = 256;
 /// One revoke roll lists every held admin removal (64) and leave (64).

@@ -25,7 +25,7 @@ pub const QUEUE_OUTSIDER: u8 = 1;
 
 const MAX_GENESIS: usize = 4096;
 const MAX_ENVELOPE: usize = 600 * 1024;
-const MAX_JOIN_FIELD: usize = 32 * 1024;
+const MAX_JOIN_FIELD: usize = 64 * 1024;
 const MAX_ROUTE_TOKEN: usize = 1024;
 /// Most entries of the timestamp rings kept in a row.
 pub const RING_MAX: usize = 2_048;
