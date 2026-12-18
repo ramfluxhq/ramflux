@@ -164,6 +164,7 @@ fn contact_selectors_accept_hyphen_values_for_links_and_federation() -> Result<(
     }
     parse_both("contact add --account -abc --target -abc --link -abc --requester -abc")?;
     parse_both("contact add --account -abc --card card --replace-provisional-root -abc")?;
+    parse_both("contact add --account -abc --card-file card.txt --replace-provisional-root -abc")?;
     Ok(())
 }
 

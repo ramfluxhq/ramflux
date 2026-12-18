@@ -112,7 +112,7 @@ async fn handle_contact_add(bus: &mut LocalBusClient, add: ContactAdd) -> Result
             .await?,
         );
     }
-    let body = contact_add_body(&add);
+    let body = contact_add_body(&add)?;
     contact_add_response(bus, add.account, body).await
 }
 
@@ -234,17 +234,48 @@ pub(crate) fn contact_accept_body(accept: &ContactAccept) -> Result<serde_json::
     Ok(serde_json::Value::Object(body))
 }
 
-fn contact_add_body(add: &ContactAdd) -> serde_json::Value {
+const CONTACT_CARD_FILE_MAX_BYTES: u64 = 128 * 1024;
+
+fn read_contact_card_file(path: &std::path::Path) -> Result<String, RfError> {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?
+        .take(CONTACT_CARD_FILE_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > CONTACT_CARD_FILE_MAX_BYTES {
+        return Err(RfError::Message("contact card file exceeds 128 KiB".into()));
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| RfError::Message("contact card file must be valid UTF-8".into()))?
+        .trim();
+    if text.is_empty() {
+        return Err(RfError::Message("contact card file is empty".into()));
+    }
+    Ok(text.to_owned())
+}
+
+pub(crate) fn contact_add_body(add: &ContactAdd) -> Result<serde_json::Value, RfError> {
     if let Some(principal) = &add.principal {
-        serde_json::json!({"principal_id":principal})
-    } else if let Some(card) = &add.card {
+        Ok(serde_json::json!({"principal_id":principal}))
+    } else if let Some(card) = match (&add.card, &add.card_file) {
+        (Some(card), None) => Some(card.clone()),
+        (None, Some(path)) => Some(read_contact_card_file(path)?),
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(RfError::Message(
+                "contact add accepts either --card or --card-file, not both".into(),
+            ));
+        }
+    } {
         let mut body = serde_json::json!({"card":card});
         if let Some(root) = &add.replace_provisional_root {
             body["replace_provisional_root"] = serde_json::json!(root);
         }
-        body
+        Ok(body)
     } else {
-        serde_json::json!({"link_id":add.link,"requester_id":add.requester,"target_id":add.target})
+        Ok(
+            serde_json::json!({"link_id":add.link,"requester_id":add.requester,"target_id":add.target}),
+        )
     }
 }
 
@@ -402,5 +433,53 @@ mod tests {
         drop(bus);
         server.await.expect("test: server").expect("test: refusal frame");
         drop(root);
+    }
+
+    #[test]
+    fn contact_add_card_file_reads_trimmed_card_and_enforces_bounds() {
+        let dir = tempfile::TempDir::new().expect("test: temp dir");
+        let card_path = dir.path().join("peer.card");
+        std::fs::write(&card_path, "  ramflux:card:v3:payload \n").expect("test: write card");
+        let card_arg = card_path.to_str().expect("test: utf-8 path");
+        let ContactAction::Add(parsed) = accept(&[
+            "rf",
+            "contact",
+            "add",
+            "--account",
+            "acct",
+            "--card-file",
+            card_arg,
+            "--replace-provisional-root",
+            "prov-root",
+        ]) else {
+            panic!("test: expected contact add");
+        };
+        let body = super::contact_add_body(&parsed).expect("test: card-file body");
+        assert_eq!(body["card"], "ramflux:card:v3:payload", "test: trimmed card text");
+        assert_eq!(
+            body["replace_provisional_root"], "prov-root",
+            "test: provisional root preserved with --card-file"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "rf",
+                "contact",
+                "add",
+                "--account",
+                "acct",
+                "--card",
+                "inline",
+                "--card-file",
+                card_arg,
+            ])
+            .is_err(),
+            "test: --card and --card-file must be mutually exclusive"
+        );
+
+        std::fs::write(&card_path, "   \n").expect("test: write empty card");
+        assert!(super::contact_add_body(&parsed).is_err(), "test: empty card file rejected");
+
+        std::fs::write(&card_path, vec![b'x'; 128 * 1024 + 1]).expect("test: write oversized");
+        assert!(super::contact_add_body(&parsed).is_err(), "test: oversized card file rejected");
     }
 }

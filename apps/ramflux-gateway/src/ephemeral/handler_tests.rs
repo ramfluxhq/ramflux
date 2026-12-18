@@ -22,7 +22,7 @@ pub(crate) fn register_signing_seed(branch_public_key: &str, seed: [u8; 32]) {
     }
 }
 
-pub(crate) fn signing_seed(runtime: &crate::GatewaySessionRuntime) -> [u8; 32] {
+fn signing_seed(runtime: &crate::GatewaySessionRuntime) -> [u8; 32] {
     SIGNING_SEEDS
         .lock()
         .ok()
@@ -34,7 +34,7 @@ pub(super) fn unix_now() -> i64 {
     i64::try_from(ramflux_node_core::now_unix_seconds()).unwrap_or(i64::MAX)
 }
 
-fn sign_for_runtime(runtime: &crate::GatewaySessionRuntime, bytes: &[u8]) -> String {
+pub(crate) fn sign_for_runtime(runtime: &crate::GatewaySessionRuntime, bytes: &[u8]) -> String {
     let seed = signing_seed(runtime);
     if runtime.branch_public_key.len() == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
     {

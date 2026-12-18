@@ -470,7 +470,7 @@ fn exercise_custody_ingress(
         None,
         None,
     )?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         "durable_ingress_registry",
         "primary",
         1,

@@ -196,9 +196,10 @@ fn the_review_names_what_the_owner_decides_and_the_hash_decide_repeats()
 fn sample_plan() -> ramflux_protocol::custody::RegisterPlan {
     use ramflux_protocol::custody::{
         AGENT_REGISTER_VERSION, AgentRegisterProfile, DeviceRef, GENESIS_BRANCH_CAPABILITIES,
-        REGISTER_PLAN_SCHEMA, RegisterPlan, RegisterPurpose,
+        HYBRID_PUBLIC_KEY_BYTES, REGISTER_PLAN_SCHEMA, RegisterPlan, RegisterPurpose,
     };
     let key = |byte: u8| ramflux_protocol::encode_base64url([byte; 32]);
+    let hybrid_key = |byte: u8| ramflux_protocol::encode_base64url([byte; HYBRID_PUBLIC_KEY_BYTES]);
     let device = |anchor: u8, id: &str| DeviceRef {
         account_anchor: key(anchor),
         device_id: id.to_owned(),
@@ -216,9 +217,9 @@ fn sample_plan() -> ramflux_protocol::custody::RegisterPlan {
         agent_anchor: key(3),
         principal_id: "principal-agent".to_owned(),
         agent_device: device(3, "agent-desktop"),
-        master_public_key: key(4),
-        self_signing_public_key: key(5),
-        branch_signing_public_key: key(6),
+        master_public_key: hybrid_key(4),
+        self_signing_public_key: hybrid_key(5),
+        branch_signing_public_key: hybrid_key(6),
         agreement_public_key: key(7),
         capabilities: GENESIS_BRANCH_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
         display_name: "Helper".to_owned(),
