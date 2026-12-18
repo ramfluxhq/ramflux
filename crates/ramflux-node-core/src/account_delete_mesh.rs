@@ -45,3 +45,22 @@ pub struct FederationAccountDeleteResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+/// Derive a deterministic, retry-idempotent, zero-PII `rfc-push-1` `purge_routes` `batch_id`
+/// (`del_push_<22-char base64url>`, 31 ASCII characters) keyed by the Home Node's signing seed so
+/// valid 1..=128-byte client `operation_id`s never exceed push wire bounds or correlate across
+/// Central subsystems.
+#[must_use]
+pub fn derive_purge_routes_batch_id(
+    node_seed: &[u8; 32],
+    batch_id_prefix: &str,
+    chunk_index: usize,
+) -> String {
+    let mut hasher = blake3::Hasher::new_keyed(node_seed);
+    hasher.update(b"ramflux.push.purge_routes.batch_id.v1\0");
+    hasher.update(batch_id_prefix.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&(chunk_index as u64).to_be_bytes());
+    let digest = hasher.finalize();
+    format!("del_push_{}", ramflux_protocol::encode_base64url(&digest.as_bytes()[..16]))
+}

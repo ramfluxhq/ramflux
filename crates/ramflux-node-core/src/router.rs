@@ -452,7 +452,7 @@ impl RouterCore {
         {
             let mut shard = self.target_shard(target);
             shard.registry.remove_target(target);
-            shard.inbox.remove_target(target);
+            shard.inbox.clear_pending_for_self_revoked_target(target);
         }
         self.remove_target_index(target);
     }

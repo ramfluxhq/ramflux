@@ -503,6 +503,41 @@ fn custody_account_delete_enforces_mobile_only_stale_epoch_outbox_retry_and_fenc
     );
     let sec_delivery = ramflux_protocol::qualified_device_id(&anchor, "companion_pad")?;
     assert!(!store.custody_registered(&sec_delivery)?);
+    assert!(store.is_device_self_revoked(&sec_delivery, 1)?);
+
+    // Self-revoked secondary cannot re-register or open a session at the same device_epoch.
+    let reg_sec_again = CustodyProofAction::Register { prekey_bundle: serde_json::Value::Null };
+    let (p_reg_again, r_reg_again, c_reg_again) = issue_challenge_and_proof(
+        &service,
+        &router,
+        &store,
+        &proxy,
+        &node,
+        &m_rec2,
+        &sec_branch,
+        &sec_ref,
+        &reg_sec_again,
+        200,
+    )?;
+    assert_eq!(
+        service.mesh(
+            &router,
+            &store,
+            CustodyMeshRequest::Prove {
+                action: reg_sec_again,
+                proof: Box::new(p_reg_again),
+                receipt: Some(Box::new(r_reg_again)),
+                connection_id: c_reg_again,
+            },
+            "ramflux-gateway",
+            NOW,
+        ),
+        CustodyServerFrame::Refused {
+            code: CustodyRefusal::BindingRefused,
+            capacity: None,
+            retry: None,
+        }
+    );
 
     // Stale epoch 1 delete authorization against stored epoch 2 -> StaleAuthorityEpoch!
     let stale_auth = sign_account_delete_authorization(

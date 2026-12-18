@@ -288,11 +288,22 @@ fn terminal(
 }
 
 fn relinquish(plan: &mut ImagePlan<'_>, root: &mut w::RootRow, key: &str, now: u64) -> Result<()> {
+    relinquish_with_hold(plan, root, key, now, HOLD_SECONDS)
+}
+
+fn relinquish_with_hold(
+    plan: &mut ImagePlan<'_>,
+    root: &mut w::RootRow,
+    key: &str,
+    now: u64,
+    hold_seconds: u64,
+) -> Result<()> {
     let Some(name) = &root.name else {
         return Ok(());
     };
     let skel = skeleton(name)?;
     let hold_until = after(now, HOLD_SECONDS)?;
+    let effective_until = after(now, hold_seconds)?;
     let hold_key = w::HoldKey { name: name.clone(), skeleton: skel.clone() };
     ensure(plan.hold(&hold_key)?.is_none(), Code::DirectoryUnavailable)?;
     let active = plan.name(name)?.ok_or(CheckpointError::Directory(Code::DirectoryUnavailable))?;
@@ -310,10 +321,10 @@ fn relinquish(plan: &mut ImagePlan<'_>, root: &mut w::RootRow, key: &str, now: u
     plan.put_skeleton(&skel, None)?;
     plan.put_hold(&hold_key, Some(w::HoldRow { release_at: now, hold_until }))?;
     plan.put_due(
-        &w::DueKey::Hold { at: hold_until, name: name.clone(), skeleton: skel },
+        &w::DueKey::Hold { at: effective_until, name: name.clone(), skeleton: skel },
         Some(w::DueRow { count: 1 }),
     )?;
-    let credit = w::DueKey::HomeHoldCredit { at: hold_until, home: root.node.clone() };
+    let credit = w::DueKey::HomeHoldCredit { at: effective_until, home: root.node.clone() };
     let count = plan
         .due(&credit)?
         .map_or(0, |v| v.count)
@@ -322,7 +333,8 @@ fn relinquish(plan: &mut ImagePlan<'_>, root: &mut w::RootRow, key: &str, now: u
     plan.put_due(&credit, Some(w::DueRow { count }))?;
     bump(plan, &root.node, w::Metric::HeldNames, 1)?;
     bump(plan, &root.node, w::Metric::ActiveNames, -1)?;
-    root.hold_deadlines.push(hold_until);
+    root.hold_deadlines.push(effective_until);
+    root.hold_deadlines.sort_unstable();
     Ok(())
 }
 
@@ -500,15 +512,27 @@ pub(super) struct AccountDeleteTransitionResult {
     pub vacated: Option<(w::HoldKey, String)>,
 }
 
+pub(super) struct AccountDeleteTransitionInput {
+    pub operation_id_hash: String,
+    pub auth_hash: String,
+    pub tombstone_profile_hash: String,
+    pub now: u64,
+    pub hold_seconds: u64,
+}
+
 #[allow(clippy::too_many_lines, reason = "atomic root tombstone and hold transition")]
 pub(super) fn delete_account_root(
     plan: &mut ImagePlan<'_>,
     reporter: &VerifiedReporter,
-    operation_id_hash: String,
-    auth_hash: String,
-    tombstone_profile_hash: String,
-    now: u64,
+    input: AccountDeleteTransitionInput,
 ) -> Result<AccountDeleteTransitionResult> {
+    let AccountDeleteTransitionInput {
+        operation_id_hash,
+        auth_hash,
+        tombstone_profile_hash,
+        now,
+        hold_seconds,
+    } = input;
     let key = &reporter.root;
     if let Some(mut root) = plan.root(key)? {
         ensure(!root.deleted, Code::AccountDeleted)?;
@@ -560,7 +584,7 @@ pub(super) fn delete_account_root(
         let before_window = current_window(&root)?;
         let vacated = if let Some(name) = root.name.clone() {
             let skel = skeleton(&name)?;
-            relinquish(plan, &mut root, key, now)?;
+            relinquish_with_hold(plan, &mut root, key, now, hold_seconds)?;
             Some((w::HoldKey { name, skeleton: skel }, root.node.clone()))
         } else {
             None

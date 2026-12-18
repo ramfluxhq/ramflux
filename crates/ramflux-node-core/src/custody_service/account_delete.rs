@@ -74,19 +74,6 @@ impl CustodyService {
         super::admission::require_proof_challenge(&challenge, attempt, &holder)?;
 
         let anchor = authorization.body.account_anchor.clone();
-        if let Some(tombstone) = router
-            .deleted_account_tombstone(&anchor)
-            .or_else(|| store.deleted_account_tombstone(&anchor).ok().flatten())
-            && let Some(existing_receipt) = tombstone.receipt
-        {
-            let _ = self.leases().consume(
-                &proof.body.challenge_nonce,
-                &proof.body.proof_id,
-                tick + tick.elapsed(),
-            );
-            return Ok(CustodyServerFrame::AccountDeleted { receipt: Box::new(existing_receipt) });
-        }
-
         let verified_auth =
             match ramflux_crypto::custody::verify_account_delete_authorization(&authorization, now)
             {
@@ -109,15 +96,6 @@ impl CustodyService {
             self.leases().reject(&proof.body.challenge_nonce);
             return Err(binding_refused("account_delete_node_or_issuer_binding"));
         }
-
-        let is_known =
-            match router.check_account_delete_continuity(&anchor, &authorization, &verified_auth) {
-                Ok(known) => known,
-                Err(code) => {
-                    self.leases().reject(&proof.body.challenge_nonce);
-                    return Err(code);
-                }
-            };
 
         let historical = receipt
             .as_ref()
@@ -150,6 +128,40 @@ impl CustodyService {
             now,
         )
         .map_err(|error| binding_refused(error.reason()))?;
+
+        if let Some(tombstone) = router
+            .deleted_account_tombstone(&anchor)
+            .or_else(|| store.deleted_account_tombstone(&anchor).ok().flatten())
+        {
+            if authorization.body.authority_kind
+                == ramflux_protocol::custody::AccountDeleteAuthorityKind::SelfSigning
+                && authorization.body.device_set_epoch < tombstone.final_device_set_epoch
+            {
+                self.leases().reject(&proof.body.challenge_nonce);
+                return Err(CustodyRefusal::StaleAuthorityEpoch);
+            }
+            if let Some(existing_receipt) = tombstone.receipt {
+                if let Err(refusal) = self.leases().consume(
+                    &proof.body.challenge_nonce,
+                    &proof.body.proof_id,
+                    tick + tick.elapsed(),
+                ) {
+                    return Ok(refusal.into_frame());
+                }
+                return Ok(CustodyServerFrame::AccountDeleted {
+                    receipt: Box::new(existing_receipt),
+                });
+            }
+        }
+
+        let is_known =
+            match router.check_account_delete_continuity(&anchor, &authorization, &verified_auth) {
+                Ok(known) => known,
+                Err(code) => {
+                    self.leases().reject(&proof.body.challenge_nonce);
+                    return Err(code);
+                }
+            };
 
         let source: std::net::IpAddr = challenge.source.parse().map_err(invalid)?;
         if !is_known && let Err(error) = store.check_custody_new_principal_budget(source, now) {
@@ -242,7 +254,7 @@ impl CustodyService {
             )
             .unwrap_or(u32::MAX);
             let purged_push_route_count = u32::try_from(harvested_routes.len()).unwrap_or(u32::MAX);
-            let need_username = authorization.body.release_username && history.is_some();
+            let need_username = history.is_some();
             let need_push = !harvested_routes.is_empty();
 
             let initial_sync_state = if self.account_delete_coordinator.is_some() {
@@ -472,6 +484,7 @@ impl CustodyService {
             .revoke_single_device(
                 &proof.body.device_ref.account_anchor,
                 &proof.body.device_ref.device_id,
+                proof.body.device_ref.device_epoch,
             )
             .map_err(persistence)?;
         router.wipe_single_device_runtime(&delivery);

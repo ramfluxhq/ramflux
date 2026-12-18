@@ -20,24 +20,6 @@ impl DirectoryAuthority {
     pub fn cleanup_next(&mut self, writer: &WriterIdentity) -> Result<bool> {
         let time = self.witness.sample_time()?;
         self.fence.check_ready(writer, &self.head(), time)?;
-        if let Some((skel, ov)) = self.next_expired_delete_hold_override(time.wall)? {
-            let mut plan = ImagePlan::new(&self.witness.db);
-            if Self::clear_expired_hold_in_plan(&mut plan, &ov)? {
-                let root_id = super::transport::digest(&ov.hold_key)?;
-                let delta = w::CheckpointDelta {
-                    kind: w::DeltaKind::Gc,
-                    tx_id: super::fence::random_id()?,
-                    writer_incarnation: writer.incarnation.clone(),
-                    clock_floor: time.wall,
-                    operation: None,
-                    rows: plan.finish(),
-                };
-                self.witness.append_at(&self.head(), delta, &root_id, true, time)?;
-                self.fence.advancing_head();
-            }
-            self.remove_delete_hold_override(&skel, time)?;
-            return Ok(true);
-        }
         let due = {
             let tx = self.witness.db.begin_read().map_err(storage)?;
             let image = tx.open_table(IMAGE).map_err(storage)?;
@@ -77,11 +59,10 @@ impl DirectoryAuthority {
                 let hold = plan
                     .hold(&hold_key)?
                     .ok_or(CheckpointError::Directory(Code::DirectoryUnavailable))?;
-                ensure(hold.hold_until == *at && due.count == 1, Code::DirectoryUnavailable)?;
-                if let Some(ov) = self.read_delete_hold_override(skeleton)? {
-                    if time.wall < ov.effective_hold_until {
-                        return Ok(false);
-                    }
+                let ov = self.read_delete_hold_override(skeleton)?;
+                let expected_at = ov.as_ref().map_or(hold.hold_until, |o| o.effective_hold_until);
+                ensure(expected_at == *at && due.count == 1, Code::DirectoryUnavailable)?;
+                if ov.is_some() {
                     remove_override_skel = Some(skeleton.clone());
                 }
                 plan.put_hold(&hold_key, None)?;

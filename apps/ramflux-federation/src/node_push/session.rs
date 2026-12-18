@@ -466,15 +466,15 @@ pub(crate) async fn send_purge_routes(
     if routes.is_empty() {
         return Ok(());
     }
-    if batch_id_prefix.is_empty() || batch_id_prefix.len() > 96 {
+    if batch_id_prefix.is_empty() || batch_id_prefix.len() > 128 {
         return Err("invalid purge_routes batch_id prefix".into());
     }
     for (chunk_index, chunk) in routes.chunks(PURGE_ROUTES_CHUNK_MAX).enumerate() {
-        let batch_id = if routes.len() <= PURGE_ROUTES_CHUNK_MAX {
-            batch_id_prefix.to_owned()
-        } else {
-            format!("{batch_id_prefix}_{chunk_index}")
-        };
+        let batch_id = ramflux_node_core::derive_purge_routes_batch_id(
+            &shared.seed,
+            batch_id_prefix,
+            chunk_index,
+        );
         let state = shared.snapshot();
         let payload = json!({
             "pv": 1,

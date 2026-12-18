@@ -317,6 +317,18 @@ impl CustodyService {
         let now = now.saturating_add(tick.elapsed().as_secs());
         let tick = tick + tick.elapsed();
         let proof = attempt.proof;
+        let delivery_target = target(&proof.body.device_ref)?;
+        if store
+            .is_device_self_revoked(&delivery_target, proof.body.device_ref.device_epoch)
+            .map_err(persistence)?
+        {
+            if matches!(attempt.action, CustodyProofAction::SelfRevokeBranch) {
+                return Ok(CustodyServerFrame::BranchSelfRevoked {
+                    device_ref: proof.body.device_ref,
+                });
+            }
+            return Err(binding_refused("device_self_revoked").into());
+        }
         let fence = super::agent_session::FenceCall { router, store, now };
         let _home = if matches!(
             attempt.action,

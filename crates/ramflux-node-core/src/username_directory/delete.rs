@@ -185,27 +185,6 @@ impl DirectoryAuthority {
             .transpose()
     }
 
-    pub(super) fn next_expired_delete_hold_override(
-        &self,
-        now: u64,
-    ) -> Result<Option<(String, DeleteHoldOverride)>> {
-        let tx = self.witness.db.begin_read().map_err(storage)?;
-        let meta = tx.open_table(META).map_err(storage)?;
-        let prefix = "delete_hold_override:";
-        for entry in meta.range(prefix..).map_err(storage)?.take(128) {
-            let (key, value) = entry.map_err(storage)?;
-            let Some(skel) = key.value().strip_prefix(prefix) else {
-                break;
-            };
-            let ov: DeleteHoldOverride = ramflux_protocol::custody::decode(value.value(), 4096)
-                .map_err(|_| CheckpointError::Refused("delete_hold_override"))?;
-            if now >= ov.effective_hold_until {
-                return Ok(Some((skel.to_owned(), ov)));
-            }
-        }
-        Ok(None)
-    }
-
     pub(super) fn remove_delete_hold_override(
         &mut self,
         skel: &str,
@@ -222,19 +201,20 @@ impl DirectoryAuthority {
         plan: &mut ImagePlan<'_>,
         ov: &DeleteHoldOverride,
     ) -> Result<bool> {
-        let Some(hold) = plan.hold(&ov.hold_key)? else {
+        if plan.hold(&ov.hold_key)?.is_none() {
             return Ok(false);
-        };
+        }
         plan.put_hold(&ov.hold_key, None)?;
         plan.put_due(
             &w::DueKey::Hold {
-                at: hold.hold_until,
+                at: ov.effective_hold_until,
                 name: ov.hold_key.name.clone(),
                 skeleton: ov.hold_key.skeleton.clone(),
             },
             None,
         )?;
-        let credit_key = w::DueKey::HomeHoldCredit { at: hold.hold_until, home: ov.home.clone() };
+        let credit_key =
+            w::DueKey::HomeHoldCredit { at: ov.effective_hold_until, home: ov.home.clone() };
         if let Some(due_row) = plan.due(&credit_key)? {
             let next_row =
                 if due_row.count > 1 { Some(w::DueRow { count: due_row.count - 1 }) } else { None };
@@ -260,7 +240,11 @@ impl DirectoryAuthority {
         self.fence.check_ready(writer, &self.head(), time)?;
         ensure(time.wall < reporter.expires_at, Code::AuthenticationRequired)?;
         ensure(
-            node_tombstone_committed_at <= ramflux_protocol::MAX_SAFE_JSON_INTEGER,
+            node_tombstone_committed_at <= ramflux_protocol::MAX_SAFE_JSON_INTEGER
+                && node_tombstone_committed_at
+                    <= time.wall.saturating_add(
+                        ramflux_protocol::custody::ACCOUNT_DELETE_CLOCK_SKEW_SECONDS,
+                    ),
             Code::ClockUnsafe,
         )?;
         ensure(
@@ -279,11 +263,24 @@ impl DirectoryAuthority {
                 && authorization.body.home_node_public_key == reporter.history.home().1,
             Code::OwnershipMismatch,
         )?;
-        if let Some(existing) = self.current_root(&reporter.root)?
-            && existing.deleted
-        {
-            return Ok(self.witness.head());
+        if let Some(existing) = self.current_root(&reporter.root)? {
+            if existing.deleted {
+                return Ok(self.witness.head());
+            }
+            if let Some(dec) = existing.receipt_decision {
+                ensure(
+                    node_tombstone_committed_at.saturating_add(
+                        ramflux_protocol::custody::ACCOUNT_DELETE_CLOCK_SKEW_SECONDS,
+                    ) >= dec.committed_at,
+                    Code::Replay,
+                )?;
+            }
         }
+        let hold_seconds = if authorization.body.release_username {
+            self.delete_hold_seconds
+        } else {
+            super::MAX_DELETE_HOLD_SECONDS
+        };
         let op_id_hash = ramflux_protocol::encode_base64url(
             blake3::hash(authorization.body.operation_id.as_bytes()).as_bytes(),
         );
@@ -297,10 +294,13 @@ impl DirectoryAuthority {
         let outcome = transitions::delete_account_root(
             &mut plan,
             reporter,
-            op_id_hash,
-            auth_hash.clone(),
-            tombstone_profile_hash,
-            time.wall,
+            transitions::AccountDeleteTransitionInput {
+                operation_id_hash: op_id_hash,
+                auth_hash: auth_hash.clone(),
+                tombstone_profile_hash,
+                now: time.wall,
+                hold_seconds,
+            },
         )?;
         let tx_id = super::transport::digest(&(
             "account_delete",
@@ -320,11 +320,6 @@ impl DirectoryAuthority {
         self.witness.append_at(&expected, delta, &reporter.root, true, time)?;
         self.fence.advancing_head();
         let new_head = self.witness.head();
-        let hold_seconds = if authorization.body.release_username {
-            self.delete_hold_seconds
-        } else {
-            super::MAX_DELETE_HOLD_SECONDS
-        };
         let cooldown_until = if outcome.vacated.is_some() {
             Some(transitions::after(time.wall, hold_seconds)?)
         } else {

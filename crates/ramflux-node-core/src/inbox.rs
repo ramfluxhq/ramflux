@@ -1002,6 +1002,11 @@ impl OpaqueDeviceInbox {
         pending_count.saturating_add(cursor_count).saturating_add(seq_count)
     }
 
+    pub(crate) fn clear_pending_for_self_revoked_target(&mut self, target_delivery_id: &str) {
+        self.dead_letter_index.remove(target_delivery_id);
+        self.pending.remove(target_delivery_id);
+    }
+
     pub(crate) fn target_for_envelope(&self, envelope_id: &str) -> Option<String> {
         self.pending.iter().find_map(|(target, entries)| {
             entries

@@ -419,8 +419,13 @@ fn directory_delete_account_vacates_active_username_holds_and_tracks_tombstones(
         clock.advance(5);
         authority.renew(&writer)?;
     }
-    assert!(authority.cleanup_next(&writer)?);
-    sync_primary(&mut authority, &mut primary, &writer)?;
+    let mut cleaned = 0;
+    while authority.cleanup_next(&writer)? {
+        sync_primary(&mut authority, &mut primary, &writer)?;
+        cleaned += 1;
+        assert!(cleaned <= 8, "bounded due items at hold expiry");
+    }
+    assert!(cleaned >= 2, "expected Hold and HomeHoldCredit due items to drain");
     assert_eq!(
         primary.counts()?,
         DirectoryCounts { active_names: 0, held_names: 0, root_slots: 1, deleted_tombstones: 1 }

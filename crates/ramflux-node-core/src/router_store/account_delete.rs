@@ -31,6 +31,8 @@ const MAX_OUTBOX_ROW_BYTES: usize = crate::MAX_FEDERATION_ACCOUNT_DELETE_BYTES +
 
 pub(crate) const ACCOUNT_DELETE_OUTBOX_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("account_delete_outbox_v1");
+const SELF_REVOKED_DEVICES: TableDefinition<&str, u64> =
+    TableDefinition::new("custody_self_revoked_devices_v1");
 const PREKEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("custody_prekeys_v3");
 const REGISTERED: TableDefinition<&str, &[u8]> = TableDefinition::new("custody_registered_v1");
 const OPEN_ACCOUNT_POLICY: TableDefinition<&str, &[u8]> =
@@ -507,6 +509,12 @@ impl RouterRedbStore {
                 }
             }
         }
+        if table_exists(&write_txn, SELF_REVOKED_DEVICES.name())? {
+            let mut table = write_txn.open_table(SELF_REVOKED_DEVICES).map_err(error)?;
+            for target in &targets {
+                table.remove(target.as_str()).map_err(error)?;
+            }
+        }
         for target in &targets {
             remove_key(&write_txn, ROUTER_SESSION_ENTRY_TABLE, target)?;
             remove_key(&write_txn, ROUTER_CURSOR_STATE_TABLE, target)?;
@@ -637,8 +645,28 @@ impl RouterRedbStore {
         Ok(due)
     }
 
-    /// Wipe durable prekeys, registration marker, MLS key packages, router session, cursor, and
-    /// inbox entries for a single secondary device upon `SelfRevokeBranch`.
+    /// Check whether `target` has self-revoked at or above `device_epoch` via `SelfRevokeBranch`.
+    ///
+    /// # Errors
+    /// Returns redb read errors.
+    pub(crate) fn is_device_self_revoked(
+        &self,
+        target: &str,
+        device_epoch: u64,
+    ) -> Result<bool, NodeCoreError> {
+        let read_txn = self.db.begin_read().map_err(error)?;
+        let table = match read_txn.open_table(SELF_REVOKED_DEVICES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(e) => return Err(error(e)),
+        };
+        Ok(table.get(target).map_err(error)?.is_some_and(|guard| device_epoch <= guard.value()))
+    }
+
+    /// Durably fence a secondary device via `SELF_REVOKED_DEVICES` and wipe its prekeys, MLS key
+    /// packages, active router session, and queued inbox entries upon `SelfRevokeBranch` without
+    /// retiring `PublicationCore` (`inbox.retired`), so sibling/peer envelopes addressed to the
+    /// unrevoked `CustodyRecord` slot do not trigger `IncarnationMismatch` on the sender's session.
     ///
     /// # Errors
     /// Returns storage errors.
@@ -646,12 +674,19 @@ impl RouterRedbStore {
         &self,
         anchor: &str,
         device_id: &str,
+        device_epoch: u64,
     ) -> Result<String, NodeCoreError> {
         let target = ramflux_protocol::qualified_device_id(anchor, device_id).map_err(error)?;
-        let pub_core = self.publication.lock().map_err(incarnation::error)?.clone();
-        let retirement = pub_core.as_ref().map(|core| core.retire_target(&target)).transpose()?;
 
         let write_txn = self.begin_write().map_err(error)?;
+        {
+            let mut revoked = write_txn.open_table(SELF_REVOKED_DEVICES).map_err(error)?;
+            let next_epoch = revoked
+                .get(target.as_str())
+                .map_err(error)?
+                .map_or(device_epoch, |existing| existing.value().max(device_epoch));
+            revoked.insert(target.as_str(), next_epoch).map_err(error)?;
+        }
         for definition in [PREKEYS, REGISTERED] {
             if table_exists(&write_txn, definition.name())? {
                 write_txn
@@ -663,15 +698,9 @@ impl RouterRedbStore {
         }
         wipe_key_packages_for_device(&write_txn, anchor, device_id)?;
         remove_key(&write_txn, ROUTER_SESSION_ENTRY_TABLE, &target)?;
-        remove_key(&write_txn, ROUTER_CURSOR_STATE_TABLE, &target)?;
-        remove_key(&write_txn, incarnation_state::TABLE, &target)?;
-        remove_key(&write_txn, publication::persistence::TABLE, &target)?;
         remove_inbox_entries_for_target(&write_txn, &target)?;
         write_txn.commit().map_err(error)?;
 
-        if let Some(retirement) = retirement {
-            retirement.commit();
-        }
         Ok(target)
     }
 }
