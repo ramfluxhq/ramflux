@@ -219,8 +219,14 @@ impl DirectoryAuthority {
             let next_row =
                 if due_row.count > 1 { Some(w::DueRow { count: due_row.count - 1 }) } else { None };
             plan.put_due(&credit_key, next_row)?;
+            transitions::bump(plan, &ov.home, w::Metric::HeldNames, -1)?;
+        } else {
+            super::cleanup::debit(
+                plan,
+                &w::CounterKey::Global { metric: w::Metric::HeldNames },
+                1,
+            )?;
         }
-        transitions::bump(plan, &ov.home, w::Metric::HeldNames, -1)?;
         Ok(true)
     }
 

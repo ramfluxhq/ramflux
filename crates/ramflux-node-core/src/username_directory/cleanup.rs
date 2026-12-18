@@ -110,9 +110,6 @@ impl DirectoryAuthority {
             }
         };
         let rows = plan.finish();
-        if let Some(skel) = remove_override_skel {
-            self.remove_delete_hold_override(&skel, time)?;
-        }
         let delta = w::CheckpointDelta {
             kind,
             tx_id: super::fence::random_id()?,
@@ -124,11 +121,14 @@ impl DirectoryAuthority {
         ensure(!delta.rows.is_empty(), Code::DirectoryUnavailable)?;
         self.witness.append_at(&self.head(), delta, &root_id, true, time)?;
         self.fence.advancing_head();
+        if let Some(skel) = remove_override_skel {
+            self.remove_delete_hold_override(&skel, time)?;
+        }
         Ok(true)
     }
 }
 
-fn debit(plan: &mut ImagePlan<'_>, key: &w::CounterKey, amount: u64) -> Result<()> {
+pub(super) fn debit(plan: &mut ImagePlan<'_>, key: &w::CounterKey, amount: u64) -> Result<()> {
     let old = plan.counter(key)?.ok_or(CheckpointError::Directory(Code::DirectoryUnavailable))?;
     let value = old
         .value

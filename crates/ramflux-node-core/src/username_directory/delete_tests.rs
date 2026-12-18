@@ -576,3 +576,181 @@ fn directory_delete_account_tombstones_nameless_epoch_zero_and_rejects_non_mobil
     assert!(home_dir.intent(&nameless.reporter.root)?.is_none());
     Ok(())
 }
+
+fn claim_active_name(
+    authority: &mut DirectoryAuthority,
+    primary: &mut PrimaryProjection,
+    writer: &WriterIdentity,
+    acct: &AccountFixture,
+    name: &str,
+    op_seed: u8,
+    now: u64,
+) -> Result<()> {
+    let profile = acct.master.sign_username_profile(w::IdentityProfileV2Body {
+        schema: ramflux_protocol::domain::IDENTITY_PROFILE_V2.into(),
+        principal_id: acct.publication.record.body.principal_id.clone(),
+        principal_commitment: acct.reporter.root.clone(),
+        kind: w::ProfileKind::Human,
+        display_name: "Alice".into(),
+        bio: String::new(),
+        avatar: None,
+        epoch: 1,
+    })?;
+    let profile_hash = ramflux_crypto::username_directory::profile_hash_v2(&profile)?;
+    let binding = acct.master.sign_username_binding(w::UsernameBindingBody {
+        name: name.into(),
+        node: HOME_NODE.into(),
+        principal_commitment: acct.reporter.root.clone(),
+        epoch: 1,
+    })?;
+    let op = acct.master.sign_username_operation(w::UsernameOperationBody {
+        action: w::Action::Claim,
+        operation_id: encode_base64url([op_seed; 32]),
+        principal_commitment: acct.reporter.root.clone(),
+        expected_epoch: 0,
+        next_epoch: 1,
+        expected_profile: w::ProfileRef { version: 0, epoch: 0, hash: None },
+        profile: w::ProfileRef { version: 2, epoch: 1, hash: Some(profile_hash) },
+        old_name: None,
+        binding: Some(binding),
+        discoverable: true,
+        issued_at: now - 5,
+        expires_at: now + 295,
+    })?;
+    authority.mutate(writer, &acct.reporter, MutationPhase::Reserve, &op, Some(&profile))?;
+    sync_primary(authority, primary, writer)?;
+    authority.mutate(writer, &acct.reporter, MutationPhase::Commit, &op, Some(&profile))?;
+    sync_primary(authority, primary, writer)
+}
+
+#[test]
+fn directory_delete_interleaved_reserve_after_home_credit_cleanup_never_double_debits() -> TestResult
+{
+    let dir = ramflux_test_support::TestPath::new()
+        .expect("test: fixture dir")
+        .child(format!("rf-dir-interleave-{}", encode_base64url(ramflux_crypto::random_32()?)));
+    std::fs::create_dir(&dir)?;
+    let clock = Arc::new(TestClock::new(WALL));
+    let witness = CheckpointWitness::initialize(
+        &PathBuf::from(&dir).join("witness.redb"),
+        CENTER_ID,
+        1,
+        clock.clone(),
+    )?;
+    let mut authority = DirectoryAuthority::new(witness)?;
+    let writer = authority.acquire()?;
+    let mut primary =
+        init_primary(&mut authority, &PathBuf::from(&dir).join("primary.redb"), &writer)?;
+
+    let acct1 = build_account_fixture(61, true, WALL)?;
+    let acct2 = build_account_fixture(81, true, WALL)?;
+    claim_active_name(&mut authority, &mut primary, &writer, &acct1, "alice_interleave", 91, WALL)?;
+    claim_active_name(&mut authority, &mut primary, &writer, &acct2, "bob_longer_hold", 92, WALL)?;
+
+    authority.set_delete_hold_seconds(200)?;
+    let auth2 = sign_account_delete_authorization(
+        AccountDeleteAuthoritySigner::SelfSigning(&acct2.self_signing),
+        &acct2.primary_branch,
+        AccountDeleteAuthorizationBodyV1 {
+            operation_id: "op_delete_bob_interleave".into(),
+            account_anchor: acct2.reporter.root.clone(),
+            anchor_version: 2,
+            home_node_id: HOME_NODE.into(),
+            home_node_public_key: acct2.home_node_key_b64.clone(),
+            issuer_device_ref: DeviceRef {
+                account_anchor: acct2.reporter.root.clone(),
+                device_id: "mobile_primary".into(),
+                device_epoch: 1,
+            },
+            device_set_epoch: acct2.publication.record.body.device_set_epoch,
+            custody_record_hash: object_hash(&acct2.publication.record)?,
+            authority_kind: AccountDeleteAuthorityKind::SelfSigning,
+            release_username: true,
+            retire_owned_agents: true,
+            issued_at: WALL,
+            expires_at: WALL + 300,
+        },
+        Publication { record: acct2.publication.record.clone(), compacted_ids: None },
+        WALL,
+    )?;
+    authority.delete_account(&writer, &acct2.reporter, &auth2, WALL)?;
+    sync_primary(&mut authority, &mut primary, &writer)?;
+
+    authority.set_delete_hold_seconds(120)?;
+    let auth1 = sign_account_delete_authorization(
+        AccountDeleteAuthoritySigner::SelfSigning(&acct1.self_signing),
+        &acct1.primary_branch,
+        AccountDeleteAuthorizationBodyV1 {
+            operation_id: "op_delete_alice_interleave".into(),
+            account_anchor: acct1.reporter.root.clone(),
+            anchor_version: 2,
+            home_node_id: HOME_NODE.into(),
+            home_node_public_key: acct1.home_node_key_b64.clone(),
+            issuer_device_ref: DeviceRef {
+                account_anchor: acct1.reporter.root.clone(),
+                device_id: "mobile_primary".into(),
+                device_epoch: 1,
+            },
+            device_set_epoch: acct1.publication.record.body.device_set_epoch,
+            custody_record_hash: object_hash(&acct1.publication.record)?,
+            authority_kind: AccountDeleteAuthorityKind::SelfSigning,
+            release_username: true,
+            retire_owned_agents: true,
+            issued_at: WALL,
+            expires_at: WALL + 300,
+        },
+        Publication { record: acct1.publication.record.clone(), compacted_ids: None },
+        WALL,
+    )?;
+    authority.delete_account(&writer, &acct1.reporter, &auth1, WALL)?;
+    sync_primary(&mut authority, &mut primary, &writer)?;
+    assert_eq!(
+        primary.counts()?,
+        DirectoryCounts { active_names: 0, held_names: 2, root_slots: 2, deleted_tombstones: 2 }
+    );
+
+    // Advance past acct1's 120s hold (to WALL + 125) while acct2's 200s hold remains active.
+    for _ in 0..25 {
+        clock.advance(5);
+        authority.renew(&writer)?;
+    }
+    // Single cleanup_next drains DueKey::HomeHoldCredit ('h' < 'k') while HoldRow + DueKey::Hold
+    // for alice_interleave remain in IMAGE.
+    assert!(authority.cleanup_next(&writer)?);
+    sync_primary(&mut authority, &mut primary, &writer)?;
+
+    // Interleave a public Reserve + Commit re-claiming alice_interleave before cleanup_next #2.
+    let acct3 = build_account_fixture(101, true, WALL + 125)?;
+    claim_active_name(
+        &mut authority,
+        &mut primary,
+        &writer,
+        &acct3,
+        "alice_interleave",
+        93,
+        WALL + 125,
+    )?;
+    assert_eq!(
+        primary.counts()?,
+        DirectoryCounts { active_names: 1, held_names: 1, root_slots: 3, deleted_tombstones: 2 }
+    );
+
+    // Advance past acct2's 200s hold (to WALL + 225) and verify cleanup_next drains cleanly
+    // without HomeHoldCredit counter underflow.
+    for _ in 0..20 {
+        clock.advance(5);
+        authority.renew(&writer)?;
+    }
+    let mut drained = 0;
+    while authority.cleanup_next(&writer)? {
+        sync_primary(&mut authority, &mut primary, &writer)?;
+        drained += 1;
+        assert!(drained <= 12, "bounded due items");
+    }
+    assert!(drained >= 2);
+    assert_eq!(
+        primary.counts()?,
+        DirectoryCounts { active_names: 1, held_names: 0, root_slots: 3, deleted_tombstones: 2 }
+    );
+    Ok(())
+}

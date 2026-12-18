@@ -408,6 +408,14 @@ impl RouterRedbStore {
                 }
             }
         }
+        if let Ok(table) = read_txn.open_table(SELF_REVOKED_DEVICES) {
+            for entry in table.iter().map_err(error)? {
+                let (key, _) = entry.map_err(error)?;
+                if target_belongs_to_anchors(key.value(), &anchor_set) {
+                    targets.insert(key.value().to_owned());
+                }
+            }
+        }
         if let Ok(table) = read_txn.open_table(ROUTER_INBOX_ENTRY_TABLE) {
             for entry in table.iter().map_err(error)? {
                 let (_, value) = entry.map_err(error)?;
