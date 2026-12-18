@@ -304,22 +304,15 @@ fn publish_file(
         .map_err(crate::SdkError::from)?;
     let identity = target.client.owned_device_identity()?;
     let bundle = target.client.load_x3dh_private_state(&identity)?.bundle;
-    let signing_public = if bundle.device_identity_ed25519_public.len()
-        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
-    {
-        ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
-            &bundle.device_identity_ed25519_public,
-        )?
-        .ed25519_bytes()
-    } else {
-        ramflux_crypto::verifying_key_from_base64url(&bundle.device_identity_ed25519_public)?
-            .to_bytes()
-    };
+    let verifying = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
+        &bundle.device_identity_ed25519_public,
+    )?;
+    let reader_signing_public = verifying.ed25519_bytes();
     let device = MediaDevice {
         account_anchor: identity.root_commitment().into(),
         device_id: identity.device_id().into(),
         device_epoch: bundle.device_epoch,
-        signing_public,
+        signing_public: verifying.as_bytes().as_slice().into(),
         home_node_id: "node-a".into(),
         hpke_public: bundle.identity_key,
         layer: 4,
@@ -348,7 +341,7 @@ fn publish_file(
         account_anchor: device.account_anchor,
         device_id: device.device_id,
         device_epoch: device.device_epoch,
-        signing_public_key: signing_public,
+        signing_public_key: reader_signing_public,
         home_node_id: "node-a".into(),
     });
     let pin = ed25519_dalek::SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes();

@@ -1911,11 +1911,7 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
     let daily = daily_due(&account.client, now_unix_timestamp()).unwrap_or(false);
     let tick = async {
         let now = now_u64();
-        let topped_up = {
-            let mut slot = None;
-            let runtime = account.client.mls_runtime(&mut slot)?;
-            key_packages::top_up(&mut engine, runtime.mls(), now).await
-        };
+        let topped_up = key_packages::top_up_client(&account.client, &mut engine, now).await;
         match topped_up {
             Ok(_) => {}
             Err(error) if order::is_not_yet_available(&error) => {}

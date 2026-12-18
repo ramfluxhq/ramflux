@@ -68,11 +68,7 @@ async fn case() -> Case {
 
 #[tokio::test(flavor = "current_thread")]
 async fn background_receive_redrives_a_due_contact_floor_behind_the_live_cursor() -> Case {
-    LocalSet::new()
-        .run_until(Box::pin(crate::bus::connection_manager::tests::watchdog(Box::pin(
-            redrive_case(),
-        ))))
-        .await
+    LocalSet::new().run_until(Box::pin(redrive_case())).await
 }
 async fn redrive_case() -> Case {
     let mut fixture = Box::pin(Fixture::new("receive-backpressure-floor")).await?;
@@ -88,41 +84,44 @@ async fn redrive_case() -> Case {
             "floor":1,"next_at":now-1,"expires_at":now+3600,"scan":null,"roots":{}
         }),
     )?;
-    let gateway = Arc::clone(&fixture.gateway);
-    let started = Box::pin(start(fixture)).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if gateway.lock().map_err(|_| "gateway")?.acked.len() == 2 {
-                return Ok::<_, Box<dyn std::error::Error>>(());
+    crate::bus::connection_manager::tests::watchdog(Box::pin(async move {
+        let gateway = Arc::clone(&fixture.gateway);
+        let started = Box::pin(start(fixture)).await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if gateway.lock().map_err(|_| "gateway")?.acked.len() == 2 {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        })
+        .await??;
+        {
+            let gateway = gateway.lock().map_err(|_| "gateway")?;
+            // Catch-up from the live high-water, then the due floor. Compat W1 ACK
+            // lookups may append resume-after(seq-1) frames after that pair.
+            assert!(gateway.resumes.starts_with(&[100, 0]), "resumes={:?}", gateway.resumes);
+            assert_eq!(gateway.acked.len(), 2);
+            assert_eq!(gateway.protocol_errors, Vec::<String>::new());
         }
-    })
-    .await??;
-    {
-        let gateway = gateway.lock().map_err(|_| "gateway")?;
-        // Catch-up from the live high-water, then the due floor. Compat W1 ACK
-        // lookups may append resume-after(seq-1) frames after that pair.
-        assert!(gateway.resumes.starts_with(&[100, 0]), "resumes={:?}", gateway.resumes);
-        assert_eq!(gateway.acked.len(), 2);
-        assert_eq!(gateway.protocol_errors, Vec::<String>::new());
-    }
-    let response = started
-        .actor
-        .request(command(
-            "message.read",
-            json!({"conversation_id":started.conversation,"read_model":true}),
-        ))
-        .await?;
-    assert!(response.body["messages"].as_array().is_some_and(|messages| {
-        messages.iter().any(|message| message["text"] == "courier stays responsive")
-    }));
-    started.actor.stop().await?;
-    let root = started.root.clone();
-    started.router.await?;
-    drop(started.actor);
-    std::fs::remove_dir_all(root)?;
-    Ok(())
+        let response = started
+            .actor
+            .request(command(
+                "message.read",
+                json!({"conversation_id":started.conversation,"read_model":true}),
+            ))
+            .await?;
+        assert!(response.body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| message["text"] == "courier stays responsive")
+        }));
+        started.actor.stop().await?;
+        let root = started.root.clone();
+        started.router.await?;
+        drop(started.actor);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }))
+    .await
 }
 
 #[tokio::test(flavor = "current_thread")]

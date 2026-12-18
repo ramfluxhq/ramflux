@@ -45,12 +45,12 @@ fn peer(index: u8) -> Peer {
     let hpke = X25519KeyPair::from_seed(seed);
     let mut sign = [4_u8; 32];
     sign[0] = index;
-    let signing = SigningKey::from_bytes(&sign);
+    let signing = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&sign);
     let device = MediaDevice {
         account_anchor: format!("peer-anchor-{index}"),
         device_id: format!("peer-device-{index}"),
         device_epoch: 1,
-        signing_public: signing.verifying_key().to_bytes(),
+        signing_public: signing.public_key_bytes().as_slice().into(),
         home_node_id: "node-a".into(),
         hpke_public: hpke.public,
         layer: 4,
@@ -60,7 +60,7 @@ fn peer(index: u8) -> Peer {
         account_anchor: device.account_anchor.clone(),
         device_id: device.device_id.clone(),
         device_epoch: 1,
-        signing_public_key: device.signing_public,
+        signing_public_key: signing.ed25519_signing_key().verifying_key().to_bytes(),
         home_node_id: "node-a".into(),
     };
     Peer { device, seed, reader }

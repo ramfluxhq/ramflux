@@ -88,13 +88,19 @@ pub(crate) struct VerifiedMediaDevice {
     pub account_anchor: String,
     pub device_id: String,
     pub device_epoch: u64,
-    pub signing_public: [u8; 32],
+    pub signing_public: Box<[u8]>,
     pub agreement_public: [u8; 32],
     pub layer: u32,
 }
 
-fn decode_signing_key(text: &str) -> Option<[u8; 32]> {
-    Some(ramflux_crypto::custody::HybridVerifyingKey::from_base64url(text).ok()?.ed25519_bytes())
+fn decode_signing_key(text: &str) -> Option<Box<[u8]>> {
+    Some(
+        ramflux_crypto::custody::HybridVerifyingKey::from_base64url(text)
+            .ok()?
+            .as_bytes()
+            .as_slice()
+            .into(),
+    )
 }
 
 fn decode_key(text: &str) -> Option<[u8; 32]> {

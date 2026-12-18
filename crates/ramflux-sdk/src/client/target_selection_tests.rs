@@ -493,7 +493,10 @@ async fn forged_declaration_is_classified_stale() -> TestResult {
             .find(|row| row.device_id == "laptop")
             .ok_or("laptop")?;
         let signed = device.message_layer.as_mut().ok_or("layer")?;
-        signed.branch_signature = ramflux_protocol::encode_base64url([7_u8; 64]);
+        signed.branch_signature = ramflux_protocol::encode_base64url(vec![
+            7_u8;
+            ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES
+        ]);
         Ok(())
     })?;
     classify_unverified_stale(

@@ -14,7 +14,7 @@ pub(crate) struct MediaDevice {
     pub account_anchor: String,
     pub device_id: String,
     pub device_epoch: u64,
-    pub signing_public: [u8; 32],
+    pub signing_public: Box<[u8]>,
     pub home_node_id: String,
     pub hpke_public: [u8; 32],
     pub layer: u32,

@@ -36,8 +36,9 @@ impl StageTiming {
 
 async fn timed_case(erase: bool) -> Case {
     let timing = StageTiming::new();
+    let rig = Box::pin(rig(&timing)).await?;
     let result =
-        crate::bus::connection_manager::tests::watchdog(Box::pin(case(erase, &timing))).await;
+        crate::bus::connection_manager::tests::watchdog(Box::pin(case(erase, rig, &timing))).await;
     result.map_err(|error| format!("{error}; {}", timing.context()).into())
 }
 
@@ -185,8 +186,7 @@ async fn couriers_are_independent_when_receipt_network_hangs_then_fails() -> Cas
 async fn stale_receipt_apply_drops_a_network_result_after_its_message_is_deleted() -> Case {
     LocalSet::new().run_until(Box::pin(timed_case(true))).await
 }
-async fn case(erase: bool, timing: &StageTiming) -> Case {
-    let mut rig = Box::pin(rig(timing)).await?;
+async fn case(erase: bool, mut rig: Rig, timing: &StageTiming) -> Case {
     timing.enter("receipt-network-enter");
     tokio::time::timeout(Duration::from_secs(10), async {
         while !rig.hook.has_entered() {

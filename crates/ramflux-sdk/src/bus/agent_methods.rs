@@ -62,21 +62,20 @@ pub(super) async fn respond(
     match apply(request, supervisor).await {
         Ok(result) => {
             let prx = supervisor.config.prx_client();
-            if crate::prx_owner::hierarchy_advertised(prx.as_deref()).await {
-                let mut value =
-                    serde_json::to_value(&result).map_err(|_| SdkError::CustodySetupInvalid)?;
-                if let Some(account_id) = request.account_id.as_deref() {
-                    crate::agent_record::stamp(
-                        &mut value,
-                        &stored_records(supervisor, account_id)?,
-                    );
-                }
-                super::custody_response::success(request, value)
-            } else {
-                super::custody_response::success(request, result)
+            let mut value =
+                serde_json::to_value(&result).map_err(|_| SdkError::CustodySetupInvalid)?;
+            if crate::prx_owner::hierarchy_advertised(prx.as_deref()).await
+                && let Some(account_id) = request.account_id.as_deref()
+            {
+                crate::agent_record::stamp(&mut value, &stored_records(supervisor, account_id)?);
             }
+            super::io::encode_local_bus_frame(&super::io::local_bus_response(request, value))
+                .map(Zeroizing::new)
         }
-        Err(error) => super::custody_response::error(request, &error),
+        Err(error) => {
+            super::io::encode_local_bus_frame(&super::io::local_bus_error(request, &error))
+                .map(Zeroizing::new)
+        }
     }
 }
 
