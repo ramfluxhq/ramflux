@@ -16,9 +16,28 @@ impl DirectoryAuthority {
     /// before requesting another; maintenance never publishes an intermediate head.
     /// # Errors
     /// Refuses fenced/unapplied primaries and corrupt links. Returns false if nothing is due.
+    #[allow(clippy::too_many_lines, reason = "serialized due reservation and hold gc")]
     pub fn cleanup_next(&mut self, writer: &WriterIdentity) -> Result<bool> {
         let time = self.witness.sample_time()?;
         self.fence.check_ready(writer, &self.head(), time)?;
+        if let Some((skel, ov)) = self.next_expired_delete_hold_override(time.wall)? {
+            let mut plan = ImagePlan::new(&self.witness.db);
+            if Self::clear_expired_hold_in_plan(&mut plan, &ov)? {
+                let root_id = super::transport::digest(&ov.hold_key)?;
+                let delta = w::CheckpointDelta {
+                    kind: w::DeltaKind::Gc,
+                    tx_id: super::fence::random_id()?,
+                    writer_incarnation: writer.incarnation.clone(),
+                    clock_floor: time.wall,
+                    operation: None,
+                    rows: plan.finish(),
+                };
+                self.witness.append_at(&self.head(), delta, &root_id, true, time)?;
+                self.fence.advancing_head();
+            }
+            self.remove_delete_hold_override(&skel, time)?;
+            return Ok(true);
+        }
         let due = {
             let tx = self.witness.db.begin_read().map_err(storage)?;
             let image = tx.open_table(IMAGE).map_err(storage)?;
@@ -51,6 +70,7 @@ impl DirectoryAuthority {
         }
         let mut plan = ImagePlan::new(&self.witness.db);
         let mut kind = w::DeltaKind::Gc;
+        let mut remove_override_skel = None;
         let root_id = match &key {
             w::DueKey::Hold { at, name, skeleton } => {
                 let hold_key = w::HoldKey { name: name.clone(), skeleton: skeleton.clone() };
@@ -58,6 +78,12 @@ impl DirectoryAuthority {
                     .hold(&hold_key)?
                     .ok_or(CheckpointError::Directory(Code::DirectoryUnavailable))?;
                 ensure(hold.hold_until == *at && due.count == 1, Code::DirectoryUnavailable)?;
+                if let Some(ov) = self.read_delete_hold_override(skeleton)? {
+                    if time.wall < ov.effective_hold_until {
+                        return Ok(false);
+                    }
+                    remove_override_skel = Some(skeleton.clone());
+                }
                 plan.put_hold(&hold_key, None)?;
                 let counter = w::CounterKey::Global { metric: w::Metric::HeldNames };
                 debit(&mut plan, &counter, 1)?;
@@ -102,13 +128,17 @@ impl DirectoryAuthority {
                 super::transport::digest(&key)?
             }
         };
+        let rows = plan.finish();
+        if let Some(skel) = remove_override_skel {
+            self.remove_delete_hold_override(&skel, time)?;
+        }
         let delta = w::CheckpointDelta {
             kind,
             tx_id: super::fence::random_id()?,
             writer_incarnation: writer.incarnation.clone(),
             clock_floor: time.wall,
             operation: None,
-            rows: plan.finish(),
+            rows,
         };
         ensure(!delta.rows.is_empty(), Code::DirectoryUnavailable)?;
         self.witness.append_at(&self.head(), delta, &root_id, true, time)?;

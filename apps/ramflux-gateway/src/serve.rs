@@ -34,6 +34,7 @@ pub(crate) struct GatewayListenerContext {
     pub(crate) frame_budget: Arc<ramflux_transport::InboundFrameBudget>,
 }
 
+#[allow(clippy::too_many_lines, reason = "gateway QUIC and mesh listener setup")]
 pub(crate) fn serve_gateway_quic(
     config: &ramflux_node_core::NodeServiceConfig,
     router: RouterMeshClient,
@@ -676,6 +677,18 @@ async fn handle_gateway_forward_mesh_request(
             return crate::send_authority::read(accepted, peer_spiffe_uri, reads).await;
         }
         accepted.write_text_response(503, "call authority unavailable").await?;
+        return Ok(());
+    }
+    if accepted.request.method == "POST" && crate::account_delete::is_path(&accepted.request.path) {
+        if let Some(federated_deliver) = federated_deliver {
+            return crate::account_delete::handle_mesh(
+                accepted,
+                peer_spiffe_uri,
+                &federated_deliver.quic,
+            )
+            .await;
+        }
+        accepted.write_text_response(503, "session purge unavailable").await?;
         return Ok(());
     }
     if accepted.request.method == "POST"

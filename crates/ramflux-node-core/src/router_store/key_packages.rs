@@ -319,6 +319,9 @@ impl RouterRedbStore {
         let Some(device) = device_key(anchor, device_id) else {
             return Ok(KeyPackagePublishOutcome::Refused { code: KeyPackageRefusal::BadDevice });
         };
+        if self.is_account_deleted_in_db(anchor)? {
+            return Ok(KeyPackagePublishOutcome::Refused { code: KeyPackageRefusal::BadDevice });
+        }
         if request.one_time.len() > PUBLISH_ONE_TIME_MAX
             || (request.one_time.is_empty() && request.last_resort.is_none())
         {
@@ -403,7 +406,7 @@ impl RouterRedbStore {
         anchor: &str,
         now: u64,
     ) -> Result<KeyPackageFetchResponse, NodeCoreError> {
-        if anchor.len() != ANCHOR_BYTES {
+        if anchor.len() != ANCHOR_BYTES || self.is_account_deleted_in_db(anchor)? {
             return Ok(KeyPackageFetchResponse::default());
         }
         let txn = self.begin_write()?;

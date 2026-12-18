@@ -8,12 +8,13 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use ramflux_protocol::{
     MAX_SAFE_JSON_INTEGER, PrincipalKind,
     custody::{
-        BranchCertificate, CustodyKind, DeviceRef, DeviceSet, Envelope,
-        GENESIS_BRANCH_CAPABILITIES, HYBRID_PUBLIC_KEY_BYTES, HYBRID_SIGNATURE_BYTES,
-        LayerDeclaration, MASTER_SCOPES, MAX_ACTIVE_DEVICES, MAX_BRANCH_LEASE_SECONDS,
-        MAX_LAYER_DECLARATION_VALIDITY_SECONDS, MAX_MESSAGE_LAYER, MAX_RECORD_BYTES, MAX_ROSTER,
-        MESSAGE_LAYER_FLOOR, MasterCertificate, MigrationState, SignedLayerDeclaration,
-        decode_epoch, encode_epoch, object_hash, section_hashes, signing_bytes,
+        BranchCertificate, CAPABILITY_MOBILE_ACCOUNT_DELETE, CustodyKind, DeviceRef, DeviceSet,
+        Envelope, HYBRID_PUBLIC_KEY_BYTES, HYBRID_SIGNATURE_BYTES, LayerDeclaration, MASTER_SCOPES,
+        MAX_ACTIVE_DEVICES, MAX_BRANCH_LEASE_SECONDS, MAX_LAYER_DECLARATION_VALIDITY_SECONDS,
+        MAX_MESSAGE_LAYER, MAX_RECORD_BYTES, MAX_ROSTER, MESSAGE_LAYER_FLOOR,
+        MOBILE_PRIMARY_BRANCH_CAPABILITIES, MasterCertificate, MigrationState,
+        SignedLayerDeclaration, decode_epoch, encode_epoch, object_hash, section_hashes,
+        signing_bytes,
     },
     domain,
 };
@@ -187,9 +188,12 @@ pub(super) fn branch_body(body: &BranchCertificate) -> Result<(), CryptoError> {
         return Err(reject("branch lease exceeds 30 days"));
     }
     if body.capabilities.is_empty()
-        || body.capabilities.len() > GENESIS_BRANCH_CAPABILITIES.len()
+        || body.capabilities.len() > MOBILE_PRIMARY_BRANCH_CAPABILITIES.len()
         || !body.capabilities.windows(2).all(|pair| pair[0] < pair[1])
-        || body.capabilities.iter().any(|cap| !GENESIS_BRANCH_CAPABILITIES.contains(&cap.as_str()))
+        || body
+            .capabilities
+            .iter()
+            .any(|cap| !MOBILE_PRIMARY_BRANCH_CAPABILITIES.contains(&cap.as_str()))
     {
         return Err(reject("invalid custody branch capabilities"));
     }
@@ -290,6 +294,14 @@ fn roster(body: &DeviceSet) -> Result<(), CryptoError> {
                     || b.branch_signing_public_key == cert.self_signing_public_key
                 {
                     return Err(reject("custody branch binding mismatch"));
+                }
+                if b.capabilities.iter().any(|c| c == CAPABILITY_MOBILE_ACCOUNT_DELETE)
+                    && (body.principal_kind != PrincipalKind::Human
+                        || b.device_id != cert.primary_device_ref.device_id
+                        || b.device_epoch != cert.primary_device_ref.device_epoch
+                        || cert.primary_device_ref.account_anchor != body.account_anchor)
+                {
+                    return Err(reject("forbidden secondary capability mobile_account_delete"));
                 }
                 signature(&signer, domain::CUSTODY_BRANCH_CERTIFICATE, branch)?;
                 if let Some(declaration) = &device.message_layer {

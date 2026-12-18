@@ -24,6 +24,14 @@ pub const REGISTER_AUTHORIZATION_SCHEMA: &str = "ramflux.agent.register_authoriz
 pub const AGENT_REGISTER_VERSION: u32 = 1;
 /// Upper bound on a plan's or decision's validity window (the 300 second ceremony lifetime).
 pub const REGISTER_TTL_SECONDS: u64 = 300;
+/// Capability authorizing mobile-only cryptographic account deletion issuance.
+pub const CAPABILITY_MOBILE_ACCOUNT_DELETE: &str = "mobile_account_delete";
+/// Primary mobile device capabilities (iOS / Android human primary only).
+pub const MOBILE_PRIMARY_BRANCH_CAPABILITIES: [&str; 6] =
+    ["call", "group", "message", "mobile_account_delete", "register", "sync"];
+/// Linked companion / secondary device capabilities (Desktop, Web, secondary mobile/tablet).
+pub const LINKED_SECONDARY_BRANCH_CAPABILITIES: [&str; 5] =
+    ["call", "group", "message", "register", "sync"];
 /// Native branch capabilities at genesis, also the default for a user's own new device
 /// (`rf pairing begin`, `rf transfer begin`); agent creation never widens them.
 pub const GENESIS_BRANCH_CAPABILITIES: [&str; 5] = ["call", "group", "message", "register", "sync"];

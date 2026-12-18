@@ -12,8 +12,9 @@ use ramflux_protocol::{
     DeviceSetStatus, PrincipalKind,
     custody::{
         BranchCertificate, CustodyKind, Device, DeviceRef, DeviceSet, Envelope,
-        GENESIS_BRANCH_CAPABILITIES, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS, MasterCertificate,
-        MigrationState, Profile, SectionHashes, encode_epoch, object_hash,
+        GENESIS_BRANCH_CAPABILITIES, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS,
+        MOBILE_PRIMARY_BRANCH_CAPABILITIES, MasterCertificate, MigrationState, Profile,
+        SectionHashes, encode_epoch, object_hash,
     },
     domain, encode_base64url,
 };
@@ -64,6 +65,50 @@ pub fn create_genesis(
     agreement: &X25519KeyPair,
     input: GenesisInput,
 ) -> Result<Envelope<DeviceSet>, CryptoError> {
+    create_genesis_with_capabilities(
+        master,
+        primary,
+        branch,
+        agreement,
+        input,
+        &GENESIS_BRANCH_CAPABILITIES,
+    )
+}
+
+/// Build the complete native first record for a mobile human primary (`iOS` / `Android`),
+/// minting [`MOBILE_PRIMARY_BRANCH_CAPABILITIES`] (which includes `"mobile_account_delete"`).
+///
+/// # Errors
+/// Rejects non-human principals, external human custodians, invalid metadata, reused keys,
+/// wrong native key epochs, or canonicalization failures.
+pub fn create_mobile_primary_genesis(
+    master: &MasterKey,
+    primary: &SelfSigningKey,
+    branch: &DeviceBranch,
+    agreement: &X25519KeyPair,
+    input: GenesisInput,
+) -> Result<Envelope<DeviceSet>, CryptoError> {
+    if input.principal_kind != PrincipalKind::Human || input.external_human_primary.is_some() {
+        return Err(super::validate::reject("mobile primary genesis requires local human custody"));
+    }
+    create_genesis_with_capabilities(
+        master,
+        primary,
+        branch,
+        agreement,
+        input,
+        &MOBILE_PRIMARY_BRANCH_CAPABILITIES,
+    )
+}
+
+fn create_genesis_with_capabilities(
+    master: &MasterKey,
+    primary: &SelfSigningKey,
+    branch: &DeviceBranch,
+    agreement: &X25519KeyPair,
+    input: GenesisInput,
+    capabilities: &[&str],
+) -> Result<Envelope<DeviceSet>, CryptoError> {
     if branch.device_epoch != 1 {
         return Err(super::validate::reject("native first device must use epoch one"));
     }
@@ -92,7 +137,7 @@ pub fn create_genesis(
         branch_signing_public_key: branch.hybrid_public_key()?,
         agreement_public_key: encode_base64url(agreement.public),
         branch_cert_id: input.branch_cert_id,
-        branch_capabilities: GENESIS_BRANCH_CAPABILITIES.into_iter().map(str::to_owned).collect(),
+        branch_capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
         issued_at: input.issued_at,
         branch_not_before: input.issued_at,
         branch_expires_at,

@@ -709,6 +709,9 @@ impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> 
         let record = match &action {
             CustodyProofAction::Publish { publication }
             | CustodyProofAction::AgentPublish { publication, .. } => &publication.record,
+            CustodyProofAction::AccountDelete { authorization } => {
+                &authorization.custody_publication.record
+            }
             _ => self.account.record(),
         };
         if record.body.account_anchor != self.device.account_anchor {
@@ -861,6 +864,9 @@ pub(super) async fn exchange<S: ramflux_transport::GatewaySessionTransport + ?Si
                     }
                     CustodyClientFrame::Request { .. } => ("request", "session"),
                     CustodyClientFrame::GatewayHandoff { .. } => ("handoff", "session"),
+                    CustodyClientFrame::DeleteAccount { .. } => {
+                        ("delete_account", "account_delete")
+                    }
                 };
                 tracing::warn!(phase, action, refusal = ?code, "custody request refused");
             }
@@ -894,6 +900,8 @@ fn proof_action_name(action: &CustodyProofAction) -> &'static str {
         CustodyProofAction::RegisterUpdate { .. } => "register_update",
         CustodyProofAction::AgentPublish { .. } => "agent_publish",
         CustodyProofAction::AgentRetire { .. } => "agent_retire",
+        CustodyProofAction::AccountDelete { .. } => "account_delete",
+        CustodyProofAction::SelfRevokeBranch => "self_revoke_branch",
     }
 }
 

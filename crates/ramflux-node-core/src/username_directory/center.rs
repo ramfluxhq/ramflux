@@ -14,6 +14,7 @@ use ramflux_protocol::username_directory::{self as w, DirectoryCode as Code};
 pub struct DirectoryAuthority {
     pub(super) witness: CheckpointWitness,
     pub(super) fence: ServingFence,
+    pub(super) delete_hold_seconds: u64,
 }
 
 impl DirectoryAuthority {
@@ -21,7 +22,23 @@ impl DirectoryAuthority {
     /// # Errors
     /// Refuses unavailable boot randomness. Every restart creates a new fenced boot identity.
     pub fn new(witness: CheckpointWitness) -> Result<Self> {
-        Ok(Self { fence: ServingFence::new(witness.head().generation)?, witness })
+        Ok(Self {
+            fence: ServingFence::new(witness.head().generation)?,
+            witness,
+            delete_hold_seconds: super::DEFAULT_DELETE_HOLD_SECONDS,
+        })
+    }
+
+    /// Override the username hold duration applied on account deletion.
+    /// # Errors
+    /// Refuses zero or out-of-range durations.
+    pub fn set_delete_hold_seconds(&mut self, seconds: u64) -> Result<()> {
+        super::require(
+            (1..=super::MAX_DELETE_HOLD_SECONDS).contains(&seconds),
+            "delete_hold_seconds",
+        )?;
+        self.delete_hold_seconds = seconds;
+        Ok(())
     }
 
     #[must_use]
@@ -65,6 +82,7 @@ impl DirectoryAuthority {
     /// not a home/SDK ACK; the primary fsync and live publication gate are still mandatory.
     /// # Errors
     /// Refuses stale authority, signatures, profile substitutions, collisions, holds and quotas.
+    #[allow(clippy::too_many_lines, reason = "serialized witness mutation and hold enforcement")]
     pub fn mutate(
         &mut self,
         writer: &WriterIdentity,
@@ -118,18 +136,25 @@ impl DirectoryAuthority {
         }
         let current_profile = plan.root(&reporter.root)?.map(|row| row.profile);
         verify_profile(reporter, operation, profile, current_profile.as_ref())?;
+        let mut cleared_override_skeleton = None;
         let kind = match phase {
             MutationPhase::Reserve => {
                 let details = plan.detail_count(&reporter.root)?;
-                let held = operation
-                    .body
-                    .binding
-                    .as_ref()
-                    .map(|b| skeleton(&b.body.name))
-                    .transpose()?
-                    .map(|s| plan.held_skeleton(&s))
-                    .transpose()?
-                    .flatten();
+                let skel =
+                    operation.body.binding.as_ref().map(|b| skeleton(&b.body.name)).transpose()?;
+                let mut held =
+                    skel.as_deref().map(|s| plan.held_skeleton(s)).transpose()?.flatten();
+                if let Some(s) = skel.as_deref()
+                    && let Some(ov) = self.read_delete_hold_override(s)?
+                {
+                    if time.wall >= ov.effective_hold_until {
+                        Self::clear_expired_hold_in_plan(&mut plan, &ov)?;
+                        held = None;
+                        cleared_override_skeleton = Some(s.to_owned());
+                    } else if held.is_none() {
+                        held = Some(ov.hold_key);
+                    }
+                }
                 transitions::reserve(
                     &mut plan,
                     reporter,
@@ -172,6 +197,9 @@ impl DirectoryAuthority {
             time,
         )?;
         self.fence.advancing_head();
+        if let Some(skel) = cleared_override_skeleton {
+            self.remove_delete_hold_override(&skel, time)?;
+        }
         Ok(self.witness.head())
     }
 

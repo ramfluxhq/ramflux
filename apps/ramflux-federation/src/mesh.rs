@@ -378,6 +378,8 @@ pub(crate) fn mesh_body_cap(_method: &str, path: &str) -> usize {
         ramflux_node_core::ATTACHMENT_READER_REQUEST_MAX
     } else if path == ramflux_node_core::HOME_SUBMIT_FORWARD_PATH {
         ramflux_node_core::HOME_SUBMIT_FORWARD_MAX_BYTES
+    } else if path == ramflux_node_core::FEDERATION_ACCOUNT_DELETE_PATH {
+        ramflux_node_core::MAX_FEDERATION_ACCOUNT_DELETE_BYTES
     } else if path == ramflux_node_core::DM_ORDER_FORWARD_PATH
         || path == ramflux_node_core::DM_ORDER_PEER_PATH
     {
@@ -436,6 +438,7 @@ fn read_mesh_request(
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "central TCP mesh route dispatch table")]
 pub(crate) fn handle_mesh_request(
     stream: &mut ramflux_transport::MeshTlsServerStream,
     context: &MeshServerContext,
@@ -517,6 +520,11 @@ pub(crate) fn handle_mesh_request(
         }
         ("POST", ramflux_node_core::HOME_SUBMIT_FORWARD_PATH) => {
             handle_home_submit_forward(stream, &request.body, peer_spiffe_uri, context)?;
+        }
+        ("POST", ramflux_node_core::FEDERATION_ACCOUNT_DELETE_PATH) => {
+            let response = crate::account_delete::decode_and_execute(&request.body)?;
+            ramflux_transport::write_mesh_json_response(stream, "200 OK", &response)
+                .map_err(|error| mesh_transport_error(&error))?;
         }
         ("POST", ramflux_node_core::DM_ORDER_FORWARD_PATH) => {
             handle_dm_order_forward(stream, &request.body, context)?;
@@ -1119,6 +1127,7 @@ fn dispatch_mesh_request(
     Ok(receiver)
 }
 
+#[allow(clippy::too_many_lines, reason = "central QUIC mesh route dispatch table")]
 fn handle_federation_mesh_quic_request(
     request: &ramflux_transport::GatewayQuicRequest,
     auth: &AuthLevel,
@@ -1175,6 +1184,24 @@ fn handle_federation_mesh_quic_request(
                 }),
                 Err(error) => Ok(inbound_failure_response(&error)),
             }
+        }
+        ("POST", ramflux_node_core::FEDERATION_ACCOUNT_DELETE_PATH) => {
+            if peer_service_id != Some("ramflux-router") {
+                return Ok(text_quic_response(
+                    403,
+                    "account-delete requires same-node ramflux-router peer",
+                ));
+            }
+            let raw = serde_json::to_vec(&request.body).map_err(|source| {
+                ramflux_node_core::NodeCoreError::ItestJson(source.to_string())
+            })?;
+            let response = crate::account_delete::decode_and_execute(&raw)?;
+            Ok(ramflux_transport::GatewayQuicResponse {
+                status: 200,
+                body: serde_json::to_value(response).map_err(|source| {
+                    ramflux_node_core::NodeCoreError::ItestJson(source.to_string())
+                })?,
+            })
         }
         ("POST", RETENTION_GC_SWEEP_PATH) => {
             if peer_service_id != Some("ramflux-retention") {

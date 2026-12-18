@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
+mod account_delete;
 mod admin_http;
 mod attachment_reader;
 mod attachment_renewal;
@@ -78,6 +79,7 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "startup coordinates federation runtime services")]
 fn run_service(service: &'static str) -> Result<(), ramflux_node_core::NodeCoreError> {
     ramflux_node_core::home_migration_enabled()?;
     ramflux_node_core::device_pairing_enabled()?;

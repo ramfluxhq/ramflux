@@ -102,6 +102,9 @@ pub enum AttachmentCall {
     },
     /// One signed `AttachmentRetirement` (RFR1 canonical bytes plus signature).
     Retire { retirement: WireBytes, signature: WireBytes },
+    /// Same-node `ramflux-router` internal wipe of all reservations, owner totals, and scoped
+    /// grants owned by deleted accounts (and cascaded retired child agent anchors).
+    RetireOwners { account_anchors: Vec<String> },
 }
 
 /// Client to gateway, on an authenticated session.

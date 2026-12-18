@@ -706,3 +706,90 @@ fn rejected() -> NodeCoreError {
 fn redb_error(error: impl std::fmt::Display) -> NodeCoreError {
     NodeCoreError::Redb(error.to_string())
 }
+
+fn call_participant_matches(
+    participant: &str,
+    anchors: &std::collections::BTreeSet<&str>,
+    devices: &std::collections::BTreeSet<&str>,
+) -> bool {
+    if participant.is_empty() {
+        return false;
+    }
+    if devices.contains(participant) || anchors.contains(participant) {
+        return true;
+    }
+    ramflux_protocol::parse_qualified_device_id(participant)
+        .ok()
+        .flatten()
+        .is_some_and(|(root, _)| anchors.contains(root.as_str()))
+}
+
+impl GatewayRedbStore {
+    pub(super) fn purge_call_intents_in_tx(
+        &self,
+        tx: &redb::WriteTransaction,
+        anchors: &std::collections::BTreeSet<&str>,
+        devices: &std::collections::BTreeSet<&str>,
+    ) -> Result<(), NodeCoreError> {
+        use crate::send_authority::{AuthorityOrigin, AuthorityScope};
+        let mut to_remove = Vec::new();
+        if let Ok(table) = tx.open_table(CALL_INTENT) {
+            for entry in table.range("digest:"..).map_err(redb_error)? {
+                let (key, value) = entry.map_err(redb_error)?;
+                if !key.value().starts_with("digest:") {
+                    break;
+                }
+                if let Ok(row) =
+                    ramflux_protocol::custody::decode::<IntentRow>(value.value(), 512 * 1024)
+                    && [
+                        row.target_delivery_id.as_str(),
+                        row.source_identity.as_str(),
+                        row.sender_device.as_str(),
+                        row.target_device.as_str(),
+                    ]
+                    .into_iter()
+                    .any(|p| call_participant_matches(p, anchors, devices))
+                {
+                    to_remove.push(row);
+                }
+            }
+        }
+        if to_remove.is_empty() {
+            return Ok(());
+        }
+        let mut table = tx.open_table(CALL_INTENT).map_err(redb_error)?;
+        let mut due_table = tx.open_table(retention::DUE).map_err(redb_error)?;
+        for row in to_remove {
+            let mut keys = vec![
+                digest_key(&row.start_digest),
+                event_key(
+                    &row.source_identity,
+                    row.source_epoch,
+                    &row.source_event_id,
+                    &row.target_delivery_id,
+                ),
+                call_ref_key(&row.call_ref),
+            ];
+            if let Some(wake) = &row.wake_id {
+                keys.push(wake_key(wake));
+            }
+            keys.extend(row.silenced_envelopes.iter().cloned());
+            for k in &keys {
+                table.remove(k.as_str()).map_err(redb_error)?;
+            }
+            for due_at in [Some(row.expires_at), row.collect_after].into_iter().flatten() {
+                due_table.remove((due_at, row.start_digest.as_str())).map_err(redb_error)?;
+            }
+            let scope = AuthorityScope::Call { start_digest: row.start_digest.clone() };
+            if let Ok(Some(pending)) = AuthorityOrigin::pending(&self.db, &scope) {
+                let _ = AuthorityOrigin::retire(tx, &scope, &pending.mutation);
+            }
+            if let Ok(root) = authority::recipient_root(&row)
+                && let Ok(slot) = authority::call_slot(&root, &row.start_digest)
+            {
+                let _ = crate::send_authority::retire_origin_call_rows(tx, &root, &slot, &keys);
+            }
+        }
+        Ok(())
+    }
+}

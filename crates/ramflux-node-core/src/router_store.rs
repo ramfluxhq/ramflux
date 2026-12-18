@@ -32,6 +32,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 pub(crate) type DurableIngressSnapshot = (u64, [u8; 32], u64, (u64, u64), usize);
 
+pub mod account_delete;
+pub use account_delete::{
+    AccountDeleteCoordinator, AccountDeleteOutboxEntryV1, DELETED_ACCOUNT_TOMBSTONE_SCHEMA,
+    DeletedAccountTombstoneV1,
+};
 mod agent_publish;
 mod custody;
 mod custody_accounts;

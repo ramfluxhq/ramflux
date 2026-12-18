@@ -26,6 +26,7 @@ const HEALTHY_WINDOW: Duration = Duration::from_secs(30);
 const MAX_BYTES: usize = 4096;
 const FILE_MODE: u32 = 0o644;
 const MUTATE_PATH: &str = "/v1/usernames/mutate";
+const DELETE_ACCOUNT_PATH: &str = "/v1/accounts/delete";
 
 /// `(generation, lsn)` of a checkpoint head.
 type Position = (u64, u64);
@@ -77,6 +78,7 @@ struct Counts {
     names: u64,
     held_names: u64,
     directory_accounts: u64,
+    deleted_tombstones: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -144,7 +146,9 @@ impl Status {
     pub fn refused(&self, path: &str, code: DirectoryCode) {
         let Some(refusals) = &self.refusals else { return };
         let total = match code {
-            DirectoryCode::RateLimited if path == MUTATE_PATH => &refusals.mutate,
+            DirectoryCode::RateLimited if path == MUTATE_PATH || path == DELETE_ACCOUNT_PATH => {
+                &refusals.mutate
+            }
             DirectoryCode::RateLimited => &refusals.lookup,
             DirectoryCode::Capacity => &refusals.capacity,
             _ => return,
@@ -196,6 +200,7 @@ impl Status {
                 names: counts.active_names,
                 held_names: counts.held_names,
                 directory_accounts: counts.root_slots,
+                deleted_tombstones: counts.deleted_tombstones,
             }),
             quota_refusals: self.refusals.as_ref().map(|refusals| QuotaRefusals {
                 lookup: load(&refusals.lookup),

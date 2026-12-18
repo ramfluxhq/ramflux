@@ -8,7 +8,8 @@ use ramflux_protocol::{
     DeviceSetStatus, PrincipalKind,
     custody::{
         BranchCertificate, Device, DeviceRef, DeviceSet, Envelope, MAX_BRANCH_LEASE_SECONDS,
-        MigrationState, decode_epoch, encode_epoch, object_hash,
+        MOBILE_PRIMARY_BRANCH_CAPABILITIES, MigrationState, decode_epoch, encode_epoch,
+        object_hash,
     },
 };
 
@@ -74,10 +75,7 @@ pub fn recover_primary(
         principal_kind: previous.body.principal_kind,
         branch_signing_public_key: signing,
         agreement_identity_public_key: agreement_public,
-        capabilities: ["call", "group", "message", "register", "sync"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+        capabilities: MOBILE_PRIMARY_BRANCH_CAPABILITIES.into_iter().map(str::to_owned).collect(),
         not_before: input.issued_at,
         expires_at: input
             .issued_at

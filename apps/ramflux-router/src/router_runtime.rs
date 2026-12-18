@@ -707,6 +707,7 @@ impl RouterHandle {
                 .unwrap_or_else(|_| format!("https://{}", config.node_id));
             service = service.with_pairing_relay_if_enabled(secret.guarded_seed(), origin)?;
         }
+        service = crate::account_delete::attach(config, service)?;
         let Self::Tokio(runtime) = self;
         let service = Arc::new(service);
         runtime
@@ -742,6 +743,17 @@ impl RouterHandle {
     pub(crate) fn home_migration_enabled(&self) -> bool {
         let Self::Tokio(runtime) = self;
         runtime.custody.get().is_some_and(|service| service.home_migration_enabled())
+    }
+    pub(crate) fn account_delete_outbox_tick(
+        &self,
+        now: u64,
+        limit: usize,
+    ) -> anyhow::Result<usize> {
+        let Self::Tokio(runtime) = self;
+        let Some(service) = runtime.custody.get() else {
+            return Ok(0);
+        };
+        Ok(service.account_delete_outbox_tick(self.state(), self.store(), now, limit)?)
     }
     pub(crate) fn username_home_history(
         &self,

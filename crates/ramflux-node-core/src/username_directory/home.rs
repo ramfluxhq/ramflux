@@ -149,6 +149,39 @@ impl HomeDirectory {
         Ok(())
     }
 
+    /// Irreversibly cancel queued home outbox/due items and tombstone local home directory state.
+    /// # Errors
+    /// Refuses malformed roots, capacity exhaustion and unavailable durable storage.
+    pub fn abort_and_tombstone(&self, root: &str) -> Result<()> {
+        fixed(root)?;
+        let _serving = self.publication_guard()?;
+        let mut tx = self.db.begin_write().map_err(storage)?;
+        tx.set_durability(redb::Durability::Immediate).map_err(storage)?;
+        let mut roots = tx.open_table(ROOTS).map_err(storage)?;
+        let mut state = read_root(&roots, root)?.unwrap_or_default();
+        state.deleted = true;
+        state.suppressed = true;
+        state.binding_hash = None;
+        state.committed = None;
+        state.intent = None;
+        if roots.get(root).map_err(storage)?.is_none() {
+            ensure(roots.len().map_err(storage)? < 100_000, Code::Capacity)?;
+        }
+        put_root(&mut roots, root, &state)?;
+        drop(roots);
+        tx.open_table(META)
+            .map_err(storage)?
+            .remove(format!("preempted:{root}").as_str())
+            .map_err(storage)?;
+        if let Some(old) = tx.open_table(OUTBOX).map_err(storage)?.remove(root).map_err(storage)? {
+            let at: u64 = ramflux_protocol::custody::decode(old.value(), 32)
+                .map_err(|_| CheckpointError::Directory(Code::DirectoryUnavailable))?;
+            tx.open_table(DUE).map_err(storage)?.remove((at, root)).map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+        Ok(())
+    }
+
     /// # Errors
     /// Refuses corrupt/unavailable local floors; this is never positive currentness evidence.
     pub fn directory_epoch(&self, root: &str) -> Result<u64> {

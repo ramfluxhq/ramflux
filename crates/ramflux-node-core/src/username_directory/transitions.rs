@@ -494,3 +494,115 @@ pub(super) fn abort(
     plan.put_operation(&key, Some(row))?;
     plan.put_root(root_key, Some(root))
 }
+
+pub(super) struct AccountDeleteTransitionResult {
+    pub directory_epoch: u64,
+    pub vacated: Option<(w::HoldKey, String)>,
+}
+
+#[allow(clippy::too_many_lines, reason = "atomic root tombstone and hold transition")]
+pub(super) fn delete_account_root(
+    plan: &mut ImagePlan<'_>,
+    reporter: &VerifiedReporter,
+    operation_id_hash: String,
+    auth_hash: String,
+    tombstone_profile_hash: String,
+    now: u64,
+) -> Result<AccountDeleteTransitionResult> {
+    let key = &reporter.root;
+    if let Some(mut root) = plan.root(key)? {
+        ensure(!root.deleted, Code::AccountDeleted)?;
+        if root.node != reporter.home {
+            ensure(
+                reporter.history.records().iter().any(|e| e.record.home().0 == root.node),
+                Code::MigrationRequired,
+            )?;
+            let details = plan.detail_count(key)?;
+            for (metric, amount) in [
+                (w::Metric::RootSlots, 1_i64),
+                (w::Metric::ActiveNames, i64::from(root.name.is_some())),
+                (w::Metric::PendingOperations, i64::from(root.pending_operation_id.is_some())),
+                (
+                    w::Metric::OperationDetails,
+                    i64::try_from(details)
+                        .map_err(|_| CheckpointError::Directory(Code::Capacity))?,
+                ),
+            ] {
+                if amount == 0 {
+                    continue;
+                }
+                for (node, delta) in
+                    [(root.node.as_str(), -amount), (reporter.home.as_str(), amount)]
+                {
+                    let counter_key = w::CounterKey::Home { home: node.to_owned(), metric };
+                    let old = plan.counter(&counter_key)?.map_or(0, |v| v.value);
+                    let value = old
+                        .checked_add_signed(delta)
+                        .ok_or(CheckpointError::Directory(Code::DirectoryUnavailable))?;
+                    let row = w::CounterRow { value };
+                    w::encode(&w::Replacement::Counter {
+                        key: counter_key.clone(),
+                        old: None,
+                        new: Some(row.clone()),
+                    })
+                    .map_err(|_| CheckpointError::Directory(Code::Capacity))?;
+                    plan.put_counter(&counter_key, Some(row))?;
+                }
+            }
+            root.node.clone_from(&reporter.home);
+            plan.put_root(key, Some(root.clone()))?;
+        }
+        if let Some(pending) = root.pending_operation_id.clone() {
+            abort(plan, key, &pending, now)?;
+            root = plan.root(key)?.ok_or(CheckpointError::Directory(Code::DirectoryUnavailable))?;
+        }
+        prune_window(plan, key, &mut root, now)?;
+        let before_window = current_window(&root)?;
+        let vacated = if let Some(name) = root.name.clone() {
+            let skel = skeleton(&name)?;
+            relinquish(plan, &mut root, key, now)?;
+            Some((w::HoldKey { name, skeleton: skel }, root.node.clone()))
+        } else {
+            None
+        };
+        let next_epoch =
+            root.epoch.checked_add(1).ok_or(CheckpointError::Directory(Code::ClockUnsafe))?;
+        root.epoch = next_epoch;
+        if root.profile.version == 0 {
+            root.profile =
+                w::ProfileRef { version: 2, epoch: 1, hash: Some(tombstone_profile_hash) };
+        }
+        root.name = None;
+        root.current_binding = None;
+        root.binding_hash = None;
+        root.discoverable = false;
+        root.deleted = true;
+        root.pending_operation_id = None;
+        root.receipt_decision = Some(w::ReceiptDecision { committed_at: now });
+        root.last_operation_id = Some(operation_id_hash);
+        root.last_operation_hash = Some(auth_hash);
+        window_due(plan, key, before_window, current_window(&root)?)?;
+        plan.put_root(key, Some(root))?;
+        Ok(AccountDeleteTransitionResult { directory_epoch: next_epoch, vacated })
+    } else {
+        bump(plan, &reporter.home, w::Metric::RootSlots, 1)?;
+        let root = w::RootRow {
+            epoch: 1,
+            name: None,
+            node: reporter.home.clone(),
+            discoverable: false,
+            deleted: true,
+            profile: w::ProfileRef { version: 2, epoch: 1, hash: Some(tombstone_profile_hash) },
+            binding_hash: None,
+            current_binding: None,
+            receipt_decision: Some(w::ReceiptDecision { committed_at: now }),
+            last_operation_id: Some(operation_id_hash),
+            last_operation_hash: Some(auth_hash),
+            pending_operation_id: None,
+            changes: Vec::new(),
+            hold_deadlines: Vec::new(),
+        };
+        plan.put_root(key, Some(root))?;
+        Ok(AccountDeleteTransitionResult { directory_epoch: 1, vacated: None })
+    }
+}

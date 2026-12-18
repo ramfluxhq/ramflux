@@ -68,6 +68,8 @@ pub enum NodeCoreError {
     HomeMigration(ramflux_protocol::home_migration::Refusal),
     #[error("custody publication base changed")]
     CustodyHeadChanged,
+    #[error("account_deleted")]
+    AccountDeleted,
     #[error("custody authority conflict fenced: {alert:?}")]
     CustodyConflict { alert: Box<ramflux_crypto::custody::CustodyConflictAlert> },
     #[error("source authority refused: {reason_code:?}")]

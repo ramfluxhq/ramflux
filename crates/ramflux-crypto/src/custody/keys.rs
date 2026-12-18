@@ -58,6 +58,9 @@ impl MasterKey {
     pub fn public_key(&self) -> String {
         self.0.public_key_base64url()
     }
+    pub(super) const fn hybrid_key(&self) -> &HybridSigningKey {
+        &self.0
+    }
     /// Sign one directory binding during an explicit offline-master ceremony.
     /// # Errors
     /// Rejects invalid grammar and a commitment unrelated to this master.

@@ -14,7 +14,7 @@ use ramflux_transport::MeshQuicAcceptedRequest;
 
 /// Shared gateway context for handling inbound federated delivery notifications.
 pub(crate) struct Context {
-    quic: crate::GatewayQuicContext,
+    pub(crate) quic: crate::GatewayQuicContext,
 }
 
 impl Context {

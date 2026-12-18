@@ -9,8 +9,10 @@ compile_error!("durability-test-hooks must not be enabled in a production build"
 #[cfg(all(feature = "itest-http", any(ramflux_production, ramflux_release_profile)))]
 compile_error!("itest-http must not be enabled in release or production builds");
 
+mod account_delete_mesh;
 mod attachment_reader;
 mod attachment_wire;
+pub use account_delete_mesh::*;
 pub use attachment_reader::*;
 mod authority_refusal;
 pub mod call_signal_trace;
@@ -236,7 +238,9 @@ pub use router_store::key_packages::{
 };
 pub use router_store::publication;
 pub use router_store::{
-    CustodyPublicationBudgetRow, IdentityJournalDiscardReport, RouterRedbStore, SubmissionLease,
+    AccountDeleteCoordinator, AccountDeleteOutboxEntryV1, CustodyPublicationBudgetRow,
+    DELETED_ACCOUNT_TOMBSTONE_SCHEMA, DeletedAccountTombstoneV1, IdentityJournalDiscardReport,
+    RouterRedbStore, SubmissionLease,
 };
 pub use router_wal::*;
 pub use service_signing::*;

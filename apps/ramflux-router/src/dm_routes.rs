@@ -64,6 +64,11 @@ fn dm_order(body: &[u8], router: &RouterHandle, now: u64) -> anyhow::Result<Mesh
     let Ok(call) = ramflux_protocol::parse_i_json::<DmOrderCall>(body) else {
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
+    if router.state().is_custody_anchor_deleted(&call.anchor)
+        || dm_op_touches_deleted_anchor(router, &call.op)
+    {
+        return Ok(refusal("410 Gone", "account_deleted"));
+    }
     let Some(target) = call.orderer_node.filter(|node| node != router.node_id()) else {
         if !owns_group(router, &call.op) {
             return reply(&not_orderer());
@@ -110,10 +115,23 @@ fn owns_group(router: &RouterHandle, op: &DmOrderOp) -> bool {
     owner.is_none_or(|anchor| router.state().homes_anchor(anchor))
 }
 
+fn dm_op_touches_deleted_anchor(router: &RouterHandle, op: &DmOrderOp) -> bool {
+    if let DmOrderOp::Submit(submit) = op {
+        submit.anchors.iter().any(|anchor| router.state().is_custody_anchor_deleted(anchor))
+    } else {
+        false
+    }
+}
+
 fn dm_order_inbound(body: &[u8], router: &RouterHandle, now: u64) -> anyhow::Result<MeshResponse> {
     let Ok(call) = ramflux_protocol::parse_i_json::<DmOrderInbound>(body) else {
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
+    if router.state().is_custody_anchor_deleted(&call.anchor)
+        || dm_op_touches_deleted_anchor(router, &call.op)
+    {
+        return Ok(refusal("410 Gone", "account_deleted"));
+    }
     if !owns_group(router, &call.op) {
         return reply(&not_orderer());
     }
@@ -151,6 +169,9 @@ fn key_package_publish(
     let Ok(call) = ramflux_protocol::parse_i_json::<KeyPackagePublishCall>(body) else {
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
+    if router.state().is_custody_anchor_deleted(&call.anchor) {
+        return Ok(refusal("410 Gone", "account_deleted"));
+    }
     reply(&router.store().key_package_publish(&call.anchor, &call.device_id, &call.request, now)?)
 }
 
@@ -162,6 +183,9 @@ fn key_package_status(
     let Ok(call) = ramflux_protocol::parse_i_json::<KeyPackageStatusCall>(body) else {
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
+    if router.state().is_custody_anchor_deleted(&call.anchor) {
+        return Ok(refusal("410 Gone", "account_deleted"));
+    }
     reply(&router.store().key_package_status(&call.anchor, &call.device_id, now)?)
 }
 
@@ -174,6 +198,9 @@ fn key_package_fetch(
     let Ok(call) = ramflux_protocol::parse_i_json::<KeyPackageFetchCall>(body) else {
         return Ok(refusal("400 Bad Request", "request rejected"));
     };
+    if router.state().is_custody_anchor_deleted(&call.anchor) {
+        return Ok(refusal("410 Gone", "account_deleted"));
+    }
     // Only the gateway authenticates a requester; the public endpoint limits its own addresses.
     let requester = (peer_service_id == GATEWAY).then_some(call.requester.as_deref()).flatten();
     if let Err(retry_after) = router.key_package_limits().admit(None, requester, now) {

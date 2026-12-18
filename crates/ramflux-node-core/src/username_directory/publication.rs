@@ -16,6 +16,21 @@ use ramflux_protocol::username_directory::{self as w, DirectoryCode as Code};
 pub enum AuthorityResponse {
     Receipt {
         receipt: Box<w::DirectoryReceipt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deleted: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deleted_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        witness_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_active: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_until: Option<u64>,
+    },
+    AccountDeleted {
+        receipt: Box<ramflux_protocol::custody::CentralAccountDeleteReceiptV1>,
     },
     Resolved {
         resolve: Box<w::DirectoryResolve>,
@@ -199,6 +214,7 @@ impl DirectoryAuthority {
         )
     }
 
+    #[allow(clippy::too_many_lines, reason = "fenced witness response assembly")]
     fn build_response(
         &self,
         call: &ServingCall,
@@ -211,7 +227,15 @@ impl DirectoryAuthority {
                 ensure(operation.body.principal_commitment == call.root, Code::OwnershipMismatch)?;
                 let receipt =
                     self.operation_receipt(&call.root, &operation.body.operation_id, signer, now)?;
-                Ok(AuthorityResponse::Receipt { receipt: Box::new(receipt) })
+                Ok(AuthorityResponse::Receipt {
+                    receipt: Box::new(receipt),
+                    deleted: None,
+                    deleted_at: None,
+                    directory_epoch: None,
+                    witness_seq: None,
+                    hold_active: None,
+                    hold_until: None,
+                })
             }
             DirectoryRequest::Status { operation_id } => {
                 let receipt = if let Some(operation) = operation_id {
@@ -219,7 +243,76 @@ impl DirectoryAuthority {
                 } else {
                     crypto::sign_receipt(signer, &center, self.receipt_body(&call.root, now)?)?
                 };
-                Ok(AuthorityResponse::Receipt { receipt: Box::new(receipt) })
+                if operation_id.is_none()
+                    && let Some(root) = self.current_root(&call.root)?
+                    && root.deleted
+                {
+                    let meta = self.read_delete_meta(&call.root)?;
+                    let deleted_at = meta
+                        .as_ref()
+                        .map(|m| m.deleted_at)
+                        .or_else(|| root.receipt_decision.map(|d| d.committed_at));
+                    let witness_seq =
+                        meta.as_ref().map_or_else(|| self.head().lsn, |m| m.witness_seq);
+                    let hold_until = meta
+                        .as_ref()
+                        .and_then(|m| m.cooldown_until)
+                        .or_else(|| root.hold_deadlines.last().copied());
+                    let hold_active = hold_until.is_some_and(|until| now < until);
+                    return Ok(AuthorityResponse::Receipt {
+                        receipt: Box::new(receipt),
+                        deleted: Some(true),
+                        deleted_at,
+                        directory_epoch: Some(root.epoch),
+                        witness_seq: Some(witness_seq),
+                        hold_active: Some(hold_active),
+                        hold_until,
+                    });
+                }
+                Ok(AuthorityResponse::Receipt {
+                    receipt: Box::new(receipt),
+                    deleted: None,
+                    deleted_at: None,
+                    directory_epoch: None,
+                    witness_seq: None,
+                    hold_active: None,
+                    hold_until: None,
+                })
+            }
+            DirectoryRequest::DeleteAccount { authorization, .. } => {
+                ensure(
+                    authorization.body.account_anchor == call.root
+                        && authorization.body.home_node_id == call.home,
+                    Code::OwnershipMismatch,
+                )?;
+                let root = self
+                    .current_root(&call.root)?
+                    .ok_or(CheckpointError::Directory(Code::NotFound))?;
+                ensure(root.deleted, Code::DirectoryUnavailable)?;
+                let meta = self.read_delete_meta(&call.root)?;
+                let body = ramflux_protocol::custody::CentralAccountDeleteReceiptBodyV1 {
+                    centre_id: center.clone(),
+                    operation_id: meta.as_ref().map_or_else(
+                        || authorization.body.operation_id.clone(),
+                        |m| m.operation_id.clone(),
+                    ),
+                    account_anchor: call.root.clone(),
+                    directory_epoch: meta.as_ref().map_or(root.epoch, |m| m.directory_epoch),
+                    username_vacated: meta.as_ref().is_some_and(|m| m.username_vacated),
+                    cooldown_until: meta.as_ref().and_then(|m| m.cooldown_until),
+                    deleted_at: meta
+                        .as_ref()
+                        .map(|m| m.deleted_at)
+                        .or_else(|| root.receipt_decision.map(|d| d.committed_at))
+                        .unwrap_or(now),
+                    witness_seq: meta.as_ref().map_or_else(|| self.head().lsn, |m| m.witness_seq),
+                };
+                let key_id = format!("{center}-g{}", self.head().generation);
+                let delete_receipt = ramflux_crypto::custody::sign_central_account_delete_receipt(
+                    signer, key_id, body,
+                )
+                .map_err(|_| CheckpointError::Directory(Code::DirectoryUnavailable))?;
+                Ok(AuthorityResponse::AccountDeleted { receipt: Box::new(delete_receipt) })
             }
             DirectoryRequest::Resolve { name, nonce } => {
                 self.resolve_response(name, nonce, signer, now)

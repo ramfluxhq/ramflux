@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
+mod account_delete;
 mod attachment;
 mod attachment_renewal;
 mod call_intent;
@@ -96,6 +97,7 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "startup coordinates gateway runtime services")]
 fn run_service(service: &'static str) -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--health-check") {
         println!("{service}:healthy");

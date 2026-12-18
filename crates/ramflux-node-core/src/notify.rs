@@ -21,6 +21,11 @@ use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod account_delete;
+pub use account_delete::{
+    MAX_NOTIFY_ACCOUNT_DELETE_BYTES, NOTIFY_ACCOUNT_DELETE_PATH, NotifyAccountDeleteRequest,
+    NotifyAccountDeleteResponse,
+};
 mod bootstrap;
 mod delivery_gate;
 pub(crate) mod retention;

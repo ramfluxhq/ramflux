@@ -7,6 +7,7 @@ mod provider_issuance;
 mod provider_outcome;
 mod push_policy_source;
 use provider_issuance::SendBoundary;
+mod account_delete;
 mod central_handoff;
 mod delivery_loop;
 mod provider_payload;
@@ -17,9 +18,7 @@ mod send_authority;
 
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::Once;
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 #[cfg(feature = "itest-http")]
@@ -541,31 +540,32 @@ async fn handle_notify_mesh_quic_accepted_request(
     peer_identity: Option<String>,
 ) -> Result<(), ramflux_node_core::NodeCoreError> {
     if accepted.request.method == "POST" && send_authority::is_path(&accepted.request.path) {
-        let result =
-            if let (Some(identity), Some(bytes)) = (peer_identity, accepted.raw_body.clone()) {
-                match ingress.authority.admit(&identity) {
-                    Ok(admission) => {
-                        let path = accepted.request.path.clone();
-                        tokio::task::spawn_blocking(move || {
-                            ingress.authority.handle(
-                                &ingress.store,
-                                &identity,
-                                &path,
-                                &bytes,
-                                admission,
-                            )
-                        })
-                        .await
-                        .map_err(|e| ramflux_node_core::NodeCoreError::ItestHttp(e.to_string()))
-                        .and_then(|r| r)
-                    }
-                    Err(error) => Err(error),
+        let result = if let (Some(identity), Some(bytes)) =
+            (peer_identity, send_authority::request_bytes(&accepted))
+        {
+            match ingress.authority.admit(&identity) {
+                Ok(admission) => {
+                    let path = accepted.request.path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        ingress.authority.handle(
+                            &ingress.store,
+                            &identity,
+                            &path,
+                            &bytes,
+                            admission,
+                        )
+                    })
+                    .await
+                    .map_err(|e| ramflux_node_core::NodeCoreError::ItestHttp(e.to_string()))
+                    .and_then(|r| r)
                 }
-            } else {
-                Err(ramflux_node_core::NodeCoreError::Unauthorized(
-                    "authority RPC requires original bytes and mTLS identity".into(),
-                ))
-            };
+                Err(error) => Err(error),
+            }
+        } else {
+            Err(ramflux_node_core::NodeCoreError::Unauthorized(
+                "authority RPC requires original bytes and mTLS identity".into(),
+            ))
+        };
         return match result {
             Ok(value) => accepted
                 .write_json_response(200, &value)

@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_EVIDENCE_BYTES: usize = ramflux_protocol::home_migration::MAX_RESOLVE_BYTES
     + ramflux_protocol::custody::MAX_RECORD_BYTES
     + 16 * 1024;
-pub const MAX_REPORT_BYTES: usize = MAX_EVIDENCE_BYTES + 16 * 1024;
+pub const MAX_REPORT_BYTES: usize = MAX_EVIDENCE_BYTES
+    + ramflux_protocol::custody::MAX_ACCOUNT_DELETE_AUTHORIZATION_BYTES
+    + 16 * 1024;
 pub const REPORT_PROOF_DOMAIN: &str = "ramflux.identity.username_reporting_home.v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,10 @@ pub enum DirectoryRequest {
     Revalidate {
         request: wire::HomeRevalidateRequest,
     },
+    DeleteAccount {
+        authorization: Box<ramflux_protocol::custody::AccountDeleteAuthorizationV1>,
+        node_tombstone_committed_at: u64,
+    },
 }
 
 impl DirectoryRequest {
@@ -52,6 +58,7 @@ impl DirectoryRequest {
             Self::Status { .. } => "/v1/usernames/status",
             Self::Resolve { .. } => "/v1/usernames/resolve",
             Self::Revalidate { .. } => "/v1/usernames/revalidate",
+            Self::DeleteAccount { .. } => "/v1/accounts/delete",
         }
     }
 
@@ -77,6 +84,14 @@ impl DirectoryRequest {
             }
             Self::Revalidate { request } => {
                 wire::encode(request)?;
+            }
+            Self::DeleteAccount { authorization, node_tombstone_committed_at } => {
+                ramflux_protocol::custody::validate_account_delete_authorization(authorization)
+                    .map_err(|_| CheckpointError::Refused("delete_authorization"))?;
+                require(
+                    *node_tombstone_committed_at <= ramflux_protocol::MAX_SAFE_JSON_INTEGER,
+                    "delete_committed_at",
+                )?;
             }
         }
         Ok(())
@@ -190,6 +205,7 @@ pub fn sign_reporting_proof(
 /// enforce quotas, and retain the verified home-history floor in the same protected authority.
 /// # Errors
 /// Refuses wrong channel/audience/body, stale proofs, malformed history and nonterminal reporters.
+#[allow(clippy::too_many_lines, reason = "linear reporting proof and home chain verification")]
 pub fn verify_reporting_request(
     value: &ReportingRequest,
     channel: &ReportingChannel<'_>,
@@ -278,6 +294,13 @@ pub fn verify_reporting_request(
     if let DirectoryRequest::Revalidate { request } = &value.request {
         require(request.root == p.root, "revalidation_root")?;
     }
+    if let DirectoryRequest::DeleteAccount { authorization, .. } = &value.request {
+        require(
+            authorization.body.account_anchor == p.root
+                && authorization.body.home_node_id == p.home,
+            "delete_root_or_home",
+        )?;
+    }
     Ok(VerifiedReporter {
         root: p.root.clone(),
         home: p.home.clone(),
@@ -327,6 +350,7 @@ fn validate_proof(p: &ReportingProofBody) -> Result<()> {
                     | "/v1/usernames/status"
                     | "/v1/usernames/resolve"
                     | "/v1/usernames/revalidate"
+                    | "/v1/accounts/delete"
             ),
         "proof_endpoint",
     )

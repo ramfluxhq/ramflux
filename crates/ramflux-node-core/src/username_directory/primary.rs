@@ -7,7 +7,7 @@ use super::{
     canonical, cell, image::ImagePlan, put_head, read_head, require, reserve_file, storage,
 };
 use ramflux_protocol::username_directory as w;
-use redb::ReadableTable;
+use redb::{ReadableDatabase, ReadableTable};
 use std::path::Path;
 
 /// Global directory totals at the projection's head. They identify no account, name or home.
@@ -16,6 +16,7 @@ pub struct DirectoryCounts {
     pub active_names: u64,
     pub held_names: u64,
     pub root_slots: u64,
+    pub deleted_tombstones: u64,
 }
 
 pub struct PrimaryProjection {
@@ -41,6 +42,35 @@ impl PrimaryProjection {
         require(head.generation == writer.generation, "primary_generation")?;
         let mut tx = db.begin_write().map_err(storage)?;
         tx.set_durability(redb::Durability::Immediate).map_err(storage)?;
+        let need_tombstone_index = tx
+            .open_table(META)
+            .map_err(storage)?
+            .get("deleted_tombstones")
+            .map_err(storage)?
+            .is_none();
+        if need_tombstone_index {
+            let mut deleted_tombstones = 0_u64;
+            let image = tx.open_table(IMAGE).map_err(storage)?;
+            for entry in image.range(b"root\0".as_slice()..).map_err(storage)? {
+                let (key, value) = entry.map_err(storage)?;
+                if !key.value().starts_with(b"root\0") {
+                    break;
+                }
+                if let w::Replacement::Root { new: Some(row), .. } =
+                    w::decode::<w::Replacement>(value.value())?
+                    && row.deleted
+                {
+                    deleted_tombstones = deleted_tombstones
+                        .checked_add(1)
+                        .ok_or(CheckpointError::Refused("deleted_tombstones"))?;
+                }
+            }
+            drop(image);
+            tx.open_table(META)
+                .map_err(storage)?
+                .insert("deleted_tombstones", canonical(&deleted_tombstones)?.as_slice())
+                .map_err(storage)?;
+        }
         tx.open_table(META)
             .map_err(storage)?
             .insert("writer", canonical(&writer)?.as_slice())
@@ -324,10 +354,23 @@ impl PrimaryProjection {
         let total = |metric| -> Result<u64> {
             Ok(plan.counter(&w::CounterKey::Global { metric })?.map_or(0, |row| row.value))
         };
+        let deleted_tombstones = {
+            let tx = self.db.begin_read().map_err(storage)?;
+            let meta = tx.open_table(META).map_err(storage)?;
+            let value = meta.get("deleted_tombstones").map_err(storage)?;
+            value
+                .map(|v| {
+                    ramflux_protocol::custody::decode::<u64>(v.value(), 32)
+                        .map_err(|_| CheckpointError::Refused("deleted_tombstones"))
+                })
+                .transpose()?
+                .unwrap_or(0)
+        };
         Ok(DirectoryCounts {
             active_names: total(w::Metric::ActiveNames)?,
             held_names: total(w::Metric::HeldNames)?,
             root_slots: total(w::Metric::RootSlots)?,
+            deleted_tombstones,
         })
     }
 }

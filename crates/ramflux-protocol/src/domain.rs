@@ -222,7 +222,7 @@ pub const LG_ELECT_V1: &str = "rf-lg-elect-v1";
 /// Large-group session open (`rf-lg-open-v1`) tag.
 pub const LG_OPEN_V1: &str = "rf-lg-open-v1";
 
-pub const ALL: [&str; 178] = [
+pub const ALL: [&str; 181] = [
     EVENT,
     TASK_EVENT,
     ENVELOPE,
@@ -401,6 +401,9 @@ pub const ALL: [&str; 178] = [
     CUSTODY_HYBRID_SIG_MLDSA65,
     CUSTODY_HYBRID_SIG_PK_BIND,
     CUSTODY_HYBRID_SIG_MSG,
+    ACCOUNT_DELETE_AUTHORIZATION,
+    NODE_ACCOUNT_DELETE_RECEIPT,
+    CENTRAL_ACCOUNT_DELETE_RECEIPT,
 ];
 
 pub const USERNAME_BINDING: &str = "ramflux.identity.username_binding.v1";
@@ -418,6 +421,13 @@ pub const AVATAR_CONTENT: &str = "ramflux.identity.avatar_content.v1";
 pub const AGENT_PROFILE: &str = "ramflux.agent.profile.v1";
 /// Complete signed agent metadata envelope digest.
 pub const AGENT_PROFILE_HASH: &str = "ramflux.agent.profile.hash.v1";
+
+/// Dual-signed mobile-only self-service account deletion authorization.
+pub const ACCOUNT_DELETE_AUTHORIZATION: &str = "ramflux.account_delete.authorization.v1";
+/// Home node Ed25519 receipt confirming local 7-service account tombstone and wipe.
+pub const NODE_ACCOUNT_DELETE_RECEIPT: &str = "ramflux.node.account_delete_receipt.v1";
+/// Central username directory Ed25519 receipt confirming username vacation and root tombstone.
+pub const CENTRAL_ACCOUNT_DELETE_RECEIPT: &str = "ramflux.identity.account_delete_receipt.v1";
 
 #[cfg(test)]
 mod tests {

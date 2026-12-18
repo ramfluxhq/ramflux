@@ -202,6 +202,17 @@ impl PushQueue {
             self.retire();
         }
     }
+    pub(crate) async fn close_with_frame(&self, send: &GatewaySendHandle, frame_bytes: &[u8]) {
+        self.inner.retirement_requested.store(true, Ordering::Release);
+        if let Ok(mut sink) = tokio::time::timeout(Duration::from_secs(2), send.lock()).await {
+            self.retire();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), sink.send_frame(frame_bytes)).await;
+            let _ = sink.finish();
+        } else {
+            self.retire();
+        }
+    }
     pub(crate) fn not_pushed(&self, seq: u64) -> bool {
         if self.is_closed() || self.inner.retirement_requested.load(Ordering::Acquire) {
             return false;

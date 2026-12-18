@@ -944,6 +944,23 @@ impl PairingRelayStore {
             .ok()
             .map_or(0, |account| self.slots.values().filter(|slot| slot.account == account).count())
     }
+
+    /// Evict and zeroize all live pairing slots belonging to `account_anchor`.
+    pub fn evict_account(&mut self, account_anchor: &str) -> usize {
+        let Ok(account) = parse_id(account_anchor, "account_anchor") else {
+            return 0;
+        };
+        let ids: Vec<[u8; 32]> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| (slot.account == account).then_some(*id))
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            self.release_slot(id);
+        }
+        count
+    }
 }
 
 impl Drop for PairingRelayStore {

@@ -492,6 +492,14 @@ impl SendAuthorityStore {
                     .map_err(storage)?
                     .map_or_else(reservation::system_root, |(root, _)| root)
             }
+            AuthorityScope::Owner { target_delivery_id }
+                if self.origin_for_scope(scope)?.is_none()
+                    && matches!(record, AuthorityRecord::Owner { revoked: true, .. }) =>
+            {
+                ramflux_protocol::parse_qualified_device_id(target_delivery_id)
+                    .map_err(storage)?
+                    .map_or_else(reservation::system_root, |(root, _)| root)
+            }
             AuthorityScope::Credential { .. } => reservation::system_root(),
             _ => return Err(SendAuthorityError::Invalid.into()),
         };
@@ -532,6 +540,17 @@ impl SendAuthorityStore {
         tx.commit().map_err(storage)?;
         self.publish(scope, &committed, record)?;
         Ok(result)
+    }
+
+    pub(crate) fn evict_owner_cache(
+        &self,
+        target_delivery_id: &str,
+    ) -> Result<(), SendAuthorityError> {
+        let key = AuthorityScope::Owner { target_delivery_id: target_delivery_id.into() }.key()?;
+        let mut gate = self.gate.lock().map_err(storage)?;
+        gate.remove(&key);
+        gate.loading.remove(&key);
+        Ok(())
     }
 
     /// Final validation and the complete synchronous H2 issue are one indivisible operation.

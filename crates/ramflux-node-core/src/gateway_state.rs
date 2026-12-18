@@ -14,7 +14,10 @@ mod replay_gc;
 mod replay_journal;
 #[path = "gateway_session_overlay.rs"]
 mod session_overlay;
-pub use session_overlay::GatewaySessionCheckpoint;
+pub use session_overlay::{
+    GATEWAY_PURGE_SESSIONS_PATH, GatewayPurgeSessionsRequest, GatewayPurgeSessionsResponse,
+    GatewaySessionCheckpoint, MAX_GATEWAY_PURGE_SESSIONS_BYTES,
+};
 #[path = "gateway_pre_auth.rs"]
 mod pre_auth_state;
 #[path = "gateway_store_format.rs"]

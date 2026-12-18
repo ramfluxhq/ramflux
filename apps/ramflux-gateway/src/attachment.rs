@@ -104,6 +104,8 @@ fn oversize(call: &AttachmentCall) -> bool {
         AttachmentCall::ReaderAuthority { capability } => {
             capability.0.is_empty() || capability.0.len() > 8192
         }
+        // Internal router-to-relay call only; clients may never send it via the gateway.
+        AttachmentCall::RetireOwners { .. } => true,
     }
 }
 

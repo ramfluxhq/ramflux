@@ -21,7 +21,7 @@ impl HomeService {
             root,
             &directory::DirectoryRequest::Status { operation_id: query_id.clone() },
         )? {
-            directory::AuthorityResponse::Receipt { receipt } => {
+            directory::AuthorityResponse::Receipt { receipt, .. } => {
                 let center =
                     ramflux_crypto::verifying_key_from_base64url(&self.client.pin.public_key)?;
                 ramflux_crypto::username_directory::verify_receipt(
