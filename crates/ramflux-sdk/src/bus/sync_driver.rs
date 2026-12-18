@@ -629,6 +629,9 @@ fn hold_receive_error(
         return Ok(None);
     }
     let error = contact_capacity_refusal(error);
+    if matches!(error, SdkError::PairingCode("PublicationPending" | "Busy")) {
+        return Err(error);
+    }
     if matches!(error, SdkError::PairingCode("HeadChanged")) {
         return park_head_changed(account, engine, entry, key, &error, context.now);
     }

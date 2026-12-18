@@ -262,10 +262,36 @@ const PUBLISH_FRAME_ONE_TIME_MAX: usize = 16;
 ///
 /// # Errors
 /// Gateway failures other than the not-yet-available answer, a refused publish, minting errors.
+#[cfg(test)]
 pub(crate) async fn top_up<K: MlsKv>(
     access: &mut impl MlsFrameAccess,
     mls: &Mls<K>,
     now: u64,
+) -> Result<TopUpOutcome, SdkError> {
+    top_up_batched(access, mls, now, None).await
+}
+
+/// Ask the node what it holds and publish what the plan asks for on the active account's MLS
+/// runtime, coalescing each frame's `KeyPackage` mint savepoints into one `AccountDb` transaction.
+///
+/// # Errors
+/// Missing active account database, MLS runtime open failure, gateway failures other than the
+/// not-yet-available answer, a refused publish, or minting errors.
+pub(crate) async fn top_up_client(
+    client: &crate::RamfluxClient,
+    access: &mut impl MlsFrameAccess,
+    now: u64,
+) -> Result<TopUpOutcome, SdkError> {
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    top_up_batched(access, runtime.mls(), now, Some(client.account_db()?)).await
+}
+
+async fn top_up_batched<K: MlsKv>(
+    access: &mut impl MlsFrameAccess,
+    mls: &Mls<K>,
+    now: u64,
+    db: Option<&ramflux_storage::AccountDb>,
 ) -> Result<TopUpOutcome, SdkError> {
     let status = match access.key_package_status().await {
         Ok(status) => Some(status),
@@ -281,7 +307,11 @@ pub(crate) async fn top_up<K: MlsKv>(
     let mut last_status = None;
     while remaining > 0 || include_last_resort {
         let chunk = remaining.min(PUBLISH_FRAME_ONE_TIME_MAX);
-        let request = mint(mls, TopUpPlan { one_time: chunk, last_resort: include_last_resort })?;
+        let chunk_plan = TopUpPlan { one_time: chunk, last_resort: include_last_resort };
+        let request = match db {
+            Some(db) => db.join_write(|| mint(mls, chunk_plan))?,
+            None => mint(mls, chunk_plan)?,
+        };
         remaining -= chunk;
         include_last_resort = false;
         match access.publish_key_packages(request).await {

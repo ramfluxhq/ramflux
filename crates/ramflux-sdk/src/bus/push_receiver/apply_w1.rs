@@ -1181,6 +1181,7 @@ fn local_condition(error: &SdkError) -> bool {
                 | SdkError::CustodyVaultUnavailable
                 | SdkError::CustodyVault(_)
                 | SdkError::CustodyRandomUnavailable
+                | SdkError::PairingCode("PublicationPending" | "Busy")
                 | SdkError::LocalBusRefused { .. }
                 | SdkError::LocalBusPermissionDenied
                 | SdkError::PrxCall(_)

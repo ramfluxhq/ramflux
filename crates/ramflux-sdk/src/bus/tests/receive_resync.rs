@@ -51,7 +51,7 @@ async fn receive_resync_recovers_entry_overflow_without_subscribers() -> Case {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn receive_resync_recovers_byte_overflow_below_the_entry_cap() -> Case {
-    run(26, Some(384 * 1024), true).await
+    run(26, Some(448 * 1024), true).await
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Completion {
@@ -68,7 +68,7 @@ async fn resync_trigger_requests_entry_overflow_without_subscribers() -> Case {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn resync_trigger_requests_byte_overflow_below_the_entry_cap() -> Case {
-    run_mode(26, Some(384 * 1024), true, Completion::Trigger, Duration::ZERO).await
+    run_mode(26, Some(448 * 1024), true, Completion::Trigger, Duration::ZERO).await
 }
 async fn run(count: usize, frame_bytes: Option<usize>, subscribers: bool) -> Case {
     let queued = WallClock::now();
@@ -83,6 +83,32 @@ async fn run(count: usize, frame_bytes: Option<usize>, subscribers: bool) -> Cas
     result.map_err(|error| format!("{error}; queue={queue:?} guard_elapsed={work:?}").into())
 }
 async fn run_mode(
+    count: usize,
+    frame_bytes: Option<usize>,
+    subscribers: bool,
+    completion: Completion,
+    queue: Duration,
+) -> Case {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    std::thread::Builder::new().name("receive-resync".into()).stack_size(16 * 1024 * 1024).spawn(
+        move || {
+            let outcome: Result<(), String> = (|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                runtime
+                    .block_on(run_mode_inner(count, frame_bytes, subscribers, completion, queue))
+                    .map_err(|error| error.to_string())
+            })();
+            let _ = done_tx.send(outcome);
+        },
+    )?;
+    done_rx.await.map_err(|_| "receive-resync worker aborted")??;
+    Ok(())
+}
+
+async fn run_mode_inner(
     count: usize,
     frame_bytes: Option<usize>,
     subscribers: bool,
@@ -683,7 +709,8 @@ async fn entries(
                 )),
             }
         };
-        let (packet, _) = seal(&fixture.peer, &mut engine, &target, content, None, None).await?;
+        let (packet, _) =
+            Box::pin(seal(&fixture.peer, &mut engine, &target, content, None, None)).await?;
         let entry = GatewayInboxEntry {
             forwarded: false,
             inbox_seq: u64::try_from(index + 1)?,
@@ -699,7 +726,9 @@ async fn entries(
             )?,
         )?;
         let size = serde_json::to_vec(&GatewayServerFrame::Deliver { entry: entry.clone() })?.len();
-        assert!(size <= frame_bytes.unwrap_or(16 * 1024));
+        let default_cap = crate::bus::runtime_limits::SESSION_BUFFER_BYTES
+            / crate::bus::runtime_limits::SESSION_BUFFER;
+        assert!(size <= frame_bytes.unwrap_or(default_cap));
         let key =
             fixture.source.client.authenticated_committed_key(HeadUse::NewAuthorization, &entry)?;
         receipts.push(key);
