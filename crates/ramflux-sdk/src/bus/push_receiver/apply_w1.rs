@@ -554,11 +554,8 @@ fn retain_root(error: &SdkError) -> Option<&str> {
 fn directory_pending(error: &SdkError) -> bool {
     matches!(
         error,
-        SdkError::DirectoryAuthorityUnavailable { source, .. }
-            if !local_condition(source) && !local_refusal(source)
-    ) || matches!(
-        error,
-        SdkError::InboundPending(_)
+        SdkError::DirectoryAuthorityUnavailable { .. }
+            | SdkError::InboundPending(_)
             | SdkError::ReceiveSnapshotChanged
             | SdkError::SenderManifestRequired { .. }
             | SdkError::FreshHeadRequired { .. }

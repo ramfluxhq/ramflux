@@ -629,7 +629,7 @@ fn hold_receive_error(
         return Ok(None);
     }
     let error = contact_capacity_refusal(error);
-    if matches!(error.directory_source(), SdkError::PairingCode("PublicationPending" | "Busy")) {
+    if matches!(error, SdkError::PairingCode("PublicationPending" | "Busy")) {
         return Err(error);
     }
     if matches!(error, SdkError::PairingCode("HeadChanged")) {
