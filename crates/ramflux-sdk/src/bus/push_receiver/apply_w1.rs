@@ -554,8 +554,11 @@ fn retain_root(error: &SdkError) -> Option<&str> {
 fn directory_pending(error: &SdkError) -> bool {
     matches!(
         error,
-        SdkError::DirectoryAuthorityUnavailable { .. }
-            | SdkError::InboundPending(_)
+        SdkError::DirectoryAuthorityUnavailable { source, .. }
+            if !local_condition(source) && !local_refusal(source)
+    ) || matches!(
+        error,
+        SdkError::InboundPending(_)
             | SdkError::ReceiveSnapshotChanged
             | SdkError::SenderManifestRequired { .. }
             | SdkError::FreshHeadRequired { .. }
@@ -1181,6 +1184,7 @@ fn local_condition(error: &SdkError) -> bool {
                 | SdkError::CustodyVaultUnavailable
                 | SdkError::CustodyVault(_)
                 | SdkError::CustodyRandomUnavailable
+                | SdkError::PairingCode("PublicationPending" | "Busy")
                 | SdkError::LocalBusRefused { .. }
                 | SdkError::LocalBusPermissionDenied
                 | SdkError::PrxCall(_)

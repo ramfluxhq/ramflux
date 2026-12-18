@@ -574,7 +574,9 @@ async fn r6_real_preparation_charges_only_the_stalled_item_and_keeps_healthy_att
     let _guard = crate::bus::dispatch::task_transport::manifest_test_lock().lock().await;
     LocalSet::new()
         .run_until(Box::pin(async {
-            let fixture = Box::pin(Fixture::with_stalled("courier-independent-items-r6")).await?;
+            let fixture =
+                bounded(150, Box::pin(Fixture::with_stalled("courier-independent-items-r6")))
+                    .await?;
             real_time_watchdog(Box::pin(async move {
                 let healthy = carrier(&fixture.source, "healthy", "healthy-task")?;
                 let slow = carrier(&fixture.source, "stalled", "slow-task")?;
@@ -713,7 +715,7 @@ async fn r6_real_preparation_charges_only_the_stalled_item_and_keeps_healthy_att
 
 /// Wall-clock deadline for a whole real-component scenario, fixtures included: the scenario
 /// future is dropped on expiry, so its temporary directories go before the runner's kill window.
-async fn bounded(seconds: u64, scenario: impl Future<Output = Case>) -> Case {
+pub(super) async fn bounded<T>(seconds: u64, scenario: impl Future<Output = Case<T>>) -> Case<T> {
     tokio::time::timeout(Duration::from_secs(seconds), scenario)
         .await
         .map_err(|_| format!("scenario exceeded its {seconds} s deadline"))?

@@ -36,7 +36,9 @@ impl StageTiming {
 
 async fn timed_case(erase: bool) -> Case {
     let timing = StageTiming::new();
-    let rig = Box::pin(rig(&timing)).await?;
+    let rig = super::bounded(150, Box::pin(rig(&timing)))
+        .await
+        .map_err(|error| format!("{error}; {}", timing.context()))?;
     let result =
         crate::bus::connection_manager::tests::watchdog(Box::pin(case(erase, rig, &timing))).await;
     result.map_err(|error| format!("{error}; {}", timing.context()).into())

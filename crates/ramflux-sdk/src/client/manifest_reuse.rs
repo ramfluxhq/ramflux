@@ -60,6 +60,7 @@ struct Entry {
     head: Option<String>,
     verified_at: Instant,
     manifest: SdkDeviceManifestResponse,
+    agreed_dm_group: Option<(String, String)>,
 }
 
 impl Entry {
@@ -219,8 +220,47 @@ impl RamfluxClient {
         };
         let now = Instant::now();
         let verified_at = manifest.fetched_after.0.unwrap_or(now);
-        let entry = Entry { origin, head, verified_at, manifest: manifest.clone() };
+        let entry = Entry {
+            origin,
+            head,
+            verified_at,
+            manifest: manifest.clone(),
+            agreed_dm_group: None,
+        };
         self.manifest_reuse.borrow_mut().insert(root, entry, now);
+    }
+
+    /// True when the usable kept manifest of `root` already verified agreement with
+    /// `conversation` at the exact serialized MLS DM group fingerprint `fingerprint`.
+    pub(crate) fn manifest_agrees_with_dm_group(
+        &self,
+        root: &str,
+        conversation: &str,
+        fingerprint: &str,
+    ) -> bool {
+        let Ok(origin) = self.pinned_manifest_origin(root) else {
+            return false;
+        };
+        self.manifest_reuse.borrow().entries.get(root).is_some_and(|entry| {
+            entry.usable(&origin, Instant::now())
+                && entry
+                    .agreed_dm_group
+                    .as_ref()
+                    .is_some_and(|(conv, fp)| conv == conversation && fp == fingerprint)
+        })
+    }
+
+    /// Records that the currently kept manifest of `root` agrees with `conversation`
+    /// at the serialized MLS DM group fingerprint `fingerprint`.
+    pub(crate) fn note_manifest_agreed_dm_group(
+        &self,
+        root: &str,
+        conversation: &str,
+        fingerprint: String,
+    ) {
+        if let Some(entry) = self.manifest_reuse.borrow_mut().entries.get_mut(root) {
+            entry.agreed_dm_group = Some((conversation.to_owned(), fingerprint));
+        }
     }
 
     /// Drops the kept manifest of `root`.
@@ -261,6 +301,7 @@ pub(crate) fn refusal_names_device(error: &SdkError) -> bool {
     let code = crate::bus::io::local_bus_error_code(error);
     REFUSAL_CODES.contains(&code)
         || matches!(error, SdkError::LocalBus(reason) if reason.contains("not in verified manifest"))
+        || matches!(error, SdkError::InboundPending(reason) if reason == "MLS recipient awaits its Add")
 }
 
 /// True for a bus method that changes a contact or a device of the account.

@@ -71,8 +71,9 @@ async fn background_receive_redrives_a_due_contact_floor_behind_the_live_cursor(
     LocalSet::new().run_until(Box::pin(redrive_case())).await
 }
 async fn redrive_case() -> Case {
-    let mut fixture = Box::pin(Fixture::new("receive-backpressure-floor")).await?;
-    fixture.inbound().await?;
+    let mut fixture =
+        super::bounded(150, Box::pin(Fixture::new("receive-backpressure-floor"))).await?;
+    super::bounded(60, fixture.inbound()).await?;
     let now = now_unix_timestamp();
     let client = &fixture.source.client;
     client.persist_gateway_receive_cursor(&fixture.source.target_delivery_id, 100)?;
