@@ -220,13 +220,8 @@ impl RamfluxClient {
         };
         let now = Instant::now();
         let verified_at = manifest.fetched_after.0.unwrap_or(now);
-        let entry = Entry {
-            origin,
-            head,
-            verified_at,
-            manifest: manifest.clone(),
-            agreed_dm_group: None,
-        };
+        let entry =
+            Entry { origin, head, verified_at, manifest: manifest.clone(), agreed_dm_group: None };
         self.manifest_reuse.borrow_mut().insert(root, entry, now);
     }
 

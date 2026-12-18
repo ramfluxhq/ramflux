@@ -1069,9 +1069,7 @@ fn surface_manifest_disagrees_with_dm_group(
     peer_root: &str,
 ) -> Result<bool, SdkError> {
     let kv = crate::mls::SqlMlsKv::new(client.account_db()?.mls_kv());
-    let Some(state) =
-        crate::mls::order::ConvStore::new(&kv).get(conversation.as_bytes())?
-    else {
+    let Some(state) = crate::mls::order::ConvStore::new(&kv).get(conversation.as_bytes())? else {
         return Ok(false);
     };
     if state.removed {
