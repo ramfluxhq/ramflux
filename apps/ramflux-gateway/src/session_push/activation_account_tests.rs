@@ -172,9 +172,9 @@ impl Account {
         .len();
         anyhow::ensure!(base <= 30_000, "presealed frame exceeds padding target");
         envelope.ext.ext.insert("padding".into(), Value::String("x".repeat(30_000 - base)));
-        envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+        envelope.signed.signature = crate::ephemeral::handler_tests::sign_for_runtime(
+            runtime,
             &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?,
-            crate::ephemeral::handler_tests::signing_seed(runtime),
         );
         Ok(self.host.submit(envelope).await?)
     }

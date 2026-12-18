@@ -440,14 +440,14 @@ pub(super) fn install_expired_authority(path: &std::path::Path) -> Result {
             .ext
             .insert("source_root_commitment".into(), serde_json::json!(record.body.account_anchor));
         envelope.ext.ext.insert("source_device_authority".into(), serde_json::to_value(authority)?);
-        let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+        let branch =
+            ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
         envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
             &ramflux_protocol::envelope_sender_signed_bytes(envelope)?,
             &branch,
         );
-        ramflux_crypto::verify_canonical_signature(
-            &ramflux_protocol::envelope_sender_signed_bytes(envelope)?,
-            &envelope.signed.signature,
+        ramflux_protocol::verify_envelope_sender_signature(
+            envelope,
             &cert.branch_signing_public_key,
         )?;
         entries.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
