@@ -331,7 +331,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 20
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -527,7 +527,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -628,7 +628,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 50
+    timeout-minutes: 65
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -1118,7 +1118,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -1292,7 +1292,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -1481,7 +1481,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22

@@ -178,10 +178,15 @@ inherits = "release"
 panic = "unwind"
 
 # Dependencies are compiled with optimizations so crypto-heavy tests (Argon2id,
-# ChaCha, SQLite) run fast; workspace members stay at opt-level 0 and keep
-# debug assertions and overflow checks.
+# ChaCha, SQLite) run fast; line-table debuginfo preserves file:line backtraces
+# while avoiding multi-gigabyte DWARF/PDB variable-location sections on optimized
+# workspace test binaries.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 # `ml-dsa` is generic over `MlDsaParams` and monomorphizes inside these two
 # crates; optimize them in dev/test builds while preserving debug assertions
