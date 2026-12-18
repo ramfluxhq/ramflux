@@ -183,6 +183,15 @@ panic = "unwind"
 [profile.dev.package."*"]
 opt-level = 3
 
+# `ml-dsa` is generic over `MlDsaParams` and monomorphizes inside these two
+# crates; optimize them in dev/test builds while preserving debug assertions
+# and overflow checks so PQ signature-heavy suites run within budget.
+[profile.dev.package.ramflux-protocol]
+opt-level = 2
+
+[profile.dev.package.ramflux-crypto]
+opt-level = 2
+
 [patch.crates-io]
 bytes = { path = "vendor/bytes-1.12.0" }
 quinn = { path = "vendor/quinn" }

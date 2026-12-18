@@ -92,6 +92,53 @@ pub(crate) fn auth_for(
     request.signed.signature = ramflux_crypto::sign_protocol_object_with_seed(&request, seed)?;
     Ok(GatewayAuthFrame { signed_request: request, device_proof: proof })
 }
+pub(crate) fn auth_for_branch(
+    open: &GatewayOpenFrame,
+    branch: &ramflux_crypto::DeviceBranch,
+    principal: &str,
+    commitment: &str,
+) -> anyhow::Result<GatewayAuthFrame> {
+    let now = i64::try_from(ramflux_node_core::now_unix_seconds())?;
+    let mut proof = ramflux_protocol::DeviceProof {
+        schema: "ramflux.device_proof.v1".into(),
+        version: 1,
+        domain: "ramflux.device_proof.v1".into(),
+        ext: Ext::default(),
+        signed: fields(),
+        principal_id: principal.into(),
+        device_id: open.device_id.clone(),
+        device_epoch: 1,
+        branch_proof_hash: "registration".into(),
+        capability_scope: vec!["gateway_session".into()],
+        nonce: open.stream_nonce.clone(),
+        expires_at: now + 60,
+    };
+    proof.ext.ext.insert("source_root_commitment".into(), commitment.into());
+    proof.signed.signature =
+        ramflux_crypto::sign_protocol_object_with_device_branch(branch, &proof)?;
+    let mut request = ramflux_protocol::SignedRequest {
+        schema: "ramflux.signed_request.v1".into(),
+        version: 1,
+        domain: "ramflux.signed_request.v1".into(),
+        ext: Ext::default(),
+        signed: fields(),
+        source_device_id: open.device_id.clone(),
+        request_id: format!("preauth-{}", open.stream_nonce),
+        method: ramflux_protocol::HttpMethod::POST,
+        path: "/gateway/session/auth".into(),
+        device_proof_hash: ramflux_crypto::blake3_256_base64url(
+            ramflux_node_core::GATEWAY_DEVICE_PROOF_HASH_DOMAIN,
+            &ramflux_protocol::canonical_json_bytes(&proof)?,
+        ),
+        body_hash: ramflux_node_core::gateway_open_hash(open),
+        nonce: open.stream_nonce.clone(),
+        created_at: now,
+        expires_at: now + 60,
+    };
+    request.signed.signature =
+        ramflux_crypto::sign_protocol_object_with_device_branch(branch, &request)?;
+    Ok(GatewayAuthFrame { signed_request: request, device_proof: proof })
+}
 fn established(frame: &GatewayServerFrame) -> anyhow::Result<()> {
     anyhow::ensure!(
         matches!(frame, GatewayServerFrame::SessionEstablished { .. }),
