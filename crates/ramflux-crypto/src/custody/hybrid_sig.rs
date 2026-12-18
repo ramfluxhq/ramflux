@@ -325,12 +325,16 @@ pub struct HybridVerifyingKey {
     inner: std::sync::Arc<HybridVerifyingKeyInner>,
 }
 
-const VERIFYING_KEY_CACHE_CAP: usize = 16;
+const VERIFYING_KEY_CACHE_CAP: usize = 64;
+const VERIFIED_SIG_CACHE_CAP: usize = 512;
+const VERIFIED_SIG_CACHE_DOMAIN: &str = "ramflux.custody.hybrid_sig.verified_cache.v1";
 
 thread_local! {
     static BYTES_VK_CACHE: std::cell::RefCell<std::collections::VecDeque<HybridVerifyingKey>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     static B64_VK_CACHE: std::cell::RefCell<std::collections::VecDeque<(String, HybridVerifyingKey)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static VERIFIED_SIG_CACHE: std::cell::RefCell<std::collections::VecDeque<[u8; 32]>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
@@ -472,12 +476,29 @@ impl HybridVerifyingKey {
             return Err(CryptoError::InvalidSignatureLength(signature.len()));
         };
         let m_prime = bound_message(&self.inner.pk_bind, message);
+        let mut cache_hasher = blake3::Hasher::new_derive_key(VERIFIED_SIG_CACHE_DOMAIN);
+        cache_hasher.update(&self.inner.pk_bind);
+        cache_hasher.update(&(m_prime.len() as u64).to_le_bytes());
+        cache_hasher.update(&m_prime);
+        cache_hasher.update(signature);
+        let cache_digest = *cache_hasher.finalize().as_bytes();
+        if VERIFIED_SIG_CACHE.with(|cell| cell.borrow().contains(&cache_digest)) {
+            return Ok(());
+        }
         let ed_sig = ed25519_dalek::Signature::from_bytes(ed_sig_bytes);
         self.inner
             .ed25519
             .verify_strict(&m_prime, &ed_sig)
             .map_err(|_| CryptoError::VerifyFailed)?;
-        mldsa_verify(&self.inner.mldsa, &m_prime, pq_sig_bytes)
+        mldsa_verify(&self.inner.mldsa, &m_prime, pq_sig_bytes)?;
+        VERIFIED_SIG_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= VERIFIED_SIG_CACHE_CAP {
+                cache.pop_front();
+            }
+            cache.push_back(cache_digest);
+        });
+        Ok(())
     }
 
     /// Strictly verify a canonical unpadded base64url 3,373-byte composite signature (4,498 chars).

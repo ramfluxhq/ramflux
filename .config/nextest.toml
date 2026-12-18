@@ -53,6 +53,13 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = 'package(ramflux-sdk) & test(/^bus::account_runtime::tests::receive_resync::receive_resync_recovers_/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Born-PQ (Ed25519 + ML-DSA-65) 266-entry overflow triggers, ack-batch timing, and >256-entry
+# durable backlog read-model rows measure 29-44 s solo on disk; give them a 120 s runner window
+# under dual-shard disk load while each row enforces its own internal semantic deadline.
+[[profile.default.overrides]]
+filter = 'package(ramflux-sdk) & (test(/^bus::account_runtime::tests::receive_resync::resync_trigger_requests_entry_overflow_/) | test(=bus::account_runtime::tests::wa_actor::ack_batch_timing) | test(=client::routed::tests::candidate_report::generated::read_model::durable_changes_serve_a_backlog_larger_than_the_delivery_page))'
+slow-timeout = { period = "60s", terminate-after = 2 }
+
 # Real-component courier rows that drive 20 busy passes or a hundred-ack backlog through a live
 # actor: 22 s and 26 s before activation, 26 s and 37 s now on the same host, so a loaded runner
 # crosses the default 60 s kill. Each enforces its own 150 s deadline inside a 180 s window.
