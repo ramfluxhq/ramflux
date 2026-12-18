@@ -1099,8 +1099,8 @@ fn dm_group_state_fingerprint(
     let Ok(row_key) = ramflux_mls::storage::message_secrets_row_key(group_id) else {
         return Ok(None);
     };
-    let Some(context) =
-        ramflux_mls::MlsKv::get(kv, "GroupContext", &row_key).map_err(ramflux_mls::MlsError::from)?
+    let Some(context) = ramflux_mls::MlsKv::get(kv, "GroupContext", &row_key)
+        .map_err(ramflux_mls::MlsError::from)?
     else {
         return Ok(None);
     };
