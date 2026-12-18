@@ -545,11 +545,11 @@ async fn sender_refusal_policy_task() -> Case {
     let local = LocalSet::new();
     let rows = local.run_until(Box::pin(async {
         let _guard = crate::bus::dispatch::task_transport::manifest_test_lock().lock().await;
-        conflict_rows().await?;
+        Box::pin(conflict_rows()).await?;
         Box::pin(decision::lifecycle_rows()).await?;
-        envelope_rows().await?;
-        deferral_rows().await?;
-        stale_revision_row().await?;
+        Box::pin(envelope_rows()).await?;
+        Box::pin(deferral_rows()).await?;
+        Box::pin(stale_revision_row()).await?;
         Box::pin(task_delivery_rows()).await
     }));
     // The whole matrix, fixtures included, ends by its own deadline so its temporary
