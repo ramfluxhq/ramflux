@@ -138,5 +138,5 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # These rows own two encrypted accounts through cold install/tail recovery. Keep
 # their SQLCipher/KDF work serial with other long recovery rows on the CI runner.
 [[profile.ci.overrides]]
-filter = 'package(ramflux-sdk) & (test(generation::recovery::tests::) | test(frontend_writer::tests::tail::) | test(linked_reverse::tests::races::) | test(linked_reverse::tests::third::))'
+filter = 'package(ramflux-sdk) & (test(generation::recovery::tests::) | test(frontend_writer::tests::tail::) | test(linked_reverse::tests::races::) | test(linked_reverse::tests::third::) | test(=bus::account_runtime::tests::r6_dead_rows_are_quarantined_and_actor_delivers_dm_and_call_after_restart) | test(=bus::account_runtime::tests::refusal::sender_refusal_policy_task) | test(=bus::account_runtime::tests::r6_hundred_ack_backlog_drains_through_signal_loop_with_a_per_pass_bound) | test(=client::task::tests::own::accounts_with_over_one_hundred_and_one_thousand_tasks_still_export_bounded_new_device_snapshots))'
 test-group = "heavy"

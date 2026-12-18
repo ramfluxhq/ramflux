@@ -201,6 +201,9 @@ opt-level = 2
 [profile.dev.package.ramflux-sync]
 opt-level = 2
 
+[profile.dev.package.ramflux-sdk]
+opt-level = 1
+
 [patch.crates-io]
 bytes = { path = "vendor/bytes-1.12.0" }
 quinn = { path = "vendor/quinn" }

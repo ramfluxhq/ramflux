@@ -1020,7 +1020,7 @@ jobs:
           name: archive-sdk
       - name: Run shard
         run: |
-          python3 -B scripts/ci/run-nextest.py --junit target/nextest/ci/junit.xml --label shard -- ${{ runner.environment != 'github-hosted' && 'bash scripts/ci/private-netns.sh' || '' }} cargo nextest run --archive-file sdk.tar.zst --workspace-remap . --extract-to . --extract-overwrite --profile ci -E 'not binary(c_abi_smoke)' --partition hash:${{ matrix.shard }}/2
+          python3 -B scripts/ci/run-nextest.py --junit target/nextest/ci/junit.xml --label shard -- ${{ runner.environment != 'github-hosted' && 'bash scripts/ci/private-netns.sh' || '' }} cargo nextest run --archive-file sdk.tar.zst --workspace-remap . --extract-to . --extract-overwrite --profile ci --test-threads=2 -E 'not binary(c_abi_smoke)' --partition hash:${{ matrix.shard }}/2
 
 
       - name: Upload JUnit
