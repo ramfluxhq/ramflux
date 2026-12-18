@@ -1099,7 +1099,9 @@ fn dm_group_state_fingerprint(
     let Ok(row_key) = ramflux_mls::storage::message_secrets_row_key(group_id) else {
         return Ok(None);
     };
-    let Some(raw) = ramflux_mls::MlsKv::get(kv, "GroupState", &row_key)? else {
+    let Some(raw) =
+        ramflux_mls::MlsKv::get(kv, "GroupState", &row_key).map_err(ramflux_mls::MlsError::from)?
+    else {
         return Ok(None);
     };
     let mut preimage = Vec::with_capacity(16 + group_id.len() + raw.len());
