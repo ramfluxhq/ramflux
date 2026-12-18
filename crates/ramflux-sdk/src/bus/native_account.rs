@@ -319,12 +319,23 @@ pub(super) fn response(account: &LocalBusAccountState) -> Result<LocalBusCreated
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn locked_status(
     root: &std::path::Path,
     id: &str,
 ) -> Result<serde_json::Value, SdkError> {
+    locked_status_with_mobile(root, id, crate::custody::mobile_primary_build_allowed())
+}
+
+pub(super) fn locked_status_with_mobile(
+    root: &std::path::Path,
+    id: &str,
+    mobile_allowed: bool,
+) -> Result<serde_json::Value, SdkError> {
     let native = crate::custody::load_data_account(root, id, crate::custody::network_now()?)?;
     let mut status = native.summary();
+    crate::custody::AccountDeleteCapabilities::for_account(&native, mobile_allowed)
+        .write_into(&mut status);
     status["account_id"] = id.into();
     status["state"] = "locked".into();
     status["networking"] = serde_json::to_value(native.state())?;
@@ -385,6 +396,12 @@ pub(super) fn status_at(
         "active_transport_kind":account.engine.as_ref().map(|engine|engine.active_transport_kind().wire_name()),
         "pending_deliveries":account.pending_deliveries.len(),
     });
+    let mobile_allowed = account.native_setup.as_ref().map_or_else(
+        crate::custody::mobile_primary_build_allowed,
+        crate::custody::mobile_primary_allowed,
+    );
+    crate::custody::AccountDeleteCapabilities::for_account(&current, mobile_allowed)
+        .write_into(&mut status);
     if let Some(custodian) = native.custodian_account_id() {
         status["custodian_account_id"] = serde_json::Value::from(custodian);
     }

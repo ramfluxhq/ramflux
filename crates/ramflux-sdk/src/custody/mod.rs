@@ -5,8 +5,13 @@
 mod bus;
 mod ceremony;
 mod commit_gate;
+pub(crate) mod mobile_gate;
 pub use bus::{ConfirmedAccount, CustodyBusClient};
 pub(crate) use commit_gate::CommitGate;
+pub(crate) use mobile_gate::{
+    AccountDeleteCapabilities, is_local_human_primary, mobile_client_required,
+    mobile_primary_allowed, mobile_primary_build_allowed, primary_lacks_mobile_delete_capability,
+};
 pub mod agent_creation;
 pub mod pairing;
 mod primary_signing;
@@ -16,7 +21,7 @@ pub(crate) use secret_buffer::serialize_secret;
 pub(crate) mod home_authorization;
 mod store;
 pub(crate) use store::record_trace;
-mod vault;
+pub(crate) mod vault;
 pub use ceremony::{CreateInput, CreationCeremony};
 pub use home_authorization::HomeAuthorizationRequest;
 pub use store::RecoveryCeremony;
@@ -59,7 +64,7 @@ use crate::SdkError;
 fn invalid() -> SdkError {
     SdkError::CustodySetupInvalid
 }
-fn random() -> Result<zeroize::Zeroizing<[u8; 32]>, SdkError> {
+pub(crate) fn random() -> Result<zeroize::Zeroizing<[u8; 32]>, SdkError> {
     let mut seed = zeroize::Zeroizing::new([0; 32]);
     getrandom::fill(&mut *seed).map_err(|_| SdkError::CustodyRandomUnavailable)?;
     Ok(seed)

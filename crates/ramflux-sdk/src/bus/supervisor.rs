@@ -13,6 +13,9 @@ use tokio::sync::oneshot;
 /// Upper bound for the push-route clear that `account.remove_local` sends before erasing.
 const REMOVE_PUSH_CLEAR_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[path = "supervisor_account_delete.rs"]
+mod account_delete;
+pub(super) use account_delete::home_node_timeout;
 #[path = "supervisor_agent_group.rs"]
 mod agent_group;
 #[path = "supervisor_agent_host.rs"]
@@ -54,6 +57,7 @@ pub(super) struct Supervisor {
     pub(super) backup_jobs: super::backup_jobs::BackupJobs,
     pub(super) daemon_attended: RefCell<BTreeSet<u64>>,
     pub(super) installing: RefCell<BTreeSet<String>>,
+    pub(super) deleting_accounts: RefCell<BTreeSet<String>>,
     backup_expiry: RefCell<Option<tokio::task::JoinHandle<()>>>,
     agent_repairs: RefCell<Option<tokio::task::JoinHandle<()>>>,
     pub(super) accounts: RefCell<BTreeMap<String, AccountActor>>,
@@ -118,6 +122,7 @@ impl Supervisor {
             backup_jobs: super::backup_jobs::BackupJobs::new(&config.data_root, index.clone())?,
             daemon_attended: RefCell::new(BTreeSet::default()),
             installing: RefCell::new(BTreeSet::default()),
+            deleting_accounts: RefCell::new(BTreeSet::default()),
             backup_expiry: RefCell::new(None),
             agent_repairs: RefCell::new(None),
             #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
@@ -337,6 +342,7 @@ impl Supervisor {
         connection: &LocalBusConnectionState,
     ) -> Result<ActorResponse, SdkError> {
         self.ensure_request_allowed(&request)?;
+        self.refuse_if_desktop_l1_request(&mut request)?;
         self.admit_app_access(&request)?;
         if request.method == "stream.read" {
             let allowed = self.authorize_backup(request.account_id.as_deref(), connection).is_ok();
@@ -652,8 +658,9 @@ impl Supervisor {
             "account.export_agent_credentials" => {
                 return self.export_agent_credentials(&request, connection).await;
             }
-            "account.remove_local" => {
-                return self.remove_local(request).await;
+            "account.remove_local" => return self.remove_local(request).await,
+            "account.delete" | "account.delete_with_recovery" | "device.unlink_self" => {
+                return Box::pin(self.route_delete_or_unlink(request, connection)).await;
             }
             "account.app_lock.configure" => {
                 return self.configure_app_lock(&request, connection).await;
@@ -780,6 +787,7 @@ impl Supervisor {
             self.wait_for_startup_restore(&id).await?;
         }
         let actor = self.accounts.borrow().get(&id).cloned();
+        self.refuse_if_desktop_l1_transfer(&request.method, actor.is_none())?;
         if let Some(status) = self.locked_native_status(&request, &id).await? {
             return Ok(status);
         }
@@ -995,6 +1003,7 @@ impl Supervisor {
         let root = self.config.data_root.clone();
         let id = id.to_owned();
         let index = self.index.clone();
+        let mobile_allowed = crate::custody::mobile_primary_allowed(&self.config);
         let status = super::lifecycle::spawn_blocking(move || {
             if !crate::custody::account_exists(&root, &id)? {
                 return Ok(None);
@@ -1007,7 +1016,7 @@ impl Supervisor {
                 }
                 Err(error) => return Err(error.into()),
             }
-            super::native_account::locked_status(&root, &id).map(Some)
+            super::native_account::locked_status_with_mobile(&root, &id, mobile_allowed).map(Some)
         })
         .await
         .map_err(|_| SdkError::CustodySetupInvalid)??;
@@ -1157,6 +1166,7 @@ impl Supervisor {
             self.lock_account_session(&id).await?;
             self.clear_device_wrap(&id).await?;
         }
+        self.cascade_wipe_owned_agents(&id).await?;
         let vault = super::custody_setup::primary_provider(&self.config);
         let removed = id.clone();
         super::lifecycle::spawn_blocking(move || {
@@ -1226,7 +1236,11 @@ impl Supervisor {
         super::account_local::include_open(&mut known, &open);
         let active = active.filter(|id| open.contains(id));
         let restore_states = self.restore_states.borrow().clone();
+        let mobile_allowed = crate::custody::mobile_primary_allowed(&self.config);
         for row in &mut known {
+            if !mobile_allowed {
+                crate::custody::AccountDeleteCapabilities::desktop().write_into(row);
+            }
             if row.get("custody_v3_observed").and_then(serde_json::Value::as_bool) == Some(true) {
                 let networking = row.get("state").cloned().unwrap_or(serde_json::Value::Null);
                 if let Some(map) = row.as_object_mut() {
@@ -1706,6 +1720,18 @@ impl Supervisor {
             let owner = self.owner.borrow().clone();
             *self.event_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
                 while let Some(mut batch) = receiver.recv().await {
+                    if let Some(deleted_id) = batch.remote_deleted.take()
+                        && let Some(supervisor) = owner.upgrade()
+                    {
+                        let target = Rc::clone(&supervisor);
+                        let mut tasks = supervisor.lifecycle_tasks.borrow_mut();
+                        while tasks.try_join_next().is_some() {}
+                        tasks.spawn_local(async move {
+                            target.handle_remote_deleted(&deleted_id).await;
+                        });
+                        drop(tasks);
+                        supervisor.lifecycle_changed.notify_one();
+                    }
                     if batch.access.as_ref().is_none_or(|access| access.check().is_ok()) {
                         if let Some(supervisor) = owner.upgrade() {
                             for event in &batch.events {

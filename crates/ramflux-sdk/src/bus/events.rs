@@ -36,6 +36,7 @@ pub(super) struct EventBatch {
     pub events: Vec<LocalBusFrame>,
     pub access: Option<super::app_lock_fence::Token>,
     pub accepted: oneshot::Sender<()>,
+    pub remote_deleted: Option<String>,
 }
 
 pub(super) fn is_transient(frame: &LocalBusFrame) -> bool {
@@ -421,7 +422,12 @@ fn handoff(
     access: super::app_lock_fence::Token,
 ) -> Result<(bool, oneshot::Receiver<()>), SdkError> {
     let (accepted, done) = oneshot::channel();
-    match sender.try_send(EventBatch { events, access: Some(access), accepted }) {
+    match sender.try_send(EventBatch {
+        events,
+        access: Some(access),
+        accepted,
+        remote_deleted: None,
+    }) {
         Ok(()) => Ok((false, done)),
         Err(mpsc::error::TrySendError::Full(batch)) => {
             let sender = sender.clone();

@@ -197,6 +197,10 @@ fn enroll_sibling(
         .body
         .clone();
     certificate.device_id = "sibling".into();
+    certificate.capabilities = ramflux_protocol::custody::LINKED_SECONDARY_BRANCH_CAPABILITIES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(&agreement.public);

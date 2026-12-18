@@ -799,7 +799,28 @@ fn hierarchy_code(name: &str) -> Option<i32> {
 }
 
 pub(super) fn error_code(name: &str) -> i32 {
-    hierarchy_code(name).or_else(|| open_account_status(name)).unwrap_or_else(|| status_code(name))
+    hierarchy_code(name)
+        .or_else(|| open_account_status(name))
+        .or_else(|| account_delete_status(name))
+        .unwrap_or_else(|| status_code(name))
+}
+
+fn account_delete_status(name: &str) -> Option<i32> {
+    use RamfluxErrorCode as E;
+    match name {
+        "confirmation_required" | "invalid_recovery_phrase" => Some(E::InvalidArgument as i32),
+        "home_node_unreachable" => Some(E::TransportUnavailable as i32),
+        "unlock_attempts_exhausted"
+        | "mobile_client_required"
+        | "account_delete_mobile_primary_required"
+        | "primary_device_cannot_unlink_self" => Some(E::PermissionDenied as i32),
+        "unlock_retry_later" => Some(E::RateLimited as i32),
+        "PairingRefused" | "primary_mobile_or_recovery_phrase_required" => {
+            Some(E::PairingRefused as i32)
+        }
+        "PairingStale" => Some(E::PairingStale as i32),
+        _ => None,
+    }
 }
 
 fn open_account_status(name: &str) -> Option<i32> {
@@ -828,7 +849,7 @@ fn status_code(name: &str) -> i32 {
         | "target_deleted"
         | "edit_conflict"
         | "field_invalid"
-        | "confirmation_required"
+        | "ConfirmationRequired"
         | "model_capabilities_unknown"
         | "prx_command"
         | "home_missing"
@@ -1142,5 +1163,42 @@ mod open_account_status_tests {
             error_code("recipient_policy_unavailable"),
             RamfluxErrorCode::TransportUnavailable as i32
         );
+    }
+
+    #[test]
+    fn account_delete_sealed_tokens_map_to_rfc_v2_status_codes() {
+        assert_eq!(error_code("confirmation_required"), RamfluxErrorCode::InvalidArgument as i32);
+        assert_eq!(error_code("ConfirmationRequired"), RamfluxErrorCode::InvalidArgument as i32);
+        assert_eq!(error_code("invalid_recovery_phrase"), RamfluxErrorCode::InvalidArgument as i32);
+        for auth in [
+            "credential_unavailable",
+            "wrong_passphrase",
+            "recovery_anchor_not_found",
+            "stale_authority_epoch",
+        ] {
+            assert_eq!(error_code(auth), RamfluxErrorCode::AuthFailed as i32, "{auth}");
+        }
+        assert_eq!(
+            error_code("home_node_unreachable"),
+            RamfluxErrorCode::TransportUnavailable as i32
+        );
+        assert_eq!(error_code("Timeout"), RamfluxErrorCode::Timeout as i32);
+        for perm in [
+            "mobile_client_required",
+            "account_delete_mobile_primary_required",
+            "primary_device_cannot_unlink_self",
+            "unlock_attempts_exhausted",
+            "UnlockAttemptsExhausted",
+        ] {
+            assert_eq!(error_code(perm), RamfluxErrorCode::PermissionDenied as i32, "{perm}");
+        }
+        assert_eq!(error_code("unlock_retry_later"), RamfluxErrorCode::RateLimited as i32);
+        assert_eq!(error_code("UnlockRetryLater"), RamfluxErrorCode::RateLimited as i32);
+        assert_eq!(
+            error_code("primary_mobile_or_recovery_phrase_required"),
+            RamfluxErrorCode::PairingRefused as i32
+        );
+        assert_eq!(error_code("PairingRefused"), RamfluxErrorCode::PairingRefused as i32);
+        assert_eq!(error_code("PairingStale"), RamfluxErrorCode::PairingStale as i32);
     }
 }

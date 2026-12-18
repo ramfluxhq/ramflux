@@ -922,4 +922,5 @@ mod dm_fs_v3_tests {
     }
 }
 
+mod account_delete;
 mod renewal;

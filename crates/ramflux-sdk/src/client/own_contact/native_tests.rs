@@ -6,6 +6,7 @@ use crate::client::native_test_support::{Fixture, TestResult};
 use crate::custody::layer_declaration::endorsed_for;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn native_contacts_backfill_once_after_enrollment_without_private_branch_loaded() -> TestResult
 {
     let mut own = Fixture::new("native-own-contact").await?;
@@ -47,6 +48,7 @@ async fn native_contacts_backfill_once_after_enrollment_without_private_branch_l
         .body
         .clone();
     certificate.device_id = "sibling".into();
+    certificate.capabilities.retain(|c| c != "mobile_account_delete");
     certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(&agreement.public);

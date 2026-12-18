@@ -24,6 +24,12 @@ pub(crate) struct NetworkingView {
 }
 
 impl BornAccount {
+    #[must_use]
+    pub(crate) fn matches_networking_node(&self, node_id: &str, node_public_key: &str) -> bool {
+        let identity = capacity_hint::node_identity(node_id, node_public_key);
+        self.stored.networking_node.as_deref() == Some(identity.as_str())
+    }
+
     pub(crate) fn bind_capacity_node(
         &mut self,
         root: &Path,

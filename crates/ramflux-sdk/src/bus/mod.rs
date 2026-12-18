@@ -133,6 +133,8 @@ mod recovery_tests;
 mod account_error_tests;
 
 #[cfg(all(test, unix))]
+mod account_delete_tests;
+#[cfg(all(test, unix))]
 mod custody_daemon_tests;
 
 #[cfg(test)]

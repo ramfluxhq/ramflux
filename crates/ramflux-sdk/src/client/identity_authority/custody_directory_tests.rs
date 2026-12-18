@@ -325,6 +325,10 @@ async fn own_floor_allows_still_authorized_device_on_sibling_addition_and_blocks
         .body
         .clone();
     cert.device_id = "tablet".into();
+    cert.capabilities = ramflux_protocol::custody::LINKED_SECONDARY_BRANCH_CAPABILITIES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     cert.branch_signing_public_key = branch.hybrid_public_key()?;
     cert.agreement_identity_public_key = ramflux_protocol::encode_base64url(&agreement.public);
     cert.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);

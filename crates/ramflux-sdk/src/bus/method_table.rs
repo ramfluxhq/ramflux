@@ -49,7 +49,13 @@ macro_rules! methods {
 }
 
 methods! {
-    NeedsNetwork(Always) => Supervisor: ["agent.group.join", "agent.group.leave"];
+    NeedsNetwork(Always) => Supervisor: [
+        "agent.group.join",
+        "agent.group.leave",
+        "account.delete",
+        "account.delete_with_recovery",
+        "device.unlink_self",
+    ];
     LocalRead(Always) => Actor: ["debug.call.key_state"];
     LocalRead(Always) => Reader: ["search.query", "search.index.status"];
     LocalRead(Always) => Supervisor: ["search.cancel", "search.cursor.close", "search.index.rebuild.cancel"];

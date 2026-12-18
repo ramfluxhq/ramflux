@@ -219,22 +219,8 @@ async fn run_account(
             match result {
                 Ok(connected) => *engine = Some(connected),
                 Err(error) => {
-                    retry.record(&error, Instant::now());
-                    // Every failed admission needs a future retry boundary, including
-                    // frame/transport errors without a server-provided cooldown.
-                    if retry.not_before().is_none_or(|at| at <= Instant::now()) {
-                        retry.record(
-                            &SdkError::NodeTimeout {
-                                retry_after_ms: crate::node::NODE_RETRY_AFTER_MS,
-                            },
-                            Instant::now(),
-                        );
-                    }
-                    failed(handle, retry, &error);
-                    if let Some(work) = &handle.shared.account_work {
-                        let failed =
-                            super::AccountWork::Failed { generation: handle.generation(), error };
-                        tokio::select! {biased;_=stopping.changed()=>break,_=work.send(failed)=>{}}
+                    if handle_connect_error(handle, retry, stopping, error).await {
+                        break;
                     }
                     continue;
                 }
@@ -263,6 +249,10 @@ async fn run_account(
         retire_resident(handle, &resident, reason, generation);
         let why = resident.terminal_why.clone();
         resident.shutdown_transport().await;
+        if why.as_deref() == Some("account_deleted") {
+            notify_worker_account_deleted(handle).await;
+            break;
+        }
         if matches!(reason, DisconnectReason::Stop | DisconnectReason::Lock) {
             break;
         }
@@ -272,6 +262,44 @@ async fn run_account(
         }
         reconnect_after_retirement(handle, retry, reason, why.as_deref(), generation);
     }
+}
+
+async fn notify_worker_account_deleted(handle: &ConnectionHandle) {
+    handle.signal_stop();
+    if let Some(work) = &handle.shared.account_work {
+        let _ = work.send(super::AccountWork::RemoteDeleted).await;
+    }
+}
+
+async fn handle_connect_error(
+    handle: &ConnectionHandle,
+    retry: &mut AdmissionRetry,
+    stopping: &mut watch::Receiver<bool>,
+    error: SdkError,
+) -> bool {
+    if error.custody_refusal() == Some(ramflux_protocol::custody::CustodyRefusal::AccountDeleted) {
+        notify_worker_account_deleted(handle).await;
+        return true;
+    }
+    retry.record(&error, Instant::now());
+    // Every failed admission needs a future retry boundary, including
+    // frame/transport errors without a server-provided cooldown.
+    if retry.not_before().is_none_or(|at| at <= Instant::now()) {
+        retry.record(
+            &SdkError::NodeTimeout { retry_after_ms: crate::node::NODE_RETRY_AFTER_MS },
+            Instant::now(),
+        );
+    }
+    failed(handle, retry, &error);
+    if let Some(work) = &handle.shared.account_work {
+        let failed = super::AccountWork::Failed { generation: handle.generation(), error };
+        tokio::select! {
+            biased;
+            _ = stopping.changed() => return true,
+            _ = work.send(failed) => {}
+        }
+    }
+    false
 }
 
 fn note_session_end(retry: &mut AdmissionRetry, was_stable: bool, network_changed: bool) {

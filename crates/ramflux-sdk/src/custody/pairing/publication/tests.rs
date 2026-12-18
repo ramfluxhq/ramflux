@@ -274,6 +274,10 @@ fn certify(
         .ok_or("certificate")?;
     certificate.device_id = device_id.into();
     certificate.device_epoch = 1;
+    certificate.capabilities = ramflux_protocol::custody::LINKED_SECONDARY_BRANCH_CAPABILITIES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key = encode_base64url(agreement.public);
     certificate.cert_id = encode_base64url(ramflux_crypto::random_32()?);

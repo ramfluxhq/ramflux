@@ -271,6 +271,144 @@ async fn remove_local_with(
     crate::utils::print_json(&response)
 }
 
+pub(crate) async fn delete_account(
+    socket: &Path,
+    cmd: &crate::cli::AccountDelete,
+) -> Result<(), RfError> {
+    {
+        let mut terminal = Terminal::open()?;
+        let outcome = confirm_terminal_account_delete(&mut terminal, &cmd.account);
+        finish(&mut terminal, outcome)?;
+    }
+    let mut bus = ramflux_sdk::custody::pairing::private_credential::PairingBusClient::connect(
+        socket,
+        std::sync::Arc::new(super::terminal_provider::TerminalProvider),
+    )
+    .await?;
+    let mut frame = ramflux_sdk::LocalBusFrame::request(
+        String::new(),
+        Some(cmd.account.clone()),
+        "account",
+        "account.delete",
+        serde_json::json!({
+            "confirmation": cmd.account,
+            "auth_mode": cmd.auth_mode.as_wire(),
+            "release_username": cmd.release_username,
+            "retire_owned_agents": cmd.retire_owned_agents,
+        }),
+    );
+    frame.operation_id.clone_from(&cmd.operation_id);
+    frame.deadline_ms = cmd.deadline_ms;
+    let response = bus.request_frame(frame).await?;
+    crate::utils::print_json(&response)
+}
+
+pub(crate) async fn delete_with_recovery(
+    socket: &Path,
+    cmd: &crate::cli::AccountDeleteWithRecovery,
+) -> Result<(), RfError> {
+    {
+        let mut terminal = Terminal::open()?;
+        let outcome = confirm_terminal_recovery_delete(&mut terminal, &cmd.home_node);
+        finish(&mut terminal, outcome)?;
+    }
+    let mut bus = ramflux_sdk::custody::pairing::private_credential::PairingBusClient::connect(
+        socket,
+        std::sync::Arc::new(super::terminal_provider::TerminalProvider),
+    )
+    .await?;
+    let mut frame = ramflux_sdk::LocalBusFrame::request(
+        String::new(),
+        None,
+        "account",
+        "account.delete_with_recovery",
+        serde_json::json!({
+            "home_node_id": cmd.home_node,
+            "release_username": cmd.release_username,
+            "retire_owned_agents": cmd.retire_owned_agents,
+        }),
+    );
+    frame.operation_id.clone_from(&cmd.operation_id);
+    frame.deadline_ms = cmd.deadline_ms;
+    let response = bus.request_frame(frame).await?;
+    crate::utils::print_json(&response)
+}
+
+pub(crate) async fn unlink_self(
+    socket: &Path,
+    cmd: &crate::cli::DeviceUnlinkSelf,
+) -> Result<(), RfError> {
+    {
+        let mut terminal = Terminal::open()?;
+        let outcome = confirm_terminal_unlink_self(&mut terminal, &cmd.account);
+        finish(&mut terminal, outcome)?;
+    }
+    send_unlink_self_frame(socket, cmd).await
+}
+
+pub(super) async fn send_unlink_self_frame(
+    socket: &Path,
+    cmd: &crate::cli::DeviceUnlinkSelf,
+) -> Result<(), RfError> {
+    let bus = ramflux_sdk::LocalBusClient::connect(socket).await?;
+    let mut frame = ramflux_sdk::LocalBusFrame::request(
+        "unlink-self-1",
+        Some(cmd.account.clone()),
+        "device",
+        "device.unlink_self",
+        serde_json::json!({
+            "confirmation": cmd.account,
+            "allow_offline_force_local": cmd.allow_offline_force_local,
+        }),
+    );
+    frame.operation_id.clone_from(&cmd.operation_id);
+    frame.deadline_ms = cmd.deadline_ms;
+    let response = bus.request_frame(frame).await?;
+    crate::utils::print_json(&response)
+}
+
+fn confirm_terminal_account_delete(terminal: &mut Terminal, account: &str) -> Result<(), RfError> {
+    writeln!(
+        terminal.output,
+        "This permanently deletes account {account} on its Home Node, Central Directory, and \
+         this device. This action is irreversible."
+    )?;
+    let typed = terminal.line("Type the account id to confirm irreversible deletion: ", false)?;
+    if *typed != account {
+        return Err(RfError::Message("Account id confirmation did not match.".into()));
+    }
+    Ok(())
+}
+
+fn confirm_terminal_recovery_delete(
+    terminal: &mut Terminal,
+    home_node: &str,
+) -> Result<(), RfError> {
+    writeln!(
+        terminal.output,
+        "This permanently deletes the account derived from your 24-word recovery phrase on \
+         Home Node {home_node} and Central Directory. This action is irreversible."
+    )?;
+    let typed = terminal.line("Type DELETE to confirm irreversible recovery deletion: ", false)?;
+    if *typed != "DELETE" {
+        return Err(RfError::Message("Recovery deletion confirmation did not match.".into()));
+    }
+    Ok(())
+}
+
+fn confirm_terminal_unlink_self(terminal: &mut Terminal, account: &str) -> Result<(), RfError> {
+    writeln!(
+        terminal.output,
+        "This unlinks this secondary device from account {account} on the Home Node and erases \
+         local account data from this device."
+    )?;
+    let typed = terminal.line("Type the account id to confirm unlinking this device: ", false)?;
+    if *typed != account {
+        return Err(RfError::Message("Account id confirmation did not match.".into()));
+    }
+    Ok(())
+}
+
 async fn recover_with(
     terminal: &mut Terminal,
     socket: &Path,

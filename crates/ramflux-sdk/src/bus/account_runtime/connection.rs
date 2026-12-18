@@ -191,6 +191,30 @@ impl AccountRuntime {
         }
     }
 
+    pub(super) async fn finish_remote_deleted(&mut self) -> Result<bool, SdkError> {
+        self.stop_connection().await;
+        self.notify_remote_deleted();
+        Ok(false)
+    }
+
+    pub(super) fn notify_remote_deleted(&self) {
+        let (accepted, _done) = tokio::sync::oneshot::channel();
+        let batch = crate::bus::events::EventBatch {
+            events: Vec::new(),
+            access: None,
+            accepted,
+            remote_deleted: Some(self.id.clone()),
+        };
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(batch)) =
+            self.events.try_send(batch)
+        {
+            let sender = self.events.clone();
+            tokio::spawn(async move {
+                let _ = sender.send(batch).await;
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(super) async fn prepare_command_network(
         &mut self,
@@ -310,8 +334,10 @@ impl AccountRuntime {
                 .client
                 .account_db()
                 .is_ok_and(|db| db.authority_refresh_pending().unwrap_or(true))
-        }) && !matches!(work, AccountWork::Failed { .. } | AccountWork::Fatal { .. })
-        {
+        }) && !matches!(
+            work,
+            AccountWork::Failed { .. } | AccountWork::Fatal { .. } | AccountWork::RemoteDeleted
+        ) {
             return Ok(());
         }
         // Ready courier checkpoints can starve the Send queue containing session I/O
@@ -380,6 +406,7 @@ impl AccountRuntime {
                 self.apply_directory_pausing(*work).await?;
                 return Ok(false);
             }
+            AccountWork::RemoteDeleted => return self.finish_remote_deleted().await,
             other => other,
         };
         let Some(account) = self.state.accounts.get_mut(&self.id) else {
@@ -425,7 +452,9 @@ impl AccountRuntime {
                     super::super::delivery_receipts::apply_background(account, *work);
                 }
             }
-            AccountWork::Directory(_) | AccountWork::GroupPoll { .. } => return Ok(false),
+            AccountWork::Directory(_)
+            | AccountWork::GroupPoll { .. }
+            | AccountWork::RemoteDeleted => return Ok(false),
             AccountWork::PrepareReceiveEpoch { .. }
             | AccountWork::ResetReceiveEpoch { .. }
             | AccountWork::PrepareReceive { .. }
@@ -462,18 +491,27 @@ impl AccountRuntime {
             }
             AccountWork::Failed { generation, error } => {
                 publish_networking =
-                    Self::apply_connection_failure(account, &handle, generation, &error).await?;
+                    self.apply_connection_failure(&handle, generation, &error).await?;
             }
         }
         Ok(publish_networking)
     }
 
     async fn apply_connection_failure(
-        account: &mut LocalBusAccountState,
+        &mut self,
         handle: &crate::bus::connection_manager::ConnectionHandle,
         generation: u64,
         error: &SdkError,
     ) -> Result<bool, SdkError> {
+        if error.custody_refusal()
+            == Some(ramflux_protocol::custody::CustodyRefusal::AccountDeleted)
+        {
+            handle.signal_stop();
+            return self.finish_remote_deleted().await;
+        }
+        let Some(account) = self.state.accounts.get_mut(&self.id) else {
+            return Ok(false);
+        };
         if generation != handle.generation() || account.client.born_v3_account.is_none() {
             return Ok(false);
         }

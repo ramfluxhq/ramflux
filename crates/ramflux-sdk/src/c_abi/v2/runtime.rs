@@ -441,7 +441,7 @@ async fn write_commands(
                 .is_some_and(|deadline| u128::from(deadline) <= super::super::current_millis())
             {
                 drop(state);
-                shared.complete(command.id, serde_json::json!({"code":10,"effects":"none"}));
+                shared.complete(command.id, expired_command_completion(&command));
                 WriteAction::Skip
             } else {
                 state.admitted = true;
@@ -472,6 +472,35 @@ async fn write_commands(
         }
     }
     Ok(())
+}
+
+fn expired_command_completion(command: &Command) -> serde_json::Value {
+    if matches!(
+        command.method.as_str(),
+        "account.delete" | "account.delete_with_recovery" | "device.unlink_self"
+    ) {
+        serde_json::json!({
+            "code": 10,
+            "effects": "none",
+            "response": {
+                "bus_protocol": "ramflux.local_bus.v1",
+                "kind": "error",
+                "request_id": command.id.to_string(),
+                "account_id": command.account_id,
+                "method": command.method,
+                "ok": false,
+                "error": {
+                    "code": "Timeout",
+                    "message": "home node did not respond before deadline_ms; local account data was preserved",
+                    "reason_code": "home_node_unreachable",
+                    "details": { "retryable": true }
+                },
+                "body": null
+            }
+        })
+    } else {
+        serde_json::json!({"code":10,"effects":"none"})
+    }
 }
 
 fn note_parent(command: &Command, shared: &Shared) -> Result<(), SdkError> {

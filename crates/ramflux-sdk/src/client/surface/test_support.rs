@@ -305,6 +305,7 @@ async fn enroll_surface_sibling(
         .body
         .clone();
     certificate.device_id = device.into();
+    certificate.capabilities.retain(|c| c != "mobile_account_delete");
     certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(agreement.public);

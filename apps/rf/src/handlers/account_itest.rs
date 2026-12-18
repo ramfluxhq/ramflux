@@ -103,3 +103,122 @@ async fn confirm(
     let account = client.confirm(&words, passphrase).await?;
     Ok((account, phrase))
 }
+
+struct NoninteractiveDeleteProvider {
+    secret_env: Option<String>,
+}
+
+impl ramflux_sdk::custody::pairing::LocalCredentialProvider for NoninteractiveDeleteProvider {
+    fn provide(
+        &self,
+        request: &ramflux_protocol::custody::pairing::local_dto::CredentialRequest,
+    ) -> Result<ramflux_sdk::custody::pairing::CredentialOutcome, ramflux_sdk::SdkError> {
+        use ramflux_sdk::custody::pairing::{CredentialOutcome, SecretUtf8};
+        if !matches!(request.action.as_str(), "unlock" | "phrase") {
+            return Ok(CredentialOutcome::Refused);
+        }
+        let secret = if let Some(var_name) = &self.secret_env {
+            let Ok(val) = std::env::var(var_name) else {
+                return Ok(CredentialOutcome::Refused);
+            };
+            Zeroizing::new(val)
+        } else if request.action == "unlock" {
+            let Ok(pin) = read_pin() else {
+                return Ok(CredentialOutcome::Refused);
+            };
+            pin
+        } else {
+            let Ok(phrase) = read_phrase_line() else {
+                return Ok(CredentialOutcome::Refused);
+            };
+            phrase
+        };
+        Ok(CredentialOutcome::Provided {
+            passphrase: SecretUtf8::from_bytes(secret.as_bytes())?,
+            confirmation: None,
+        })
+    }
+}
+
+fn read_phrase_line() -> Result<Zeroizing<String>, RfError> {
+    const MAX_PHRASE_LINE_BYTES: u64 = 1024;
+    let mut bytes = Zeroizing::new(Vec::new());
+    std::io::stdin().lock().take(MAX_PHRASE_LINE_BYTES).read_until(b'\n', &mut bytes)?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return Err(RfError::Refused {
+            code: "InvalidRecoveryPhrase",
+            message: "stdin must contain one line with a 24-word recovery phrase".into(),
+        });
+    }
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(line) => Ok(Zeroizing::new(line)),
+        Err(err) => {
+            drop(Zeroizing::new(err.into_bytes()));
+            Err(RfError::Refused {
+                code: "InvalidRecoveryPhrase",
+                message: "recovery phrase must be valid UTF-8".into(),
+            })
+        }
+    }
+}
+
+pub(super) async fn delete_account(
+    socket: &Path,
+    cmd: &crate::cli::AccountDelete,
+) -> Result<(), RfError> {
+    let provider =
+        std::sync::Arc::new(NoninteractiveDeleteProvider { secret_env: cmd.secret_env.clone() });
+    let mut bus = ramflux_sdk::custody::pairing::private_credential::PairingBusClient::connect(
+        socket, provider,
+    )
+    .await?;
+    let mut frame = ramflux_sdk::LocalBusFrame::request(
+        String::new(),
+        Some(cmd.account.clone()),
+        "account",
+        "account.delete",
+        serde_json::json!({
+            "confirmation": cmd.account,
+            "auth_mode": cmd.auth_mode.as_wire(),
+            "release_username": cmd.release_username,
+            "retire_owned_agents": cmd.retire_owned_agents,
+        }),
+    );
+    frame.operation_id.clone_from(&cmd.operation_id);
+    frame.deadline_ms = cmd.deadline_ms;
+    let response = bus.request_frame(frame).await?;
+    crate::utils::print_json(&response)
+}
+
+pub(super) async fn delete_with_recovery(
+    socket: &Path,
+    cmd: &crate::cli::AccountDeleteWithRecovery,
+) -> Result<(), RfError> {
+    let provider =
+        std::sync::Arc::new(NoninteractiveDeleteProvider { secret_env: cmd.secret_env.clone() });
+    let mut bus = ramflux_sdk::custody::pairing::private_credential::PairingBusClient::connect(
+        socket, provider,
+    )
+    .await?;
+    let mut frame = ramflux_sdk::LocalBusFrame::request(
+        String::new(),
+        None,
+        "account",
+        "account.delete_with_recovery",
+        serde_json::json!({
+            "home_node_id": cmd.home_node,
+            "release_username": cmd.release_username,
+            "retire_owned_agents": cmd.retire_owned_agents,
+        }),
+    );
+    frame.operation_id.clone_from(&cmd.operation_id);
+    frame.deadline_ms = cmd.deadline_ms;
+    let response = bus.request_frame(frame).await?;
+    crate::utils::print_json(&response)
+}

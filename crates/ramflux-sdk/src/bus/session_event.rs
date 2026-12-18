@@ -13,6 +13,9 @@ pub(in crate::bus) enum SessionState {
     Unlocked,
     Locked,
     Removed,
+    Deleted,
+    RemoteDeleted,
+    Unlinked,
 }
 
 impl SessionState {
@@ -21,6 +24,9 @@ impl SessionState {
             Self::Unlocked => "unlocked",
             Self::Locked => "locked",
             Self::Removed => "removed",
+            Self::Deleted => "deleted",
+            Self::RemoteDeleted => "remote_deleted",
+            Self::Unlinked => "unlinked",
         }
     }
 }
@@ -34,6 +40,8 @@ pub(in crate::bus) enum SessionReason {
     Restored,
     Removed,
     AppLock,
+    AccountDeleted,
+    SelfUnlinked,
 }
 
 impl SessionReason {
@@ -47,6 +55,8 @@ impl SessionReason {
             Self::Restored => "restored",
             Self::Removed => "removed",
             Self::AppLock => "app_lock",
+            Self::AccountDeleted => "account_deleted",
+            Self::SelfUnlinked => "self_unlinked",
         }
     }
 }

@@ -41,20 +41,42 @@ impl PairingBusClient {
         method: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, SdkError> {
+        self.request_frame(LocalBusFrame::request(String::new(), account_id, sdk_api, method, body))
+            .await
+    }
+
+    /// Sends an attended request frame, assigning a monotonic correlation `request_id` while
+    /// preserving caller headers such as `operation_id` and `deadline_ms`.
+    /// # Errors
+    /// Refuses an invalid prompt, a second input window, daemon errors or transport failure.
+    pub async fn request_frame(
+        &mut self,
+        mut request: LocalBusFrame,
+    ) -> Result<serde_json::Value, SdkError> {
         self.sequence = self.sequence.checked_add(1).ok_or_else(invalid)?;
-        let request = LocalBusFrame::request(
-            format!("attended-{}", self.sequence),
-            account_id,
-            sdk_api,
-            method,
-            body,
-        );
+        request.request_id = format!("attended-{}", self.sequence);
         // Take ownership before the first await: cancelled futures cannot reuse a stream
         // whose daemon might still be waiting for a secret from the old call.
         let mut stream = self.stream.take().ok_or_else(invalid)?;
         let response = exchange(&mut stream, &request, self.provider.clone()).await?;
         self.stream = Some(stream);
         if response.kind == LocalBusFrameKind::Error {
+            let mut err_body = response.body;
+            if err_body.is_null()
+                && let Some(err) = &response.error
+            {
+                let mut map = serde_json::Map::new();
+                if let Some(rc) = &err.reason_code {
+                    map.insert("reason_code".into(), serde_json::Value::String(rc.clone()));
+                }
+                if let Some(details) = &err.details {
+                    map.insert("details".into(), (**details).clone());
+                }
+                if let Some(retry) = err.retry_after_ms {
+                    map.insert("retry_after_ms".into(), serde_json::Value::from(retry));
+                }
+                err_body = serde_json::Value::Object(map);
+            }
             return Err(SdkError::LocalBusRefused {
                 code: response.error.as_ref().map_or("Unknown", |e| e.code.as_str()).into(),
                 message: response
@@ -62,7 +84,7 @@ impl PairingBusClient {
                     .as_ref()
                     .map_or("Pairing refused", |e| e.message.as_str())
                     .into(),
-                body: Box::new(response.body),
+                body: Box::new(err_body),
             });
         }
         Ok(response.body)
@@ -99,14 +121,21 @@ pub(crate) fn prompt(
     }
     let metadata: CredentialRequest = serde_json::from_value(frame.body.clone())?;
     metadata.validate().map_err(|_| invalid())?;
-    if Some(&metadata.local_account_id) != request.account_id.as_ref() {
+    let account_matches = if request.method == "account.delete_with_recovery" {
+        request.account_id.is_none()
+            && metadata.local_account_id == super::RECOVERY_DELETE_CREDENTIAL_ACCOUNT
+    } else {
+        Some(&metadata.local_account_id) == request.account_id.as_ref()
+    };
+    if !account_matches {
         return Err(invalid());
     }
     let allowed = match request.method.as_str() {
         "device.pair.join" | "device.pair.join_qr.accept" | "device.transfer.join" => {
             matches!(metadata.action.as_str(), "setup" | "unlock")
         }
-        "device.transfer.prepare" => metadata.action == "phrase",
+        "device.transfer.prepare" | "account.delete_with_recovery" => metadata.action == "phrase",
+        "account.delete" => matches!(metadata.action.as_str(), "unlock" | "phrase"),
         // Weakening the app lock (`account.app_lock.configure`) re-asks the account code.
         "device.transfer.status" | "account.app_lock.configure" => metadata.action == "unlock",
         "account.unlock" => metadata.action == "unlock" && request.body.get("passphrase").is_none(),

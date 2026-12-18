@@ -27,6 +27,24 @@ pub(crate) enum DeviceAction {
     Activity(AccountSelector),
     /// Notifications on this device are read (CENTRAL K12 in-band clear).
     NotificationsCleared(AccountSelector),
+    /// Self-revoke this linked secondary device on the Home Node and erase local account data.
+    UnlinkSelf(DeviceUnlinkSelf),
+}
+
+#[derive(Args)]
+pub(crate) struct DeviceUnlinkSelf {
+    #[arg(allow_hyphen_values = true, long)]
+    pub(crate) account: String,
+    #[arg(long)]
+    pub(crate) allow_offline_force_local: bool,
+    #[arg(long)]
+    pub(crate) operation_id: Option<String>,
+    #[arg(long)]
+    pub(crate) deadline_ms: Option<u64>,
+    /// Unattended integration mode: confirms without `/dev/tty` when `RAMFLUX_ITEST_BUILD=1`.
+    #[cfg(feature = "itest-memory-vault")]
+    #[arg(long)]
+    pub(crate) itest_noninteractive: bool,
 }
 
 #[derive(Args)]

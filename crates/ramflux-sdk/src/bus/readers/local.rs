@@ -27,6 +27,7 @@ pub(super) struct AccountView {
     pub native: Option<Box<crate::custody::BornAccount>>,
     pub account_root: Option<std::path::PathBuf>,
     pub connection: Option<super::super::connection_manager::ConnectionHandle>,
+    mobile_primary_allowed: bool,
     principal: String,
     anchor: String,
     status: Value,
@@ -86,6 +87,7 @@ impl AccountView {
             account_root: native.as_ref().map(|_| client.account_index().map(|index| index.root().to_path_buf())).transpose()?,
             native,
             connection: account.connection.clone(),
+            mobile_primary_allowed: crate::custody::mobile_primary_allowed(&state.config),
             principal: account.gateway_config.principal_id.clone(),
             anchor: account.principal_commitment.clone(),
             status,
@@ -225,6 +227,11 @@ fn native_status(
             &client.account_db()?.local_account_id,
             now,
         )?;
+        crate::custody::AccountDeleteCapabilities::for_account(
+            &native,
+            view.mobile_primary_allowed,
+        )
+        .write_into(status);
         if let Some(custodian) = native.custodian_account_id() {
             status["custodian_account_id"] = serde_json::Value::from(custodian);
         }

@@ -158,6 +158,8 @@ pub(super) fn erase(
     id: &str,
 ) -> Result<(), SdkError> {
     crate::mls::group::erase_avatar_cache(root, id);
+    crate::client::device_label::clear_pending_declaration(root, id);
+    super::pairing::home_node::clear_pending_home_node(root, id);
     delete_secrets(root, vault, id)?;
     forget_database(index, id)?;
     crate::mls::group::remove_forget_open_grants(root, id)?;

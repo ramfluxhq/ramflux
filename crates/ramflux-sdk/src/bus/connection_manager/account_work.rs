@@ -199,6 +199,7 @@ pub(crate) enum AccountWork {
         generation: u64,
         error: SdkError,
     },
+    RemoteDeleted,
 }
 
 /// Stamps the existing bounded mailbox without changing its capacity or send semantics.
@@ -293,6 +294,7 @@ impl AccountWork {
             Self::Prepare { .. } => "Prepare",
             Self::Connected { .. } => "Connected",
             Self::Failed { .. } => "Failed",
+            Self::RemoteDeleted => "RemoteDeleted",
             Self::Stamped { .. } => "Stamped",
         }
     }

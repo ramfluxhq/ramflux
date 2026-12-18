@@ -11,6 +11,12 @@ impl Supervisor {
         mut request: LocalBusFrame,
         connection: &LocalBusConnectionState,
     ) -> Result<ActorResponse, SdkError> {
+        if request.method == "account.restore.install"
+            && !crate::custody::mobile_primary_allowed(&self.config)
+        {
+            crate::bus::secrets::wipe(&mut request.body);
+            return Err(crate::custody::mobile_client_required());
+        }
         let scope = self.authorize_backup(request.account_id.as_deref(), connection)?;
         if request.method == "account.backup.jobs" {
             let body = self.backup_jobs_listing(&request, scope.as_deref()).await?;

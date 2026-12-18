@@ -6,6 +6,7 @@ use super::{BornAccount, PrimaryVault, account_exists, invalid, random, valid_id
 use crate::SdkError;
 use ramflux_crypto::custody::{
     GenesisInput, MasterKey, RecoveryPhrase, SelfSigningKey, create_genesis,
+    create_mobile_primary_genesis,
 };
 use ramflux_protocol::{PrincipalKind, encode_base64url};
 use serde::{Deserialize, Serialize};
@@ -289,20 +290,30 @@ impl CreationCeremony {
             &signing,
         );
         let agreement_key = ramflux_crypto::X25519KeyPair::from_seed_ref(&agreement);
-        let record = create_genesis(
-            &master,
-            &primary,
-            &branch,
-            &agreement_key,
-            GenesisInput {
-                principal_kind: self.input.principal_kind,
-                display_name: self.input.display_name.clone(),
-                issued_at: now,
-                master_cert_id: encode_base64url(*random()?),
-                branch_cert_id: encode_base64url(*random()?),
-                external_human_primary: None,
-            },
-        )?;
+        if self.input.principal_kind == PrincipalKind::Human
+            && !super::mobile_primary_build_allowed()
+        {
+            return Err(super::mobile_client_required());
+        }
+        let genesis_input = GenesisInput {
+            principal_kind: self.input.principal_kind,
+            display_name: self.input.display_name.clone(),
+            issued_at: now,
+            master_cert_id: encode_base64url(*random()?),
+            branch_cert_id: encode_base64url(*random()?),
+            external_human_primary: None,
+        };
+        let record = if self.input.principal_kind == PrincipalKind::Human {
+            create_mobile_primary_genesis(
+                &master,
+                &primary,
+                &branch,
+                &agreement_key,
+                genesis_input,
+            )?
+        } else {
+            create_genesis(&master, &primary, &branch, &agreement_key, genesis_input)?
+        };
         drop(master);
         let mut branch_seeds = Zeroizing::new([0; 64]);
         branch_seeds[..32].copy_from_slice(&*signing);

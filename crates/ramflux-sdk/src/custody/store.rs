@@ -892,9 +892,12 @@ impl BornAccount {
         self.summary_at(super::capacity_hint::unix_now())
     }
     pub(crate) fn summary_at(&self, now: u64) -> serde_json::Value {
-        serde_json::json!({"local_account_id":self.local_account_id(),"principal_id":self.stored.record.body.principal_id,
+        let mut value = serde_json::json!({"local_account_id":self.local_account_id(),"principal_id":self.stored.record.body.principal_id,
             "account_anchor":self.stored.record.body.account_anchor,"kind":self.stored.record.body.principal_kind,"display_name":self.stored.record.body.profile.display_name,
-            "state":self.state(),"networking_reason":self.networking_view(now),"authority_blocked":self.authority_blocked,"custody_v3_observed":true,"vault_class":self.stored.vault_class,"custodian_account_id":self.stored.custodian_account_id})
+            "state":self.state(),"networking_reason":self.networking_view(now),"authority_blocked":self.authority_blocked,"custody_v3_observed":true,"vault_class":self.stored.vault_class,"custodian_account_id":self.stored.custodian_account_id});
+        super::AccountDeleteCapabilities::for_account(self, super::mobile_primary_build_allowed())
+            .write_into(&mut value);
+        value
     }
 }
 fn directory(root: &Path, id: &str) -> Result<PathBuf, SdkError> {

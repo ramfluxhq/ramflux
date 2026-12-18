@@ -54,7 +54,7 @@ impl CustodyConnection<ramflux_transport::GatewayTcpTlsStream> {
                 return Err(SdkError::PairingCode("PrimaryRequired"));
             }
             if object_hash(&current.publication.record)? != object_hash(&candidate.record)? {
-                ramflux_crypto::custody::verify_branch_renewal_only(
+                verify_renewal_or_mobile_delete_upgrade(
                     &current.publication.record,
                     &candidate.record,
                 )?;
@@ -106,4 +106,70 @@ impl CustodyConnection<ramflux_transport::GatewayTcpTlsStream> {
             _ => Err(SdkError::PairingCode("InvalidInput")),
         }
     }
+}
+
+fn verify_renewal_or_mobile_delete_upgrade(
+    previous: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
+    next: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
+) -> Result<(), SdkError> {
+    if ramflux_crypto::custody::verify_branch_extensions(previous, next)? {
+        ramflux_crypto::custody::verify_branch_renewal_only(previous, next)?;
+        return Ok(());
+    }
+    if previous.body.master_certificate != next.body.master_certificate
+        || previous.body.principal_kind != ramflux_protocol::PrincipalKind::Human
+        || previous.body.master_certificate.body.custody_kind
+            != ramflux_protocol::custody::CustodyKind::LocalHuman
+        || previous.body.devices.len() != next.body.devices.len()
+    {
+        return Err(SdkError::PairingCode("InvalidInput"));
+    }
+    let primary_ref = &previous.body.master_certificate.body.primary_device_ref;
+    let mut normalized = next.body.clone();
+    normalized.device_set_epoch = previous.body.device_set_epoch;
+    normalized.previous_record_hash.clone_from(&previous.body.previous_record_hash);
+    normalized.issued_at = previous.body.issued_at;
+    normalized.section_hashes = previous.body.section_hashes.clone();
+    let mut saw_primary_upgrade = false;
+    for new in &mut normalized.devices {
+        let old = previous
+            .body
+            .devices
+            .iter()
+            .find(|old| old.device_id == new.device_id && old.device_epoch == new.device_epoch)
+            .ok_or(SdkError::PairingCode("InvalidInput"))?;
+        if new.device_id == primary_ref.device_id && new.device_epoch == primary_ref.device_epoch {
+            let (Some(before), Some(after)) = (&old.branch_certificate, &new.branch_certificate)
+            else {
+                return Err(SdkError::PairingCode("InvalidInput"));
+            };
+            let mut expected_caps = before.body.capabilities.clone();
+            if expected_caps
+                .iter()
+                .any(|cap| cap == ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE)
+            {
+                return Err(SdkError::PairingCode("InvalidInput"));
+            }
+            expected_caps
+                .push(ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE.to_owned());
+            expected_caps.sort();
+            let mut cert_body = after.body.clone();
+            if cert_body.capabilities != expected_caps || cert_body.cert_id == before.body.cert_id {
+                return Err(SdkError::PairingCode("InvalidInput"));
+            }
+            cert_body.capabilities.clone_from(&before.body.capabilities);
+            cert_body.cert_id.clone_from(&before.body.cert_id);
+            if cert_body != before.body {
+                return Err(SdkError::PairingCode("InvalidInput"));
+            }
+            new.branch_certificate.clone_from(&old.branch_certificate);
+            saw_primary_upgrade = true;
+        } else if new != old {
+            return Err(SdkError::PairingCode("InvalidInput"));
+        }
+    }
+    if !saw_primary_upgrade || normalized != previous.body {
+        return Err(SdkError::PairingCode("InvalidInput"));
+    }
+    Ok(())
 }

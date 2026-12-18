@@ -274,6 +274,24 @@
     {
       "bridge_allowed": true,
       "capability": "account",
+      "key_export": false,
+      "name": "account.delete",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
+      "key_export": false,
+      "name": "account.delete_with_recovery",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
       "key_export": true,
       "name": "account.export_agent_credentials",
       "secret_input": true,
@@ -1694,6 +1712,15 @@
       "capability": "device",
       "key_export": false,
       "name": "device.transfer.tail_abandon",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.unlink_self",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
