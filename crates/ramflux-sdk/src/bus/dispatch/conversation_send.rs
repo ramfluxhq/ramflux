@@ -1099,16 +1099,24 @@ fn dm_group_state_fingerprint(
     let Ok(row_key) = ramflux_mls::storage::message_secrets_row_key(group_id) else {
         return Ok(None);
     };
-    let Some(raw) =
+    let Some(context) =
+        ramflux_mls::MlsKv::get(kv, "GroupContext", &row_key).map_err(ramflux_mls::MlsError::from)?
+    else {
+        return Ok(None);
+    };
+    let Some(group_state) =
         ramflux_mls::MlsKv::get(kv, "GroupState", &row_key).map_err(ramflux_mls::MlsError::from)?
     else {
         return Ok(None);
     };
-    let mut preimage = Vec::with_capacity(16 + group_id.len() + raw.len());
+    let mut preimage = Vec::with_capacity(24 + group_id.len() + context.len() + group_state.len());
     preimage.extend_from_slice(&(group_id.len() as u64).to_le_bytes());
     preimage.extend_from_slice(group_id);
     preimage.extend_from_slice(&log_seq.to_le_bytes());
-    preimage.extend_from_slice(&raw);
+    preimage.extend_from_slice(&(context.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(&context);
+    preimage.extend_from_slice(&(group_state.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(&group_state);
     Ok(Some(ramflux_crypto::blake3_256_base64url(
         "ramflux.sdk.manifest_reuse.dm_group_state.v1",
         &preimage,
