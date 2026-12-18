@@ -139,8 +139,8 @@ async fn run(late: bool) -> TestResult {
     let original_branch = branch_identity(&b)?;
     let wrapping =
         ramflux_storage::AccountIndex::open(b.root.path())?.load_wrapped_db_key(&b.id)?;
-    let mut source = Box::pin(a.connect_network(&network.profile, &network.stack)).await?;
     let mut target = Box::pin(b.connect_network(&network.profile, &network.stack)).await?;
+    let mut source = Box::pin(a.connect_network(&network.profile, &network.stack)).await?;
     let (conversation, message) = a.history.clone().ok_or("test: seeded history id")?;
     let text = std::str::from_utf8(BODY)?;
     let (own_conversation, own_message) =

@@ -234,7 +234,7 @@ pub(crate) fn contact_accept_body(accept: &ContactAccept) -> Result<serde_json::
     Ok(serde_json::Value::Object(body))
 }
 
-const CONTACT_CARD_FILE_MAX_BYTES: u64 = 128 * 1024;
+const CONTACT_CARD_FILE_MAX_BYTES: u64 = 256 * 1024;
 
 fn read_contact_card_file(path: &std::path::Path) -> Result<String, RfError> {
     use std::io::Read as _;
@@ -243,7 +243,7 @@ fn read_contact_card_file(path: &std::path::Path) -> Result<String, RfError> {
         .take(CONTACT_CARD_FILE_MAX_BYTES.saturating_add(1))
         .read_to_end(&mut raw)?;
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > CONTACT_CARD_FILE_MAX_BYTES {
-        return Err(RfError::Message("contact card file exceeds 128 KiB".into()));
+        return Err(RfError::Message("contact card file exceeds 256 KiB".into()));
     }
     let text = std::str::from_utf8(&raw)
         .map_err(|_| RfError::Message("contact card file must be valid UTF-8".into()))?
@@ -479,7 +479,7 @@ mod tests {
         std::fs::write(&card_path, "   \n").expect("test: write empty card");
         assert!(super::contact_add_body(&parsed).is_err(), "test: empty card file rejected");
 
-        std::fs::write(&card_path, vec![b'x'; 128 * 1024 + 1]).expect("test: write oversized");
+        std::fs::write(&card_path, vec![b'x'; 256 * 1024 + 1]).expect("test: write oversized");
         assert!(super::contact_add_body(&parsed).is_err(), "test: oversized card file rejected");
     }
 }
