@@ -235,7 +235,11 @@ fn assert_retained_devices(
         let new = after.branch_certificate.as_ref().ok_or("test: new branch certificate")?;
         let mut certificate = new.body.clone();
         let mut expected_old = old.body.clone();
-        if before.device_id != destination.device_id {
+        if before.device_id == destination.device_id {
+            certificate
+                .capabilities
+                .retain(|cap| cap != ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE);
+        } else {
             assert!(
                 !certificate
                     .capabilities
@@ -243,17 +247,10 @@ fn assert_retained_devices(
                     .any(|cap| cap == ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE),
                 "test: non-primary device retained mobile_account_delete capability"
             );
-            expected_old
-                .capabilities
-                .retain(|cap| cap != ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE);
-        } else {
-            certificate
-                .capabilities
-                .retain(|cap| cap != ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE);
-            expected_old
-                .capabilities
-                .retain(|cap| cap != ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE);
         }
+        expected_old
+            .capabilities
+            .retain(|cap| cap != ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE);
         certificate.master_certificate_hash.clone_from(&expected_old.master_certificate_hash);
         certificate.cert_id.clone_from(&expected_old.cert_id);
         assert_eq!(
