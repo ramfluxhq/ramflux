@@ -23,7 +23,11 @@ pub struct LocalBusConfig {
     #[cfg(any(test, feature = "itest-memory-vault", feature = "c-abi"))]
     pub custody_vault: Option<std::sync::Arc<dyn crate::custody::PrimaryVault + Send + Sync>>,
     /// Simulate a non-mobile Desktop/Web L1 target in unit and non-production integration tests.
-    #[cfg(all(any(test, debug_assertions), not(ramflux_release_profile), not(ramflux_production)))]
+    #[cfg(all(
+        any(test, debug_assertions),
+        not(ramflux_release_profile),
+        not(ramflux_production)
+    ))]
     pub simulate_desktop_l1: bool,
     #[cfg(test)]
     pub(crate) custody_confirm_completed: Option<std::sync::Arc<tokio::sync::Notify>>,
