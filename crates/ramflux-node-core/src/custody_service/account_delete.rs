@@ -468,13 +468,13 @@ impl CustodyService {
                     if fed.username_receipt.is_some() {
                         entry.central_username_receipt.clone_from(&fed.username_receipt);
                     }
+                    if rem_username || rem_push {
+                        entry.attempts = 1;
+                        entry.next_retry_at = committed_at.saturating_add(5);
+                    }
                 }
                 if !rem_username && !rem_push {
                     return (CentralSyncState::Completed, fed.username_receipt, true);
-                }
-                if let Some(entry) = outbox {
-                    entry.attempts = 1;
-                    entry.next_retry_at = committed_at.saturating_add(5);
                 }
                 (CentralSyncState::QueuedDurable, fed.username_receipt, false)
             }
