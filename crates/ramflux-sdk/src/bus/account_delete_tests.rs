@@ -123,11 +123,35 @@ impl LiveHomeNode {
         let router = Arc::new(RouterCore::new());
         let store = Arc::new(RouterRedbStore::open(node_dir.join("router.redb"))?);
         store.save_router(&router)?;
-        let node_record = crate::custody::network_tests::node(
+        let key = ramflux_crypto::fixture_signing_key();
+        let mut modes = vec![BindingMode::DirectExporter, BindingMode::HomeRelayReceipt];
+        modes.sort();
+        let signed_node = ramflux_crypto::custody::sign_node_identity_record(
+            &key,
+            ramflux_protocol::custody::NodeIdentityRecord {
+                schema: ramflux_protocol::domain::CUSTODY_NODE_RECORD.into(),
+                version: 1,
+                node_id: "node".into(),
+                node_signing_public_key: ramflux_crypto::fixture_public_key_base64url(),
+                client_tls_certificate_sha256: Some(
+                    ramflux_transport::custody_certificate_file_hash(&cert_path)?,
+                ),
+                epoch: 1,
+                previous_record_hash: None,
+                issued_at: now,
+                receipt_keys: Vec::new(),
+                revoked_receipt_key_ids: Vec::new(),
+                proxy_keys: Vec::new(),
+                revoked_proxy_key_ids: Vec::new(),
+                channel_binding_modes: modes,
+            },
+        )?;
+        let node_record = ramflux_crypto::custody::verify_node_identity_record(
+            &signed_node,
+            "node",
+            &ramflux_crypto::fixture_public_key_base64url(),
             now,
-            ramflux_transport::custody_certificate_file_hash(&cert_path)?,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         let signer =
             NodeServiceSigningKey::from_seed(ramflux_crypto::fixture_signing_key().to_bytes());
         let service = Arc::new(
@@ -266,6 +290,7 @@ async fn serve_home_node_stream(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut stream = ramflux_transport::GatewayTcpTlsStream::Server(tls);
     let connection_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
+    let mut session_mode = BindingMode::DirectExporter;
     loop {
         let Ok(bytes) = ramflux_transport::read_custody_tcp_frame(&mut stream).await else {
             return Ok(());
@@ -276,14 +301,9 @@ async fn serve_home_node_stream(
             && let Some(anchor) = path.strip_prefix("/mvp1/device-manifest/")
         {
             let now = crate::custody::network_now()?;
-            let body = match router.custody_manifest(anchor, now, &store) {
-                Ok(Some(native)) => serde_json::to_value(
-                    crate::prekey::SdkDeviceManifestResponse::from_native(native)?,
-                )?,
-                Ok(None) | Err(ramflux_node_core::NodeCoreError::AccountDeleted) => {
-                    serde_json::Value::Null
-                }
-                Err(err) => return Err(err.into()),
+            let body = match router.ordinary_device_manifest(anchor, now, &store)? {
+                Some(manifest) => serde_json::to_value(manifest)?,
+                None => serde_json::Value::Null,
             };
             let reply = ramflux_transport::GatewayQuicResponse { status: 200, body };
             ramflux_transport::write_custody_tcp_frame(&mut stream, &serde_json::to_vec(&reply)?)
@@ -291,6 +311,9 @@ async fn serve_home_node_stream(
             continue;
         }
         let frame: CustodyClientFrame = decode(&bytes, MAX_CUSTODY_FRAME_BYTES)?;
+        if let CustodyClientFrame::CustodyOpen { binding_mode } = &frame {
+            session_mode = *binding_mode;
+        }
         let exporter = match &frame {
             CustodyClientFrame::Prove { proof, .. }
             | CustodyClientFrame::DeleteAccount { proof, .. } => {
@@ -302,18 +325,65 @@ async fn serve_home_node_stream(
             }
             _ => None,
         };
-        let response = service.tls(
-            &router,
-            &store,
-            frame,
-            CustodyTlsContext {
-                connection_id: &connection_id,
-                remote_ip: "127.0.0.1",
-                mode: BindingMode::DirectExporter,
-                exporter,
-            },
-            crate::custody::network_now()?,
-        );
+        let now = crate::custody::network_now()?;
+        let response = if session_mode == BindingMode::HomeRelayReceipt {
+            match frame {
+                CustodyClientFrame::CustodyOpen { .. } => service.mesh(
+                    &router,
+                    &store,
+                    ramflux_protocol::custody::CustodyMeshRequest::NodeIdentity {
+                        record_hash: None,
+                    },
+                    "ramflux-gateway",
+                    now,
+                ),
+                CustodyClientFrame::NodeIdentity { record_hash } => service.mesh(
+                    &router,
+                    &store,
+                    ramflux_protocol::custody::CustodyMeshRequest::NodeIdentity { record_hash },
+                    "ramflux-gateway",
+                    now,
+                ),
+                CustodyClientFrame::Challenge { device_ref, action } => service.mesh(
+                    &router,
+                    &store,
+                    ramflux_protocol::custody::CustodyMeshRequest::Challenge {
+                        device_ref,
+                        action,
+                        binding_mode: BindingMode::HomeRelayReceipt,
+                        client_source: "127.0.0.1".into(),
+                        connection_id: connection_id.clone(),
+                    },
+                    "ramflux-gateway",
+                    now,
+                ),
+                other => service.tls(
+                    &router,
+                    &store,
+                    other,
+                    CustodyTlsContext {
+                        connection_id: &connection_id,
+                        remote_ip: "127.0.0.1",
+                        mode: session_mode,
+                        exporter,
+                    },
+                    now,
+                ),
+            }
+        } else {
+            service.tls(
+                &router,
+                &store,
+                frame,
+                CustodyTlsContext {
+                    connection_id: &connection_id,
+                    remote_ip: "127.0.0.1",
+                    mode: session_mode,
+                    exporter,
+                },
+                now,
+            )
+        };
         ramflux_transport::write_custody_tcp_frame(&mut stream, &serde_json::to_vec(&response)?)
             .await?;
     }
@@ -332,6 +402,42 @@ fn save_default_node(root: &Path, profile: NodeProfile) -> TestResult {
 async fn wait_for_bus(socket: &Path) -> TestResult<LocalBusClient> {
     let _ready = super::custody_setup_tests::connect(socket).await?;
     Ok(LocalBusClient::connect(socket).await?)
+}
+
+async fn expect_session_changed_before_terminal_lagged(
+    client: &mut LocalBusClient,
+    expected_id: &str,
+    expected_state: &str,
+    expected_reason: &str,
+) -> TestResult {
+    let mut saw_session_changed = false;
+    let mut seen_methods = Vec::new();
+    for _ in 0..256 {
+        let event =
+            crate::client::native_test_support::watchdog::within(client.next_event()).await??;
+        seen_methods.push(event.method.clone());
+        if event.method == "account.session.changed" {
+            assert_eq!(event.body["local_account_id"], expected_id);
+            assert_eq!(event.body["state"], expected_state);
+            assert_eq!(event.body["reason"], expected_reason);
+            saw_session_changed = true;
+            continue;
+        }
+        if event.method == "stream.lagged" {
+            assert!(
+                saw_session_changed,
+                "terminal stream.lagged arrived BEFORE account.session.changed ({seen_methods:?})"
+            );
+            assert_eq!(event.body["terminal"], true);
+            assert_eq!(event.body["reason"], "app_locked");
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "did not observe account.session.changed -> stream.lagged within 256 frames: {:?}",
+        seen_methods.get(seen_methods.len().saturating_sub(12)..)
+    )
+    .into())
 }
 
 async fn create_mobile_account_over_bus(
@@ -613,7 +719,17 @@ async fn account_delete_primary_reauth_upgrades_inline_and_cascades_child_agents
         assert!(crate::custody::account_exists(&root, &account_id)?);
 
         // Correct 6-digit PIN upgrades capability inline, deletes on Home Node, cascades child agent,
-        // and emits account.session.changed { state: "deleted", reason: "account_deleted" }.
+        // and emits account.session.changed { state: "deleted", reason: "account_deleted" }
+        // strictly BEFORE terminal stream.lagged { terminal: true, reason: "app_locked" }.
+        let mut sub_client = wait_for_bus(&socket).await?;
+        sub_client
+            .request(
+                Some(account_id.clone()),
+                "account",
+                "subscription.open",
+                serde_json::json!({ "topics": ["state.changed"] }),
+            )
+            .await?;
         let mut delete_client =
             PairingBusClient::connect(&socket, TestSecretProvider::with_unlock(VALID_PIN)).await?;
         let deleted = delete_client
@@ -629,6 +745,21 @@ async fn account_delete_primary_reauth_upgrades_inline_and_cascades_child_agents
                 "op_test_primary_delete_01",
             ))
             .await?;
+        expect_session_changed_before_terminal_lagged(
+            &mut sub_client,
+            &account_id,
+            "deleted",
+            "account_deleted",
+        )
+        .await?;
+        let post_list = crate::client::native_test_support::watchdog::within(sub_client.request(
+            None,
+            "account",
+            "account.list",
+            serde_json::json!({}),
+        ))
+        .await??;
+        assert_eq!(post_list["accounts"].as_array().map(Vec::len), Some(0));
         assert_eq!(deleted["account_id"], account_id);
         assert_eq!(deleted["operation_id"], "op_test_primary_delete_01");
         assert_eq!(deleted["deleted"], true);
@@ -1044,6 +1175,120 @@ fn secondary_mobile_phrase_delete_device_unlink_self_and_passive_remote_deleted(
             f?;
         }
 
+        // 3b. Linked secondary reconnect (`gateway::custody::prepare`) against the live Home Node
+        // after `account.delete` receives HTTP 200 `null` from `ordinary_device_manifest`, probes
+        // `CustodyConnection::probe_anchor_deleted_over` over HomeRelayReceipt, and surfaces
+        // `CustodyRefusal::AccountDeleted` — while failing closed (`InboundPending`, never
+        // `AccountDeleted`) against a wrong node key (MITM) or an untombstoned node returning null!
+        {
+            // Negative control 1 (MITM / mismatched pinned node_public_key against deleted anchor):
+            // even though `home` returns 200 `null` and would return `AccountDeleted` to `Challenge`,
+            // `open_stream` rejects the unauthenticated node identity before trusting the refusal.
+            let mitm_endpoint = crate::GatewayTcpTlsEndpointConfig {
+                bind_addr: "127.0.0.1:0".parse()?,
+                gateway_addr: home.address,
+                server_name: "localhost".into(),
+                ca_cert: home.ca_path.clone(),
+                principal_id: String::new(),
+                device_id: "phone".into(),
+                target_delivery_id: String::new(),
+                prekey_http_url: None,
+            };
+            let wrong_node_pub = ramflux_protocol::encode_base64url([0x42; 32]);
+            let mitm_gateway = crate::GatewaySessionConfig::tcp_tls(mitm_endpoint)
+                .with_tcp_gateway_addr(home.address)
+                .with_native_custody(crate::GatewayCustodyConfig {
+                    account_root: phone_root.clone(),
+                    account_id: phone_id.clone(),
+                    node_id: "node".into(),
+                    node_public_key: wrong_node_pub,
+                    vault: phone_vault.clone(),
+                });
+            let Err(mitm_err) = crate::client::native_test_support::watchdog::within(
+                crate::gateway::custody::prepare(&mitm_gateway),
+            )
+            .await?
+            else {
+                return Err("mismatched node key prepare must fail closed".into());
+            };
+            assert!(
+                matches!(mitm_err, SdkError::InboundPending(_)),
+                "unauthenticated node must return InboundPending, got {mitm_err:?}"
+            );
+            assert_eq!(mitm_err.custody_refusal(), None);
+
+            // Negative control 2 (transient directory `null` on an untombstoned Home Node):
+            // `ordinary_device_manifest` returns 200 `null` and `CustodyService::challenge` returns
+            // `Challenge` (not `AccountDeleted`), so `prepare` must return `InboundPending`!
+            let mut untombstoned_home = LiveHomeNode::start().await?;
+            let transient_endpoint = crate::GatewayTcpTlsEndpointConfig {
+                bind_addr: "127.0.0.1:0".parse()?,
+                gateway_addr: untombstoned_home.address,
+                server_name: "localhost".into(),
+                ca_cert: untombstoned_home.ca_path.clone(),
+                principal_id: String::new(),
+                device_id: "phone".into(),
+                target_delivery_id: String::new(),
+                prekey_http_url: None,
+            };
+            let transient_gateway = crate::GatewaySessionConfig::tcp_tls(transient_endpoint)
+                .with_tcp_gateway_addr(untombstoned_home.address)
+                .with_native_custody(crate::GatewayCustodyConfig {
+                    account_root: phone_root.clone(),
+                    account_id: phone_id.clone(),
+                    node_id: "node".into(),
+                    node_public_key: ramflux_crypto::fixture_public_key_base64url(),
+                    vault: phone_vault.clone(),
+                });
+            let Err(transient_err) = crate::client::native_test_support::watchdog::within(
+                crate::gateway::custody::prepare(&transient_gateway),
+            )
+            .await?
+            else {
+                return Err("untombstoned null directory prepare must fail closed".into());
+            };
+            untombstoned_home.stop_now();
+            assert!(
+                matches!(transient_err, SdkError::InboundPending(_)),
+                "untombstoned null directory must return InboundPending, got {transient_err:?}"
+            );
+            assert_eq!(transient_err.custody_refusal(), None);
+
+            // Positive control: pinned Home Node with authoritative deletion tombstone returns
+            // `CustodyRefusal::AccountDeleted`.
+            let probe_endpoint = crate::GatewayTcpTlsEndpointConfig {
+                bind_addr: "127.0.0.1:0".parse()?,
+                gateway_addr: home.address,
+                server_name: "localhost".into(),
+                ca_cert: home.ca_path.clone(),
+                principal_id: String::new(),
+                device_id: "phone".into(),
+                target_delivery_id: String::new(),
+                prekey_http_url: None,
+            };
+            let probe_gateway = crate::GatewaySessionConfig::tcp_tls(probe_endpoint)
+                .with_tcp_gateway_addr(home.address)
+                .with_native_custody(crate::GatewayCustodyConfig {
+                    account_root: phone_root.clone(),
+                    account_id: phone_id.clone(),
+                    node_id: "node".into(),
+                    node_public_key: ramflux_crypto::fixture_public_key_base64url(),
+                    vault: phone_vault.clone(),
+                });
+            let Err(probe_err) = crate::client::native_test_support::watchdog::within(
+                crate::gateway::custody::prepare(&probe_gateway),
+            )
+            .await?
+            else {
+                return Err("deleted account prepare must refuse".into());
+            };
+            assert_eq!(
+                probe_err.custody_refusal(),
+                Some(ramflux_protocol::custody::CustodyRefusal::AccountDeleted),
+                "deleted-anchor manifest None + channel-bound probe must surface AccountDeleted"
+            );
+        }
+
         // 4. Offline secondary device C: refuses without allow_offline_force_local, succeeds with it;
         // also test passive handle_remote_deleted on phone_root.
         home.stop_now();
@@ -1086,6 +1331,15 @@ fn secondary_mobile_phrase_delete_device_unlink_self_and_passive_remote_deleted(
                 );
                 assert!(crate::custody::account_exists(&sec_c_root, &sec_c_id)?);
 
+                let mut sub_c = wait_for_bus(&socket).await?;
+                sub_c
+                    .request(
+                        Some(sec_c_id.clone()),
+                        "account",
+                        "subscription.open",
+                        serde_json::json!({ "topics": ["state.changed"] }),
+                    )
+                    .await?;
                 let forced = bus
                     .request_frame(LocalBusFrame::request(
                         "unlink-offline-force",
@@ -1102,6 +1356,13 @@ fn secondary_mobile_phrase_delete_device_unlink_self_and_passive_remote_deleted(
                 assert_eq!(forced["remote_revoked"], false);
                 assert_eq!(forced["local_erased"], true);
                 assert!(!crate::custody::account_exists(&sec_c_root, &sec_c_id)?);
+                expect_session_changed_before_terminal_lagged(
+                    &mut sub_c,
+                    &sec_c_id,
+                    "unlinked",
+                    "self_unlinked",
+                )
+                .await?;
                 Ok::<_, Box<dyn std::error::Error>>(())
             };
             let (d, f) = tokio::join!(crate::serve_local_bus_until(cfg, stop_rx), flow);
@@ -1109,22 +1370,34 @@ fn secondary_mobile_phrase_delete_device_unlink_self_and_passive_remote_deleted(
             f?;
         }
 
-        // 5. Passive remote_deleted convergence wipes phone_root and emits remote_deleted session event.
+        // 5. Passive remote_deleted convergence wipes phone_root and emits remote_deleted session
+        // event strictly BEFORE terminal stream.lagged (app_locked).
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut cfg = LocalBusConfig::new(phone_root.join("passive.sock"), &phone_root);
                 cfg.custody_vault = Some(phone_vault);
                 let supervisor = super::supervisor::Supervisor::new(cfg)?;
-                let (outbound, mut out_rx) = super::outbound::LocalBusOutbound::channel(16, false);
-                supervisor.controls.borrow_mut().insert(77, outbound);
+                let (outbound, mut out_rx) = super::outbound::LocalBusOutbound::channel(16, true);
+                let scoped = outbound.subscribe(Some(phone_id.clone()))?;
+                drop(outbound);
+                supervisor.controls.borrow_mut().insert(77, scoped);
+                supervisor.stream_accounts.borrow_mut().insert(77, Some(phone_id.clone()));
                 supervisor.handle_remote_deleted(&phone_id).await;
                 supervisor.controls.borrow_mut().remove(&77);
                 assert!(!crate::custody::account_exists(&phone_root, &phone_id)?);
-                let msg = out_rx.recv().await.ok_or("missing remote_deleted session event")?;
+                let msg = crate::client::native_test_support::watchdog::within(out_rx.recv())
+                    .await?
+                    .ok_or("missing remote_deleted session event")?;
                 assert_eq!(msg.frame.method, "account.session.changed");
                 assert_eq!(msg.frame.body["local_account_id"], phone_id);
                 assert_eq!(msg.frame.body["state"], "remote_deleted");
                 assert_eq!(msg.frame.body["reason"], "account_deleted");
+                let closed = crate::client::native_test_support::watchdog::within(out_rx.recv())
+                    .await?
+                    .ok_or("missing terminal stream.lagged event")?;
+                assert_eq!(closed.frame.method, "stream.lagged");
+                assert_eq!(closed.frame.body["terminal"], true);
+                assert_eq!(closed.frame.body["reason"], "app_locked");
                 Ok::<_, Box<dyn std::error::Error>>(())
             })
             .await?;

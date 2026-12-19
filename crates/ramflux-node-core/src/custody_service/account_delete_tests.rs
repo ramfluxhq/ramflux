@@ -842,4 +842,253 @@ fn transient_notify_purge_failure_queues_durable_outbox_and_flushes_routes_on_ti
     Ok(())
 }
 
+#[test]
+fn ordinary_device_manifest_and_principal_lookup_return_none_after_account_delete() -> TestResult {
+    let now = crate::now_unix_seconds();
+    let path = ramflux_test_support::TestPath::new().expect("test: fixture dir").child(format!(
+        "custody-accdel-dir-none-{}.redb",
+        encode_base64url(ramflux_crypto::random_32()?)
+    ));
+    let store = RouterRedbStore::open_without_wal(&path)?;
+    let router = RouterCore::new();
+    store.bootstrap_router(&router)?;
+    let root = SigningKey::from_bytes(&[8; 32]);
+    let proxy = SigningKey::from_bytes(&[9; 32]);
+    let node_pub = encode_base64url(root.verifying_key().to_bytes());
+    let node_env = sign_node_identity_record(
+        &root,
+        NodeIdentityRecord {
+            schema: ramflux_protocol::domain::CUSTODY_NODE_RECORD.into(),
+            version: 1,
+            node_id: "node".into(),
+            node_signing_public_key: node_pub.clone(),
+            client_tls_certificate_sha256: None,
+            epoch: 1,
+            previous_record_hash: None,
+            issued_at: now,
+            receipt_keys: Vec::new(),
+            revoked_receipt_key_ids: Vec::new(),
+            proxy_keys: vec![ProxyKey {
+                key_id: encode_base64url([10; 32]),
+                public_key: encode_base64url(proxy.verifying_key().to_bytes()),
+                not_before: now - 1,
+                sign_until: now + 1_000,
+                overlap_until: now + 606_000,
+                status: ReceiptKeyStatus::Active,
+                proxy_id: "gateway".into(),
+                audiences: vec!["node".into()],
+            }],
+            revoked_proxy_key_ids: Vec::new(),
+            channel_binding_modes: vec![BindingMode::HomeRelayReceipt],
+        },
+    )?;
+    let node = verify_node_identity_record(&node_env, "node", &node_pub, now)?;
+    let service = CustodyService::new(node.clone(), false, &store, now)?;
+
+    // Alive observer account so we can perform an authenticated_principal_lookup.
+    let obs_master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[81; 32])?)?;
+    let obs_ssk = SelfSigningKey::from_vault_seed(&Zeroizing::new([82; 32]));
+    let obs_branch =
+        ramflux_crypto::create_custody_device_branch("observer_user", "device_peer", 1, [83; 32]);
+    let obs_agree = ramflux_crypto::X25519KeyPair::from_seed([84; 32]);
+    let obs_record = create_mobile_primary_genesis(
+        &obs_master,
+        &obs_ssk,
+        &obs_branch,
+        &obs_agree,
+        GenesisInput {
+            principal_kind: PrincipalKind::Human,
+            display_name: "Observer".into(),
+            issued_at: now,
+            master_cert_id: encode_base64url([85; 32]),
+            branch_cert_id: encode_base64url([86; 32]),
+            external_human_primary: None,
+        },
+    )?;
+    let obs_anchor = obs_record.body.account_anchor.clone();
+    let _ = router.publish_custody_record(
+        &crate::CustodyPublication { record: obs_record.clone(), compacted_ids: None },
+        now,
+        &store,
+    )?;
+    let obs_delivery = ramflux_protocol::qualified_device_id(&obs_anchor, "device_peer")?;
+    router.upsert_session(crate::SessionDescriptor {
+        target_delivery_id: obs_delivery.clone(),
+        device_id: "device_peer".into(),
+        gateway_id: "ramflux-gateway".into(),
+        session_id: "peer-session-01".into(),
+        device_epoch: 1,
+        session_seq: now,
+        last_cursor: None,
+        push_alias_hash: None,
+        lifecycle: crate::SessionLifecycle::Live,
+    })?;
+
+    // Target mobile account to delete.
+    let m_master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[91; 32])?)?;
+    let m_ssk = SelfSigningKey::from_vault_seed(&Zeroizing::new([92; 32]));
+    let m_branch =
+        ramflux_crypto::create_custody_device_branch("target_user", "device_target", 1, [93; 32]);
+    let m_agree = ramflux_crypto::X25519KeyPair::from_seed([94; 32]);
+    let m_rec = create_mobile_primary_genesis(
+        &m_master,
+        &m_ssk,
+        &m_branch,
+        &m_agree,
+        GenesisInput {
+            principal_kind: PrincipalKind::Human,
+            display_name: "Target".into(),
+            issued_at: now,
+            master_cert_id: encode_base64url([95; 32]),
+            branch_cert_id: encode_base64url([96; 32]),
+            external_human_primary: None,
+        },
+    )?;
+    let anchor = m_rec.body.account_anchor.clone();
+    let principal_id = m_rec.body.principal_id.clone();
+    let primary_ref = DeviceRef {
+        account_anchor: anchor.clone(),
+        device_id: "device_target".into(),
+        device_epoch: 1,
+    };
+    let _ = router.publish_custody_record(
+        &crate::CustodyPublication { record: m_rec.clone(), compacted_ids: None },
+        now,
+        &store,
+    )?;
+    let pub_init = Publication { record: m_rec.clone(), compacted_ids: None };
+
+    // Before deletion: both ordinary_device_manifest and authenticated_principal_lookup return Some.
+    assert!(router.ordinary_device_manifest(&anchor, now, &store)?.is_some());
+    let lookup_req = crate::PrincipalLookupRequest {
+        principal_id,
+        session_id: "peer-session-01".into(),
+        requester_device_id: "device_peer".into(),
+        target_delivery_id: obs_delivery,
+        gateway_id: "ramflux-gateway".into(),
+        source: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    };
+    let before = router.authenticated_principal_lookup(&lookup_req, now, &store)?;
+    assert!(before.reason_code.is_none());
+    assert!(before.manifest.is_some());
+
+    // Delete target account.
+    let auth = sign_account_delete_authorization(
+        AccountDeleteAuthoritySigner::SelfSigning(&m_ssk),
+        &m_branch,
+        AccountDeleteAuthorizationBodyV1 {
+            operation_id: "op_dir_none_01".into(),
+            account_anchor: anchor.clone(),
+            anchor_version: 2,
+            home_node_id: "node".into(),
+            home_node_public_key: node_pub,
+            issuer_device_ref: primary_ref.clone(),
+            device_set_epoch: m_rec.body.device_set_epoch,
+            custody_record_hash: object_hash(&m_rec)?,
+            authority_kind: AccountDeleteAuthorityKind::SelfSigning,
+            release_username: true,
+            retire_owned_agents: true,
+            issued_at: now,
+            expires_at: now + 300,
+        },
+        pub_init,
+        now,
+    )?;
+    let del_act = CustodyProofAction::AccountDelete { authorization: Box::new(auth.clone()) };
+    let conn_id = encode_base64url([76; 32]);
+    let ch_frame = service.mesh(
+        &router,
+        &store,
+        CustodyMeshRequest::Challenge {
+            device_ref: primary_ref.clone(),
+            action: del_act.clone(),
+            binding_mode: BindingMode::HomeRelayReceipt,
+            client_source: "198.51.100.10".into(),
+            connection_id: conn_id.clone(),
+        },
+        "ramflux-gateway",
+        now,
+    );
+    let CustodyServerFrame::Challenge { challenge } = ch_frame else {
+        return Err(format!("expected Challenge, got {ch_frame:?}").into());
+    };
+    let cert = m_rec
+        .body
+        .devices
+        .first()
+        .and_then(|d| d.branch_certificate.as_ref())
+        .ok_or("missing branch cert")?;
+    let binding = branch_exporter_hash(&[76; 32]);
+    let p_del = sign_branch_proof_v3(
+        &m_branch,
+        BranchProofV3 {
+            schema: ramflux_protocol::domain::BRANCH_PROOF_V3.into(),
+            version: 3,
+            device_ref: primary_ref,
+            certificate_hash: object_hash(cert)?,
+            record_hash: object_hash(&m_rec)?,
+            proof_id: encode_base64url(ramflux_crypto::random_32()?),
+            challenge_nonce: challenge.challenge_nonce,
+            action_hash: custody_action_hash(&del_act)?,
+            audience: "node".into(),
+            binding_mode: BindingMode::HomeRelayReceipt,
+            transport_binding: binding.clone(),
+            issued_at: now,
+            expires_at: now + 60,
+        },
+    )?;
+    let r_del = sign_proxy_acceptance(
+        &proxy,
+        &node,
+        &p_del,
+        &binding,
+        encode_base64url(ramflux_crypto::random_32()?),
+        now,
+    )?;
+    assert!(matches!(
+        service.mesh(
+            &router,
+            &store,
+            CustodyMeshRequest::DeleteAccount {
+                authorization: Box::new(auth),
+                proof: Box::new(p_del),
+                receipt: Some(Box::new(r_del)),
+                connection_id: conn_id,
+            },
+            "ramflux-gateway",
+            now,
+        ),
+        CustodyServerFrame::AccountDeleted { .. }
+    ));
+
+    // After deletion: both directory endpoints cleanly return Ok(None), never HTTP 500 / stream abort.
+    assert!(router.ordinary_device_manifest(&anchor, now, &store)?.is_none());
+    let after = router.authenticated_principal_lookup(&lookup_req, now, &store)?;
+    assert!(after.reason_code.is_none());
+    assert!(after.manifest.is_none());
+
+    // Negative control: a non-deleted native account whose record fails verification or is missing
+    // without an authoritative deletion tombstone still fails closed (`Err`), never `Ok(None)`.
+    assert!(
+        router.ordinary_device_manifest(&obs_anchor, now.saturating_sub(10_000), &store).is_err(),
+        "not-yet-valid non-deleted native authority must fail closed"
+    );
+    Arc::make_mut(
+        &mut router
+            .control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mvp1_identities
+            .custody,
+    )
+    .records
+    .remove(&obs_anchor);
+    assert!(!router.is_custody_anchor_deleted(&obs_anchor));
+    assert!(
+        router.ordinary_device_manifest(&obs_anchor, now, &store).is_err(),
+        "missing non-deleted native authority must still fail closed"
+    );
+    Ok(())
+}
+
 struct LookupActionProbe(#[allow(dead_code)] CustodySessionAction);

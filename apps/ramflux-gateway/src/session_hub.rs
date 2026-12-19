@@ -133,7 +133,11 @@ impl GatewaySessionHub {
         self.snapshot().await.get(target).map(|entry| entry.ephemeral)
     }
 
-    async fn update<F>(&self, edit: F) -> anyhow::Result<Option<GatewayHubEntry>>
+    async fn update_with_mode<F>(
+        &self,
+        closing_with_frame: bool,
+        edit: F,
+    ) -> anyhow::Result<Option<GatewayHubEntry>>
     where
         F: Fn(&mut Index<GatewayHubEntry>) -> Option<GatewayHubEntry>,
     {
@@ -145,7 +149,11 @@ impl GatewaySessionHub {
                 let mut current = self.senders_by_target.lock().await;
                 if Arc::ptr_eq(&snapshot, &current) {
                     if let Some(old) = &result {
-                        old.queue.prevent_admission();
+                        if closing_with_frame {
+                            old.queue.begin_close_with_frame();
+                        } else {
+                            old.queue.prevent_admission();
+                        }
                     }
                     let old = std::mem::replace(&mut *current, Arc::new(next));
                     drop(current);
@@ -158,6 +166,13 @@ impl GatewaySessionHub {
         })
         .await
         .map_err(Into::into)
+    }
+
+    async fn update<F>(&self, edit: F) -> anyhow::Result<Option<GatewayHubEntry>>
+    where
+        F: Fn(&mut Index<GatewayHubEntry>) -> Option<GatewayHubEntry>,
+    {
+        self.update_with_mode(false, edit).await
     }
 
     #[cfg(test)]
@@ -337,12 +352,17 @@ impl GatewaySessionHub {
         }
     }
     pub(crate) async fn close_target(&self, target_delivery_id: &str, reason: &str) -> bool {
-        let removed = self.update(|index| index.remove(target_delivery_id)).await.ok().flatten();
+        let frame = ramflux_node_core::GatewayServerFrame::Close { reason: reason.to_owned() };
+        let close_bytes = serde_json::to_vec(&frame).ok();
+        let removed = self
+            .update_with_mode(close_bytes.is_some(), |index| index.remove(target_delivery_id))
+            .await
+            .ok()
+            .flatten();
         let Some(entry) = removed else {
             return false;
         };
-        let frame = ramflux_node_core::GatewayServerFrame::Close { reason: reason.to_owned() };
-        if let Ok(bytes) = serde_json::to_vec(&frame) {
+        if let Some(bytes) = close_bytes {
             entry.queue.close_with_frame(&entry.sender, &bytes).await;
         } else {
             entry.queue.retire_with_sink(&entry.sender).await;

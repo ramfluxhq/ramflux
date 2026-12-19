@@ -214,6 +214,9 @@ impl super::RouterCore {
         now: u64,
         store: &super::RouterRedbStore,
     ) -> Result<Option<crate::DeviceManifestResponse>, NodeCoreError> {
+        if self.is_custody_anchor_deleted(anchor) {
+            return Ok(None);
+        }
         let agent_lifecycle = store.agent_lifecycle_label(anchor)?;
         let hosted_agents = hosted_directory(store, anchor)?;
         if agent_lifecycle.as_deref() == Some("retired") {

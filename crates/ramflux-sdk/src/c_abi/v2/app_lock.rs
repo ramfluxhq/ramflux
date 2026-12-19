@@ -106,6 +106,25 @@ impl Shared {
         self.push_control_generation(bytes, generation)
     }
 
+    /// Pop global `account.app_lock.changed` notices (`generation == 0`) while leaving an active
+    /// subscription's terminal `stream.lagged` notice queued behind `account.session.changed`.
+    pub(super) fn pop_global_control(&self) -> Result<Option<Zeroizing<Vec<u8>>>, SdkError> {
+        let current = self
+            .events
+            .lock()
+            .map_err(|_| SdkError::LocalBus("event queue lock poisoned".into()))?
+            .generation;
+        let mut controls = self
+            .controls
+            .lock()
+            .map_err(|_| SdkError::LocalBus("control queue lock poisoned".into()))?;
+        controls.retain(|control| control.generation == 0 || control.generation == current);
+        if let Some(index) = controls.iter().position(|control| control.generation == 0) {
+            return Ok(controls.remove(index).map(|control| control.bytes));
+        }
+        Ok(None)
+    }
+
     pub(super) fn pop_control(&self) -> Result<Option<Zeroizing<Vec<u8>>>, SdkError> {
         // Bound work even if a producer concurrently supplies stale notices.
         for _ in 0..MAX_EVENTS {

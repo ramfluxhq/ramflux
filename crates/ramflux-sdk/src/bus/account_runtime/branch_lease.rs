@@ -428,7 +428,23 @@ impl AccountRuntime {
         )
         .await
         .map_err(|_| SdkError::PairingCode("PublishTimeout"))??;
-        let Some(response) = response else { return Ok(SweepOutcome::Deferred) };
+        let Some(response) = response else {
+            let root = local.account_root.clone();
+            let id = local.account_id.clone();
+            let pending = tokio::task::spawn_blocking(move || {
+                let now = custody::network_now()?;
+                Ok::<_, SdkError>(
+                    custody::load_account(&root, &id, now)?.state()
+                        == custody::CreationState::NetworkingPending,
+                )
+            })
+            .await
+            .map_err(|_| SdkError::CustodySetupInvalid)??;
+            if !pending && crate::gateway::custody::probe_deleted_anchor(&config, &anchor).await {
+                return Err(ramflux_protocol::custody::CustodyRefusal::AccountDeleted.into());
+            }
+            return Ok(SweepOutcome::Deferred);
+        };
         if response.principal_commitment != anchor {
             return Err(SdkError::PairingCode("HeadChanged"));
         }

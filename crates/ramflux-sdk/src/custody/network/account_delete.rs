@@ -13,6 +13,52 @@ use crate::SdkError;
 use ramflux_protocol::custody::{
     AccountDeleteAuthorizationV1, DeviceSet, Envelope, NodeAccountDeleteReceiptV1,
 };
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+fn wildcard_bind_for(peer: SocketAddr) -> SocketAddr {
+    if peer.is_ipv6() {
+        SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
+    } else {
+        SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)
+    }
+}
+
+impl<S: ramflux_transport::GatewaySessionTransport + Send> CustodyConnection<S> {
+    pub(crate) async fn probe_anchor_deleted_over(
+        config: &CustodyNetworkConfig,
+        stream: S,
+        account_anchor: &str,
+    ) -> Result<bool, SdkError> {
+        if config.binding_mode == BindingMode::NoChannelBinding && !config.allow_no_channel_binding
+        {
+            return Err(binding_refused("probe_delete", "unbound_disabled"));
+        }
+        let opened = Self::open_stream(config, stream).await?;
+        let mut stream = opened.stream;
+        let probe_ref = DeviceRef {
+            account_anchor: account_anchor.to_owned(),
+            device_id: "device-probe".into(),
+            device_epoch: 1,
+        };
+        let response = exchange(
+            &mut stream,
+            &CustodyClientFrame::Challenge {
+                device_ref: probe_ref,
+                action: CustodyProofAction::OpenSession,
+            },
+            config.timeout,
+        )
+        .await;
+        match response {
+            Ok(CustodyServerFrame::Challenge { .. }) => Ok(false),
+            Ok(_) => Err(invalid()),
+            Err(error) if error.custody_refusal() == Some(CustodyRefusal::AccountDeleted) => {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
 
 impl CustodyConnection<GatewayTcpTlsStream> {
     pub(crate) async fn execute_delete_account(
@@ -26,7 +72,7 @@ impl CustodyConnection<GatewayTcpTlsStream> {
             return Err(binding_refused("delete_account", "unbound_disabled"));
         }
         let (_, tls) = ramflux_transport::TcpTlsGatewayClient::connect(
-            "0.0.0.0:0".parse().map_err(|_| invalid())?,
+            wildcard_bind_for(config.gateway_address),
             config.gateway_address,
             &config.server_name,
             &config.ca_certificate,
@@ -80,37 +126,14 @@ impl CustodyConnection<GatewayTcpTlsStream> {
             return Err(binding_refused("probe_delete", "unbound_disabled"));
         }
         let (_, tls) = ramflux_transport::TcpTlsGatewayClient::connect(
-            "0.0.0.0:0".parse().map_err(|_| invalid())?,
+            wildcard_bind_for(config.gateway_address),
             config.gateway_address,
             &config.server_name,
             &config.ca_certificate,
             config.timeout,
         )
         .await?;
-        let opened = Self::open_stream(config, tls.into_tls_stream()).await?;
-        let mut stream = opened.stream;
-        let probe_ref = DeviceRef {
-            account_anchor: account_anchor.to_owned(),
-            device_id: "device-probe".into(),
-            device_epoch: 1,
-        };
-        let response = exchange(
-            &mut stream,
-            &CustodyClientFrame::Challenge {
-                device_ref: probe_ref,
-                action: CustodyProofAction::OpenSession,
-            },
-            config.timeout,
-        )
-        .await;
-        match response {
-            Ok(CustodyServerFrame::Challenge { .. }) => Ok(false),
-            Ok(_) => Err(invalid()),
-            Err(error) if error.custody_refusal() == Some(CustodyRefusal::AccountDeleted) => {
-                Ok(true)
-            }
-            Err(error) => Err(error),
-        }
+        Self::probe_anchor_deleted_over(config, tls.into_tls_stream(), account_anchor).await
     }
 
     pub(crate) async fn execute_self_revoke_branch(
@@ -124,7 +147,7 @@ impl CustodyConnection<GatewayTcpTlsStream> {
             return Err(binding_refused("self_revoke", "unbound_disabled"));
         }
         let (_, tls) = ramflux_transport::TcpTlsGatewayClient::connect(
-            "0.0.0.0:0".parse().map_err(|_| invalid())?,
+            wildcard_bind_for(config.gateway_address),
             config.gateway_address,
             &config.server_name,
             &config.ca_certificate,

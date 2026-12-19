@@ -191,3 +191,42 @@ async fn release_barrier_timeout_panics_instead_of_hiding_retirement_failure() -
     assert!(message.starts_with("queue write release barrier failed:"), "wrong panic: {message}");
     Ok(())
 }
+
+#[tokio::test]
+async fn close_with_frame_delivers_close_frame_before_retiring_guarded_session()
+-> anyhow::Result<()> {
+    let hub = Arc::new(crate::session_hub::GatewaySessionHub::default());
+    let anchor = "anchor_del_01";
+    let target = ramflux_protocol::qualified_device_id(anchor, "desk-01")?;
+    let (send, frames) = crate::session_push::tests::support::sink();
+    let mut reg = hub
+        .register_session(target.clone(), "session-del-01".into(), send.clone(), Some(ID.into()))
+        .await?;
+
+    assert!(!*reg.closed.borrow());
+    let closed_count = hub.close_anchors(&[anchor.to_owned()], "account_deleted").await;
+    assert_eq!(closed_count, 1);
+
+    super::guard_10s("registration closed watch signal", reg.closed.changed()).await?;
+    assert!(*reg.closed.borrow());
+
+    let recorded = frames.lock().map_err(|_| anyhow::anyhow!("frames lock poisoned"))?.clone();
+    assert_eq!(recorded.len(), 1, "Close frame must reach the wire before session retirement");
+    assert_eq!(recorded[0]["frame_type"], "close");
+    assert_eq!(recorded[0]["reason"], "account_deleted");
+
+    // Negative control: deliveries and direct control writes after close_anchors fail closed.
+    let outcome = hub
+        .send_delivery_result(
+            &target,
+            &ramflux_node_core::GatewayServerFrame::Close { reason: "late".into() },
+            None,
+        )
+        .await;
+    assert_eq!(outcome, ramflux_node_core::SessionPushForwardOutcome::NoSession);
+    assert_eq!(
+        write_frame(&send, b"late control").await.err().map(|e| e.to_string()).as_deref(),
+        Some("client frame write failed: QUIC error: registration retired")
+    );
+    Ok(())
+}

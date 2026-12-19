@@ -266,12 +266,15 @@ impl Supervisor {
             )
             .await?;
 
-        self.wipe_account_and_owned_agents(&id, false).await?;
-        self.emit_session_changed(
+        self.wipe_account_and_owned_agents(
             &id,
-            super::super::session_event::SessionState::Deleted,
-            super::super::session_event::SessionReason::AccountDeleted,
-        );
+            false,
+            Some((
+                super::super::session_event::SessionState::Deleted,
+                super::super::session_event::SessionReason::AccountDeleted,
+            )),
+        )
+        .await?;
         Ok(reply(account_deleted_json(Some(&id), None, &receipt, true)))
     }
 
@@ -408,12 +411,15 @@ impl Supervisor {
             Err(error) => return Err(error),
         };
 
-        self.wipe_account_and_owned_agents(&id, true).await?;
-        self.emit_session_changed(
+        self.wipe_account_and_owned_agents(
             &id,
-            super::super::session_event::SessionState::Unlinked,
-            super::super::session_event::SessionReason::SelfUnlinked,
-        );
+            true,
+            Some((
+                super::super::session_event::SessionState::Unlinked,
+                super::super::session_event::SessionReason::SelfUnlinked,
+            )),
+        )
+        .await?;
         Ok(reply(serde_json::json!({
             "account_id": id,
             "operation_id": operation_id,
@@ -436,15 +442,19 @@ impl Supervisor {
         let Ok(_guard) = DeletingAccountGuard::enter(self, id) else {
             return;
         };
-        if let Err(error) = self.wipe_account_and_owned_agents(id, false).await {
+        if let Err(error) = self
+            .wipe_account_and_owned_agents(
+                id,
+                false,
+                Some((
+                    super::super::session_event::SessionState::RemoteDeleted,
+                    super::super::session_event::SessionReason::AccountDeleted,
+                )),
+            )
+            .await
+        {
             tracing::warn!(%error, account_id = %id, "passive remote_deleted wipe did not finish");
-            return;
         }
-        self.emit_session_changed(
-            id,
-            super::super::session_event::SessionState::RemoteDeleted,
-            super::super::session_event::SessionReason::AccountDeleted,
-        );
     }
 
     pub(super) async fn cascade_wipe_owned_agents(&self, human_id: &str) -> Result<(), SdkError> {
@@ -461,7 +471,7 @@ impl Supervisor {
         for (child_id, child_anchor) in snapshot.child_accounts {
             self.stop_agent_hosts_for(&child_id).await?;
             self.best_effort_unbind_prx_agent(&child_id, child_anchor.as_deref()).await;
-            self.stop_and_erase_single_account(&child_id, false).await?;
+            self.stop_and_erase_single_account(&child_id, false, None).await?;
         }
         Ok(())
     }
@@ -470,9 +480,13 @@ impl Supervisor {
         &self,
         human_id: &str,
         drop_routes_first: bool,
+        terminal_session: Option<(
+            super::super::session_event::SessionState,
+            super::super::session_event::SessionReason,
+        )>,
     ) -> Result<(), SdkError> {
         self.cascade_wipe_owned_agents(human_id).await?;
-        self.stop_and_erase_single_account(human_id, drop_routes_first).await?;
+        self.stop_and_erase_single_account(human_id, drop_routes_first, terminal_session).await?;
         self.allow_agent_hosts_for(human_id);
         Ok(())
     }
@@ -481,6 +495,10 @@ impl Supervisor {
         &self,
         id: &str,
         drop_routes_first: bool,
+        terminal_session: Option<(
+            super::super::session_event::SessionState,
+            super::super::session_event::SessionReason,
+        )>,
     ) -> Result<(), SdkError> {
         let existing_actor = self.accounts.borrow().get(id).cloned();
         if let Some(actor) = existing_actor {
@@ -489,13 +507,22 @@ impl Supervisor {
                     tokio::time::timeout(DROP_GROUP_ROUTES_LIMIT, actor.drop_group_routes()).await;
             }
             if let Err(error) = actor.stop().await {
-                tracing::warn!(%error, account_id = %id, "account actor stop before erase reported error");
+                tracing::warn!(
+                    %error,
+                    account_id = %id,
+                    "account actor stop before erase reported error"
+                );
             }
             let _ = self.set_unlocked(id, false).await;
-            self.forget_stopped_actor(id, &actor);
+            {
+                let mut accounts = self.accounts.borrow_mut();
+                if accounts.get(id).is_some_and(|current| current.same(&actor)) {
+                    accounts.remove(id);
+                }
+            }
+            self.attended.borrow_mut().retain(|_, account| account != id);
         }
         let _ = self.clear_device_wrap(id).await;
-        self.close_app_subscriptions(id);
         self.restore_states.borrow_mut().remove(id);
         self.control_accounts.borrow_mut().values_mut().for_each(|accounts| {
             accounts.remove(id);
@@ -510,6 +537,13 @@ impl Supervisor {
         .await
         .map_err(|error| SdkError::LocalBus(format!("account erase failed: {error}")))??;
         self.app_fences.forget(id)?;
+        // Emit `account.session.changed` after local erase commits (`account.list` is already
+        // empty) and strictly before `close_app_subscriptions` queues terminal `stream.lagged`.
+        if let Some((state, reason)) = terminal_session {
+            self.emit_session_changed(id, state, reason);
+        }
+        self.close_app_subscriptions(id);
+        self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
         self.allow_agent_hosts_for(id);
         Ok(())
     }
