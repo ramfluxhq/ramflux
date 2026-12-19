@@ -32,11 +32,9 @@ fn execute_username_delete(
     if !request.need_username || !username_configured {
         return (true, None);
     }
-    if let (Some(auth), Some(committed_at), Some(history)) = (
-        request.authorization.take(),
-        request.node_tombstone_committed_at,
-        request.history.take(),
-    ) {
+    if let (Some(auth), Some(committed_at), Some(history)) =
+        (request.authorization.take(), request.node_tombstone_committed_at, request.history.take())
+    {
         let root = auth.body.account_anchor.clone();
         match crate::username_directory::home_delete_account_with_snapshot(
             &root,
