@@ -17,11 +17,7 @@ use ramflux_protocol::{
 pub(crate) const MOBILE_PRIMARY_BUILD: bool = cfg!(any(
     target_os = "ios",
     target_os = "android",
-    all(
-        any(test, debug_assertions),
-        not(ramflux_release_profile),
-        not(ramflux_production),
-    )
+    all(any(test, debug_assertions), not(ramflux_release_profile), not(ramflux_production))
 ));
 
 /// Build-level check used where no [`LocalBusConfig`] is in scope.
@@ -31,11 +27,7 @@ pub(crate) fn mobile_primary_build_allowed() -> bool {
     if !MOBILE_PRIMARY_BUILD {
         return false;
     }
-    #[cfg(all(
-        any(test, debug_assertions),
-        not(ramflux_release_profile),
-        not(ramflux_production),
-    ))]
+    #[cfg(all(any(test, debug_assertions), not(ramflux_release_profile), not(ramflux_production)))]
     if std::env::var("RAMFLUX_ITEST_SIMULATE_DESKTOP_L1").as_deref() == Ok("1") {
         return false;
     }
@@ -52,11 +44,7 @@ pub(crate) fn mobile_primary_allowed(config: &LocalBusConfig) -> bool {
         not(ramflux_production),
     )))]
     let _ = config;
-    #[cfg(all(
-        any(test, debug_assertions),
-        not(ramflux_release_profile),
-        not(ramflux_production),
-    ))]
+    #[cfg(all(any(test, debug_assertions), not(ramflux_release_profile), not(ramflux_production)))]
     if config.simulate_desktop_l1 {
         return false;
     }
