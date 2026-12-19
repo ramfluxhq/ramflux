@@ -602,12 +602,50 @@ async fn gateway_mesh_connection_loop(
         .and_then(|uri| ramflux_node_core::parse_mesh_spiffe_uri(uri).ok())
         .is_some_and(|peer| peer.service_id == "ramflux-notify");
     loop {
-        let accepted = match if controls {
-            ramflux_transport::MeshQuicServer::accept_control_request_on_connection(&connection)
+        if controls {
+            let stream =
+                match ramflux_transport::MeshQuicServer::accept_bi_on_connection(&connection).await
+                {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        tracing::debug!(%error, "gateway forward mesh stream loop ended");
+                        return Ok(());
+                    }
+                };
+            let request_hub = Arc::clone(&hub);
+            let request_peer = peer_spiffe_uri.clone();
+            let request_reads = reads.clone();
+            let request_federated_deliver = federated_deliver.clone();
+            tokio::spawn(async move {
+                let accepted =
+                    match ramflux_transport::MeshQuicServer::read_control_request_from_bi(stream)
+                        .await
+                    {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            tracing::warn!(%error, "gateway forward control stream rejected");
+                            return;
+                        }
+                    };
+                if let Err(error) = handle_gateway_forward_mesh_request(
+                    accepted,
+                    request_hub,
+                    request_peer,
+                    request_reads,
+                    request_federated_deliver,
+                )
                 .await
-        } else {
-            ramflux_transport::MeshQuicServer::accept_request_on_connection(&connection).await
-        } {
+                {
+                    tracing::warn!(%error, "gateway forward mesh request failed");
+                }
+            });
+            continue;
+        }
+        let accepted = match ramflux_transport::MeshQuicServer::accept_request_on_connection(
+            &connection,
+        )
+        .await
+        {
             Ok(accepted) => accepted,
             Err(error) => {
                 tracing::debug!(%error, "gateway forward mesh stream loop ended");

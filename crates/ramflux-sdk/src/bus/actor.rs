@@ -6,7 +6,7 @@
 use super::events::EventBatch;
 use super::readers::{AccountReaders, is_reader_request};
 use crate::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 use tokio::sync::oneshot;
 
@@ -134,6 +134,19 @@ pub(super) struct AccountCommand {
     pub reply: Option<oneshot::Sender<Result<ActorResponse, SdkError>>>,
 }
 
+impl AccountCommand {
+    #[cfg(feature = "c-abi")]
+    pub(super) fn is_media_tick(&self) -> bool {
+        matches!(self.private, Some(PrivateCommand::MediaTick { .. }))
+    }
+
+    #[cfg(not(feature = "c-abi"))]
+    #[allow(clippy::unused_self)]
+    pub(super) const fn is_media_tick(&self) -> bool {
+        false
+    }
+}
+
 /// One stored agent-activity row to commit on the human owner's actor.
 #[derive(Clone)]
 pub(crate) struct OwnerActivity {
@@ -168,6 +181,8 @@ pub(super) struct AccountActor {
     done: watch::Receiver<ActorExit>,
     readers: Arc<RoutingMutex<Option<AccountReaders>>>,
     command_waiting: Arc<AtomicUsize>,
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    media_active: Arc<AtomicBool>,
     #[cfg(test)]
     expired_replies: Option<Arc<super::command_admission::ExpiredReplies>>,
     #[cfg(test)]
@@ -285,6 +300,7 @@ impl AccountActor {
         let (finished, done) = watch::channel(ActorExit::Running);
         let readers = Arc::new(RoutingMutex::new(None));
         let command_waiting = Arc::new(AtomicUsize::new(0));
+        let media_active = Arc::new(AtomicBool::new(false));
         let media_registration =
             config.media_control.clone().map(|control| (control, account_id.clone()));
         let bootstrap = super::account_runtime::Bootstrap {
@@ -301,6 +317,7 @@ impl AccountActor {
             journal_wake: journal_wake.clone(),
             readers: Arc::clone(&readers),
             command_waiting: Arc::clone(&command_waiting),
+            media_active: Arc::clone(&media_active),
             shutdown,
             ready,
         };
@@ -313,6 +330,7 @@ impl AccountActor {
             journal_wake,
             readers,
             command_waiting,
+            media_active,
             shutdown_signal: lifetime,
             done,
             #[cfg(test)]
@@ -411,6 +429,9 @@ impl AccountActor {
 
     #[cfg(feature = "c-abi")]
     pub(super) async fn media_tick(&self) -> Result<(), SdkError> {
+        if !self.media_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (reply, response) = oneshot::channel();
         self.send_private(PrivateCommand::MediaTick { reply })?;
         response.await.map_err(|_| stopped())?

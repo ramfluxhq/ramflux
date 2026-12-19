@@ -7,7 +7,7 @@ use super::actor::{AccountCommand, AccountInitializer};
 use super::events::EventBatch;
 use super::readers::AccountReaders;
 use crate::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 
 mod background;
@@ -79,6 +79,7 @@ pub(super) struct Bootstrap {
     pub journal_wake: watch::Sender<u64>,
     pub readers: ReaderSlot,
     pub command_waiting: Arc<AtomicUsize>,
+    pub media_active: Arc<AtomicBool>,
     pub shutdown: watch::Receiver<bool>,
     pub ready: std::sync::mpsc::SyncSender<()>,
 }
@@ -155,6 +156,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         journal_wake,
         readers,
         command_waiting,
+        media_active,
         shutdown,
         ready,
     } = bootstrap;
@@ -211,7 +213,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         deferred: std::collections::VecDeque::new(),
         ledger: None,
         publications: std::collections::VecDeque::new(),
-        ready_commands: ready_commands::Queue::default(),
+        ready_commands: ready_commands::Queue::with_media_active(media_active),
         resume_receive_until: None,
         transient: TransientHost::default(),
         attachment_sends: attachment_sends::AttachmentSends::default(),
@@ -564,6 +566,7 @@ impl AccountRuntime {
                 crate::client::call::signal_trace::Work::start("prepare_media_reconcile", None);
             super::media::reconcile(account);
         }
+        self.refresh_media_active();
         {
             let _work =
                 crate::client::call::signal_trace::Work::start("prepare_transient_host", None);

@@ -160,3 +160,89 @@ async fn real_mtls_authority_pins_instance_and_enforces_control_and_read_caps() 
     };
     tokio::time::timeout(Duration::from_secs(20), run).await?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn born_pq_notify_push_route_control_frame_above_8kib_succeeds() -> TestResult {
+    let run = async {
+        let temp = tempfile::TempDir::new()?;
+        let (server_tls, client_tls) = certificates(temp.path())?;
+        let ca_pem = std::fs::read_to_string(&server_tls.ca_cert)?;
+        let server_roots = ca_pem.clone();
+        let server = MeshQuicServer::bind_with_pem_roots_provider(
+            "127.0.0.1:0",
+            &server_tls,
+            Arc::new(move || Ok(vec![server_roots.clone()])),
+        )?;
+        let endpoint = server.local_addr()?.to_string();
+        let server_task = tokio::spawn(async move {
+            let connection = server.accept_connection().await?;
+            // Stream 1: >8 KiB on `/internal/notify/send-authority` MUST be rejected at 8 KiB.
+            let stream_bad = MeshQuicServer::accept_bi_on_connection(&connection).await?;
+            let rejected = MeshQuicServer::read_control_request_from_bi(stream_bad).await;
+            assert!(
+                rejected.is_err(),
+                "expected >8KiB /internal/notify/send-authority body to be rejected"
+            );
+            // Stream 2 on the SAME pooled connection: >8 KiB Born-PQ `/notify/v1/push-route`.
+            let stream_ok = MeshQuicServer::accept_bi_on_connection(&connection).await?;
+            let accepted = MeshQuicServer::read_control_request_from_bi(stream_ok).await?;
+            assert_eq!(accepted.request.path, "/notify/v1/push-route");
+            let len = accepted.raw_body.as_ref().map_or(0, Vec::len);
+            assert!(len > 24 * 1024, "expected Born-PQ-sized body > 24 KiB, got {len}");
+            accepted
+                .write_json_response(200, &serde_json::json!({"ok": true, "bytes": len}))
+                .await?;
+            // Stream 3 on the SAME pooled connection: >8 KiB `/internal/notify/account-delete`.
+            let stream_del = MeshQuicServer::accept_bi_on_connection(&connection).await?;
+            let accepted_del = MeshQuicServer::read_control_request_from_bi(stream_del).await?;
+            assert_eq!(accepted_del.request.path, "/internal/notify/account-delete");
+            accepted_del.write_json_response(200, &serde_json::json!({"purged": true})).await?;
+            Ok::<_, crate::TransportError>(())
+        });
+        let oversized_authority = serde_json::json!({
+            "blob": "A".repeat(12 * 1024),
+        });
+        let bad_res = crate::mesh_quic_post_json_with_peer_ca_pems_async::<_, serde_json::Value>(
+            &endpoint,
+            "/internal/notify/send-authority",
+            &client_tls,
+            "localhost",
+            std::slice::from_ref(&ca_pem),
+            &oversized_authority,
+        )
+        .await;
+        assert!(bad_res.is_err(), "oversized internal authority RPC must fail");
+
+        let born_pq_payload = serde_json::json!({
+            "custody_authority_blob": "Q".repeat(32 * 1024),
+            "issued_at": 1_760_000_000_u64,
+        });
+        let reply: serde_json::Value = crate::mesh_quic_post_json_with_peer_ca_pems_async(
+            &endpoint,
+            "/notify/v1/push-route",
+            &client_tls,
+            "localhost",
+            std::slice::from_ref(&ca_pem),
+            &born_pq_payload,
+        )
+        .await?;
+        assert_eq!(reply["ok"], true);
+
+        let delete_payload = serde_json::json!({
+            "anchors": (0..200).map(|i| format!("anchor_{i:040}")).collect::<Vec<_>>(),
+        });
+        let del_reply: serde_json::Value = crate::mesh_quic_post_json_with_peer_ca_pems_async(
+            &endpoint,
+            "/internal/notify/account-delete",
+            &client_tls,
+            "localhost",
+            std::slice::from_ref(&ca_pem),
+            &delete_payload,
+        )
+        .await?;
+        assert_eq!(del_reply["purged"], true);
+        server_task.await??;
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), run).await?
+}

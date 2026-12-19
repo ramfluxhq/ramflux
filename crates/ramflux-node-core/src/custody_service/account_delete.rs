@@ -223,22 +223,24 @@ impl CustodyService {
             all_anchors.push(anchor.clone());
             all_anchors.extend(retired_agent_anchors.iter().cloned());
 
-            let harvested_routes = if let Some(coordinator) = &self.account_delete_coordinator {
+            let (harvested_routes, need_notify_purge) = if let Some(coordinator) =
+                &self.account_delete_coordinator
+            {
                 match coordinator.notify_purge(&crate::NotifyAccountDeleteRequest {
                     anchors: all_anchors.clone(),
                     device_delivery_ids: Vec::new(),
                 }) {
-                    Ok(resp) => resp.routes,
+                    Ok(resp) => (resp.routes, false),
                     Err(err) => {
                         tracing::warn!(
                             %err,
-                            "notify account-delete purge unavailable; committing tombstone with owner revocation fence"
+                            "notify account-delete purge unavailable; queueing durable notify_purge retry in account_delete_outbox_v1"
                         );
-                        Vec::new()
+                        (Vec::new(), true)
                     }
                 }
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
 
             let revoked_device_count = u32::try_from(
@@ -314,6 +316,7 @@ impl CustodyService {
                     routes: harvested_routes.clone(),
                     need_username,
                     need_push,
+                    need_notify_purge,
                     central_username_receipt: None,
                     attempts: 0,
                     next_retry_at: committed_at,
@@ -365,18 +368,29 @@ impl CustodyService {
             });
             let _ = coordinator.relay_retire_owners(&all_anchors);
 
-            let (final_state, central_receipt, clear_outbox) = Self::attempt_initial_central_sync(
-                coordinator.as_ref(),
-                InitialCentralSyncInput {
-                    authorization: &authorization,
-                    committed_at,
-                    history,
-                    routes: harvested_routes,
-                    need_username,
-                    need_push,
-                    outbox: outbox_entry.as_mut(),
-                },
-            );
+            let (mut final_state, central_receipt, mut clear_outbox) =
+                Self::attempt_initial_central_sync(
+                    coordinator.as_ref(),
+                    InitialCentralSyncInput {
+                        authorization: &authorization,
+                        committed_at,
+                        history,
+                        routes: harvested_routes,
+                        need_username,
+                        need_push,
+                        outbox: outbox_entry.as_mut(),
+                    },
+                );
+            if need_notify_purge {
+                clear_outbox = false;
+                final_state = CentralSyncState::QueuedDurable;
+                if let Some(entry) = outbox_entry.as_mut()
+                    && entry.attempts == 0
+                {
+                    entry.attempts = 1;
+                    entry.next_retry_at = committed_at.saturating_add(5);
+                }
+            }
 
             let final_receipt = self.sign_delete_receipt(
                 router,
@@ -440,17 +454,25 @@ impl CustodyService {
         match sync_result {
             Ok(fed) => {
                 if !fed.central_configured {
+                    if let Some(entry) = outbox {
+                        entry.need_username = false;
+                        entry.need_push = false;
+                    }
                     return (CentralSyncState::NotConfigured, None, true);
                 }
                 let rem_username = need_username && !fed.username_done;
                 let rem_push = need_push && !fed.push_done;
+                if let Some(entry) = outbox {
+                    entry.need_username = rem_username;
+                    entry.need_push = rem_push;
+                    if fed.username_receipt.is_some() {
+                        entry.central_username_receipt.clone_from(&fed.username_receipt);
+                    }
+                }
                 if !rem_username && !rem_push {
                     return (CentralSyncState::Completed, fed.username_receipt, true);
                 }
                 if let Some(entry) = outbox {
-                    entry.need_username = rem_username;
-                    entry.need_push = rem_push;
-                    entry.central_username_receipt.clone_from(&fed.username_receipt);
                     entry.attempts = 1;
                     entry.next_retry_at = committed_at.saturating_add(5);
                 }
@@ -540,16 +562,51 @@ impl CustodyService {
         let due = store.due_account_delete_outbox(now, limit)?;
         let mut completed = 0_usize;
         for mut entry in due {
-            let result = coordinator.federation_sync(&crate::FederationAccountDeleteRequest {
-                batch_id_prefix: entry.operation_id.clone(),
-                authorization: entry.need_username.then(|| entry.authorization.clone()),
-                node_tombstone_committed_at: Some(entry.tombstone_committed_at),
-                history: entry.history.clone(),
-                reach: entry.reach.clone(),
-                routes: if entry.need_push { entry.routes.clone() } else { Vec::new() },
-                need_username: entry.need_username,
-                need_push: entry.need_push,
-            });
+            if entry.need_notify_purge {
+                let mut all_anchors = Vec::with_capacity(1 + entry.retired_agent_anchors.len());
+                all_anchors.push(entry.account_anchor.clone());
+                all_anchors.extend(entry.retired_agent_anchors.iter().cloned());
+                match coordinator.notify_purge(&crate::NotifyAccountDeleteRequest {
+                    anchors: all_anchors,
+                    device_delivery_ids: Vec::new(),
+                }) {
+                    Ok(resp) => {
+                        entry.need_notify_purge = false;
+                        for route in resp.routes {
+                            if !entry.routes.iter().any(|existing| existing.rt == route.rt) {
+                                entry.routes.push(route);
+                            }
+                        }
+                        entry.purged_push_route_count =
+                            u32::try_from(entry.routes.len()).unwrap_or(u32::MAX);
+                        if !entry.routes.is_empty() {
+                            entry.need_push = true;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "notify account-delete outbox purge still unavailable; deferring"
+                        );
+                    }
+                }
+            }
+            let result = if !entry.need_username && !entry.need_push && entry.need_notify_purge {
+                Err(NodeCoreError::ItestHttp(
+                    "waiting for local notify_purge before completing delete outbox".into(),
+                ))
+            } else {
+                coordinator.federation_sync(&crate::FederationAccountDeleteRequest {
+                    batch_id_prefix: entry.operation_id.clone(),
+                    authorization: entry.need_username.then(|| entry.authorization.clone()),
+                    node_tombstone_committed_at: Some(entry.tombstone_committed_at),
+                    history: entry.history.clone(),
+                    reach: entry.reach.clone(),
+                    routes: if entry.need_push { entry.routes.clone() } else { Vec::new() },
+                    need_username: entry.need_username,
+                    need_push: entry.need_push,
+                })
+            };
             match result {
                 Ok(fed) => {
                     if fed.username_receipt.is_some() {
@@ -561,7 +618,9 @@ impl CustodyService {
                     if fed.push_done {
                         entry.need_push = false;
                     }
-                    if !fed.central_configured || (!entry.need_username && !entry.need_push) {
+                    if !entry.need_notify_purge
+                        && (!fed.central_configured || (!entry.need_username && !entry.need_push))
+                    {
                         let sync_state = if fed.central_configured {
                             CentralSyncState::Completed
                         } else {

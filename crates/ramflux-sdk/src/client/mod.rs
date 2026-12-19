@@ -78,6 +78,7 @@ pub(crate) mod mls_test_fixture;
 pub mod object;
 mod open_conversations;
 mod own_contact;
+pub(crate) use own_contact::contact_link_restricted;
 pub(crate) mod own_device_copy;
 pub mod own_device_sync;
 mod own_sent_delivery;

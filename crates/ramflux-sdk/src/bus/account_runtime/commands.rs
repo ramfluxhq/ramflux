@@ -333,6 +333,7 @@ impl AccountRuntime {
                 tokio::task::yield_now().await;
             }
         }
+        self.refresh_media_active();
         stop
     }
 

@@ -475,7 +475,27 @@ impl RamfluxClient {
         &self,
         root: &str,
     ) -> Result<Option<VerifiedLayerRoster>, SdkError> {
-        roster_from_authority_result(self.current_custody_authority(root, unix_now()?))
+        let now = unix_now()?;
+        match self.current_custody_authority(root, now) {
+            Ok(Some(verified)) => Ok(Some(VerifiedLayerRoster::from_verified(verified))),
+            Err(error) => roster_from_authority_result(Err(error)),
+            Ok(None) => {
+                if let Some(born) = self
+                    .born_v3_account
+                    .as_deref()
+                    .filter(|born| born.record().body.account_anchor == root)
+                    && !born.authority_blocked()
+                    && !born.branch_pending()
+                    && born.record().body.master_certificate.body.custody_kind
+                        == ramflux_protocol::custody::CustodyKind::LocalHuman
+                    && let Ok(verified) =
+                        ramflux_crypto::custody::verify_record(born.record(), now, None, None)
+                {
+                    return Ok(Some(VerifiedLayerRoster::from_verified(verified)));
+                }
+                Ok(None)
+            }
+        }
     }
 }
 

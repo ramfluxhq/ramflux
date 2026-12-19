@@ -68,7 +68,8 @@ impl State {
     fn begin(&mut self) {
         self.observed =
             self.signal.as_ref().map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire));
-        self.next = None;
+        // Overwritten on normal completion/defer/failure; bounds immediate re-entry if preempted.
+        self.next = Some(Instant::now() + Duration::from_secs(2));
     }
     fn failed(&mut self, error: &SdkError) -> u64 {
         self.failures = self.failures.saturating_add(1);

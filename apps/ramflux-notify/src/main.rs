@@ -506,13 +506,9 @@ async fn notify_mesh_quic_connection_loop(
 ) -> Result<(), ramflux_node_core::NodeCoreError> {
     let peer_identity = connection.peer_spiffe_uri().map(str::to_owned);
     loop {
-        let accepted =
-            match ramflux_transport::MeshQuicServer::accept_control_request_on_connection(
-                &connection,
-            )
-            .await
-            {
-                Ok(accepted) => accepted,
+        let stream =
+            match ramflux_transport::MeshQuicServer::accept_bi_on_connection(&connection).await {
+                Ok(stream) => stream,
                 Err(error) => {
                     tracing::debug!(%error, "notify mesh QUIC stream loop ended");
                     return Ok(());
@@ -524,6 +520,15 @@ async fn notify_mesh_quic_connection_loop(
             let Some(_in_flight) = ramflux_node_core::begin_service_request() else {
                 return;
             };
+            let accepted =
+                match ramflux_transport::MeshQuicServer::read_control_request_from_bi(stream).await
+                {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        tracing::warn!(%error, "notify mesh QUIC stream rejected");
+                        return;
+                    }
+                };
             if let Err(error) =
                 handle_notify_mesh_quic_accepted_request(accepted, request_ingress, peer_identity)
                     .await

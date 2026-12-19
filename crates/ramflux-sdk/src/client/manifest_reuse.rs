@@ -167,6 +167,10 @@ impl RamfluxClient {
     ) -> Result<(SdkDeviceManifestResponse, bool), SdkError> {
         let origin = self.pinned_manifest_origin(root)?;
         if let Some(manifest) = self.reusable_device_manifest(root, &origin) {
+            if self.cached_roster(root)?.is_none() {
+                let manifest = self.accept_fetched_device_manifest(manifest, root, source)?;
+                return Ok((manifest, true));
+            }
             return Ok((manifest, true));
         }
         let manifest = self.cache_verified_device_manifest(gateway, root, source).await?;

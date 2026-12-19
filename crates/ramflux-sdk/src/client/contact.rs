@@ -310,6 +310,32 @@ impl RamfluxClient {
         Err(SdkError::ContactInput(crate::ContactReason::ExpectedSafetyRequired))
     }
 
+    /// Resolves either a canonical 32-byte base64url identity commitment or a known contact
+    /// `principal_id` to its stored canonical 32-byte commitment, refusing malformed/unknown
+    /// selectors with a typed `UnknownPrincipal` error instead of an internal storage key error.
+    pub(crate) fn resolve_contact_verification_commitment(
+        &self,
+        selector: &str,
+    ) -> Result<String, SdkError> {
+        let is_canonical_32 = |value: &str| {
+            ramflux_protocol::decode_base64url(value).is_ok_and(|bytes| {
+                bytes.len() == 32 && ramflux_protocol::encode_base64url(bytes) == value
+            })
+        };
+        if is_canonical_32(selector) {
+            return Ok(selector.to_owned());
+        }
+        if !selector.is_empty()
+            && let Some(identity) = self.account_db()?.client_record("identity", selector)?
+            && let Some(commitment) =
+                identity.get("contact_identity_commitment").and_then(serde_json::Value::as_str)
+            && is_canonical_32(commitment)
+        {
+            return Ok(commitment.to_owned());
+        }
+        Err(SdkError::ContactInput(crate::ContactReason::UnknownPrincipal))
+    }
+
     /// # Errors
     /// Returns an error when verification state cannot be read.
     pub fn contact_verification_status(

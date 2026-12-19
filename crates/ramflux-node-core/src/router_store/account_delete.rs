@@ -109,6 +109,8 @@ pub struct AccountDeleteOutboxEntryV1 {
     pub routes: Vec<PurgeRouteItem>,
     pub need_username: bool,
     pub need_push: bool,
+    #[serde(default)]
+    pub need_notify_purge: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub central_username_receipt: Option<ramflux_protocol::custody::CentralAccountDeleteReceiptV1>,
     pub attempts: u32,

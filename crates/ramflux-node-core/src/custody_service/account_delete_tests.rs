@@ -42,24 +42,28 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const NOW: u64 = 1_760_000_000;
 
 struct MockCoordinator {
+    fail_notify: AtomicBool,
     fail_federation: AtomicBool,
     notify_calls: AtomicUsize,
     gateway_calls: AtomicUsize,
     relay_calls: AtomicUsize,
     federation_calls: AtomicUsize,
     last_retired_owners: Mutex<Vec<String>>,
+    last_federation_push_count: AtomicUsize,
     routes_to_return: Vec<PurgeRouteItem>,
 }
 
 impl MockCoordinator {
     fn new(fail_federation_initially: bool) -> Self {
         Self {
+            fail_notify: AtomicBool::new(false),
             fail_federation: AtomicBool::new(fail_federation_initially),
             notify_calls: AtomicUsize::new(0),
             gateway_calls: AtomicUsize::new(0),
             relay_calls: AtomicUsize::new(0),
             federation_calls: AtomicUsize::new(0),
             last_retired_owners: Mutex::new(Vec::new()),
+            last_federation_push_count: AtomicUsize::new(0),
             routes_to_return: vec![PurgeRouteItem {
                 rt: encode_base64url([91; 16]),
                 st: "sealed_push_tok_1".into(),
@@ -74,6 +78,9 @@ impl AccountDeleteCoordinator for MockCoordinator {
         _request: &NotifyAccountDeleteRequest,
     ) -> Result<NotifyAccountDeleteResponse, NodeCoreError> {
         self.notify_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_notify.load(Ordering::SeqCst) {
+            return Err(NodeCoreError::ItestHttp("notify mesh temporarily closed".into()));
+        }
         Ok(NotifyAccountDeleteResponse { routes: self.routes_to_return.clone() })
     }
 
@@ -96,6 +103,9 @@ impl AccountDeleteCoordinator for MockCoordinator {
         request: &FederationAccountDeleteRequest,
     ) -> Result<FederationAccountDeleteResponse, NodeCoreError> {
         self.federation_calls.fetch_add(1, Ordering::SeqCst);
+        if request.need_push {
+            self.last_federation_push_count.store(request.routes.len(), Ordering::SeqCst);
+        }
         if self.fail_federation.load(Ordering::SeqCst) {
             return Err(NodeCoreError::ItestHttp("central unreachable".into()));
         }
@@ -718,6 +728,117 @@ fn custody_account_delete_enforces_mobile_only_stale_epoch_outbox_retry_and_fenc
         Err(NodeCoreError::AccountDeleted)
     ));
     let _ = LookupActionProbe(CustodySessionAction::Close);
+    Ok(())
+}
+
+#[test]
+fn transient_notify_purge_failure_queues_durable_outbox_and_flushes_routes_on_tick() -> TestResult {
+    let path = ramflux_test_support::TestPath::new().expect("test: fixture dir").child(format!(
+        "custody-accdel-notify-retry-{}.redb",
+        encode_base64url(ramflux_crypto::random_32()?)
+    ));
+    let store = RouterRedbStore::open_without_wal(&path)?;
+    let router = RouterCore::new();
+    store.bootstrap_router(&router)?;
+    let (node, proxy, node_pub) = build_node()?;
+    let mock = Arc::new(MockCoordinator::new(false));
+    mock.fail_notify.store(true, Ordering::SeqCst);
+    let service = CustodyService::new(node.clone(), false, &store, NOW)?
+        .with_account_delete_coordinator(mock.clone());
+
+    let m_master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[71; 32])?)?;
+    let m_ssk = SelfSigningKey::from_vault_seed(&Zeroizing::new([72; 32]));
+    let m_branch = ramflux_crypto::create_custody_device_branch("mob_retry", "mob1", 1, [73; 32]);
+    let m_agree = ramflux_crypto::X25519KeyPair::from_seed([74; 32]);
+    let m_rec = create_mobile_primary_genesis(
+        &m_master,
+        &m_ssk,
+        &m_branch,
+        &m_agree,
+        GenesisInput {
+            principal_kind: PrincipalKind::Human,
+            display_name: "Mobile Retry".into(),
+            issued_at: NOW,
+            master_cert_id: encode_base64url([75; 32]),
+            branch_cert_id: encode_base64url([76; 32]),
+            external_human_primary: None,
+        },
+    )?;
+    let router_pub = crate::CustodyPublication { record: m_rec.clone(), compacted_ids: None };
+    let _ = router.publish_custody_record(&router_pub, NOW, &store)?;
+    let pub_init = Publication { record: m_rec.clone(), compacted_ids: None };
+    let anchor = m_rec.body.account_anchor.clone();
+    let primary_ref =
+        DeviceRef { account_anchor: anchor.clone(), device_id: "mob1".into(), device_epoch: 1 };
+
+    let auth = sign_account_delete_authorization(
+        AccountDeleteAuthoritySigner::SelfSigning(&m_ssk),
+        &m_branch,
+        AccountDeleteAuthorizationBodyV1 {
+            operation_id: "op_notify_retry_01".into(),
+            account_anchor: anchor.clone(),
+            anchor_version: 2,
+            home_node_id: "node".into(),
+            home_node_public_key: node_pub.clone(),
+            issuer_device_ref: primary_ref.clone(),
+            device_set_epoch: m_rec.body.device_set_epoch,
+            custody_record_hash: object_hash(&m_rec)?,
+            authority_kind: AccountDeleteAuthorityKind::SelfSigning,
+            release_username: true,
+            retire_owned_agents: true,
+            issued_at: NOW,
+            expires_at: NOW + 300,
+        },
+        pub_init,
+        NOW,
+    )?;
+    let action = CustodyProofAction::AccountDelete { authorization: Box::new(auth.clone()) };
+    let (proof, receipt, conn) = issue_challenge_and_proof(
+        &service,
+        &router,
+        &store,
+        &proxy,
+        &node,
+        &m_rec,
+        &m_branch,
+        &primary_ref,
+        &action,
+        61,
+    )?;
+    let frame = service.mesh(
+        &router,
+        &store,
+        CustodyMeshRequest::DeleteAccount {
+            authorization: Box::new(auth),
+            proof: Box::new(proof),
+            receipt: Some(Box::new(receipt)),
+            connection_id: conn,
+        },
+        "ramflux-gateway",
+        NOW,
+    );
+    let CustodyServerFrame::AccountDeleted { receipt: initial_receipt } = frame else {
+        panic!("expected AccountDeleted, got {frame:?}");
+    };
+    assert_eq!(initial_receipt.body.central_sync_state, CentralSyncState::QueuedDurable);
+    assert_eq!(initial_receipt.body.purged_push_route_count, 0);
+    assert_eq!(store.due_account_delete_outbox(NOW + 10, 16)?.len(), 1);
+    assert!(store.due_account_delete_outbox(NOW + 10, 16)?[0].need_notify_purge);
+
+    // While notify remains down, outbox tick keeps the entry queued with backoff.
+    assert_eq!(service.account_delete_outbox_tick(&router, &store, NOW + 10, 16)?, 0);
+    assert_eq!(store.due_account_delete_outbox(NOW + 100, 16)?.len(), 1);
+
+    // Once notify recovers, outbox tick harvests local routes and forwards purge_routes to Central!
+    mock.fail_notify.store(false, Ordering::SeqCst);
+    assert_eq!(service.account_delete_outbox_tick(&router, &store, NOW + 100, 16)?, 1);
+    assert_eq!(store.due_account_delete_outbox(NOW + 500, 16)?.len(), 0);
+    assert_eq!(mock.last_federation_push_count.load(Ordering::SeqCst), 1);
+    let tombstone = store.deleted_account_tombstone(&anchor)?.ok_or("tombstone")?;
+    let final_receipt = tombstone.receipt.ok_or("final receipt")?;
+    verify_node_account_delete_receipt(&final_receipt, "node", &node_pub)?;
+    assert_eq!(final_receipt.body.central_sync_state, CentralSyncState::Completed);
+    assert_eq!(final_receipt.body.purged_push_route_count, 1);
     Ok(())
 }
 
