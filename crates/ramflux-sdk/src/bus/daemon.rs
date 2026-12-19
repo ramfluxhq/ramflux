@@ -699,6 +699,12 @@ mod production_migration_approval_tests {
             .err()
             .ok_or("production build exposed migration approval")?;
         assert!(error.to_string().contains("unsupported local bus method"));
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            assert!(!crate::custody::mobile_gate::MOBILE_PRIMARY_BUILD);
+            assert!(!crate::custody::mobile_primary_build_allowed());
+            assert!(!crate::custody::mobile_primary_allowed(&state.config));
+        }
         Ok(())
     }
 }

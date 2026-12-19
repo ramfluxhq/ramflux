@@ -9,22 +9,33 @@ use ramflux_protocol::{
     custody::{CAPABILITY_MOBILE_ACCOUNT_DELETE, CustodyKind, DeviceSet, Envelope, MigrationState},
 };
 
-/// True on mobile targets, unit tests, and non-release/non-production integration builds.
+/// True on mobile targets (`ios`, `android`), and on non-production, non-release
+/// debug/test builds (`test` or `debug_assertions`, without `ramflux_release_profile`
+/// or `ramflux_production`). Compiles unconditionally to `false` on every shipped
+/// or release non-mobile build (`--release`, `--profile ffi-release`, or
+/// `RAMFLUX_PRODUCTION_BUILD=1`).
 pub(crate) const MOBILE_PRIMARY_BUILD: bool = cfg!(any(
     target_os = "ios",
     target_os = "android",
-    test,
-    all(ramflux_itest, not(ramflux_release_profile), not(ramflux_production))
+    all(
+        any(test, debug_assertions),
+        not(ramflux_release_profile),
+        not(ramflux_production),
+    )
 ));
 
 /// Build-level check used where no [`LocalBusConfig`] is in scope.
-/// Compiles unconditionally to `false` on production non-mobile targets.
+/// Compiles unconditionally to `false` on production/release non-mobile targets.
 #[must_use]
 pub(crate) fn mobile_primary_build_allowed() -> bool {
     if !MOBILE_PRIMARY_BUILD {
         return false;
     }
-    #[cfg(any(test, all(ramflux_itest, not(ramflux_release_profile), not(ramflux_production))))]
+    #[cfg(all(
+        any(test, debug_assertions),
+        not(ramflux_release_profile),
+        not(ramflux_production),
+    ))]
     if std::env::var("RAMFLUX_ITEST_SIMULATE_DESKTOP_L1").as_deref() == Ok("1") {
         return false;
     }
@@ -32,15 +43,20 @@ pub(crate) fn mobile_primary_build_allowed() -> bool {
 }
 
 /// Config-aware mobile primary gate.
-/// Compiles unconditionally to `false` on production non-mobile targets.
+/// Compiles unconditionally to `false` on production/release non-mobile targets.
 #[must_use]
 pub(crate) fn mobile_primary_allowed(config: &LocalBusConfig) -> bool {
-    #[cfg(not(any(
-        test,
-        all(ramflux_itest, not(ramflux_release_profile), not(ramflux_production))
+    #[cfg(not(all(
+        any(test, debug_assertions),
+        not(ramflux_release_profile),
+        not(ramflux_production),
     )))]
     let _ = config;
-    #[cfg(any(test, all(ramflux_itest, not(ramflux_release_profile), not(ramflux_production))))]
+    #[cfg(all(
+        any(test, debug_assertions),
+        not(ramflux_release_profile),
+        not(ramflux_production),
+    ))]
     if config.simulate_desktop_l1 {
         return false;
     }
