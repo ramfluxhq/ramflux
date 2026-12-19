@@ -10,43 +10,77 @@ use ramflux_node_core::{
     MAX_FEDERATION_ACCOUNT_DELETE_BYTES, NodeCoreError,
 };
 
-pub(crate) fn execute(request: FederationAccountDeleteRequest) -> FederationAccountDeleteResponse {
-    let username_configured = crate::username_directory::is_home_configured();
-    let push_configured = crate::node_push::is_configured();
-    let central_configured = username_configured || push_configured;
+#[cfg(unix)]
+fn is_username_configured() -> bool {
+    crate::username_directory::is_home_configured()
+}
 
+#[cfg(not(unix))]
+const fn is_username_configured() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn execute_username_delete(
+    request: &mut FederationAccountDeleteRequest,
+    username_configured: bool,
+    errors: &mut Vec<String>,
+) -> (bool, Option<ramflux_protocol::custody::CentralAccountDeleteReceiptV1>) {
     if let Some(auth) = &request.authorization {
         crate::username_directory::abort_home_local_root(&auth.body.account_anchor);
     }
-
-    let mut errors = Vec::new();
-    let mut username_receipt = None;
-    let username_done = if !request.need_username || !username_configured {
-        true
-    } else if let (Some(auth), Some(committed_at), Some(history)) =
-        (request.authorization, request.node_tombstone_committed_at, request.history)
-    {
+    if !request.need_username || !username_configured {
+        return (true, None);
+    }
+    if let (Some(auth), Some(committed_at), Some(history)) = (
+        request.authorization.take(),
+        request.node_tombstone_committed_at,
+        request.history.take(),
+    ) {
         let root = auth.body.account_anchor.clone();
         match crate::username_directory::home_delete_account_with_snapshot(
             &root,
             auth,
             committed_at,
             history,
-            request.reach,
+            request.reach.take(),
         ) {
-            Ok(receipt) => {
-                username_receipt = receipt;
-                true
-            }
+            Ok(receipt) => (true, receipt),
             Err(err) => {
                 errors.push(format!("username_delete: {err}"));
-                false
+                (false, None)
             }
         }
     } else {
         errors.push("username_delete: missing authorization or home history snapshot".into());
-        false
-    };
+        (false, None)
+    }
+}
+
+#[cfg(not(unix))]
+fn execute_username_delete(
+    request: &mut FederationAccountDeleteRequest,
+    _username_configured: bool,
+    errors: &mut Vec<String>,
+) -> (bool, Option<ramflux_protocol::custody::CentralAccountDeleteReceiptV1>) {
+    if request.need_username {
+        errors.push("username_delete: unsupported on non-unix platform".into());
+        (false, None)
+    } else {
+        (true, None)
+    }
+}
+
+pub(crate) fn execute(
+    mut request: FederationAccountDeleteRequest,
+) -> FederationAccountDeleteResponse {
+    let username_configured = is_username_configured();
+    let push_configured = crate::node_push::is_configured();
+    let central_configured = username_configured || push_configured;
+
+    let mut errors = Vec::new();
+    let (username_done, username_receipt) =
+        execute_username_delete(&mut request, username_configured, &mut errors);
 
     let push_done = if !request.need_push || !push_configured || request.routes.is_empty() {
         true
