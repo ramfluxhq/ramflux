@@ -161,8 +161,57 @@ async fn real_mtls_authority_pins_instance_and_enforces_control_and_read_caps() 
     tokio::time::timeout(Duration::from_secs(20), run).await?
 }
 
+fn spawn_control_cap_test_server(
+    server: MeshQuicServer,
+) -> (tokio::task::JoinHandle<()>, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rejected_count = Arc::new(AtomicUsize::new(0));
+    let server_rejected = Arc::clone(&rejected_count);
+    let handle = tokio::spawn(async move {
+        let mut next_conn = 0_usize;
+        while let Ok(connection) = server.accept_connection().await {
+            next_conn += 1;
+            let conn_no = next_conn;
+            let conn_rejected = Arc::clone(&server_rejected);
+            tokio::spawn(async move {
+                while let Ok(stream) = MeshQuicServer::accept_bi_on_connection(&connection).await {
+                    let stream_rejected = Arc::clone(&conn_rejected);
+                    tokio::spawn(async move {
+                        let Ok(accepted) =
+                            MeshQuicServer::read_control_request_from_bi(stream).await
+                        else {
+                            stream_rejected.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        };
+                        match accepted.request.path.as_str() {
+                            "/notify/v1/push-route" => {
+                                let len = accepted.raw_body.as_ref().map_or(0, Vec::len);
+                                let body = serde_json::json!({
+                                    "ok": len > 24 * 1024,
+                                    "bytes": len,
+                                    "conn": conn_no,
+                                });
+                                let _ = accepted.write_json_response(200, &body).await;
+                            }
+                            "/internal/notify/account-delete" => {
+                                let body = serde_json::json!({"purged": true, "conn": conn_no});
+                                let _ = accepted.write_json_response(200, &body).await;
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            });
+        }
+    });
+    (handle, rejected_count)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn born_pq_notify_push_route_control_frame_above_8kib_succeeds() -> TestResult {
+    use std::sync::atomic::Ordering;
+
     let run = async {
         let temp = tempfile::TempDir::new()?;
         let (server_tls, client_tls) = certificates(temp.path())?;
@@ -174,34 +223,8 @@ async fn born_pq_notify_push_route_control_frame_above_8kib_succeeds() -> TestRe
             Arc::new(move || Ok(vec![server_roots.clone()])),
         )?;
         let endpoint = server.local_addr()?.to_string();
-        let server_task = tokio::spawn(async move {
-            let connection = server.accept_connection().await?;
-            // Stream 1: >8 KiB on `/internal/notify/send-authority` MUST be rejected at 8 KiB.
-            let stream_bad = MeshQuicServer::accept_bi_on_connection(&connection).await?;
-            let rejected = MeshQuicServer::read_control_request_from_bi(stream_bad).await;
-            assert!(
-                rejected.is_err(),
-                "expected >8KiB /internal/notify/send-authority body to be rejected"
-            );
-            // Stream 2 on the SAME pooled connection: >8 KiB Born-PQ `/notify/v1/push-route`.
-            let stream_ok = MeshQuicServer::accept_bi_on_connection(&connection).await?;
-            let accepted = MeshQuicServer::read_control_request_from_bi(stream_ok).await?;
-            assert_eq!(accepted.request.path, "/notify/v1/push-route");
-            let len = accepted.raw_body.as_ref().map_or(0, Vec::len);
-            assert!(len > 24 * 1024, "expected Born-PQ-sized body > 24 KiB, got {len}");
-            accepted
-                .write_json_response(200, &serde_json::json!({"ok": true, "bytes": len}))
-                .await?;
-            // Stream 3 on the SAME pooled connection: >8 KiB `/internal/notify/account-delete`.
-            let stream_del = MeshQuicServer::accept_bi_on_connection(&connection).await?;
-            let accepted_del = MeshQuicServer::read_control_request_from_bi(stream_del).await?;
-            assert_eq!(accepted_del.request.path, "/internal/notify/account-delete");
-            accepted_del.write_json_response(200, &serde_json::json!({"purged": true})).await?;
-            Ok::<_, crate::TransportError>(())
-        });
-        let oversized_authority = serde_json::json!({
-            "blob": "A".repeat(12 * 1024),
-        });
+        let (server_task, rejected_count) = spawn_control_cap_test_server(server);
+        let oversized_authority = serde_json::json!({ "blob": "A".repeat(12 * 1024) });
         let bad_res = crate::mesh_quic_post_json_with_peer_ca_pems_async::<_, serde_json::Value>(
             &endpoint,
             "/internal/notify/send-authority",
@@ -211,7 +234,11 @@ async fn born_pq_notify_push_route_control_frame_above_8kib_succeeds() -> TestRe
             &oversized_authority,
         )
         .await;
-        assert!(bad_res.is_err(), "oversized internal authority RPC must fail");
+        assert!(bad_res.is_err(), "oversized internal authority RPC must fail at 8 KiB cap");
+        assert!(
+            rejected_count.load(Ordering::SeqCst) >= 1,
+            "server must reject >8 KiB /internal/notify/send-authority frame"
+        );
 
         let born_pq_payload = serde_json::json!({
             "custody_authority_blob": "Q".repeat(32 * 1024),
@@ -241,7 +268,12 @@ async fn born_pq_notify_push_route_control_frame_above_8kib_succeeds() -> TestRe
         )
         .await?;
         assert_eq!(del_reply["purged"], true);
-        server_task.await??;
+        assert_eq!(
+            del_reply["conn"], reply["conn"],
+            "valid Born-PQ push-route and account-delete controls must reuse pooled connection"
+        );
+        server_task.abort();
+        let _ = server_task.await;
         Ok(())
     };
     tokio::time::timeout(Duration::from_secs(20), run).await?
