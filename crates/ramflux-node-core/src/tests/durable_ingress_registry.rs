@@ -83,6 +83,18 @@ const DURABLE_INGRESS: &[(&str, Class)] = &[
     ("custody_authority/forwarded.rs:authenticated_native_forwarded_source_from_peer", Class::Sink),
     ("custody_delivery.rs:submit", Class::Ingress),
     (
+        "custody_service/account_delete.rs:finish_self_revoke_branch",
+        Class::NonIngress(
+            "custody BranchProofV3 self-revocation; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "custody_service/admission.rs:proof_channel",
+        Class::NonIngress(
+            "custody RelayAcceptance channel-binding helper; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
         "device_source.rs:verify_envelope_source",
         Class::NonIngress("pure source-signature verification"),
     ),
@@ -279,7 +291,7 @@ fn durable_ingress_registry_refuses_marked_envelopes() -> Result<(), Box<dyn std
         DURABLE_INGRESS.iter().filter(|(_, class)| matches!(class, Class::NonIngress(_))).count();
     assert_eq!(
         (ingress_count, sink_count, non_ingress_count),
-        (20, 7, 53),
+        (20, 7, 55),
         "registry counts match the classified live functions"
     );
     for (entry, class) in DURABLE_INGRESS {

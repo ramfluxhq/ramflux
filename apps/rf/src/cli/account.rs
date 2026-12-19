@@ -156,7 +156,7 @@ pub(crate) struct AccountDelete {
     pub(crate) release_username: bool,
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
     pub(crate) retire_owned_agents: bool,
-    #[arg(long)]
+    #[arg(allow_hyphen_values = true, long)]
     pub(crate) operation_id: Option<String>,
     #[arg(long)]
     pub(crate) deadline_ms: Option<u64>,
@@ -173,13 +173,13 @@ pub(crate) struct AccountDelete {
 
 #[derive(Args)]
 pub(crate) struct AccountDeleteWithRecovery {
-    #[arg(long)]
+    #[arg(allow_hyphen_values = true, long)]
     pub(crate) home_node: String,
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
     pub(crate) release_username: bool,
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
     pub(crate) retire_owned_agents: bool,
-    #[arg(long)]
+    #[arg(allow_hyphen_values = true, long)]
     pub(crate) operation_id: Option<String>,
     #[arg(long)]
     pub(crate) deadline_ms: Option<u64>,

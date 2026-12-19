@@ -228,6 +228,12 @@ selector_group_test!(
     admin_node_ids_accept_hyphens,
     "admin federation peer --node-a-id -abc --node-b-id -abc --node-a-admin-url https://a.example --node-b-admin-url https://b.example --node-a-token token --node-b-token token --node-a-well-known-url https://a.example --node-b-well-known-url https://b.example"
 );
+selector_group_test!(
+    account_delete_ids_accept_hyphens,
+    "account delete --account -abc --operation-id -op",
+    "account delete-with-recovery --home-node -node --operation-id -op",
+    "device unlink-self --account -abc --operation-id -op"
+);
 
 #[test]
 fn every_opaque_string_argument_allows_hyphen_values() {

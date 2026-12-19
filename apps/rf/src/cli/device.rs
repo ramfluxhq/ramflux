@@ -37,7 +37,7 @@ pub(crate) struct DeviceUnlinkSelf {
     pub(crate) account: String,
     #[arg(long)]
     pub(crate) allow_offline_force_local: bool,
-    #[arg(long)]
+    #[arg(allow_hyphen_values = true, long)]
     pub(crate) operation_id: Option<String>,
     #[arg(long)]
     pub(crate) deadline_ms: Option<u64>,
