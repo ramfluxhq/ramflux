@@ -267,14 +267,18 @@ impl RouterRedbStore {
         }
         {
             let mut accounts = tx.open_table(ACCOUNTS).map_err(error)?;
-            let previous = accounts
+            let previous = match accounts
                 .get(anchor)
                 .map_err(error)?
-                .map(|value| {
-                    ramflux_protocol::parse_i_json::<CustodyAccountState>(value.value())
-                        .map_err(error)
-                })
-                .transpose()?;
+                .map(|value| super::account_delete::decode_stored_custody_account(value.value()))
+                .transpose()?
+            {
+                Some(super::account_delete::StoredCustodyAccount::Deleted(_)) => {
+                    return Err(NodeCoreError::AccountDeleted);
+                }
+                Some(super::account_delete::StoredCustodyAccount::Active(state)) => Some(*state),
+                None => None,
+            };
             if previous.as_ref() == Some(state) {
                 return Ok(());
             }
@@ -315,9 +319,19 @@ impl RouterRedbStore {
                 }
             }
             if let Some(previous) = accounts.get(anchor).map_err(error)? {
-                let previous: CustodyAccountState =
-                    serde_json::from_slice(previous.value()).map_err(error)?;
-                super::custody_history::retain(tx, &previous.publication, &state.publication, now)?;
+                match super::account_delete::decode_stored_custody_account(previous.value())? {
+                    super::account_delete::StoredCustodyAccount::Deleted(_) => {
+                        return Err(NodeCoreError::AccountDeleted);
+                    }
+                    super::account_delete::StoredCustodyAccount::Active(previous) => {
+                        super::custody_history::retain(
+                            tx,
+                            &previous.publication,
+                            &state.publication,
+                            now,
+                        )?;
+                    }
+                }
             }
             accounts.insert(anchor, bytes.as_slice()).map_err(error)?;
         }
@@ -333,17 +347,21 @@ impl RouterRedbStore {
         anchor: &str,
     ) -> Result<Option<CustodyAccountState>, NodeCoreError> {
         let tx = self.db.begin_read().map_err(error)?;
-        let table = tx.open_table(ACCOUNTS).map_err(error)?;
-        table
-            .get(anchor)
-            .map_err(error)?
-            .map(|value| {
-                if value.value().len() > 16 * 1024 * 1024 {
-                    return Err(capacity());
-                }
-                ramflux_protocol::parse_i_json(value.value()).map_err(error)
-            })
-            .transpose()
+        let table = match tx.open_table(ACCOUNTS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(error(e)),
+        };
+        let Some(value) = table.get(anchor).map_err(error)? else {
+            return Ok(None);
+        };
+        if value.value().len() > 16 * 1024 * 1024 {
+            return Err(capacity());
+        }
+        match super::account_delete::decode_stored_custody_account(value.value())? {
+            super::account_delete::StoredCustodyAccount::Active(state) => Ok(Some(*state)),
+            super::account_delete::StoredCustodyAccount::Deleted(_) => Ok(None),
+        }
     }
     pub(crate) fn load_custody_accounts(
         &self,
@@ -357,9 +375,14 @@ impl RouterRedbStore {
         };
         for entry in accounts.iter().map_err(error)? {
             let (anchor, bytes) = entry.map_err(error)?;
-            let state: CustodyAccountState =
-                serde_json::from_slice(bytes.value()).map_err(error)?;
-            registry.apply_custody_account(anchor.value().into(), state)?;
+            match super::account_delete::decode_stored_custody_account(bytes.value())? {
+                super::account_delete::StoredCustodyAccount::Active(state) => {
+                    registry.apply_custody_account(anchor.value().into(), *state)?;
+                }
+                super::account_delete::StoredCustodyAccount::Deleted(tombstone) => {
+                    registry.apply_deleted_account_tombstone(anchor.value().into(), *tombstone)?;
+                }
+            }
         }
         Ok(())
     }

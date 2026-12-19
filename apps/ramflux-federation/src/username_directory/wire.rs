@@ -7,7 +7,7 @@ use ramflux_node_core::username_directory as directory;
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{Read, Write};
 
-pub const MAX_FRAME: usize = 2 * 1024 * 1024;
+pub const MAX_FRAME: usize = directory::MAX_REPORT_BYTES + 65_536;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

@@ -28,15 +28,23 @@ impl RamfluxClient {
         replaced: bool,
     ) -> Result<(), SdkError> {
         if let Some(card) = card {
-            for (field, value) in [
-                ("display_name", json!(card.display_name)),
-                ("kind_asserted", json!(card.kind_asserted)),
-            ] {
-                // Adopt marks the new custody profile verified before this runs. A label that
-                // existed before that adoption still wins; an already verified profile does not.
-                if old["kind_verified"] != true {
-                    identity[field] =
-                        old.get(field).filter(|v| !v.is_null()).cloned().unwrap_or(value);
+            let unsigned_v4 = card.version == 3 && card.root_public_key.is_empty();
+            let identity_verified = identity.get("kind_verified") == Some(&Value::Bool(true));
+            if !unsigned_v4 && old["kind_verified"] != true {
+                if !identity_verified {
+                    for (field, value) in [
+                        ("display_name", json!(card.display_name)),
+                        ("kind_asserted", json!(card.kind_asserted)),
+                    ] {
+                        identity[field] =
+                            old.get(field).filter(|v| !v.is_null()).cloned().unwrap_or(value);
+                    }
+                } else if let Some(existing) =
+                    old.get("display_name").filter(|v| !v.is_null()).cloned()
+                {
+                    // Adopt marks the new custody profile verified before this runs. A label that
+                    // existed before that adoption still wins; card assertions never overwrite it.
+                    identity["display_name"] = existing;
                 }
             }
             identity["node"] = json!(card.node);

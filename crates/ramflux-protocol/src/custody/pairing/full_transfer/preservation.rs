@@ -41,7 +41,7 @@ impl PreservationFull {
     }
 }
 impl PairingWire for PreservationFull {
-    const LIMIT: usize = 11_700;
+    const LIMIT: usize = 16_384;
     fn validate(&self) -> Result<()> {
         require(self.schema == "ramflux.identity.transfer.preserve.full.v1", "schema")?;
         self.candidate_context().validate()?;

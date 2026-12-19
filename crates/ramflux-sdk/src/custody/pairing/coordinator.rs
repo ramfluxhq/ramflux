@@ -35,19 +35,32 @@ use zeroize::{Zeroize, Zeroizing};
 mod full;
 pub(super) use full::cancel::FullRuntimeCancel;
 mod local_writer;
-mod registry;
+pub(super) mod registry;
 pub use local_writer::PairingLocalWriterService;
 mod attended_join;
+mod bus;
+mod projection;
+mod qr_rendezvous;
 mod workflow;
+pub(crate) use bus::ceremony_role;
+pub use bus::handle_bus;
+pub(crate) use projection::verify_invitation;
+use projection::{
+    RoleKeys, accept_chunk, apply_peer_confirmed_flag, build_context, build_update,
+    check_direction_budget, check_generation, close_reason, consume_claimed, decode32,
+    ignore_peer_confirmed_flag, local_begin, local_update, log_size, proposal_hash,
+    protocol_fail_code, spec_from_begin, terminal, wall,
+};
 #[cfg(test)]
 pub(crate) use registry::settle_actor_data_for_test;
 pub(crate) use registry::{
-    PairingEventSubscription, install_actor_with_writer, pairing_event_stream, rebase_idle_actor,
-    service_frontend, take_installed_recipient, work_signal,
+    PairingEventSubscription, can_replace_staging_actor, install_actor_with_writer,
+    pairing_event_stream, rebase_idle_actor, service_frontend, take_installed_recipient,
+    work_signal,
 };
 pub use registry::{install_actor, remove_actor, remove_actor_and_drain};
 
-const LIVE_CAP: usize = 3;
+pub(super) const LIVE_CAP: usize = 3;
 const _: () = assert!(LIVE_CAP >= 1);
 const SYNC_STEPS: u32 = 64;
 
@@ -115,6 +128,8 @@ pub struct PairingActor {
     unsolicited: u32,
     recipient_stage: Option<Arc<dyn super::recipient::RecipientKeyStaging>>,
     local_writer: Option<local_writer::LocalWriterPort>,
+    home_node: Option<(String, Option<String>)>,
+    pending_qr_join: Option<Join>,
 }
 
 struct Ceremony {
@@ -240,13 +255,38 @@ impl PairingActor {
             unsolicited: 0,
             recipient_stage: None,
             local_writer: None,
+            home_node: None,
+            pending_qr_join: None,
         }
+    }
+
+    /// Pin the sponsor's home node key and optional discovery origin for QR rendezvous validation.
+    pub fn set_home_node(&mut self, node_key: String, origin: Option<String>) {
+        self.home_node = Some((node_key, origin));
+    }
+
+    /// Stage a joiner-synthesized `Join` decoded from a delivered QR rendezvous slot.
+    pub fn set_pending_qr_join(&mut self, join: Join) {
+        self.pending_qr_join = Some(join);
+    }
+
+    pub(crate) fn take_pending_qr_join(&mut self) -> Result<Join, SdkError> {
+        self.pending_qr_join.take().ok_or(SdkError::PairingCode("NotFound"))
     }
 
     /// Set the full-profile receiving-node record from the configured native pin owner.
     /// Never populate this port from an invitation or node-asserted key alone.
     pub fn set_full_node(&mut self, node: ramflux_crypto::custody::VerifiedNodeRecord) {
         self.full_node = Some(node);
+    }
+
+    pub(in crate::custody::pairing::coordinator) fn verified_node_id(&self) -> Option<String> {
+        self.ceremony
+            .as_ref()
+            .and_then(|c| c.full.as_ref())
+            .and_then(|full| full.node.as_ref())
+            .or(self.full_node.as_ref())
+            .map(|node| node.envelope().body.node_id.clone())
     }
 
     /// Attach the device-local storage participant used by SDK, bus and CLI ceremonies.
@@ -295,6 +335,10 @@ impl PairingActor {
     /// # Errors
     /// `PrimaryRequired`, `Busy`, native refusal, or a live ceremony.
     pub async fn begin(&mut self, begin: Begin) -> Result<LocalResult, SdkError> {
+        Box::pin(self.begin_inner(begin)).await
+    }
+
+    async fn begin_inner(&mut self, begin: Begin) -> Result<LocalResult, SdkError> {
         begin.validate().map_err(|e| wire(&e))?;
         self.require_open()?;
         if !self.identity.is_primary {
@@ -310,6 +354,10 @@ impl PairingActor {
         if self.ceremony.as_ref().is_some_and(|c| !terminal(&c.phase)) {
             return Err(SdkError::PairingCode("Busy"));
         }
+        let parsed_qr = qr_rendezvous::parse_qr_for_begin(
+            begin.rendezvous_qr.as_deref(),
+            self.home_node.as_ref(),
+        )?;
         self.refresh_generation().await?;
         let spec = spec_from_begin(&self.identity, &begin)?;
         crate::custody::record_trace::issue(&spec.base_record_hash, "memory");
@@ -359,6 +407,9 @@ impl PairingActor {
             },
         };
         result.validate().map_err(|e| wire(&e))?;
+        if let Some(qr) = parsed_qr {
+            Box::pin(self.deliver_qr_on_begin(qr, &result)).await?;
+        }
         attempt.armed = false;
         Ok(local_begin(result))
     }
@@ -705,7 +756,9 @@ impl PairingActor {
         self.actor_generation = self.actor_generation.saturating_add(1);
         // A previous cancel may already have dropped the full owner and returned the
         // frontend database. Lock still retires memory; it must not repeat that DB loan.
-        if self.ceremony.as_ref().is_some_and(|c| c.full.is_some() || c.cleanup == "pending") {
+        if self.ceremony.as_ref().is_some_and(|c| {
+            c.full.is_some() || c.cleanup == "pending" || self.local_writer.is_some()
+        }) {
             self.retire_owned_runtime().await;
             self.with_ceremony_mut(|c| {
                 c.phase = "cancelled".into();
@@ -1476,7 +1529,75 @@ impl PairingActor {
             .as_ref()
             .filter(|c| c.full.is_some() || c.cleanup == "pending")
             .map(|c| (c.operation_id.clone(), c.generation));
-        let close = self.ceremony.as_mut().map(|c| {
+        let unpublished_new_recipient = self
+            .ceremony
+            .as_ref()
+            .filter(|c| {
+                !terminal(&c.phase)
+                    && c.role == PairingRole::Responder
+                    && c.invitation.recipient_mode == "new"
+                    && self.local_writer.is_none()
+                    && !c
+                        .full
+                        .as_ref()
+                        .is_some_and(full::FullCeremony::has_candidate_or_publication)
+            })
+            .map(|c| (c.operation_id.clone(), c.invitation.account_anchor.clone()));
+        let ordinary_terminal = self
+            .ceremony
+            .as_ref()
+            .filter(|c| {
+                !terminal(&c.phase)
+                    && full_terminal.is_none()
+                    && unpublished_new_recipient.is_none()
+            })
+            .map(|c| c.operation_id.clone());
+        let close = self.close_ceremony_for_fail(phase, code);
+        if let Some(participant) = &self.participant {
+            participant.provider.cancel();
+        }
+        if let Some(epoch) = epoch {
+            epoch.abort_and_drain().await;
+        }
+        if let Some(stream) = stream {
+            stream.abort_and_drain().await;
+        }
+        self.full_runtime.drain_local_jobs().await;
+        self.full_runtime.drain_local_work();
+        // Full owners/caches/readers were cancelled above, before waiting for the DB loan.
+        // Preserve candidate and stage metadata even when publication might have escaped.
+        let durable_terminal = self.persist_full_data_terminal(full_terminal, phase).await;
+        let ordinary_terminal = self.persist_ordinary_terminal(ordinary_terminal, phase).await;
+        let cleaned_unpublished =
+            if let Some((operation_id, account_anchor)) = unpublished_new_recipient {
+                self.cleanup_unpublished_new_recipient(operation_id, account_anchor).await
+            } else {
+                Ok(false)
+            };
+        if let Some((origin, close)) = close {
+            let _ = self.transport.close(origin, close).await;
+            if let Some(c) = self.ceremony.as_mut() {
+                c.token.zeroize();
+            }
+        }
+        let terminal_cleaned = durable_terminal?;
+        let ordinary_cleaned = ordinary_terminal?;
+        let unpublished_cleaned = cleaned_unpublished?;
+        if (terminal_cleaned || ordinary_cleaned || unpublished_cleaned)
+            && let Some(c) = &mut self.ceremony
+        {
+            c.cleanup = "done".into();
+        }
+        self.actor_generation = self.actor_generation.saturating_add(1);
+        self.status_update()
+    }
+
+    fn close_ceremony_for_fail(
+        &mut self,
+        phase: &str,
+        code: &'static str,
+    ) -> Option<(String, Close)> {
+        self.ceremony.as_mut().map(|c| {
             match &mut c.sas {
                 SasHold::Pending(pending) => pending.cleanup(),
                 SasHold::Established(sas) => sas.cleanup(),
@@ -1505,29 +1626,67 @@ impl PairingActor {
                     reason: close_reason(code),
                 },
             )
-        });
-        if let Some(epoch) = epoch {
-            epoch.abort_and_drain().await;
-        }
-        if let Some(stream) = stream {
-            stream.abort_and_drain().await;
-        }
-        self.full_runtime.drain_local_jobs().await;
-        self.full_runtime.drain_local_work();
-        // Full owners/caches/readers were cancelled above, before waiting for the DB loan.
-        // Preserve candidate and stage metadata even when publication might have escaped.
-        let durable_terminal = self.persist_full_data_terminal(full_terminal, phase).await;
-        if let Some((origin, close)) = close {
-            let _ = self.transport.close(origin, close).await;
-            if let Some(c) = self.ceremony.as_mut() {
-                c.token.zeroize();
+        })
+    }
+
+    async fn cleanup_unpublished_new_recipient(
+        &self,
+        operation_id: String,
+        account_anchor: String,
+    ) -> Result<bool, SdkError> {
+        let Some(participant) = self.participant.clone() else {
+            return Ok(false);
+        };
+        let work = move || {
+            let can_discard = {
+                let mut slot =
+                    participant.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let retained = if let Some(db) = slot.as_ref() {
+                    let mut has_full_stage = false;
+                    for row in db.pairing_live_rows()? {
+                        if row.full_stage_reference()?.is_some() {
+                            has_full_stage = true;
+                            break;
+                        }
+                    }
+                    db.pairing_head()?.is_some()
+                        || db.pairing_adoption()?.is_some()
+                        || has_full_stage
+                } else {
+                    let account_dir =
+                        participant.root.join("accounts").join(&participant.account_id);
+                    account_dir.join("account.db").try_exists()?
+                        || match std::fs::read_dir(&account_dir) {
+                            Ok(mut entries) => entries.next().transpose()?.is_some(),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(error) => return Err(error.into()),
+                        }
+                };
+                if retained {
+                    false
+                } else {
+                    participant.provider.cancel();
+                    drop(slot.take());
+                    true
+                }
+            };
+            if !can_discard {
+                return Ok(false);
             }
+            super::recipient::cleanup_unpublished_new_recipient(
+                &participant.root,
+                &participant.account_id,
+                &operation_id,
+                &account_anchor,
+                participant.vault.as_ref(),
+            )?;
+            Ok(true)
+        };
+        if self.full_runtime.require_live().is_ok() {
+            self.full_runtime.clone().run_blocking(work).await
+        } else {
+            tokio::task::spawn_blocking(work).await.map_err(|_| SdkError::PairingCode("Retired"))?
         }
-        if durable_terminal? && let Some(c) = &mut self.ceremony {
-            c.cleanup = "done".into();
-        }
-        self.actor_generation = self.actor_generation.saturating_add(1);
-        self.status_update()
     }
 
     fn status_update(&self) -> Result<LocalResult, SdkError> {
@@ -1584,328 +1743,10 @@ struct CeremonyOpen {
     display_name: String,
 }
 
-/// A peer-provided `confirmed:true` is ignored. Local confirm is `confirm()` only.
-fn apply_peer_confirmed_flag(ceremony: &mut Ceremony, confirmed: bool) {
-    ignore_peer_confirmed_flag(confirmed);
-    let _ = ceremony.local_confirmed;
-}
-
-fn ignore_peer_confirmed_flag(confirmed: bool) {
-    let _ = confirmed;
-}
-
-fn wall() -> u64 {
-    u64::try_from(now_unix_timestamp()).unwrap_or(0)
-}
-
-fn terminal(phase: &str) -> bool {
-    matches!(phase, "cancelled" | "expired" | "rejected" | "completed")
-}
-
-fn check_generation(
-    ceremony: &Ceremony,
-    operation_id: &str,
-    generation: u64,
-) -> Result<(), SdkError> {
-    if ceremony.operation_id == operation_id && ceremony.generation == generation {
-        Ok(())
-    } else {
-        Err(SdkError::PairingCode("WrongContext"))
-    }
-}
-
-fn decode32(value: &str) -> Result<[u8; 32], SdkError> {
-    let bytes = decode_base64url(value).map_err(|_| SdkError::PairingCode("InvalidInput"))?;
-    <[u8; 32]>::try_from(bytes).map_err(|_| SdkError::PairingCode("InvalidInput"))
-}
-
-fn spec_from_begin(identity: &PairingIdentity, begin: &Begin) -> Result<CreateSpec, SdkError> {
-    let spec = CreateSpec {
-        schema: "ramflux.pairing.CreateSpec.v2".into(),
-        version: 2,
-        account_anchor: identity.local_ref.account_anchor.clone(),
-        primary_ref: identity.local_ref.clone(),
-        base_record_hash: identity.base_record_hash.clone(),
-        base_epoch: identity.base_epoch,
-        purpose: "enroll".into(),
-        recipient_mode: "new".into(),
-        destination_ref: None,
-        capabilities: begin.capabilities.clone(),
-        lease_not_before: begin.lease_not_before,
-        lease_expires_at: begin.lease_expires_at,
-        data_selection: vec![],
-        ttl_seconds: 300,
-    };
-    spec.validate().map_err(|e| wire(&e))?;
-    Ok(spec)
-}
-
-/// Key material frozen into one v2 role context: the SAS secret, optional branch/agreement
-/// public keys and the role's hybrid ML-KEM share.
-struct RoleKeys<'a> {
-    sas_secret: &'a [u8; 32],
-    branch_agreement: Option<(String, String)>,
-    kem: ramflux_protocol::custody::pairing::KemShare,
-}
-
-fn build_context(
-    role: PairingRole,
-    common: &Common,
-    device_ref: DeviceRef,
-    display_name: String,
-    role_keys: RoleKeys<'_>,
-) -> Result<(RoleContext, [u8; 32]), SdkError> {
-    let RoleKeys { sas_secret, branch_agreement: keys, kem } = role_keys;
-    let mut branch = random_32()?;
-    let mut agree = random_32()?;
-    let salt = random_32()?;
-    let mut context = RoleContext {
-        schema: "ramflux.pairing.RoleContext.v2".into(),
-        version: 2,
-        role: role.as_str().into(),
-        common: common.clone(),
-        device_ref,
-        branch_key: encode_base64url(
-            ed25519_dalek::SigningKey::from_bytes(&branch).verifying_key().to_bytes(),
-        ),
-        agreement_key: encode_base64url(X25519KeyPair::from_seed(agree).public),
-        sas_key: encode_base64url(X25519KeyPair::from_seed_ref(sas_secret).public),
-        hpke_key: None,
-        display_name,
-        kem,
-    };
-    if let Some((branch_key, agreement_key)) = keys {
-        context.branch_key = branch_key;
-        context.agreement_key = agreement_key;
-    }
-    branch.zeroize();
-    agree.zeroize();
-    context.validate().map_err(|e| wire(&e))?;
-    Ok((context, salt))
-}
-
-fn proposal_hash(common: &Common, th: [u8; 32], peer_ref: &DeviceRef) -> Result<String, SdkError> {
-    let body = serde_json::json!({
-        "capabilities": common.capabilities,
-        "lease_not_before": common.lease_not_before,
-        "lease_expires_at": common.lease_expires_at,
-        "purpose": common.purpose,
-        "transcript_hash": encode_base64url(th),
-        "peer_ref": peer_ref,
-    });
-    let bytes = ramflux_protocol::canonical_json_bytes(&body)?;
-    Ok(encode_base64url(*blake3::hash(&bytes).as_bytes()))
-}
-
-fn build_update(c: &Ceremony) -> Result<Update, SdkError> {
-    let p = phase_index(&c.phase)?;
-    let th = c.displayed_th.map(encode_base64url);
-    let (capabilities, lease_not_before, lease_expires_at) = match &c.common {
-        Some(common) => {
-            (common.capabilities.clone(), common.lease_not_before, common.lease_expires_at)
-        }
-        None => (
-            c.invitation.capabilities.clone(),
-            c.invitation.lease_not_before,
-            c.invitation.lease_expires_at,
-        ),
-    };
-    let update = Update {
-        schema: "ramflux.pairing.Update.v2".into(),
-        version: 2,
-        operation_id: c.operation_id.clone(),
-        generation: c.generation,
-        phase: c.phase.clone(),
-        expires_at: c.expires_at,
-        transcript_hash: if p >= 2 { th } else { None },
-        emoji_indices: c.emoji.clone(),
-        peer_ref: c.peer_ref.clone(),
-        peer_name: c.peer_name.clone(),
-        capabilities,
-        lease_not_before,
-        lease_expires_at,
-        proposal_hash: if p >= 5 { c.displayed_proposal.clone() } else { None },
-        record_hash: c.record_hash.clone(),
-        result: c.result.clone(),
-        cleanup: c.cleanup.clone(),
-    };
-    update.validate().map_err(|e| wire(&e))?;
-    Ok(update)
-}
-
-fn phase_index(phase: &str) -> Result<usize, SdkError> {
-    ramflux_protocol::custody::pairing::local_dto::PHASES
-        .iter()
-        .position(|name| *name == phase)
-        .ok_or(SdkError::PairingField("phase"))
-}
-
-fn close_reason(code: &str) -> String {
-    match code {
-        "SasMismatch" => "mismatch",
-        "Expired" => "expired",
-        "HeadChanged" | "WrongContext" => "protocol",
-        _ => "cancel",
-    }
-    .into()
-}
-
-fn local_begin(value: BeginResult) -> LocalResult {
-    LocalResult {
-        schema: "ramflux.pairing.LocalResult.v2".into(),
-        version: 2,
-        outcome: Outcome::Begin { value: Box::new(value) },
-    }
-}
-
-fn local_update(value: Update) -> LocalResult {
-    LocalResult {
-        schema: "ramflux.pairing.LocalResult.v2".into(),
-        version: 2,
-        outcome: Outcome::Update { value: Box::new(value) },
-    }
-}
-
-/// Dispatch a pairing bus method to the actor for `account_id`.
-/// # Errors
-/// `NotFound` when no actor is installed, or the method/ceremony error.
-pub async fn handle_bus(
-    root: &std::path::Path,
-    account_id: &str,
-    method: &str,
+pub(crate) fn bus_body<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
-) -> Result<LocalResult, SdkError> {
-    let entry = registry::find(root, account_id)?;
-    let mut actor = entry.actor.lock().await;
-    entry.require_live()?;
-    let result = match method {
-        "device.pair.begin" => Box::pin(actor.begin(bus_body(body)?)).await,
-        "device.pair.join" | "device.transfer.join" => {
-            Box::pin(actor.join_attended(bus_body(body)?)).await
-        }
-        "device.pair.confirm" | "device.transfer.confirm" => {
-            Box::pin(actor.confirm(&bus_body(body)?)).await
-        }
-        "device.pair.approve" => Box::pin(actor.approve(&bus_body(body)?)).await,
-        "device.pair.cancel" | "device.transfer.cancel" => {
-            Box::pin(actor.cancel(&bus_body(body)?)).await
-        }
-        "device.pair.status" => Box::pin(actor.status(&bus_body(body)?)).await,
-        "device.transfer.begin" => Box::pin(actor.begin_full(bus_body(body)?)).await,
-        "device.transfer.tail_abandon" => Box::pin(actor.tail_abandon(&bus_body(body)?)).await,
-        "device.transfer.prepare" => Box::pin(actor.prepare_full_transfer(&bus_body(body)?)).await,
-        "device.transfer.affirm" => Box::pin(actor.affirm_full_transfer(&bus_body(body)?)).await,
-        "device.transfer.status" => {
-            let request = bus_body(body)?;
-            if actor.ceremony.is_none() {
-                if let Some(result) = Box::pin(actor.resume_full_tail(&request)).await? {
-                    Ok(result)
-                } else if let Some(result) =
-                    Box::pin(actor.recover_full_installation(&request)).await?
-                {
-                    Ok(result)
-                } else {
-                    Box::pin(actor.resume_full_data(&request)).await
-                }
-            } else {
-                Box::pin(actor.transfer_status(&request)).await
-            }
-        }
-        _ => Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
-    };
-    if result.is_ok()
-        && let Err(error) = entry.remember_display(&actor)
-    {
-        tracing::warn!(
-            error_code = crate::bus::io::local_bus_error_code(&error),
-            "pairing display publication deferred"
-        );
-    }
-    if entry.require_live().is_err() {
-        actor.retire_owned_runtime().await;
-        return Err(SdkError::PairingCode("Retired"));
-    }
-    result
-}
-
-pub(crate) async fn ceremony_role(
-    root: &std::path::Path,
-    account_id: &str,
-) -> Result<String, SdkError> {
-    let entry = registry::find(root, account_id)?;
-    let actor = entry.actor.lock().await;
-    entry.require_live()?;
-    actor.with_ceremony(|ceremony| Ok(ceremony.role.as_str().to_owned()))
-}
-
-fn bus_body<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> Result<T, SdkError> {
+) -> Result<T, SdkError> {
     serde_json::from_value(body).map_err(SdkError::from)
-}
-
-pub(crate) fn verify_invitation(envelope: &Envelope<Invitation>) -> Result<(), SdkError> {
-    envelope.body.validate().map_err(|e| wire(&e))?;
-    let bytes = invitation_signing_bytes(&envelope.body).map_err(|e| wire(&e))?;
-    verify_canonical_signature(&bytes, &envelope.signature, &envelope.body.node_key)
-        .map_err(|_| SdkError::PairingCode("InvalidInput"))?;
-    super::transport::require_https_origin(&envelope.body.public_origin)?;
-    Ok(())
-}
-
-fn consume_claimed(
-    claimed: &ramflux_protocol::custody::pairing::relay::Claimed,
-    claim: &Claim,
-    invitation: &Invitation,
-) -> Result<(), SdkError> {
-    claimed.validate().map_err(|e| wire(&e))?;
-    if claimed.claim_nonce != claim.claim_nonce
-        || claimed.invitation_id != claim.invitation_id
-        || claimed.issuer_seq != claim.issuer_seq
-        || claimed.role != "responder"
-        || claimed.expires_at > invitation.expires_at
-    {
-        return Err(SdkError::PairingCode("WrongContext"));
-    }
-    Ok(())
-}
-
-fn accept_chunk(
-    chunks: &mut BTreeMap<u64, (String, u64, u64, String)>,
-    object_id: String,
-    index: u64,
-    count: u64,
-    total_bytes: u64,
-    bytes: String,
-) -> Result<bool, SdkError> {
-    if let Some(existing) = chunks.get(&index) {
-        if existing != &(object_id, count, total_bytes, bytes) {
-            return Err(SdkError::PairingCode("Replay"));
-        }
-        return Ok(u64::try_from(chunks.len()).ok() == Some(count));
-    }
-    if let Some((id0, count0, total0, _)) = chunks.values().next()
-        && (id0 != &object_id || *count0 != count || *total0 != total_bytes)
-    {
-        return Err(SdkError::PairingCode("InvalidInput"));
-    }
-    if index >= count || u64::try_from(chunks.len()).ok().is_none_or(|len| len >= count) {
-        return Err(SdkError::PairingCode("InvalidInput"));
-    }
-    chunks.insert(index, (object_id, count, total_bytes, bytes));
-    Ok(u64::try_from(chunks.len()).ok() == Some(count))
-}
-
-fn protocol_fail_code(error: &SdkError) -> Option<&'static str> {
-    match error {
-        SdkError::Crypto(CryptoError::Pairing("UpdateRequired"))
-        | SdkError::PairingCode("UpdateRequired")
-        | SdkError::PairingField("UpdateRequired") => Some("UpdateRequired"),
-        SdkError::Crypto(CryptoError::Pairing("confirm_mac"))
-        | SdkError::PairingCode("SasMismatch") => Some("SasMismatch"),
-        SdkError::Crypto(CryptoError::Pairing(_))
-        | SdkError::PairingCode("WrongContext" | "WrongRole" | "Replay" | "InvalidInput")
-        | SdkError::PairingField(_) => Some("WrongContext"),
-        _ => None,
-    }
 }
 
 impl Drop for Ceremony {
@@ -1917,16 +1758,4 @@ impl Drop for Ceremony {
             SasHold::None => {}
         }
     }
-}
-
-/// Sizes only (no content): the hybrid ML-KEM shares against each pairing object cap.
-fn log_size(object: &'static str, bytes: usize, cap: usize) {
-    tracing::debug!(object, bytes, cap, "pairing object size");
-}
-
-fn check_direction_budget(frames: u64, bytes: usize, next: usize) -> Result<(), SdkError> {
-    if frames >= 272 || bytes.checked_add(next).is_none_or(|total| total > 4 * 1024 * 1024) {
-        return Err(SdkError::PairingCode("TransferCapacity"));
-    }
-    Ok(())
 }

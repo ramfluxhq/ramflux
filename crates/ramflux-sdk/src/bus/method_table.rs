@@ -49,7 +49,13 @@ macro_rules! methods {
 }
 
 methods! {
-    NeedsNetwork(Always) => Supervisor: ["agent.group.join", "agent.group.leave"];
+    NeedsNetwork(Always) => Supervisor: [
+        "agent.group.join",
+        "agent.group.leave",
+        "account.delete",
+        "account.delete_with_recovery",
+        "device.unlink_self",
+    ];
     LocalRead(Always) => Actor: ["debug.call.key_state"];
     LocalRead(Always) => Reader: ["search.query", "search.index.status"];
     LocalRead(Always) => Supervisor: ["search.cancel", "search.cursor.close", "search.index.rebuild.cancel"];
@@ -127,6 +133,7 @@ methods! {
         "conversation.mute",
         "device.pair.begin",
         "device.pair.join",
+        "device.pair.join_qr.accept",
         "device.pair.approve",
         "device.pair.cancel",
         "device.transfer.begin",
@@ -201,6 +208,9 @@ methods! {
         "account.remove_local",
         "account.switch",
         "daemon.stop",
+        "device.pair.join_qr",
+        "device.pair.join_qr.cancel",
+        "network.changed",
         "node.confirm",
         "node.remove",
         "node.set_default",
@@ -251,6 +261,7 @@ methods! {
         "account.app_lock.state",
         "account.list",
         "daemon.status",
+        "device.pair.join_qr.status",
         "node.list",
     ];
     NeedsNetwork(Always) => Actor: [
@@ -446,6 +457,7 @@ mod pairing_tests {
         for name in [
             "device.pair.begin",
             "device.pair.join",
+            "device.pair.join_qr.accept",
             "device.pair.approve",
             "device.pair.confirm",
             "device.pair.cancel",

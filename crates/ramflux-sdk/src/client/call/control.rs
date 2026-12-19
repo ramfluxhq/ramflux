@@ -50,14 +50,14 @@ pub(crate) fn bytes(c: &CallControl) -> Result<zeroize::Zeroizing<Vec<u8>>, SdkE
     let bytes = zeroize::Zeroizing::new(
         crate::client::generated_call::native::from_native(c)?.encode_to_vec(),
     );
-    if bytes.len() > 16384 {
+    if bytes.len() > 32768 {
         return Err(invalid("control byte budget"));
     }
     Ok(bytes)
 }
 #[cfg(test)]
 fn decode(body: &[u8]) -> Result<Option<CallControl>, SdkError> {
-    if body.len() > 16384 {
+    if body.len() > 32768 {
         return Err(invalid("control byte budget"));
     }
     if g::validation::scan_message("Call", body, g::registry::COMPILED_LAYER).is_err() {
@@ -238,7 +238,7 @@ impl RamfluxClient {
             self.trusted_device(HeadUse::NewAuthorization, &self.call_device_identity(&c.sender)?)?;
         let key =
             record["signing_public_key"].as_str().ok_or_else(|| invalid("sender key missing"))?;
-        ramflux_crypto::verify_canonical_signature(&signing_bytes(c)?, &c.signature, key)?;
+        ramflux_crypto::verify_device_transport_signature(&signing_bytes(c)?, &c.signature, key)?;
         self.verify_invitation_start(c, entry, &record, key)?;
         if !matches!(c.body, ramflux_protocol::CallAction::Invite { .. })
             && let Some(old) = self.voice_calls.get(&c.call_id)
@@ -288,8 +288,20 @@ impl RamfluxClient {
                         HeadUse::NewAuthorization,
                         &self.owned_device_identity()?,
                     )?;
+                    let (expected_alg, expected_key_id) = if key.len()
+                        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+                    {
+                        let vk = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(key)?;
+                        (
+                            ramflux_protocol::WakeSignatureAlg::Ed25519MlDsa65,
+                            ramflux_crypto::device_signing_key_commitment(vk.as_bytes()),
+                        )
+                    } else {
+                        (ramflux_protocol::WakeSignatureAlg::Ed25519, key.to_owned())
+                    };
                     if start.body.action != ramflux_protocol::CallIntentAction::Start
-                        || start.body.signing_key_id != key
+                        || start.body.signature_alg != expected_alg
+                        || start.body.signing_key_id != expected_key_id
                         || start.body.sender_device != origin.storage_key()
                         || Some(start.body.sender_epoch)
                             != record.get("device_epoch").and_then(serde_json::Value::as_u64)
@@ -307,7 +319,7 @@ impl RamfluxClient {
                     {
                         return Err(invalid("original Start binding"));
                     }
-                    ramflux_crypto::verify_canonical_signature(
+                    ramflux_crypto::verify_device_transport_signature(
                         &ramflux_protocol::call_intent_signing_bytes(&start.body)?,
                         &start.signature,
                         key,
@@ -580,13 +592,19 @@ impl RamfluxClient {
 
 fn stored_accepts_end(row: &CallRow, control: &CallControl, local: &CallEndpoint) -> bool {
     row.state == "ended"
-        && row.direction == "incoming"
-        && control.callee == *local
-        && control.sender.principal_id == row.peer_id
-        && matches!(
-            control.body,
-            ramflux_protocol::CallAction::Hangup | ramflux_protocol::CallAction::Timeout
-        )
+        && ((row.direction == "incoming"
+            && control.callee == *local
+            && control.sender.principal_id == row.peer_id
+            && matches!(
+                control.body,
+                ramflux_protocol::CallAction::Hangup | ramflux_protocol::CallAction::Timeout
+            ))
+            || (row.direction == "outgoing"
+                && row.answered_at.is_some()
+                && control.caller == *local
+                && control.sender == control.callee
+                && control.sender.principal_id == row.peer_id
+                && matches!(control.body, ramflux_protocol::CallAction::Hangup)))
 }
 
 /// Whether a control ends the call; the receipt cap never refuses it.

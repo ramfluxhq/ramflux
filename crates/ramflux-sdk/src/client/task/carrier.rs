@@ -133,7 +133,7 @@ impl Carrier {
         }
     }
     pub(crate) fn verify(&self, public: &str) -> Result<TaskEvent, SdkError> {
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &self.signing_bytes()?,
             &self.signature,
             public,
@@ -164,9 +164,7 @@ impl RamfluxClient {
             && local.principal_id == principal
             && local.device_id == device
         {
-            return Ok(ramflux_protocol::encode_base64url(
-                local.signing_key.verifying_key().to_bytes(),
-            ));
+            return Ok(local.public_key_base64url());
         }
         let identity = self.peer_device_identity(principal, device)?;
         self.require_cached_root_authority(purpose, &identity)?;

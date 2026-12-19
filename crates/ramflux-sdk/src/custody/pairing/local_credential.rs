@@ -234,6 +234,16 @@ pub(super) fn acquire_phrase(
     take_bound(root, expected, provider, stored, "phrase")
 }
 
+/// Acquire a 24-word recovery phrase bound to an attended `account.delete*` reservation.
+pub(crate) fn acquire_account_delete_phrase(
+    root: &Path,
+    expected: &CredentialRequest,
+    provider: &dyn LocalCredentialProvider,
+    stored: &PersistedReservation,
+) -> Result<SecretUtf8, SdkError> {
+    take_bound(root, expected, provider, stored, "phrase")
+}
+
 fn take_bound(
     root: &Path,
     expected: &CredentialRequest,
@@ -384,6 +394,9 @@ fn slots() -> &'static Mutex<HashMap<SlotKey, AccountSlot>> {
 }
 
 fn reservation_path(root: &Path, account_id: &str) -> PathBuf {
+    if account_id == super::private_credential::RECOVERY_DELETE_CREDENTIAL_ACCOUNT {
+        return root.join("pairing-recovery-delete-reservation.json");
+    }
     root.join("custody_accounts").join(account_id).join("pairing-reservation.json")
 }
 

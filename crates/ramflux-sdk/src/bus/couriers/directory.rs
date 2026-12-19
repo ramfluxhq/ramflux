@@ -62,6 +62,7 @@ pub(crate) enum DirectoryWork {
     },
 }
 const ATTEMPT: Duration = Duration::from_secs(5);
+const BACKFILL_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 thread_local! {
     static PAUSED: RefCell<Option<DirectoryWork>> = const { RefCell::new(None) };
@@ -82,24 +83,36 @@ pub(crate) fn take_paused() -> Option<DirectoryWork> {
         .flatten()
 }
 
+fn backfill_delay(idle: bool, streak: &mut u32, jitter_byte: u8) -> Duration {
+    if idle {
+        *streak = 0;
+        let jitter_ms = u64::from(jitter_byte) * 6_000 / 255;
+        Duration::from_secs(60) + Duration::from_millis(jitter_ms)
+    } else {
+        *streak = streak.saturating_add(1);
+        let shift = streak.saturating_sub(1).min(4);
+        let attempt_ms = u64::try_from(ATTEMPT.as_millis()).unwrap_or(u64::MAX);
+        let max_ms = u64::try_from(BACKFILL_MAX_BACKOFF.as_millis()).unwrap_or(u64::MAX);
+        let base_ms = attempt_ms.saturating_mul(1_u64 << shift).min(max_ms);
+        let jitter_ms = (base_ms / 4) * u64::from(jitter_byte) / 255;
+        Duration::from_millis(base_ms + jitter_ms)
+    }
+}
+
 pub(crate) async fn backfill(
     context: SessionContext,
     writer: crate::bus::connection_manager::WorkSender,
 ) {
     let mut cancel = context.cancel.clone();
+    let mut streak = 0_u32;
     loop {
         let pass = backfill_pass(context.generation, &writer);
         let result = tokio::select! {biased;_=cancel.changed()=>break,result=pass=>result};
         let failed = result.is_err();
-        let delay = if matches!(result, Ok(BackfillProgress::Idle)) {
-            // Independent positive jitter keeps idle accounts below one poll per minute.
-            let jitter = ramflux_crypto::random_32().map_or(0, |bytes| {
-                u64::from(bytes.first().copied().unwrap_or_default()) * 6_000 / 255
-            });
-            Duration::from_secs(60) + Duration::from_millis(jitter)
-        } else {
-            ATTEMPT
-        };
+        let idle = matches!(result, Ok(BackfillProgress::Idle));
+        let jitter_byte = ramflux_crypto::random_32()
+            .map_or(0, |bytes| bytes.first().copied().unwrap_or_default());
+        let delay = backfill_delay(idle, &mut streak, jitter_byte);
         if let Err(error) = result {
             tracing::debug!(%error,"own-contact backfill deferred");
         }
@@ -210,4 +223,44 @@ pub(crate) async fn fetch(
 }
 fn stopped() -> SdkError {
     ramflux_transport::TransportError::ShutdownDraining.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backfill_delay_backs_off_exponentially_and_resets_on_idle() {
+        let mut streak = 0_u32;
+        for expected_secs in [5, 10, 20, 40, 60, 60] {
+            let delay = backfill_delay(false, &mut streak, 0);
+            assert_eq!(
+                delay,
+                Duration::from_secs(expected_secs),
+                "non-idle delay without jitter must step exponentially up to 60s"
+            );
+        }
+        assert_eq!(streak, 6, "streak increments once per non-idle iteration");
+
+        let idle_delay = backfill_delay(true, &mut streak, 0);
+        assert_eq!(idle_delay, Duration::from_secs(60), "idle delay without jitter must be 60s");
+        assert_eq!(streak, 0, "idle result must reset failure/pending streak");
+
+        let mut jitter_streak = 0_u32;
+        for expected_ms in [6_250, 12_500, 25_000, 50_000, 75_000, 75_000] {
+            let delay = backfill_delay(false, &mut jitter_streak, u8::MAX);
+            assert_eq!(
+                delay,
+                Duration::from_millis(expected_ms),
+                "max jitter byte must add bounded +25% positive jitter"
+            );
+        }
+        let idle_jitter_delay = backfill_delay(true, &mut jitter_streak, u8::MAX);
+        assert_eq!(
+            idle_jitter_delay,
+            Duration::from_secs(66),
+            "idle max jitter byte must add bounded +6s positive jitter"
+        );
+        assert_eq!(jitter_streak, 0, "idle result must reset jittered streak");
+    }
 }

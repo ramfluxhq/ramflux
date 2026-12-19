@@ -89,7 +89,7 @@ pub fn validate_gateway_auth(
     }
     let signed_request_bytes = ramflux_protocol::signed_bytes(&auth.signed_request)
         .map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &signed_request_bytes,
         &auth.signed_request.signed.signature,
         &registered.branch_public_key,
@@ -97,7 +97,7 @@ pub fn validate_gateway_auth(
     .map_err(|source| NodeCoreError::ItestHttp(source.to_string()))?;
     let device_proof_signed_bytes = ramflux_protocol::signed_bytes(&auth.device_proof)
         .map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &device_proof_signed_bytes,
         &auth.device_proof.signed.signature,
         &registered.branch_public_key,

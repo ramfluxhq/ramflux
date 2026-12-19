@@ -70,6 +70,7 @@ pub(crate) struct RouterMeshClient {
     pub(crate) tls: ramflux_transport::MeshTlsConfig,
     pub(crate) client: ramflux_transport::MeshHttpClient,
     pub(crate) async_mesh: Option<RouterAsyncMeshClient>,
+    pub(crate) gateway_endpoint: Option<String>,
 }
 
 #[derive(Clone)]

@@ -41,6 +41,9 @@ impl Supervisor {
         id: &str,
         timeout_ms: u64,
     ) -> Result<(), SdkError> {
+        if self.deleting_accounts.borrow().contains(id) {
+            return Ok(());
+        }
         let epoch = self.app_fences.epoch(id)?;
         if epoch.locked || epoch.deadline.is_some() {
             return Ok(());
@@ -73,6 +76,9 @@ impl Supervisor {
 
     pub(in crate::bus) async fn expire_app_deadlines(&self) -> Result<(), SdkError> {
         for (id, epoch) in self.app_fences.armed()? {
+            if self.deleting_accounts.borrow().contains(&id) {
+                continue;
+            }
             if epoch.expired() {
                 self.close_app_access(&lifecycle_request(&id), &id, "timeout").await?;
             }
@@ -85,6 +91,9 @@ impl Supervisor {
         self.expire_app_deadlines().await?;
         let ids = self.accounts.borrow().keys().cloned().collect::<Vec<_>>();
         for id in ids {
+            if self.deleting_accounts.borrow().contains(&id) {
+                continue;
+            }
             let policy = self.index.app_lock_policy(&id)?;
             if policy.enabled {
                 self.arm_app_deadline(&lifecycle_request(&id), &id, policy.timeout_ms).await?;
@@ -118,8 +127,10 @@ impl Supervisor {
             tracing::warn!(%error, "app lock timeout teardown failed; access remains fenced");
         }
         self.app_fences.armed().ok().and_then(|epochs| {
+            let deleting = self.deleting_accounts.borrow();
             epochs
                 .into_iter()
+                .filter(|(id, _)| !deleting.contains(id))
                 .filter_map(|(_, epoch)| epoch.deadline)
                 .map(|deadline| deadline.remaining().min(Duration::from_millis(250)))
                 .min()

@@ -333,6 +333,7 @@ impl AccountRuntime {
                 tokio::task::yield_now().await;
             }
         }
+        self.refresh_media_active();
         stop
     }
 
@@ -847,6 +848,12 @@ impl AccountRuntime {
             Ok(()) => result,
             Err(error) => Err(error),
         };
+        if let Err(SdkError::FreshHeadRequired { root } | SdkError::SenderManifestRequired { root }) =
+            &result
+            && let Some(account) = self.state.accounts.get(&self.id)
+        {
+            account.client.manifest_demand.request(root);
+        }
         self.start_connection_or_defer();
         if (command.request.method == "account.unlock"
             || (command.request.method.starts_with("group.")
@@ -922,6 +929,7 @@ impl AccountRuntime {
             "device.transfer.begin"
             | "device.transfer.status"
             | "device.pair.join"
+            | "device.pair.join_qr.accept"
             | "device.transfer.join" => {
                 Box::pin(self.start_pairing_begin(command, reply)).await;
             }
@@ -946,6 +954,7 @@ fn owned_command(method: &str) -> bool {
         "device.transfer.begin"
             | "device.transfer.status"
             | "device.pair.join"
+            | "device.pair.join_qr.accept"
             | "device.transfer.join"
             | "object.fetch"
             | "object.put.finish"

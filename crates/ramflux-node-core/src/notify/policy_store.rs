@@ -13,7 +13,7 @@ use super::{NodeCoreError, NotifyQueueEntry, NotifyRedbStore};
 use crate::push_handoff::PushPolicy;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const POLICY_DEVICE: TableDefinition<&str, &[u8]> = TableDefinition::new("notify_policy_device_v1");
@@ -179,11 +179,37 @@ impl NotifyRedbStore {
             muted,
             updated_ms: now_unix_ms(),
         };
-        self.policy_write(|txn| {
-            let mut table = txn.open_table(POLICY_DEVICE).map_err(redb_error)?;
+        let _writer =
+            self.local_writer.lock().map_err(|_| NodeCoreError::Redb("writer poisoned".into()))?;
+        let write_txn = self.db.begin_write().map_err(redb_error)?;
+        let previous_group = {
+            let mut table = write_txn.open_table(POLICY_DEVICE).map_err(redb_error)?;
+            let previous_group = match table.get(device_delivery_id).map_err(redb_error)? {
+                Some(value) => Some(decode::<DevicePolicyRecord>(value.value())?.account_group),
+                None => None,
+            };
             table.insert(device_delivery_id, encode(&record)?.as_slice()).map_err(redb_error)?;
-            Ok(())
-        })
+            previous_group
+        };
+        write_txn.commit().map_err(redb_error)?;
+        self.note_delivery_work();
+        let mut guard = self
+            .policy_groups
+            .lock()
+            .map_err(|_| NodeCoreError::Redb("policy groups lock poisoned".into()))?;
+        if let Some(map) = guard.as_mut() {
+            if let Some(old_group) = previous_group
+                && old_group != account_group
+                && let Some(members) = map.get_mut(&old_group)
+            {
+                members.remove(device_delivery_id);
+                if members.is_empty() {
+                    map.remove(&old_group);
+                }
+            }
+            map.entry(account_group.to_owned()).or_default().insert(device_delivery_id.to_owned());
+        }
+        Ok(())
     }
 
     /// Device policy record, if the device sent one.
@@ -209,18 +235,51 @@ impl NotifyRedbStore {
         }
     }
 
+    fn ensure_policy_groups_loaded(&self) -> Result<(), NodeCoreError> {
+        let mut guard = self
+            .policy_groups
+            .lock()
+            .map_err(|_| NodeCoreError::Redb("policy groups lock poisoned".into()))?;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let read_txn = self.db.begin_read().map_err(redb_error)?;
+        let table = read_txn.open_table(POLICY_DEVICE).map_err(redb_error)?;
+        let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for row in table.iter().map_err(redb_error)? {
+            let (key, value) = row.map_err(redb_error)?;
+            let record: DevicePolicyRecord = decode(value.value())?;
+            map.entry(record.account_group).or_default().insert(key.value().to_owned());
+        }
+        *guard = Some(map);
+        Ok(())
+    }
+
     fn group_devices(
         &self,
         account_group: &str,
     ) -> Result<Vec<(String, DevicePolicyRecord)>, NodeCoreError> {
+        self.ensure_policy_groups_loaded()?;
+        let members = {
+            let guard = self
+                .policy_groups
+                .lock()
+                .map_err(|_| NodeCoreError::Redb("policy groups lock poisoned".into()))?;
+            match guard.as_ref().and_then(|map| map.get(account_group)) {
+                Some(members) if !members.is_empty() => members.clone(),
+                _ => return Ok(Vec::new()),
+            }
+        };
         let read_txn = self.db.begin_read().map_err(redb_error)?;
         let table = read_txn.open_table(POLICY_DEVICE).map_err(redb_error)?;
-        let mut devices = Vec::new();
-        for row in table.iter().map_err(redb_error)? {
-            let (key, value) = row.map_err(redb_error)?;
+        let mut devices = Vec::with_capacity(members.len());
+        for device_id in members {
+            let Some(value) = table.get(device_id.as_str()).map_err(redb_error)? else {
+                continue;
+            };
             let record: DevicePolicyRecord = decode(value.value())?;
             if record.account_group == account_group {
-                devices.push((key.value().to_owned(), record));
+                devices.push((device_id, record));
             }
         }
         Ok(devices)

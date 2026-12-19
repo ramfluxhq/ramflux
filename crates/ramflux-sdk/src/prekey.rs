@@ -56,6 +56,11 @@ pub use manifest::SdkDeviceManifestResponse;
 pub(crate) use manifest::{FetchStamp, SdkDeviceManifestEntry};
 
 pub fn identity_root_public_key_commitment(root_public_key: &str) -> Result<String, SdkError> {
+    if root_public_key.len() == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN {
+        let vk = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(root_public_key)
+            .map_err(|error| SdkError::LocalBus(format!("invalid root public key: {error}")))?;
+        return Ok(ramflux_crypto::custody::root_commitment(&vk));
+    }
     let root_public_key_bytes = ramflux_protocol::decode_base64url(root_public_key)
         .map_err(|error| SdkError::LocalBus(format!("invalid root public key: {error}")))?;
     Ok(ramflux_crypto::blake3_256_base64url(
@@ -182,11 +187,10 @@ where
 }
 
 fn native_directory_request(
-    config: &GatewaySessionConfig,
+    _config: &GatewaySessionConfig,
     request: &ramflux_transport::GatewayQuicRequest,
 ) -> bool {
-    config.custody.is_some()
-        && request.method == "GET"
+    request.method == "GET"
         && (request.path.starts_with("/mvp1/device-manifest/")
             || request.path.starts_with(ramflux_protocol::custody::CUSTODY_HISTORY_PATH_PREFIX))
 }

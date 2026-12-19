@@ -44,6 +44,7 @@ fn runtime(
             receiver,
             lifecycle,
             preempt,
+            journal_wake: watch::channel(0_u64).0,
             command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             events,
             shutdown,
@@ -332,7 +333,12 @@ fn occupy_until_one_spare(runtime: &AccountRuntime) -> TestResult {
         let (accepted, _done) = tokio::sync::oneshot::channel();
         runtime
             .events
-            .try_send(EventBatch { events: Vec::new(), access: None, accepted })
+            .try_send(EventBatch {
+                events: Vec::new(),
+                access: None,
+                accepted,
+                remote_deleted: None,
+            })
             .map_err(|_| "test: router hold slot")?;
     }
     assert!(runtime.events.capacity() <= 1, "test: router has no spare slot");

@@ -300,6 +300,7 @@ fn ack_runtime(mut account: LocalBusAccountState) -> (super::super::AccountRunti
         timeouts: limits(),
         lifecycle,
         preempt,
+        journal_wake: watch::channel(0_u64).0,
         command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         connection_sender,
         connection_work,

@@ -13,12 +13,15 @@ pub enum IdentityProfileDocument {
 /// # Errors
 /// Rejects noncanonical or invalid records without a version fallback.
 pub fn decode_profile_document(bytes: &[u8]) -> Result<IdentityProfileDocument, CodecError> {
-    if bytes.len() > 4096 {
+    if bytes.len() > SignedIdentityProfileV2::LIMIT {
         return Err(CodecError::Size);
     }
     let value: serde_json::Value = crate::parse_i_json(bytes)?;
     if value.get("body").is_some() {
         return crate::username_directory::decode(bytes).map(IdentityProfileDocument::V2);
+    }
+    if bytes.len() > 4096 {
+        return Err(CodecError::Size);
     }
     let profile: crate::SignedIdentityProfile = serde_json::from_value(value)?;
     crate::identity_profile_signing_bytes(&profile)?;

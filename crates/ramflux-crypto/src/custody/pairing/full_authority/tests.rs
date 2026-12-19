@@ -14,6 +14,12 @@ type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn b(byte: u8) -> String {
     encode_base64url([byte; 32])
 }
+fn hpk(seed: u8) -> String {
+    crate::custody::HybridSigningKey::from_seed_infallible(&[seed; 32]).public_key_base64url()
+}
+fn hsig(bytes: &[u8], seed: u8) -> Result<String> {
+    crate::custody::HybridSigningKey::from_seed_infallible(&[seed; 32]).try_sign_base64url(bytes)
+}
 fn fixture() -> TestResult<(SelfSigningKey, Envelope<DeviceSet>, DataGrant)> {
     let (_, primary, genesis) = crate::custody::tests::fixture()?;
     let grant = DataGrant {
@@ -35,7 +41,7 @@ fn fixture() -> TestResult<(SelfSigningKey, Envelope<DeviceSet>, DataGrant)> {
                 .body
                 .branch_signing_public_key
                 .clone(),
-            destination: public_key_base64url_from_seed(&[10; 32]),
+            destination: hpk(10),
         },
         opaque_commitment: b(2),
         expires_at: genesis.body.issued_at + 604_800,
@@ -52,10 +58,11 @@ fn enroll(
         record.body.devices[0].branch_certificate.as_ref().ok_or("branch")?.body.clone();
     branch.device_id = name.into();
     branch.cert_id = b(seed);
-    branch.branch_signing_public_key = public_key_base64url_from_seed(&[seed; 32]);
+    let signer =
+        crate::create_custody_device_branch(&record.body.principal_id, name, 1, [seed; 32]);
+    branch.branch_signing_public_key = signer.hybrid_public_key()?;
     branch.agreement_identity_public_key =
         encode_base64url(crate::X25519KeyPair::from_seed([seed + 1; 32]).public);
-    let signer = crate::create_device_branch(&record.body.principal_id, name, 1, [seed; 32]);
     let message_layer = crate::custody::sign_enrollment_layer(&signer, &branch)?;
     Ok(primary.enroll_device(
         &verify_record(record, record.body.issued_at, None, None)?,
@@ -94,7 +101,7 @@ fn full_lease_authority_allows_head_updates_but_refuses_revocation_and_reused_de
         .is_err()
     );
     let mut changed = grant.clone();
-    changed.branch_keys.destination = public_key_base64url_from_seed(&[21; 32]);
+    changed.branch_keys.destination = hpk(21);
     assert!(
         verify_full_prepublication_authority(
             &changed,
@@ -126,13 +133,13 @@ fn full_lease_request_requires_both_original_signatures_and_exact_role_scope() -
         issuer_seq: 1,
         transcript_hash: b(6),
         grant,
-        source_signature: encode_base64url([0; 64]),
-        destination_signature: encode_base64url([0; 64]),
+        source_signature: encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]),
+        destination_signature: encode_base64url(
+            [0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES],
+        ),
     };
-    request.source_signature =
-        sign_canonical_bytes_with_seed(&request.signing_bytes("initiator")?, [3; 32]);
-    request.destination_signature =
-        sign_canonical_bytes_with_seed(&request.signing_bytes("responder")?, [10; 32]);
+    request.source_signature = hsig(&request.signing_bytes("initiator")?, 3)?;
+    request.destination_signature = hsig(&request.signing_bytes("responder")?, 10)?;
     let authority = verify_record(&genesis, now, None, None)?;
     verify_full_lease_request(&request, &authority, now)?;
     let mut reflected = request.clone();
@@ -170,21 +177,16 @@ fn full_resume_requires_both_original_branch_proofs_and_fresh_boot_challenge() -
         hpke_keys: BranchKeys { source: b(7), destination: b(8) },
         epoch: b(9),
     };
-    let source = Envelope {
-        signature: sign_canonical_bytes_with_seed(&proof.signing_bytes()?, [3; 32]),
-        body: proof,
-    };
+    let source = Envelope { signature: hsig(&proof.signing_bytes()?, 3)?, body: proof };
     let mut responder = source.body.clone();
     responder.role = "responder".into();
-    let destination = Envelope {
-        signature: sign_canonical_bytes_with_seed(&responder.signing_bytes()?, [10; 32]),
-        body: responder,
-    };
+    let destination =
+        Envelope { signature: hsig(&responder.signing_bytes()?, 10)?, body: responder };
     verify_full_resume_pair(&lease, &source, &destination, &b(5), &b(6), now)?;
     assert!(verify_full_resume_pair(&lease, &source, &destination, &b(11), &b(6), now).is_err());
     assert!(verify_full_resume_pair(&lease, &source, &destination, &b(5), &b(11), now).is_err());
     let mut replaced = destination.clone();
-    replaced.signature = sign_canonical_bytes_with_seed(&replaced.body.signing_bytes()?, [12; 32]);
+    replaced.signature = hsig(&replaced.body.signing_bytes()?, 12)?;
     assert!(verify_full_resume_pair(&lease, &source, &replaced, &b(5), &b(6), now).is_err());
     assert!(verify_full_resume_pair(&lease, &source, &source, &b(5), &b(6), now).is_err());
     assert!(
@@ -331,8 +333,8 @@ fn tail_admission_predicate() -> TestResult {
     for changed in 0..5 {
         let mut wrong = grant.clone();
         match changed {
-            0 => wrong.branch_keys.source = public_key_base64url_from_seed(&[90; 32]),
-            1 => wrong.branch_keys.destination = public_key_base64url_from_seed(&[91; 32]),
+            0 => wrong.branch_keys.source = hpk(90),
+            1 => wrong.branch_keys.destination = hpk(91),
             2 => wrong.source_ref.device_epoch += 1,
             3 => wrong.destination_ref.device_epoch += 1,
             _ => {

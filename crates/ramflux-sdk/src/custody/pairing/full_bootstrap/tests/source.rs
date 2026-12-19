@@ -19,10 +19,8 @@ fn sign_manifest(
     if request.local_account_id() != "acct" {
         return Err(SdkError::PairingCode("WrongContext"));
     }
-    Ok(ramflux_crypto::sign_canonical_bytes_with_seed(
-        &request.manifest().signing_bytes().map_err(|error| wire(&error))?,
-        [70; 32],
-    ))
+    Ok(ramflux_crypto::custody::HybridSigningKey::from_seed(&[70; 32])?
+        .try_sign_base64url(&request.manifest().signing_bytes().map_err(|error| wire(&error))?)?)
 }
 #[test]
 fn pairing_full_prepared_manifest_uses_confirmed_context_and_freezes_start_before_grant() -> Result

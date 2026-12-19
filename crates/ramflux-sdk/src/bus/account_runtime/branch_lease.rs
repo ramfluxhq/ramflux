@@ -68,7 +68,8 @@ impl State {
     fn begin(&mut self) {
         self.observed =
             self.signal.as_ref().map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire));
-        self.next = None;
+        // Overwritten on normal completion/defer/failure; bounds immediate re-entry if preempted.
+        self.next = Some(Instant::now() + Duration::from_secs(2));
     }
     fn failed(&mut self, error: &SdkError) -> u64 {
         self.failures = self.failures.saturating_add(1);
@@ -210,6 +211,7 @@ fn publication_priority(
     local: &crate::GatewayCustodyConfig,
     current: &CustodyAuthority,
     now: u64,
+    mobile_allowed: bool,
 ) -> Result<Option<bool>, SdkError> {
     let db = account.client.account_db()?;
     let stored = custody::load_data_account(&local.account_root, &local.account_id, now)?;
@@ -223,7 +225,7 @@ fn publication_priority(
     // Existing publications retain priority; do not repeatedly stop their courier merely
     // because an unrelated branch is due. A higher observed head uses guarded supersession.
     {
-        if db.next_pairing_own_sync()?.is_some()
+        if account.pairing_own_sync_blocks_head_renewal()?
             || db.pairing_live_rows()?.iter().any(|live| {
                 !matches!(
                     live.phase.as_str(),
@@ -274,21 +276,7 @@ fn publication_priority(
             }
         }
     }
-    let primary_due =
-        current.publication.record.body.master_certificate.body.primary_device_ref.device_id
-            == stored.local_device_id()?
-            && current
-                .publication
-                .record
-                .body
-                .devices
-                .iter()
-                .filter(|d| {
-                    d.status == ramflux_protocol::DeviceSetStatus::Active
-                        && d.migration_state == ramflux_protocol::custody::MigrationState::Native
-                })
-                .filter_map(|d| d.branch_certificate.as_ref())
-                .any(|c| ramflux_crypto::custody::branch_renewal_due(&c.body, now));
+    let primary_due = primary_lease_or_upgrade_due(&stored, current, now, mobile_allowed)?;
     Ok(Some(
         db.authority_refresh_pending()?
             || db.pairing_head()?.is_some_and(|head| head.kind == "branch_renewal")
@@ -301,6 +289,37 @@ fn publication_priority(
             || object_hash(stored.record())? != object_hash(&current.publication.record)?
             || primary_due,
     ))
+}
+
+fn primary_lease_or_upgrade_due(
+    stored: &custody::BornAccount,
+    current: &CustodyAuthority,
+    now: u64,
+    mobile_allowed: bool,
+) -> Result<bool, SdkError> {
+    let is_local_primary = !stored.primary_vault_ref().is_empty()
+        && current.publication.record.body.master_certificate.body.primary_device_ref.device_id
+            == stored.local_device_id()?;
+    if !is_local_primary {
+        return Ok(false);
+    }
+    if mobile_allowed
+        && custody::primary_lacks_mobile_delete_capability(&current.publication.record)
+    {
+        return Ok(true);
+    }
+    Ok(current
+        .publication
+        .record
+        .body
+        .devices
+        .iter()
+        .filter(|d| {
+            d.status == ramflux_protocol::DeviceSetStatus::Active
+                && d.migration_state == ramflux_protocol::custody::MigrationState::Native
+        })
+        .filter_map(|d| d.branch_certificate.as_ref())
+        .any(|c| ramflux_crypto::custody::branch_renewal_due(&c.body, now)))
 }
 
 fn cleanup_ordinary(
@@ -376,6 +395,14 @@ impl AccountRuntime {
                 self.start_username_delivery();
                 Ok(active)
             }
+            Err(error)
+                if error.custody_refusal()
+                    == Some(ramflux_protocol::custody::CustodyRefusal::AccountDeleted) =>
+            {
+                self.stop_connection().await;
+                self.notify_remote_deleted();
+                Ok(false)
+            }
             Err(error) => {
                 let delay = account.branch_lease.failed(&error);
                 note(account, Some(reason(&error)), delay, custody::network_now()?)?;
@@ -401,7 +428,23 @@ impl AccountRuntime {
         )
         .await
         .map_err(|_| SdkError::PairingCode("PublishTimeout"))??;
-        let Some(response) = response else { return Ok(SweepOutcome::Deferred) };
+        let Some(response) = response else {
+            let root = local.account_root.clone();
+            let id = local.account_id.clone();
+            let pending = tokio::task::spawn_blocking(move || {
+                let now = custody::network_now()?;
+                Ok::<_, SdkError>(
+                    custody::load_account(&root, &id, now)?.state()
+                        == custody::CreationState::NetworkingPending,
+                )
+            })
+            .await
+            .map_err(|_| SdkError::CustodySetupInvalid)??;
+            if !pending && crate::gateway::custody::probe_deleted_anchor(&config, &anchor).await {
+                return Err(ramflux_protocol::custody::CustodyRefusal::AccountDeleted.into());
+            }
+            return Ok(SweepOutcome::Deferred);
+        };
         if response.principal_commitment != anchor {
             return Err(SdkError::PairingCode("HeadChanged"));
         }
@@ -412,8 +455,9 @@ impl AccountRuntime {
         };
         let now = custody::network_now()?;
         let _ = ramflux_crypto::custody::verify_publication(&current, now)?;
+        let mobile_allowed = custody::mobile_primary_allowed(&self.state.config);
         let priority = if let Some(account) = self.state.accounts.get(&self.id) {
-            publication_priority(account, &local, &current, now)?
+            publication_priority(account, &local, &current, now, mobile_allowed)?
         } else {
             Some(false)
         };
@@ -524,7 +568,7 @@ impl AccountRuntime {
             }
             return Ok(Some(false));
         }
-        if db.next_pairing_own_sync()?.is_some() {
+        if account.pairing_own_sync_blocks_head_renewal()? {
             return Ok(Some(false));
         }
         Ok(None)
@@ -532,6 +576,7 @@ impl AccountRuntime {
     async fn renew_native(&mut self, sweep: Sweep) -> Result<bool, SdkError> {
         let Sweep { config, local, current, drained } = sweep;
         let now = custody::network_now()?;
+        let mobile_allowed = custody::mobile_primary_allowed(&self.state.config);
         let Some(account) = self.state.accounts.get_mut(&self.id) else {
             return Err(SdkError::PairingCode("Retired"));
         };
@@ -549,7 +594,11 @@ impl AccountRuntime {
             })
             .filter_map(|d| d.branch_certificate.as_ref())
             .any(|c| ramflux_crypto::custody::branch_renewal_due(&c.body, now));
-        if !due && head.as_ref().is_none_or(|h| h.kind != "branch_renewal") {
+        let upgrade_due = mobile_allowed
+            && current.publication.record.body.master_certificate.body.primary_device_ref.device_id
+                == account.gateway_config.device_id
+            && custody::primary_lacks_mobile_delete_capability(&current.publication.record);
+        if !due && !upgrade_due && head.as_ref().is_none_or(|h| h.kind != "branch_renewal") {
             return Ok(false);
         }
         if now < current.publication.record.body.issued_at {
@@ -559,9 +608,12 @@ impl AccountRuntime {
             &local.account_root,
             db,
             local.vault.as_ref(),
-            &current,
-            now,
-            drained.as_ref().ok_or(SdkError::PairingCode("PublicationPending"))?,
+            &custody::pairing::branch_renewal::PrepareOptions {
+                current: &current,
+                now,
+                drained: drained.as_ref().ok_or(SdkError::PairingCode("PublicationPending"))?,
+                allow_mobile_upgrade: mobile_allowed,
+            },
         )?;
         let hash = object_hash(&publication.record)?;
         custody::pairing::branch_renewal::mark_submitted(db, &hash)?;
@@ -597,6 +649,9 @@ impl AccountRuntime {
             &local.account_id,
             custody::network_now()?,
         )?));
+        if due && upgrade_due {
+            account.branch_lease.wake();
+        }
         Ok(true)
     }
 }

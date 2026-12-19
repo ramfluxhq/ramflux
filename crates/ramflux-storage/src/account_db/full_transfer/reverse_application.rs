@@ -45,7 +45,7 @@ impl FullTransferStage<'_> {
             .map(super::FamilyRule::manifest_family)
             .collect::<Result<Vec<_>, _>>()?;
         body.validate_catalog(&catalog, true).map_err(|_| wrong())?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &body.signing_bytes().map_err(|_| wrong())?,
             &reverse.source_signature,
             &record.grant.branch_keys.destination,
@@ -78,7 +78,7 @@ impl FullTransferStage<'_> {
                 census_hash: body.census_hash.clone(),
                 destination_ref: record.grant.source_ref,
                 manifest_chain_hash: encode_base64url(chain.finish().map_err(|_| wrong())?),
-                signature: encode_base64url([0; 64]),
+                signature: encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]),
             },
             nonce: [0; 32],
             applied_root: root,
@@ -265,10 +265,7 @@ mod tests {
         source.retain_manifest_for_role(&forward, &catalog, PairingRole::Initiator)?;
         let body = target.prepare_empty_reverse_manifest()?;
         let reverse = SourceManifest {
-            source_signature: ramflux_crypto::sign_canonical_bytes_with_seed(
-                &body.signing_bytes()?,
-                [8; 32],
-            ),
+            source_signature: super::super::stage_tests::hybrid_sign(&body.signing_bytes()?, 8)?,
             manifest: body,
         };
         target.retain_reverse_manifest(&reverse, &catalog)?;
@@ -301,17 +298,17 @@ mod tests {
         let proof = source.apply_empty_reverse(1000)?;
         assert!(
             proof
-                .signed_packet(ramflux_crypto::sign_canonical_bytes_with_seed(
+                .signed_packet(super::super::stage_tests::hybrid_sign(
                     &proof.packet().data_verified_signing_bytes()?,
-                    [8; 32]
-                ))
+                    8
+                )?)
                 .is_err(),
             "B signed its own reverse application"
         );
-        let packet = proof.signed_packet(ramflux_crypto::sign_canonical_bytes_with_seed(
+        let packet = proof.signed_packet(super::super::stage_tests::hybrid_sign(
             &proof.packet().data_verified_signing_bytes()?,
-            [7; 32],
-        ))?;
+            7,
+        )?)?;
         source.connection.execute("DELETE FROM reverse_application", [])?;
         assert!(
             source.record_reverse_application_receipt(&proof, &packet, 1000).is_err(),

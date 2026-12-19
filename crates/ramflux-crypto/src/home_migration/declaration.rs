@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Initial home approval is certified master authority, independent of branch possession.
-use super::{reject, sign_with_keys, verify_signatures};
+use super::{reject, sign_with_hybrid_keys, verify_signatures};
 use crate::{
     CryptoError,
     custody::{SelfSigningKey, VerifiedRecord},
@@ -66,7 +66,6 @@ impl SelfSigningKey {
         now: u64,
     ) -> Result<Signed<HomeDeclarationV1>, CryptoError> {
         let signer = declaration_signer(&body, authority, &body.home_node, now)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&self.vault_seed());
-        sign_with_keys(body, vec![signer], &[&key])
+        sign_with_hybrid_keys(body, vec![signer], &[self.hybrid_key()])
     }
 }

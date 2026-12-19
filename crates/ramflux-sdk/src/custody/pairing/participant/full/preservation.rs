@@ -260,11 +260,27 @@ pub(in crate::custody::pairing) fn require_destination(
     if destination.branch_signing_public_key != context.responder.branch_key
         || destination.agreement_identity_public_key != context.responder.agreement_key
         || (common.recipient_mode == "new"
-            && (destination.capabilities != common.capabilities
+            && (!destination_capabilities_allowed(&destination.capabilities, &common.capabilities)
                 || destination.not_before != common.lease_not_before
                 || destination.expires_at != common.lease_expires_at))
     {
         return Err(wrong());
     }
     Ok(())
+}
+
+fn destination_capabilities_allowed(actual: &[String], expected: &[String]) -> bool {
+    if actual == expected {
+        return true;
+    }
+    let mut mobile_upgraded = expected.to_vec();
+    if !mobile_upgraded
+        .iter()
+        .any(|cap| cap == ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE)
+    {
+        mobile_upgraded
+            .push(ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE.to_owned());
+        mobile_upgraded.sort();
+    }
+    actual == mobile_upgraded
 }

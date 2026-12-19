@@ -41,12 +41,15 @@ pub(crate) fn connection(
         id,
         Arc::new(move |generation, request| {
             let parent = parent_request_id(&root, &request.local_account_id)?;
+            let account_id = (request.local_account_id
+                != crate::custody::pairing::private_credential::RECOVERY_DELETE_CREDENTIAL_ACCOUNT)
+                .then(|| request.local_account_id.clone());
             let frame = LocalBusFrame {
                 bus_protocol: "ramflux.local_bus.v1".into(),
                 frame_id: format!("credential-{generation}"),
                 kind: LocalBusFrameKind::Request,
                 request_id: parent,
-                account_id: Some(request.local_account_id.clone()),
+                account_id,
                 sdk_api: "device".into(),
                 method: "device.credential.request".into(),
                 body: serde_json::to_value(request)?,
@@ -97,7 +100,9 @@ pub(super) fn call(
         return Ok(None);
     };
     let kind = match request.method.as_str() {
-        "device.pair.join" | "device.transfer.join" => PrivateCredentialCallKind::Join,
+        "device.pair.join" | "device.pair.join_qr.accept" | "device.transfer.join" => {
+            PrivateCredentialCallKind::Join
+        }
         "device.transfer.prepare" => PrivateCredentialCallKind::Prepare {
             operation_id: request
                 .body
@@ -139,6 +144,85 @@ pub(super) fn reauth_call(
         PrivateCredentialCallKind::Reauth,
         channel.clone(),
     )?))
+}
+pub(super) fn account_delete_call(
+    root: &Path,
+    request: &LocalBusFrame,
+    connection: &LocalBusConnectionState,
+    allow_phrase: bool,
+) -> Result<Option<PrivateCredentialCall>, SdkError> {
+    let Some(channel) = &connection.credential_channel else {
+        return Ok(None);
+    };
+    let account = request.account_id.as_deref().ok_or(SdkError::PairingField("account_id"))?;
+    Ok(Some(bind_call(
+        root,
+        account,
+        request.request_id.clone(),
+        PrivateCredentialCallKind::AccountDelete { allow_phrase },
+        channel.clone(),
+    )?))
+}
+pub(super) fn recovery_delete_call(
+    root: &Path,
+    request: &LocalBusFrame,
+    connection: &LocalBusConnectionState,
+) -> Result<Option<PrivateCredentialCall>, SdkError> {
+    let Some(channel) = &connection.credential_channel else {
+        return Ok(None);
+    };
+    Ok(Some(bind_call(
+        root,
+        crate::custody::pairing::private_credential::RECOVERY_DELETE_CREDENTIAL_ACCOUNT,
+        request.request_id.clone(),
+        PrivateCredentialCallKind::AccountDeleteWithRecovery,
+        channel.clone(),
+    )?))
+}
+pub(super) async fn delete_phrase_secret(
+    root: PathBuf,
+    account_key: String,
+) -> Result<zeroize::Zeroizing<String>, SdkError> {
+    tokio::task::spawn_blocking(move || {
+        use crate::custody::pairing::{
+            PersistedReservation, load_reservation,
+            local_credential::acquire_account_delete_phrase,
+            persist_reservation,
+            private_credential::{RECOVERY_DELETE_CREDENTIAL_ACCOUNT, provider_for_account},
+            remove_reservation,
+        };
+        let is_recovery = account_key == RECOVERY_DELETE_CREDENTIAL_ACCOUNT;
+        if !is_recovery && !crate::custody::account_exists(&root, &account_key)? {
+            return Err(SdkError::AccountNotOpen(account_key));
+        }
+        let generation =
+            load_reservation(&root, &account_key)?.map_or(1, |r| r.frontend_generation);
+        let mut nonce = [0_u8; 32];
+        getrandom::fill(&mut nonce).map_err(|_| SdkError::CustodyRandomUnavailable)?;
+        let stored = PersistedReservation {
+            account_id: account_key.clone(),
+            reservation_id: ramflux_protocol::encode_base64url(nonce),
+            frontend_generation: generation,
+        };
+        persist_reservation(&root, &stored)?;
+        let request = ramflux_protocol::custody::pairing::local_dto::CredentialRequest {
+            local_account_id: account_key.clone(),
+            reservation_id: stored.reservation_id.clone(),
+            frontend_generation: generation,
+            action: "phrase".into(),
+        };
+        let provider = provider_for_account(&root, account_key.clone())?;
+        let outcome = acquire_account_delete_phrase(&root, &request, provider.as_ref(), &stored);
+        if is_recovery {
+            let _ = remove_reservation(&root, &account_key);
+        }
+        let secret = outcome?;
+        let text = std::str::from_utf8(secret.as_bytes())
+            .map_err(|_| SdkError::PairingField("credential_utf8"))?;
+        Ok(zeroize::Zeroizing::new(text.to_owned()))
+    })
+    .await
+    .map_err(|_| SdkError::PairingCode("Retired"))?
 }
 /// Acquire the private ordinary-unlock input off the account actor thread. This never
 /// constructs a JSON request containing the result.

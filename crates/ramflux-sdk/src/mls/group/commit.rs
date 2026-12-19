@@ -822,8 +822,8 @@ pub(crate) fn parse_pending(
         )
         .map_err(|error| fail("bad_request", error.to_string()))?;
         let join_pk_id = read_fixed::<32>(&mut dec)?;
-        let key_package = read_var(&mut dec, 16 * 1024)?.to_vec();
-        let sealed = read_var(&mut dec, 16 * 1024)?.to_vec();
+        let key_package = read_var(&mut dec, 64 * 1024)?.to_vec();
+        let sealed = read_var(&mut dec, 64 * 1024)?.to_vec();
         let requested_at = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
         let expires_at = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
         if expires_at < requested_at {

@@ -2,17 +2,16 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Separate offline-master and primary self-signing capabilities.
-use super::RecoveryPhrase;
+use super::{HybridSigningKey, RecoveryPhrase, verify_hybrid_signature};
 use crate::CryptoError;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
-use ramflux_protocol::{custody, domain, encode_base64url};
+use ramflux_protocol::{custody, domain};
 use sha2::Sha256;
 use std::fmt;
 use zeroize::Zeroizing;
 
 /// Ephemeral offline authority. It cannot sign a device set or arbitrary bytes.
-pub struct MasterKey(SigningKey);
+pub struct MasterKey(HybridSigningKey);
 impl fmt::Debug for MasterKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MasterKey(<redacted>)")
@@ -24,14 +23,14 @@ impl MasterKey {
     /// Returns a random-source failure without including any key material.
     pub fn generate() -> Result<Self, CryptoError> {
         let seed = super::random_secret()?;
-        Ok(Self(SigningKey::from_bytes(&seed)))
+        Ok(Self(HybridSigningKey::from_seed(&seed)?))
     }
     /// Rebuild a master from a provider-owned zeroizing seed (vault load path only).
     #[doc(hidden)]
     // vault implementations only; the source guard test enforces this scope.
     #[must_use]
     pub fn from_vault_seed(seed: &Zeroizing<[u8; 32]>) -> Self {
-        Self(SigningKey::from_bytes(seed))
+        Self(HybridSigningKey::from_seed_infallible(seed))
     }
     /// Transfer the seed directly into a primary-only vault provider. Never expose it on a bus
     /// method, C ABI export, log, report or sync payload.
@@ -39,7 +38,7 @@ impl MasterKey {
     // vault implementations only; the source guard test enforces this scope.
     #[must_use]
     pub fn vault_seed(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.0.to_bytes())
+        self.0.authority_seed()
     }
     /// Derive the exact master seed with zero salt, entropy IKM and the bare v1 info label.
     /// # Errors
@@ -53,11 +52,14 @@ impl MasterKey {
         Hkdf::<Sha256>::new(Some(&[0_u8; 32]), &entropy[..len])
             .expand(domain::CUSTODY_MASTER_SEED.as_bytes(), &mut *seed)
             .map_err(|_| CryptoError::HkdfFailed)?;
-        Ok(Self(SigningKey::from_bytes(&seed)))
+        Ok(Self(HybridSigningKey::from_seed(&seed)?))
     }
     #[must_use]
     pub fn public_key(&self) -> String {
-        encode_base64url(self.0.verifying_key().to_bytes())
+        self.0.public_key_base64url()
+    }
+    pub(super) const fn hybrid_key(&self) -> &HybridSigningKey {
+        &self.0
     }
     /// Sign one directory binding during an explicit offline-master ceremony.
     /// # Errors
@@ -109,16 +111,15 @@ impl MasterKey {
         }
         super::validate::master_body(&body)?;
         let bytes = custody::signing_bytes(domain::CUSTODY_MASTER_CERTIFICATE, &body)?;
-        let envelope =
-            custody::Envelope { body, signature: encode_base64url(self.0.sign(&bytes).to_bytes()) };
-        if ramflux_protocol::canonical_json_bytes(&envelope)?.len() > 8192 {
+        let envelope = custody::Envelope { body, signature: self.0.try_sign_base64url(&bytes)? };
+        if ramflux_protocol::canonical_json_bytes(&envelope)?.len() > 16 * 1024 {
             return Err(CryptoError::IdentityAuthority("master certificate byte budget exceeded"));
         }
         Ok(envelope)
     }
 }
 /// Primary management authority, kept independently of data/branch credentials.
-pub struct SelfSigningKey(SigningKey);
+pub struct SelfSigningKey(HybridSigningKey);
 impl fmt::Debug for SelfSigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SelfSigningKey(<redacted>)")
@@ -130,61 +131,44 @@ impl SelfSigningKey {
     /// Returns a randomness failure.
     pub fn generate() -> Result<Self, CryptoError> {
         let seed = super::random_secret()?;
-        Ok(Self(SigningKey::from_bytes(&seed)))
+        Ok(Self(HybridSigningKey::from_seed(&seed)?))
     }
     /// Load a provider-owned zeroizing seed; callers must not persist it in manifests or backups.
     #[must_use]
     pub fn from_vault_seed(seed: &Zeroizing<[u8; 32]>) -> Self {
-        Self(SigningKey::from_bytes(seed))
+        Self(HybridSigningKey::from_seed_infallible(seed))
     }
     /// Transfer a zeroizing seed directly to a primary-only vault provider.
     #[must_use]
     pub fn vault_seed(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.0.to_bytes())
+        self.0.authority_seed()
     }
     #[must_use]
     pub fn public_key(&self) -> String {
-        encode_base64url(self.0.verifying_key().to_bytes())
+        self.0.public_key_base64url()
     }
-    pub(crate) fn sign_bytes(&self, bytes: &[u8]) -> String {
-        encode_base64url(self.0.sign(bytes).to_bytes())
+    pub(crate) fn sign_bytes(&self, bytes: &[u8]) -> Result<String, CryptoError> {
+        self.0.try_sign_base64url(bytes)
+    }
+    pub(crate) const fn hybrid_key(&self) -> &HybridSigningKey {
+        &self.0
     }
 
     /// Sign one personal avatar author body. The caller passes the canonical JSON body only.
     /// The domain is fixed here so this key cannot sign an arbitrary purpose.
-    #[must_use]
-    pub fn sign_avatar_author(&self, canonical_body: &[u8]) -> String {
+    /// # Errors
+    /// Returns [`CryptoError::VerifyFailed`] if hybrid signing fails.
+    pub fn sign_avatar_author(&self, canonical_body: &[u8]) -> Result<String, CryptoError> {
         let message = ramflux_protocol::avatar::author_signing_message(canonical_body);
-        encode_base64url(self.0.sign(&message).to_bytes())
+        self.0.try_sign_base64url(&message)
     }
 
     /// Verify one personal avatar author body with the certificate self-signing key.
     /// The caller passes the canonical JSON body only. A bad key or signature is false.
     #[must_use]
     pub fn verify_avatar_author(public_key: &str, canonical_body: &[u8], signature: &str) -> bool {
-        let Ok(raw_key) = ramflux_protocol::decode_base64url(public_key) else {
-            return false;
-        };
-        let Ok(raw_key) = <[u8; 32]>::try_from(raw_key) else {
-            return false;
-        };
-        if ramflux_protocol::encode_base64url(raw_key) != public_key {
-            return false;
-        }
-        let Ok(raw_signature) = ramflux_protocol::decode_base64url(signature) else {
-            return false;
-        };
-        let Ok(raw_signature) = <[u8; 64]>::try_from(raw_signature) else {
-            return false;
-        };
-        if ramflux_protocol::encode_base64url(raw_signature) != signature {
-            return false;
-        }
-        let Ok(key) = VerifyingKey::from_bytes(&raw_key) else {
-            return false;
-        };
         let message = ramflux_protocol::avatar::author_signing_message(canonical_body);
-        key.verify_strict(&message, &Signature::from_bytes(&raw_signature)).is_ok()
+        verify_hybrid_signature(&message, signature, public_key).is_ok()
     }
     /// Certify branch keys with explicit operation scopes and a bounded lease.
     /// # Errors
@@ -195,7 +179,7 @@ impl SelfSigningKey {
     ) -> Result<custody::Envelope<custody::BranchCertificate>, CryptoError> {
         super::validate::branch_body(&body)?;
         let bytes = custody::signing_bytes(domain::CUSTODY_BRANCH_CERTIFICATE, &body)?;
-        Ok(custody::Envelope { body, signature: encode_base64url(self.0.sign(&bytes).to_bytes()) })
+        Ok(custody::Envelope { body, signature: self.0.try_sign_base64url(&bytes)? })
     }
     /// Sign one exact home move with current primary and branch authority.
     /// The vault/provider must enforce user presence before handing out this key.
@@ -218,7 +202,8 @@ impl SelfSigningKey {
         {
             return Err(super::validate::reject("migration actor ownership mismatch"));
         }
-        crate::home_migration::sign_with_keys(body, signers, &[&self.0, &actor.signing_key])
+        let actor_key = actor.hybrid_signing_key()?;
+        crate::home_migration::sign_with_hybrid_keys(body, signers, &[&self.0, &actor_key])
     }
 
     /// Publish a complete typed device set; never invoke a generic root-signing path.
@@ -234,8 +219,7 @@ impl SelfSigningKey {
         body.section_hashes = custody::section_hashes(&body)?;
         super::validate::record_structure(&body)?;
         let bytes = custody::signing_bytes(domain::SIGNED_DEVICE_SET_V3, &body)?;
-        let envelope =
-            custody::Envelope { body, signature: encode_base64url(self.0.sign(&bytes).to_bytes()) };
+        let envelope = custody::Envelope { body, signature: self.0.try_sign_base64url(&bytes)? };
         if ramflux_protocol::canonical_json_bytes(&envelope)?.len() > custody::MAX_RECORD_BYTES {
             return Err(CryptoError::IdentityAuthority("custody record byte budget exceeded"));
         }
@@ -263,10 +247,7 @@ impl SelfSigningKey {
             ));
         }
         let bytes = custody::signing_bytes(domain::CONTACT_REQUEST_V2, &body)?;
-        Ok(custody::Envelope {
-            body,
-            signature: ramflux_protocol::encode_base64url(self.0.sign(&bytes).to_bytes()),
-        })
+        Ok(custody::Envelope { body, signature: self.0.try_sign_base64url(&bytes)? })
     }
 }
 
@@ -293,7 +274,7 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/custody_v3.json"))?;
         let phrase = RecoveryPhrase::from_entropy(&[0; 32])?;
         let key = MasterKey::from_phrase(&phrase)?;
-        assert_eq!(hex::encode(key.0.to_bytes()), vector["master_seed_hex"]);
+        assert_eq!(hex::encode(*key.0.authority_seed()), vector["master_seed_hex"]);
         assert_eq!(key.public_key(), vector["master_public_key"]);
         Ok(())
     }

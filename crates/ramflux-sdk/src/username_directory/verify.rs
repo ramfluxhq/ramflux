@@ -43,7 +43,7 @@ fn verify_current(
 ) -> Result<UsernameFloor, SdkError> {
     let CurrentProfile { operation, binding, profile, receipt } = view;
     let center = ramflux_crypto::verifying_key_from_base64url(&pin.public_key)?;
-    let master = ramflux_crypto::verifying_key_from_base64url(
+    let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
         &native.master_certificate.body.master_public_key,
     )?;
     crypto::verify_receipt(&center, &pin.id, receipt)

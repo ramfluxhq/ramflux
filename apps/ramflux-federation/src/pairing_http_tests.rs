@@ -258,6 +258,7 @@ fn live_context(
         tls: node.client_tls.clone(),
         client: ramflux_transport::MeshHttpClient::new(),
         async_mesh: None,
+        gateway_endpoint: None,
     });
     let pairing = Arc::new(PairingHttpSurface::with_proxies(router, proxies));
     Ok((

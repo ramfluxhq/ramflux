@@ -60,7 +60,8 @@ fn policy(method: &str, path: &str) -> RoutePolicy {
             "POST",
             ramflux_node_core::HOME_SUBMIT_FORWARD_PATH
             | ramflux_node_core::DM_ORDER_FORWARD_PATH
-            | ramflux_node_core::ATTACHMENT_READER_FORWARD_PATH,
+            | ramflux_node_core::ATTACHMENT_READER_FORWARD_PATH
+            | ramflux_node_core::FEDERATION_ACCOUNT_DELETE_PATH,
         ) => RoutePolicy::SameNodeRouter,
         ("POST", "/internal/retention/gc_sweep") => RoutePolicy::LocalPeer(&["ramflux-retention"]),
         _ => RoutePolicy::LocalPeer(&[]),

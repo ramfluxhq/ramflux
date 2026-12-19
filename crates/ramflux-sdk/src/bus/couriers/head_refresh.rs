@@ -334,16 +334,60 @@ fn apply(
             record_failure(account, root);
             Ok(false)
         }
-        Err(error) => {
-            record_failure(account, root);
-            if matches!(
-                plan.origins.get(root),
-                Some(crate::client::foreign_manifest::SenderManifestOrigin::Remote { .. })
-            ) {
-                Err(SdkError::LifecycleShared(account.head_refresh.note_foreign(root, error)))
-            } else {
-                Err(error)
-            }
+        Err(error) => record_apply_error(account, plan, root, error),
+    }
+}
+
+fn record_apply_error(
+    account: &mut LocalBusAccountState,
+    plan: &Plan,
+    root: &str,
+    error: SdkError,
+) -> Result<bool, SdkError> {
+    record_failure(account, root);
+    if matches!(
+        plan.origins.get(root),
+        Some(crate::client::foreign_manifest::SenderManifestOrigin::Remote { .. })
+    ) {
+        Err(SdkError::LifecycleShared(account.head_refresh.note_foreign(root, error)))
+    } else {
+        Err(error)
+    }
+}
+
+fn apply_failed_work(
+    account: &mut LocalBusAccountState,
+    plan: Arc<Plan>,
+    root: String,
+    fetched_after: Instant,
+    error: SdkError,
+    reply: oneshot::Sender<Result<bool, SdkError>>,
+) -> Result<(), SdkError> {
+    if !pass_current(account, &plan, &root) {
+        let _ = reply.send(Ok(false));
+        return Ok(());
+    }
+    match eligible_roots(account) {
+        Err(SdkError::WriterPause) => {
+            super::directory::stash_paused(super::directory::DirectoryWork::HeadRefresh(
+                Work::Apply { plan, root, fetched_after, outcome: Box::new(Err(error)), reply },
+            ));
+            Err(SdkError::WriterPause)
+        }
+        Err(elig_error) => {
+            record_failure(account, &root);
+            let _ = reply.send(Err(elig_error));
+            Ok(())
+        }
+        Ok(eligible) if !eligible.contains(&root) => {
+            record_failure(account, &root);
+            let _ = reply.send(Ok(false));
+            Ok(())
+        }
+        Ok(_) => {
+            let result = record_apply_error(account, &plan, &root, error);
+            let _ = reply.send(result);
+            Ok(())
         }
     }
 }
@@ -469,8 +513,7 @@ pub(crate) fn apply_work(account: &mut LocalBusAccountState, work: Work) -> Resu
             }
             let manifest = match *outcome {
                 Err(error) => {
-                    let _ = reply.send(Err(error));
-                    return Ok(());
+                    return apply_failed_work(account, plan, root, fetched_after, error, reply);
                 }
                 Ok(manifest) => manifest,
             };

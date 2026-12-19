@@ -65,6 +65,12 @@ impl FullCeremony {
     pub(in crate::custody::pairing::coordinator) fn has_installed_tail(&self) -> bool {
         self.publication.source_acknowledged() || self.publication.destination_installed()
     }
+    pub(in crate::custody::pairing::coordinator) fn has_candidate_or_publication(&self) -> bool {
+        self.candidate.is_some()
+            || self.publication.is_publishing()
+            || self.publication.destination_requested()
+            || self.publication.destination_installed()
+    }
 
     pub(super) fn take_epoch_job(&mut self) -> Option<epoch::FullEpochJob> {
         self.bootstrap.as_mut().and_then(|state| state.epoch_job.take())

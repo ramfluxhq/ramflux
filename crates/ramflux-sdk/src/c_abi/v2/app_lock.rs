@@ -8,14 +8,22 @@ use crate::bus::app_lock_fence::Observer;
 use zeroize::Zeroizing;
 impl Observer for Shared {
     fn locked(&self, account: &str) {
-        if let Ok(operations) = self.operations.lock() {
-            for operation in operations.values() {
+        if let Ok(mut operations) = self.operations.lock() {
+            let mut detached_ids = Vec::new();
+            for (id, operation) in &*operations {
                 if let Ok(mut state) = operation.state.lock()
                     && state.access.as_ref().is_some_and(|access| access.affects(account))
                 {
                     state.slot = ResultSlot::Frozen;
                     state.result = Some(locked_bytes());
+                    if state.detached {
+                        detached_ids.push(*id);
+                    }
                 }
+            }
+            for id in detached_ids {
+                operations.remove(&id);
+                self.credentials.forget(id);
             }
         }
         if let Ok(mut subscription) = self.subscription.lock()
@@ -96,6 +104,25 @@ impl Shared {
         events.bytes = 0;
         events.resync = false;
         self.push_control_generation(bytes, generation)
+    }
+
+    /// Pop global `account.app_lock.changed` notices (`generation == 0`) while leaving an active
+    /// subscription's terminal `stream.lagged` notice queued behind `account.session.changed`.
+    pub(super) fn pop_global_control(&self) -> Result<Option<Zeroizing<Vec<u8>>>, SdkError> {
+        let current = self
+            .events
+            .lock()
+            .map_err(|_| SdkError::LocalBus("event queue lock poisoned".into()))?
+            .generation;
+        let mut controls = self
+            .controls
+            .lock()
+            .map_err(|_| SdkError::LocalBus("control queue lock poisoned".into()))?;
+        controls.retain(|control| control.generation == 0 || control.generation == current);
+        if let Some(index) = controls.iter().position(|control| control.generation == 0) {
+            return Ok(controls.remove(index).map(|control| control.bytes));
+        }
+        Ok(None)
     }
 
     pub(super) fn pop_control(&self) -> Result<Option<Zeroizing<Vec<u8>>>, SdkError> {

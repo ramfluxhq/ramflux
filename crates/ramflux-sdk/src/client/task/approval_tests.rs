@@ -93,7 +93,7 @@ async fn a_requesters_second_device_reads_the_remote_approval_and_returns_a_task
             return Err("decision missing".into());
         };
         ramflux_crypto::verify_device_branch_signature(
-            &ramflux_protocol::encode_base64url(d.signing_key.verifying_key().to_bytes()),
+            &d.public_key_base64url(),
             &request.grant_body,
             signature,
         )?;

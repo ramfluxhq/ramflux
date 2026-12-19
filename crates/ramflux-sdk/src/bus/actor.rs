@@ -6,7 +6,7 @@
 use super::events::EventBatch;
 use super::readers::{AccountReaders, is_reader_request};
 use crate::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 use tokio::sync::oneshot;
 
@@ -134,6 +134,19 @@ pub(super) struct AccountCommand {
     pub reply: Option<oneshot::Sender<Result<ActorResponse, SdkError>>>,
 }
 
+impl AccountCommand {
+    #[cfg(feature = "c-abi")]
+    pub(super) fn is_media_tick(&self) -> bool {
+        matches!(self.private, Some(PrivateCommand::MediaTick { .. }))
+    }
+
+    #[cfg(not(feature = "c-abi"))]
+    #[allow(clippy::unused_self)]
+    pub(super) const fn is_media_tick(&self) -> bool {
+        false
+    }
+}
+
 /// One stored agent-activity row to commit on the human owner's actor.
 #[derive(Clone)]
 pub(crate) struct OwnerActivity {
@@ -163,10 +176,13 @@ pub(super) struct AccountActor {
     sender: mpsc::Sender<AccountCommand>,
     lifecycle: mpsc::Sender<AccountCommand>,
     preempt: watch::Sender<u64>,
+    journal_wake: watch::Sender<u64>,
     shutdown_signal: watch::Sender<bool>,
     done: watch::Receiver<ActorExit>,
     readers: Arc<RoutingMutex<Option<AccountReaders>>>,
     command_waiting: Arc<AtomicUsize>,
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    media_active: Arc<AtomicBool>,
     #[cfg(test)]
     expired_replies: Option<Arc<super::command_admission::ExpiredReplies>>,
     #[cfg(test)]
@@ -204,6 +220,13 @@ fn is_lifecycle_private(command: &PrivateCommand) -> bool {
 impl AccountActor {
     pub(super) fn account_id(&self) -> &str {
         &self.account_id
+    }
+    pub(in crate::bus) fn subscribe_journal(&self) -> watch::Receiver<u64> {
+        self.journal_wake.subscribe()
+    }
+    #[cfg(feature = "c-abi")]
+    pub(super) fn wake_journal(&self) {
+        self.journal_wake.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
     #[cfg(test)]
     pub(super) fn connection_for_test(
@@ -272,10 +295,12 @@ impl AccountActor {
         let (sender, receiver) = mpsc::channel(64);
         let (lifecycle, lifecycle_receiver) = mpsc::channel(super::runtime_limits::LIFECYCLE_QUEUE);
         let (preempt, preempt_receiver) = watch::channel(0);
+        let (journal_wake, _) = watch::channel(0_u64);
         let (lifetime, shutdown) = watch::channel(false);
         let (finished, done) = watch::channel(ActorExit::Running);
         let readers = Arc::new(RoutingMutex::new(None));
         let command_waiting = Arc::new(AtomicUsize::new(0));
+        let media_active = Arc::new(AtomicBool::new(false));
         let media_registration =
             config.media_control.clone().map(|control| (control, account_id.clone()));
         let bootstrap = super::account_runtime::Bootstrap {
@@ -289,8 +314,10 @@ impl AccountActor {
             receiver,
             lifecycle: lifecycle_receiver,
             preempt: preempt_receiver,
+            journal_wake: journal_wake.clone(),
             readers: Arc::clone(&readers),
             command_waiting: Arc::clone(&command_waiting),
+            media_active: Arc::clone(&media_active),
             shutdown,
             ready,
         };
@@ -300,8 +327,10 @@ impl AccountActor {
             sender,
             lifecycle,
             preempt,
+            journal_wake,
             readers,
             command_waiting,
+            media_active,
             shutdown_signal: lifetime,
             done,
             #[cfg(test)]
@@ -400,6 +429,9 @@ impl AccountActor {
 
     #[cfg(feature = "c-abi")]
     pub(super) async fn media_tick(&self) -> Result<(), SdkError> {
+        if !self.media_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (reply, response) = oneshot::channel();
         self.send_private(PrivateCommand::MediaTick { reply })?;
         response.await.map_err(|_| stopped())?
@@ -580,7 +612,7 @@ impl AccountActor {
             .is_ok_and(|readers| readers.as_ref().is_some_and(AccountReaders::networking_not_live))
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    pub(in crate::bus) fn is_open(&self) -> bool {
         self.readers.lock().is_ok_and(|readers| readers.is_some())
     }
 

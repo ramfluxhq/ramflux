@@ -41,7 +41,10 @@ impl Endpoint {
                     .body
                     .branch_signing_public_key
                     .clone(),
-                destination: ramflux_crypto::public_key_base64url_from_seed(&[37; 32]),
+                destination: ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(
+                    &[37; 32],
+                )
+                .public_key_base64url(),
             },
             opaque_commitment: encode_base64url([seed + 1; 32]),
             expires_at: WALL + 604_800,
@@ -166,10 +169,8 @@ fn pairing_full_resume_discovery_freezes_roles_deadline_and_returns_exact_peer_p
         let mut body = template.clone();
         body.role = role.into();
         Ok(Envelope {
-            signature: ramflux_crypto::sign_canonical_bytes_with_seed(
-                &body.signing_bytes()?,
-                [seed; 32],
-            ),
+            signature: ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[seed; 32])
+                .try_sign_base64url(&body.signing_bytes()?)?,
             body,
         })
     };
@@ -181,8 +182,8 @@ fn pairing_full_resume_discovery_freezes_roles_deadline_and_returns_exact_peer_p
     ));
     let mut altered = a.clone();
     altered.body.nonce = encode_base64url([98; 32]);
-    altered.signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&altered.body.signing_bytes()?, [12; 32]);
+    altered.signature = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[12; 32])
+        .try_sign_base64url(&altered.body.signing_bytes()?)?;
     assert!(matches!(
         store.submit_full_resume(&altered, &owner.admission()),
         Err(PairingRelayError::Replay)

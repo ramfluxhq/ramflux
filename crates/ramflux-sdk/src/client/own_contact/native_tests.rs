@@ -6,6 +6,7 @@ use crate::client::native_test_support::{Fixture, TestResult};
 use crate::custody::layer_declaration::endorsed_for;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn native_contacts_backfill_once_after_enrollment_without_private_branch_loaded() -> TestResult
 {
     let mut own = Fixture::new("native-own-contact").await?;
@@ -33,7 +34,7 @@ async fn native_contacts_backfill_once_after_enrollment_without_private_branch_l
     let current =
         ramflux_crypto::custody::verify_record(&native.publication.record, now, None, None)?;
     let signing_seed = zeroize::Zeroizing::new(ramflux_crypto::random_32()?);
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &own.manifest.principal_id,
         "sibling",
         1,
@@ -47,8 +48,8 @@ async fn native_contacts_backfill_once_after_enrollment_without_private_branch_l
         .body
         .clone();
     certificate.device_id = "sibling".into();
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+    certificate.capabilities.retain(|c| c != "mobile_account_delete");
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(&agreement.public);
     certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);

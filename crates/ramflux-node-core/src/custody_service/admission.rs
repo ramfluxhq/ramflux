@@ -50,6 +50,11 @@ impl CustodyService {
             return Err(CustodyRefusal::InvalidInput);
         };
         let Scope { peer, now, tick, origin, .. } = scope;
+        if !matches!(action, CustodyProofAction::AccountDelete { .. })
+            && scope.router.is_custody_anchor_deleted(&device_ref.account_anchor)
+        {
+            return Err(CustodyRefusal::AccountDeleted);
+        }
         if matches!(action, CustodyProofAction::HomeMigration { .. })
             && (binding_mode == BindingMode::NoChannelBinding || self.migration.is_none())
         {
@@ -104,6 +109,12 @@ impl CustodyService {
         scope: Scope<'_>,
         attempt: ProofAttempt,
     ) -> Result<CustodyServerFrame, CustodyRefusal> {
+        if let CustodyProofAction::AccountDelete { authorization } = attempt.action.clone() {
+            return self.prove_account_delete(scope, &attempt, *authorization);
+        }
+        if scope.router.is_custody_anchor_deleted(&attempt.proof.body.device_ref.account_anchor) {
+            return Err(CustodyRefusal::AccountDeleted);
+        }
         let action = if matches!(&attempt.action, CustodyProofAction::PairingIssue { .. }) {
             "pairing_issue"
         } else {
@@ -190,7 +201,7 @@ impl CustodyService {
             Possession { publication: &publication, authority: &authority, holder, source },
         )
     }
-    fn proof_channel<'a>(
+    pub(super) fn proof_channel<'a>(
         &'a self,
         mode: BindingMode,
         receipt: Option<&'a Envelope<RelayAcceptance>>,
@@ -270,7 +281,7 @@ impl CustodyService {
         };
         result.or_else(super::ProofFailure::response)
     }
-    fn finish_listener_grant(
+    pub(super) fn finish_listener_grant(
         &self,
         permit: &crate::CustodyIngressPermit,
         principal: &str,
@@ -294,6 +305,7 @@ impl CustodyService {
             }
         }
     }
+    #[allow(clippy::too_many_lines, reason = "centralized admitted custody proof dispatch")]
     fn finish_admitted_proof(
         &self,
         scope: Scope<'_>,
@@ -305,6 +317,18 @@ impl CustodyService {
         let now = now.saturating_add(tick.elapsed().as_secs());
         let tick = tick + tick.elapsed();
         let proof = attempt.proof;
+        let delivery_target = target(&proof.body.device_ref)?;
+        if store
+            .is_device_self_revoked(&delivery_target, proof.body.device_ref.device_epoch)
+            .map_err(persistence)?
+        {
+            if matches!(attempt.action, CustodyProofAction::SelfRevokeBranch) {
+                return Ok(CustodyServerFrame::BranchSelfRevoked {
+                    device_ref: proof.body.device_ref,
+                });
+            }
+            return Err(binding_refused("device_self_revoked").into());
+        }
         let fence = super::agent_session::FenceCall { router, store, now };
         let _home = if matches!(
             attempt.action,
@@ -393,6 +417,10 @@ impl CustodyService {
                 super::agent_session::guard_headless(&fence, publication)?;
                 self.finish_open_session(store, authority, &proof, holder, (now, tick))
             }
+            CustodyProofAction::SelfRevokeBranch => {
+                self.finish_self_revoke_branch(router, store, authority, &proof, now)
+            }
+            CustodyProofAction::AccountDelete { .. } => Err(CustodyRefusal::InvalidInput.into()),
         }
     }
 
@@ -493,6 +521,7 @@ impl CustodyService {
             Err(error) => Ok(pairing_failure(error)),
         }
     }
+    #[allow(clippy::too_many_lines, reason = "serialized session request admission")]
     pub(super) fn request(
         &self,
         scope: Scope<'_>,
@@ -503,6 +532,10 @@ impl CustodyService {
         let Scope { router, peer, now, tick, .. } = scope;
         let session =
             self.leases().session(session_id, &holder(peer, connection_id)?, now, tick)?;
+        if router.is_custody_anchor_deleted(&session.device_ref.account_anchor) {
+            self.leases().close(session_id);
+            return Err(CustodyRefusal::AccountDeleted);
+        }
         let grant = self.leases().migration_grant(session_id)?;
         let publication = session_publication(router, &session, grant.as_ref(), now)?;
         let authority = authority_for_request(
@@ -599,6 +632,7 @@ impl CustodyService {
         }
         self.perform_action(scope, &session, &authority, &source, attempt.action)
     }
+    #[allow(clippy::too_many_lines, reason = "centralized session action dispatch")]
     fn perform_action(
         &self,
         scope: Scope<'_>,
@@ -625,6 +659,9 @@ impl CustodyService {
             }
             CustodySessionAction::HomeMigration { .. } => Err(CustodyRefusal::Unsupported),
             CustodySessionAction::Lookup { device_ref } => {
+                if router.is_custody_anchor_deleted(&device_ref.account_anchor) {
+                    return Err(CustodyRefusal::AccountDeleted);
+                }
                 let p = router
                     .custody_record(&device_ref.account_anchor, now)
                     .map_err(invalid)?
@@ -640,16 +677,13 @@ impl CustodyService {
                 let custodian_publication = if p.record.body.master_certificate.body.custody_kind
                     == ramflux_protocol::custody::CustodyKind::ExternalHuman
                 {
+                    let human_anchor =
+                        &p.record.body.master_certificate.body.primary_device_ref.account_anchor;
+                    if router.is_custody_anchor_deleted(human_anchor) {
+                        return Err(CustodyRefusal::AccountDeleted);
+                    }
                     let human = router
-                        .custody_record(
-                            &p.record
-                                .body
-                                .master_certificate
-                                .body
-                                .primary_device_ref
-                                .account_anchor,
-                            now,
-                        )
+                        .custody_record(human_anchor, now)
                         .map_err(invalid)?
                         .ok_or(CustodyRefusal::AuthorityUnavailable)?;
                     Some(Publication { record: human.record, compacted_ids: human.compacted_ids })
@@ -722,7 +756,7 @@ impl CustodyService {
         {
             return Err(CustodyRefusal::InvalidInput);
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &ramflux_protocol::signed_bytes(ack).map_err(invalid)?,
             &ack.signed.signature,
             branch_key,
@@ -766,7 +800,7 @@ fn agent_publish_frame(
     Ok(CustodyServerFrame::AgentPublished { receipt: Box::new(receipt) })
 }
 
-fn require_proof_challenge(
+pub(super) fn require_proof_challenge(
     challenge: &crate::custody_sessions::ChallengeLease,
     attempt: &ProofAttempt,
     holder: &str,
@@ -910,7 +944,7 @@ fn accept_session_request(
     {
         return Err(CustodyRefusal::InvalidInput);
     }
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &ramflux_protocol::signed_bytes(request).map_err(invalid)?,
         &request.signed.signature,
         signing_key,

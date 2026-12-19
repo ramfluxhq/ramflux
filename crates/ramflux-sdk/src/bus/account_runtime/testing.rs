@@ -177,6 +177,7 @@ impl AccountSessionHarness {
             receiver,
             lifecycle,
             preempt,
+            journal_wake: tokio::sync::watch::channel(0_u64).0,
             command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             readers: Arc::new(RoutingMutex::new(None)),
             events,

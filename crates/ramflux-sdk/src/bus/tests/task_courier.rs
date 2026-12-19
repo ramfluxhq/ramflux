@@ -300,6 +300,7 @@ pub(super) fn runtime(
         receiver,
         lifecycle,
         preempt,
+        journal_wake: watch::channel(0_u64).0,
         command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         connection_sender,
         connection_work,
@@ -571,134 +572,150 @@ async fn r6_real_preparation_charges_only_the_stalled_item_and_keeps_healthy_att
     // cfg(test) mutex serializes the process-wide manifest worker cap. The 20s hang
     // guard covers the stall body only; waiting here must not count against it.
     let _guard = crate::bus::dispatch::task_transport::manifest_test_lock().lock().await;
-    real_time_watchdog(LocalSet::new().run_until(Box::pin(async {
-        let fixture = Box::pin(Fixture::new("courier-independent-items-r6")).await?;
-        let healthy = carrier(&fixture.source, "healthy", "healthy-task")?;
-        let slow = carrier(&fixture.source, "stalled", "slow-task")?;
-        ack(&fixture.source, "task/ack/000-stalled", &slow)?;
-        ack(&fixture.source, "task/ack/100-healthy", &healthy)?;
-        forward(&fixture.source, "task/forward/healthy", &healthy)?;
-        let (stalled, mut entered, _base) = stall(&fixture.source).await?;
-        let root = fixture.root.clone();
-        let gateway = fixture.gateway.clone();
-        let (mut actor, _sender, stop, mut events) = runtime(fixture.source, &root.join("source"));
-        let (delivery_committed, mut deliveries_applied) = mpsc::channel(16);
-        actor
-            .state
-            .accounts
-            .get_mut("sender")
-            .ok_or("delivery completion barrier")?
-            .test_task_deliveries_applied = Some(delivery_committed);
-        // Use the default five-second deadline on the real manifest-fetch path.
-        if let Some(courier) = actor.courier.take() {
-            courier.stop().await;
-        }
-        actor.courier = Some(TaskCourier::start());
-        let driver = async {
-            let _shutdown = Shutdown(stop.clone());
-            tokio::time::timeout(Duration::from_secs(10), entered.recv())
-                .await
-                .expect("stalled manifest request hang guard expired")
-                .ok_or("manifest never stalled")?;
-            // The request is now held in the loopback server. Advance Tokio's clock to
-            // the courier deadline instead of making this test depend on five wall seconds.
-            tokio::time::pause();
-            assert!(matches!(events.recv().await, Some(CourierEvent::Requested)));
-            let mut rows = Vec::with_capacity(3);
-            for _ in 0..2 {
-                match events.recv().await.ok_or("courier stopped before healthy items")? {
-                    CourierEvent::Item { key, attempts, charged } => {
-                        assert_ne!(key, "task/ack/000-stalled");
-                        assert_eq!(attempts, 0);
-                        assert!(!charged);
-                        rows.push((key, attempts, charged));
+    LocalSet::new()
+        .run_until(Box::pin(async {
+            let fixture =
+                bounded(150, Box::pin(Fixture::with_stalled("courier-independent-items-r6")))
+                    .await?;
+            real_time_watchdog(Box::pin(async move {
+                let healthy = carrier(&fixture.source, "healthy", "healthy-task")?;
+                let slow = carrier(&fixture.source, "stalled", "slow-task")?;
+                ack(&fixture.source, "task/ack/000-stalled", &slow)?;
+                ack(&fixture.source, "task/ack/100-healthy", &healthy)?;
+                forward(&fixture.source, "task/forward/healthy", &healthy)?;
+                let (stalled, mut entered, _base) = stall(&fixture.source).await?;
+                let root = fixture.root.clone();
+                let gateway = fixture.gateway.clone();
+                let (mut actor, _sender, stop, mut events) =
+                    runtime(fixture.source, &root.join("source"));
+                let (delivery_committed, mut deliveries_applied) = mpsc::channel(16);
+                actor
+                    .state
+                    .accounts
+                    .get_mut("sender")
+                    .ok_or("delivery completion barrier")?
+                    .test_task_deliveries_applied = Some(delivery_committed);
+                // Use the default five-second deadline on the real manifest-fetch path.
+                if let Some(courier) = actor.courier.take() {
+                    courier.stop().await;
+                }
+                actor.courier = Some(TaskCourier::start());
+                let driver = async {
+                    let _shutdown = Shutdown(stop.clone());
+                    tokio::time::timeout(Duration::from_secs(10), entered.recv())
+                        .await
+                        .expect("stalled manifest request hang guard expired")
+                        .ok_or("manifest never stalled")?;
+                    // The request is now held in the loopback server. Advance Tokio's clock to
+                    // the courier deadline instead of making this test depend on five wall seconds.
+                    tokio::time::pause();
+                    assert!(matches!(events.recv().await, Some(CourierEvent::Requested)));
+                    let mut rows = Vec::with_capacity(3);
+                    for _ in 0..2 {
+                        match events.recv().await.ok_or("courier stopped before healthy items")? {
+                            CourierEvent::Item { key, attempts, charged } => {
+                                assert_ne!(key, "task/ack/000-stalled");
+                                assert_eq!(attempts, 0);
+                                assert!(!charged);
+                                rows.push((key, attempts, charged));
+                            }
+                            event => {
+                                panic!("healthy item expected before deadline, got {event:?}")
+                            }
+                        }
                     }
-                    event => panic!("healthy item expected before deadline, got {event:?}"),
-                }
-            }
-            tokio::time::advance(Duration::from_secs(5)).await;
-            match events.recv().await.ok_or("courier stopped before stalled item")? {
-                CourierEvent::Item { key, attempts, charged } => {
-                    rows.push((key, attempts, charged));
-                }
-                event => panic!("stalled item expected after deadline, got {event:?}"),
-            }
-            assert!(matches!(events.recv().await, Some(CourierEvent::Finished)));
-            tokio::time::resume();
-            assert_eq!(rows.len(), 3, "{rows:?}");
-            assert!(rows.iter().any(|(key, attempts, charged)| key == "task/ack/000-stalled"
-                && *attempts == 0
-                && *charged));
-            assert!(
-                rows.iter()
-                    .filter(|(key, _, _)| key != "task/ack/000-stalled")
-                    .all(|(_, attempts, charged)| *attempts == 0 && !charged)
-            );
-            assert!(
-                rows.iter()
-                    .position(|(key, _, _)| key == "task/ack/000-stalled")
-                    .is_some_and(|index| index == 2),
-                "healthy results must be returned before the stalled deadline: {rows:?}"
-            );
-            // Repeated stalled outcomes cannot stand in for either healthy item's commit.
-            tokio::time::timeout(Duration::from_secs(15), async {
-                let mut pending = BTreeSet::from([
-                    "task/ack/000-stalled".to_owned(),
-                    "task/ack/100-healthy".to_owned(),
-                    "task/forward/healthy".to_owned(),
-                ]);
-                while !pending.is_empty() {
-                    let key = deliveries_applied.recv().await.ok_or("delivery observer closed")?;
-                    pending.remove(&key);
-                }
-                Ok::<_, Box<dyn std::error::Error>>(())
-            })
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                    match events.recv().await.ok_or("courier stopped before stalled item")? {
+                        CourierEvent::Item { key, attempts, charged } => {
+                            rows.push((key, attempts, charged));
+                        }
+                        event => panic!("stalled item expected after deadline, got {event:?}"),
+                    }
+                    assert!(matches!(events.recv().await, Some(CourierEvent::Finished)));
+                    tokio::time::resume();
+                    assert_eq!(rows.len(), 3, "{rows:?}");
+                    assert!(rows.iter().any(|(key, attempts, charged)| {
+                        key == "task/ack/000-stalled" && *attempts == 0 && *charged
+                    }));
+                    assert!(
+                        rows.iter()
+                            .filter(|(key, _, _)| key != "task/ack/000-stalled")
+                            .all(|(_, attempts, charged)| *attempts == 0 && !charged)
+                    );
+                    assert!(
+                        rows.iter()
+                            .position(|(key, _, _)| key == "task/ack/000-stalled")
+                            .is_some_and(|index| index == 2),
+                        "healthy results must be returned before the stalled deadline: {rows:?}"
+                    );
+                    // Repeated stalled outcomes cannot stand in for either healthy item's commit.
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        let mut pending = BTreeSet::from([
+                            "task/ack/000-stalled".to_owned(),
+                            "task/ack/100-healthy".to_owned(),
+                            "task/forward/healthy".to_owned(),
+                        ]);
+                        while !pending.is_empty() {
+                            let key = deliveries_applied
+                                .recv()
+                                .await
+                                .ok_or("delivery observer closed")?;
+                            pending.remove(&key);
+                        }
+                        Ok::<_, Box<dyn std::error::Error>>(())
+                    })
+                    .await
+                    .expect("courier delivery-commit hang guard expired")?;
+                    stop.send(true)?;
+                    Ok::<_, Box<dyn std::error::Error>>(())
+                };
+                let (served, result) = tokio::join!(serving(&mut actor), driver);
+                stalled.abort();
+                let _ = stalled.await;
+                served?;
+                result?;
+                let account = actor.state.accounts.get("sender").ok_or("account")?;
+                let db = account.client.account_db()?;
+                let slow: AckJob =
+                    db.load_actor_state("task/ack/000-stalled")?.ok_or("stalled job")?;
+                assert_eq!(slow.attempts, 1);
+                assert!(!db.actor_state_exists("task/ack/100-healthy")?);
+                assert!(!db.actor_state_exists("task/forward/healthy")?);
+                let failures = db.task_record_page::<Value>(
+                    "task/courier_failure/",
+                    "task/courier_failure/",
+                    16,
+                )?;
+                assert_eq!(
+                    failures.len(),
+                    1,
+                    "healthy items must never receive shared failure bookkeeping"
+                );
+                assert_eq!(failures[0].1["id"], "task/ack/000-stalled");
+                assert!(failures[0].1["start"].as_i64().is_some_and(|at| slow.next_at >= at + 2));
+                let sent = &gateway.lock().map_err(|_| "gateway")?.sent;
+                assert!(
+                    sent.iter().any(|e| e.target_delivery_id == fixture.peer.target_delivery_id),
+                    "healthy peer submission must use its certified destination"
+                );
+                assert!(
+                    sent.iter().any(|e| e.target_delivery_id == fixture.sibling.target_delivery_id),
+                    "healthy own copy must use its certified destination"
+                );
+                drop(actor);
+                drop(fixture.peer);
+                drop(fixture.sibling);
+                std::fs::remove_dir_all(root)?;
+                Ok(())
+            }))
             .await
-            .expect("courier delivery-commit hang guard expired")?;
-            stop.send(true)?;
-            Ok::<_, Box<dyn std::error::Error>>(())
-        };
-        let (served, result) = tokio::join!(serving(&mut actor), driver);
-        stalled.abort();
-        let _ = stalled.await;
-        served?;
-        result?;
-        let account = actor.state.accounts.get("sender").ok_or("account")?;
-        let db = account.client.account_db()?;
-        let slow: AckJob = db.load_actor_state("task/ack/000-stalled")?.ok_or("stalled job")?;
-        assert_eq!(slow.attempts, 1);
-        assert!(!db.actor_state_exists("task/ack/100-healthy")?);
-        assert!(!db.actor_state_exists("task/forward/healthy")?);
-        let failures =
-            db.task_record_page::<Value>("task/courier_failure/", "task/courier_failure/", 16)?;
-        assert_eq!(
-            failures.len(),
-            1,
-            "healthy items must never receive shared failure bookkeeping"
-        );
-        assert_eq!(failures[0].1["id"], "task/ack/000-stalled");
-        assert!(failures[0].1["start"].as_i64().is_some_and(|at| slow.next_at >= at + 2));
-        let sent = &gateway.lock().map_err(|_| "gateway")?.sent;
-        assert!(
-            sent.iter().any(|e| e.target_delivery_id == fixture.peer.target_delivery_id),
-            "healthy peer submission must use its certified destination"
-        );
-        assert!(
-            sent.iter().any(|e| e.target_delivery_id == fixture.sibling.target_delivery_id),
-            "healthy own copy must use its certified destination"
-        );
-        drop(actor);
-        drop(fixture.peer);
-        drop(fixture.sibling);
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    })))
-    .await
+        }))
+        .await
 }
 
 /// Wall-clock deadline for a whole real-component scenario, fixtures included: the scenario
 /// future is dropped on expiry, so its temporary directories go before the runner's kill window.
-async fn bounded(seconds: u64, scenario: impl Future<Output = Case>) -> Case {
+pub(super) async fn bounded<T>(seconds: u64, scenario: impl Future<Output = Case<T>>) -> Case<T> {
     tokio::time::timeout(Duration::from_secs(seconds), scenario)
         .await
         .map_err(|_| format!("scenario exceeded its {seconds} s deadline"))?
@@ -760,7 +777,7 @@ async fn r6_twenty_busy_actor_passes_keep_one_gateway_session_deliver_inbound_an
             let setup_started = std::time::Instant::now();
             let fixture = tokio::time::timeout(
                 Duration::from_secs(150),
-                Box::pin(Fixture::new("courier-session-ownership-r6")),
+                Box::pin(Fixture::with_stalled("courier-session-ownership-r6")),
             )
             .await
             .map_err(|_| format!("courier fixture setup deadline; queue={queue:?} setup={:?} work=0s", setup_started.elapsed()))??;

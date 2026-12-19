@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
+mod account_delete;
 mod admin_http;
 mod attachment_reader;
 mod attachment_renewal;
@@ -56,8 +57,8 @@ pub(crate) use flow::{
     start_outbound_spool_retry_loop,
 };
 pub(crate) use helpers::{
-    mesh_tls_config, mesh_transport_error, now_unix_seconds, router_get_json, router_mesh_client,
-    router_post_json,
+    mesh_tls_config, mesh_transport_error, notify_gateway_federated_deliver, now_unix_seconds,
+    router_get_json, router_mesh_client, router_post_json,
 };
 #[cfg(feature = "itest-http")]
 pub(crate) use itest_http::serve_itest_http;
@@ -78,6 +79,7 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "startup coordinates federation runtime services")]
 fn run_service(service: &'static str) -> Result<(), ramflux_node_core::NodeCoreError> {
     ramflux_node_core::home_migration_enabled()?;
     ramflux_node_core::device_pairing_enabled()?;

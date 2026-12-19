@@ -67,6 +67,15 @@ impl AccountRuntime {
         Ok(Some(self.prepare_receive_turn().await?))
     }
 
+    pub(super) fn refresh_media_active(&self) {
+        let active = self
+            .state
+            .accounts
+            .get(&self.id)
+            .is_some_and(|account| account.client.has_in_process_media_work());
+        self.ready_commands.set_media_active(active);
+    }
+
     /// A live or pending call blocks suspend. Checked on the account writer, in command order.
     #[cfg(feature = "c-abi")]
     pub(super) fn has_live_call(&self) -> bool {
@@ -78,10 +87,12 @@ impl AccountRuntime {
     /// Reconcile this account's media session and journal any row now due (the media tick).
     #[cfg(feature = "c-abi")]
     pub(super) fn media_tick(&self) -> Result<(), SdkError> {
-        match self.state.accounts.get(&self.id) {
+        let result = match self.state.accounts.get(&self.id) {
             Some(account) => account.client.reconcile_in_process_media(),
             None => Ok(()),
-        }
+        };
+        self.refresh_media_active();
+        result
     }
 
     #[cfg(feature = "c-abi")]
@@ -119,6 +130,7 @@ impl AccountRuntime {
             return Ok(());
         }
         self.reopen_account_db()?;
+        self.install_journal_observer();
         self.attachment_sends.clear_lifecycle_hold();
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             account.head_refresh.release_after_suspend();

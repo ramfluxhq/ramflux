@@ -61,6 +61,7 @@ pub(crate) async fn material(
 }
 
 /// Maps a certain gateway refusal back to the error the unclassified callers always saw.
+#[cfg(test)]
 fn unclassified(outcome: Result<Result<(), SubmitRefusal>, SdkError>) -> Result<(), SdkError> {
     match outcome? {
         Ok(()) => Ok(()),
@@ -83,10 +84,9 @@ pub(crate) async fn submit(
     unclassified(submit_inner(context, envelope, route, deadline, false, false).await)
 }
 
-/// Submit one envelope on the local gateway, optionally with a caller-signed call intent.
-///
-/// Cross-node federation does not use this path. The destination forward posts only the
-/// envelope, so a remote call keeps message priority.
+/// Submit one envelope on the local gateway, optionally with a caller-signed call intent
+/// and an optional remote `extras.target_node` for cross-node calls, returning the correlated
+/// `CallResolved` decision.
 ///
 /// # Errors
 /// Returns an error when the gateway rejects the submit or the exchange fails.
@@ -108,6 +108,7 @@ pub(crate) async fn submit_local_call(
         .await
 }
 
+#[cfg(test)]
 pub(crate) async fn submit_until(
     context: &SessionContext,
     envelope: ramflux_protocol::Envelope,
@@ -118,7 +119,7 @@ pub(crate) async fn submit_until(
     unclassified(submit_classified_until(context, envelope, route, deadline, priority).await)
 }
 
-/// Like [`submit_until`], with a certain gateway refusal in the inner `Err`.
+/// Submit with a deadline and a certain gateway refusal in the inner `Err`.
 pub(crate) async fn submit_classified_until(
     context: &SessionContext,
     envelope: ramflux_protocol::Envelope,

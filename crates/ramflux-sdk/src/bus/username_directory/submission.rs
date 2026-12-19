@@ -79,7 +79,7 @@ fn validate(
         &custody.account_id,
         crate::custody::network_now()?,
     )?;
-    let master = ramflux_crypto::verifying_key_from_base64url(
+    let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
         &native.record().body.master_certificate.body.master_public_key,
     )?;
     ramflux_crypto::username_directory::verify_operation(&master, &signed.operation)

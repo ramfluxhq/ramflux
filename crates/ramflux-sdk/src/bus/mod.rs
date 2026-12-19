@@ -109,7 +109,7 @@ mod transport_security_tests;
 pub(crate) mod outbound;
 
 mod own_contact_backfill;
-mod pairing;
+pub(crate) mod pairing;
 #[cfg(test)]
 pub(crate) use pairing::unlock_for_test;
 
@@ -132,6 +132,8 @@ mod recovery_tests;
 #[cfg(test)]
 mod account_error_tests;
 
+#[cfg(all(test, unix, not(ramflux_release_profile), not(ramflux_production)))]
+mod account_delete_tests;
 #[cfg(all(test, unix))]
 mod custody_daemon_tests;
 

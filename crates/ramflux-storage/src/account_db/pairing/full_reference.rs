@@ -45,7 +45,7 @@ impl PairingWire for FullStageReference {
 /// Inspect a local row discriminator, then decode its exact closed reference arm. A legacy
 /// context is still checked by its original closed decoder; null/unknown/extra kinds cannot pass.
 pub(super) fn decode_reference(bytes: &[u8]) -> Result<Option<FullStageReference>, StorageError> {
-    if bytes.len() > 57_344 {
+    if bytes.len() > 98_304 {
         return Err(StorageError::PairingField("context"));
     }
     let header: ReferenceHeader =

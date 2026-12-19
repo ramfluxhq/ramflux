@@ -14,7 +14,7 @@ use std::{
 };
 
 const CONTROL_BYTES: usize = 8192;
-const READ_BYTES: usize = 65536;
+const READ_BYTES: usize = 2 * 1024 * 1024 + 131_072;
 const FRAME_OVERHEAD_BYTES: usize = 512;
 
 #[derive(Clone)]

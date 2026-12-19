@@ -1093,8 +1093,7 @@ fn mcp_create_standing_approval(
     let device =
         account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.clone();
     let signature = ramflux_crypto::sign_with_device_branch(&device, &signing_body)?;
-    let signer_public_key =
-        ramflux_protocol::encode_base64url(device.signing_key.verifying_key().to_bytes());
+    let signer_public_key = device.public_key_base64url();
     let record = LocalMcpStandingApprovalRecord {
         standing_approval_id: standing_approval_id.clone(),
         server_id: signing_body.server_id.clone(),
@@ -1179,8 +1178,7 @@ fn mcp_local_grant_from_approval(
         account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.clone();
     let body = mcp_grant_signing_body(account, &approval)?;
     let signature = ramflux_crypto::sign_with_device_branch(&device, &body)?;
-    let public_key =
-        ramflux_protocol::encode_base64url(device.signing_key.verifying_key().to_bytes());
+    let public_key = device.public_key_base64url();
     let signed = LocalBusMcpApprovalGrantRequest {
         approval_id: approval.approval_id.clone(),
         signed_by_device_id: device.device_id.clone(),

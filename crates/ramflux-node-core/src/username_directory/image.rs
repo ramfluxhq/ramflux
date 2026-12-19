@@ -95,6 +95,27 @@ pub(super) fn update_indexes(
     let mut meta = tx.open_table(META).map_err(storage)?;
     for row in &delta.rows {
         match row {
+            wire::Replacement::Root { old, new, .. } => {
+                let was_deleted = old.as_ref().is_some_and(|row| row.deleted);
+                let is_deleted = new.as_ref().is_some_and(|row| row.deleted);
+                let change = i64::from(is_deleted) - i64::from(was_deleted);
+                if change != 0 {
+                    let count: u64 = meta
+                        .get("deleted_tombstones")
+                        .map_err(storage)?
+                        .map(|v| {
+                            ramflux_protocol::custody::decode(v.value(), 32)
+                                .map_err(|_| CheckpointError::Refused("deleted_tombstones"))
+                        })
+                        .transpose()?
+                        .unwrap_or(0);
+                    let next = count
+                        .checked_add_signed(change)
+                        .ok_or(CheckpointError::Refused("deleted_tombstones"))?;
+                    meta.insert("deleted_tombstones", super::canonical(&next)?.as_slice())
+                        .map_err(storage)?;
+                }
+            }
             wire::Replacement::Operation { key, old, new } => {
                 let index = format!("detail_count:{}", key.root);
                 let count: u64 = meta

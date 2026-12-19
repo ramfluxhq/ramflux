@@ -325,10 +325,12 @@ fn route_register(
 }
 
 fn pending_reply(rows: &[crate::large_group::join::PendingJoin]) -> LgResult<Vec<u8>> {
-    let mut enc = Enc::default();
-    enc.u32(u32::try_from(rows.len()).map_err(|_| LgRefusal::Internal)?);
+    const MAX_REPLY_BYTES: usize = crate::group_wire::GROUP_BODY_MAX_BYTES - 4096;
+    let mut packed = Vec::with_capacity(rows.len());
+    let mut total_bytes = 4_usize;
     for row in rows {
-        enc.fixed(&row.p)
+        let mut item = Enc::default();
+        item.fixed(&row.p)
             .u8(row.queue)
             .u8(row.kind)
             .fixed(&row.join_pk_id)
@@ -341,6 +343,17 @@ fn pending_reply(rows: &[crate::large_group::join::PendingJoin]) -> LgResult<Vec
             .fixed(&row.request_signature)
             .fixed(&row.request_hash)
             .var(row.receipt.as_deref().unwrap_or_default());
+        let bytes = item.finish();
+        if !packed.is_empty() && total_bytes.saturating_add(bytes.len()) > MAX_REPLY_BYTES {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        packed.push(bytes);
+    }
+    let mut enc = Enc::default();
+    enc.u32(u32::try_from(packed.len()).map_err(|_| LgRefusal::Internal)?);
+    for bytes in &packed {
+        enc.fixed(bytes);
     }
     Ok(enc.finish())
 }

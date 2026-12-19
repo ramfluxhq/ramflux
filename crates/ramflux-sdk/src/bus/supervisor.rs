@@ -13,6 +13,9 @@ use tokio::sync::oneshot;
 /// Upper bound for the push-route clear that `account.remove_local` sends before erasing.
 const REMOVE_PUSH_CLEAR_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[path = "supervisor_account_delete.rs"]
+mod account_delete;
+pub(super) use account_delete::home_node_timeout;
 #[path = "supervisor_agent_group.rs"]
 mod agent_group;
 #[path = "supervisor_agent_host.rs"]
@@ -49,11 +52,12 @@ pub(super) struct Supervisor {
     pub(super) root_lease: RefCell<Option<Arc<super::data_root_lock::DataRootLock>>>,
     owner: RefCell<std::rc::Weak<Supervisor>>,
     pub(super) index: AccountIndex,
-    nodes: RefCell<crate::node::NodeStore>,
+    pub(super) nodes: RefCell<crate::node::NodeStore>,
     pub(super) node_actor: AccountActor,
     pub(super) backup_jobs: super::backup_jobs::BackupJobs,
     pub(super) daemon_attended: RefCell<BTreeSet<u64>>,
     pub(super) installing: RefCell<BTreeSet<String>>,
+    pub(super) deleting_accounts: RefCell<BTreeSet<String>>,
     backup_expiry: RefCell<Option<tokio::task::JoinHandle<()>>>,
     agent_repairs: RefCell<Option<tokio::task::JoinHandle<()>>>,
     pub(super) accounts: RefCell<BTreeMap<String, AccountActor>>,
@@ -118,6 +122,7 @@ impl Supervisor {
             backup_jobs: super::backup_jobs::BackupJobs::new(&config.data_root, index.clone())?,
             daemon_attended: RefCell::new(BTreeSet::default()),
             installing: RefCell::new(BTreeSet::default()),
+            deleting_accounts: RefCell::new(BTreeSet::default()),
             backup_expiry: RefCell::new(None),
             agent_repairs: RefCell::new(None),
             #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
@@ -337,6 +342,7 @@ impl Supervisor {
         connection: &LocalBusConnectionState,
     ) -> Result<ActorResponse, SdkError> {
         self.ensure_request_allowed(&request)?;
+        self.refuse_if_desktop_l1_request(&mut request)?;
         self.admit_app_access(&request)?;
         if request.method == "stream.read" {
             let allowed = self.authorize_backup(request.account_id.as_deref(), connection).is_ok();
@@ -632,17 +638,7 @@ impl Supervisor {
                 return self.account_list(request.account_id.as_deref()).await;
             }
             "account.switch" => return self.switch_account(request).await,
-            "diag.export" => {
-                let since_ms = match request.body.get("since_ms") {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(value) => Some(value.as_u64().ok_or_else(|| {
-                        SdkError::LocalBus(
-                            "diag.export since_ms must be an unsigned integer".into(),
-                        )
-                    })?),
-                };
-                return Ok(reply(crate::diag::export::export(&self.config.data_root, since_ms)));
-            }
+            "diag.export" => return self.diag_export(&request),
             "diag.snapshot" => {
                 return Ok(reply(crate::diag::export::snapshot(&self.config.data_root)));
             }
@@ -662,8 +658,9 @@ impl Supervisor {
             "account.export_agent_credentials" => {
                 return self.export_agent_credentials(&request, connection).await;
             }
-            "account.remove_local" => {
-                return self.remove_local(request).await;
+            "account.remove_local" => return self.remove_local(request).await,
+            "account.delete" | "account.delete_with_recovery" | "device.unlink_self" => {
+                return Box::pin(self.route_delete_or_unlink(request, connection)).await;
             }
             "account.app_lock.configure" => {
                 return self.configure_app_lock(&request, connection).await;
@@ -677,18 +674,34 @@ impl Supervisor {
             "account.app_lock.lifecycle" => {
                 return self.app_lifecycle(&request, connection).await;
             }
+            "network.changed" => return self.network_changed(&request),
+            "device.pair.join_qr" => return self.join_qr_open(&request).await,
+            "device.pair.join_qr.status" => return self.join_qr_status(&request).await,
+            "device.pair.join_qr.cancel" => return self.join_qr_cancel(&request).await,
             _ => {}
         }
         if request.method.starts_with("node.")
             && (request.method != "node.probe" || request.account_id.is_none())
         {
-            let mut response = self.node_actor.request(command(request, connection)).await?;
+            let mut cmd = command(request, connection);
+            cmd.nodes = Some(self.nodes.borrow().clone());
+            let mut response = self.node_actor.request(cmd).await?;
             if let Some(nodes) = response.nodes.take() {
                 *self.nodes.borrow_mut() = nodes;
             }
             return Ok(response);
         }
         Box::pin(self.route_account(request, connection)).await
+    }
+
+    fn diag_export(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
+        let since_ms = match request.body.get("since_ms") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                SdkError::LocalBus("diag.export since_ms must be an unsigned integer".into())
+            })?),
+        };
+        Ok(reply(crate::diag::export::export(&self.config.data_root, since_ms)))
     }
 
     fn video_request(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
@@ -699,6 +712,49 @@ impl Supervisor {
         // The owner updates this shared gate synchronously; frame traffic never enters
         // its account mailbox, mutation receipts, database or journal.
         Ok(reply(super::media::video::dispatch(self.config.media_control.as_ref(), request)?))
+    }
+
+    fn network_changed(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
+        let body = request.body.as_object().ok_or_else(|| {
+            SdkError::LocalBus("network.changed body must be a JSON object".to_owned())
+        })?;
+        if body.keys().any(|key| !matches!(key.as_str(), "kind" | "network_label" | "networkLabel"))
+        {
+            return Err(SdkError::LocalBus("unknown network.changed field".to_owned()));
+        }
+        let kind = body
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| SdkError::LocalBus("invalid network.changed kind".to_owned()))?;
+        let label_value = match (body.get("network_label"), body.get("networkLabel")) {
+            (Some(_), Some(_)) => {
+                return Err(SdkError::LocalBus("duplicate network_label field".to_owned()));
+            }
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        };
+        let key = match label_value {
+            None | Some(serde_json::Value::Null) => crate::NetworkKey::unknown(),
+            Some(serde_json::Value::String(label)) if label.is_empty() => {
+                crate::NetworkKey::unknown()
+            }
+            Some(serde_json::Value::String(label)) if label.len() > 256 => {
+                return Err(SdkError::LocalBus("network_label exceeds 256 bytes".to_owned()));
+            }
+            Some(serde_json::Value::String(label)) => {
+                crate::NetworkKey::from_host_label(label.as_bytes())
+            }
+            Some(_) => return Err(SdkError::LocalBus("network_label must be a string".to_owned())),
+        };
+        let change = match kind {
+            "available" => crate::NetworkChangeKind::Available(key),
+            "changed" => crate::NetworkChangeKind::Changed(key),
+            "lost" => crate::NetworkChangeKind::Lost,
+            _ => return Err(SdkError::LocalBus("invalid network.changed kind".to_owned())),
+        };
+        self.config.network_monitor.on_network_changed(change);
+        let snap = self.config.network_monitor.snapshot();
+        Ok(reply(serde_json::json!({ "generation": snap.generation })))
     }
 
     /// The voice pump never enters the account mailbox: it reads the gate the actor last
@@ -731,6 +787,7 @@ impl Supervisor {
             self.wait_for_startup_restore(&id).await?;
         }
         let actor = self.accounts.borrow().get(&id).cloned();
+        self.refuse_if_desktop_l1_transfer(&request.method, actor.is_none())?;
         if let Some(status) = self.locked_native_status(&request, &id).await? {
             return Ok(status);
         }
@@ -739,11 +796,15 @@ impl Supervisor {
             && crate::custody::account_exists(&self.config.data_root, &id)?
         {
             crate::mls::group::mark_forget_open_grants(&self.config.data_root, &id);
+            super::pairing::home_node::clear_pending_home_node(&self.config.data_root, &id);
             self.clear_device_wrap(&id).await?;
             self.announce_settled_session(&request.method, &id, false, true);
             return Ok(reply(serde_json::json!({
                 "local_account_id": id, "locked": true, "signed_out": true,
             })));
+        }
+        if request.method == "device.pair.join_qr.accept" {
+            super::pairing::qr_rendezvous::adopt_slot_node(self, &request)?;
         }
         let creating = opens_account(&request.method);
         let creating_pairing = super::pairing::creates_recipient(&self.config, &request)?;
@@ -787,6 +848,7 @@ impl Supervisor {
                 "device.transfer.begin"
                     | "device.transfer.status"
                     | "device.pair.join"
+                    | "device.pair.join_qr.accept"
                     | "device.transfer.join"
             ) {
             // Source preparation and attended recipient input belong to the initiating
@@ -840,6 +902,7 @@ impl Supervisor {
         let creating = opens_account(method);
         let unlocking = method == "account.unlock";
         let locking = matches!(method, "account.lock" | "account.sign_out");
+        let signing_out = method == "account.sign_out";
         let response = match response {
             Ok(mut response) => {
                 if let Some(activity) = response.owner_copy.take() {
@@ -864,7 +927,7 @@ impl Supervisor {
             self.app_unlocked(id)?;
         }
         if locking && response.is_ok() {
-            self.finish_account_lock(id, actor).await?;
+            self.finish_account_lock(id, actor, signing_out).await?;
         }
         if locking && response.is_err() {
             self.allow_agent_hosts_for(id);
@@ -874,10 +937,18 @@ impl Supervisor {
     }
 
     /// Finish the successful explicit lock before acknowledging it or allowing another host.
-    async fn finish_account_lock(&self, id: &str, actor: &AccountActor) -> Result<(), SdkError> {
+    async fn finish_account_lock(
+        &self,
+        id: &str,
+        actor: &AccountActor,
+        signing_out: bool,
+    ) -> Result<(), SdkError> {
         actor.stop().await?;
         self.set_unlocked(id, false).await?;
         self.clear_device_wrap(id).await?;
+        if signing_out {
+            super::pairing::home_node::clear_pending_home_node(&self.config.data_root, id);
+        }
         self.accounts.borrow_mut().remove(id);
         self.subscribers.borrow_mut().retain(|_, subscriber| subscriber.account_id != id);
         self.attended.borrow_mut().retain(|_, account| account != id);
@@ -932,6 +1003,7 @@ impl Supervisor {
         let root = self.config.data_root.clone();
         let id = id.to_owned();
         let index = self.index.clone();
+        let mobile_allowed = crate::custody::mobile_primary_allowed(&self.config);
         let status = super::lifecycle::spawn_blocking(move || {
             if !crate::custody::account_exists(&root, &id)? {
                 return Ok(None);
@@ -944,7 +1016,7 @@ impl Supervisor {
                 }
                 Err(error) => return Err(error.into()),
             }
-            super::native_account::locked_status(&root, &id).map(Some)
+            super::native_account::locked_status_with_mobile(&root, &id, mobile_allowed).map(Some)
         })
         .await
         .map_err(|_| SdkError::CustodySetupInvalid)??;
@@ -1094,6 +1166,7 @@ impl Supervisor {
             self.lock_account_session(&id).await?;
             self.clear_device_wrap(&id).await?;
         }
+        self.cascade_wipe_owned_agents(&id).await?;
         let vault = super::custody_setup::primary_provider(&self.config);
         let removed = id.clone();
         super::lifecycle::spawn_blocking(move || {
@@ -1163,7 +1236,11 @@ impl Supervisor {
         super::account_local::include_open(&mut known, &open);
         let active = active.filter(|id| open.contains(id));
         let restore_states = self.restore_states.borrow().clone();
+        let mobile_allowed = crate::custody::mobile_primary_allowed(&self.config);
         for row in &mut known {
+            if !mobile_allowed {
+                crate::custody::AccountDeleteCapabilities::desktop().write_into(row);
+            }
             if row.get("custody_v3_observed").and_then(serde_json::Value::as_bool) == Some(true) {
                 let networking = row.get("state").cloned().unwrap_or(serde_json::Value::Null);
                 if let Some(map) = row.as_object_mut() {
@@ -1643,6 +1720,18 @@ impl Supervisor {
             let owner = self.owner.borrow().clone();
             *self.event_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
                 while let Some(mut batch) = receiver.recv().await {
+                    if let Some(deleted_id) = batch.remote_deleted.take()
+                        && let Some(supervisor) = owner.upgrade()
+                    {
+                        let target = Rc::clone(&supervisor);
+                        let mut tasks = supervisor.lifecycle_tasks.borrow_mut();
+                        while tasks.try_join_next().is_some() {}
+                        tasks.spawn_local(async move {
+                            target.handle_remote_deleted(&deleted_id).await;
+                        });
+                        drop(tasks);
+                        supervisor.lifecycle_changed.notify_one();
+                    }
                     if batch.access.as_ref().is_none_or(|access| access.check().is_ok()) {
                         if let Some(supervisor) = owner.upgrade() {
                             for event in &batch.events {
@@ -1754,7 +1843,7 @@ impl Supervisor {
         })
     }
 }
-fn reply(body: serde_json::Value) -> ActorResponse {
+pub(super) fn reply(body: serde_json::Value) -> ActorResponse {
     ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None }
 }
 

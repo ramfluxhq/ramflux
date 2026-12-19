@@ -21,12 +21,12 @@ pub(crate) const TABLES: [&str; 11] = [
 
 pub(crate) const LIVE_CAP: i64 = 3;
 pub(crate) const TERMINAL_CAP: i64 = 128;
-pub(crate) const LIVE_ROW_MAX: usize = 65_536;
+pub(crate) const LIVE_ROW_MAX: usize = 131_072;
 pub(crate) const DESCRIPTOR_MAX: usize = 16_000;
 pub(crate) const TERMINAL_ROW_MAX: usize = 1_024;
 pub(crate) const FLOOR_ROW_MAX: usize = 1_024;
 pub(crate) const ADOPTION_ROW_MAX: usize = 2_048;
-pub(crate) const HEAD_ROW_MAX: usize = 5 * 1024 * 1024;
+pub(crate) const HEAD_ROW_MAX: usize = 6 * 1024 * 1024;
 pub(crate) const TERMINAL_TTL_SECONDS: i64 = 24 * 60 * 60;
 pub(crate) const ID_MAX: usize = 128;
 
@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS pairing_live (
  role TEXT NOT NULL CHECK(role IN ('initiator','responder')),
  descriptor BLOB NOT NULL CHECK(typeof(descriptor)='blob' AND length(descriptor)>0 AND length(descriptor)<=16000),
  phase TEXT NOT NULL CHECK(phase IN ('invited','commitments','revealed','sas_pending','mutually_confirmed','proposal_pending','prepared','submitted','acknowledged','locally_installed','completed','cancelled','expired','rejected')),
- context BLOB CHECK(context IS NULL OR (typeof(context)='blob' AND length(context)>0 AND length(context)<=57344)),
+ context BLOB CHECK(context IS NULL OR (typeof(context)='blob' AND length(context)>0 AND length(context)<=98304)),
  transcript_hash TEXT CHECK(transcript_hash IS NULL OR (typeof(transcript_hash)='text' AND length(transcript_hash)=43)),
  proposal_hash TEXT CHECK(proposal_hash IS NULL OR (typeof(proposal_hash)='text' AND length(proposal_hash)=43)),
  transfer_ciphertext_hash TEXT CHECK(transfer_ciphertext_hash IS NULL OR (typeof(transfer_ciphertext_hash)='text' AND length(transfer_ciphertext_hash)=43)),
@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS pairing_head (
  base_record_hash TEXT NOT NULL CHECK(typeof(base_record_hash)='text' AND length(base_record_hash)=43),
  base_epoch INTEGER NOT NULL CHECK(typeof(base_epoch)='integer' AND base_epoch>=0 AND base_epoch<=9007199254740991),
  publisher_ref BLOB NOT NULL CHECK(typeof(publisher_ref)='blob' AND length(publisher_ref)>0 AND length(publisher_ref)<=4096),
- candidate BLOB NOT NULL CHECK(typeof(candidate)='blob' AND length(candidate)>0 AND length(candidate)<=5242880),
+ candidate BLOB NOT NULL CHECK(typeof(candidate)='blob' AND length(candidate)>0 AND length(candidate)<=6291456),
  candidate_hash TEXT NOT NULL CHECK(typeof(candidate_hash)='text' AND length(candidate_hash)=43),
  state TEXT NOT NULL CHECK(state IN ('prepared','submitted','acknowledged')),
  ack BLOB CHECK(ack IS NULL OR (typeof(ack)='blob' AND length(ack)>0 AND length(ack)<=1024)),

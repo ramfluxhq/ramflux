@@ -7,7 +7,7 @@ use crate::{
     SdkError,
     custody::{CustodyConnection, CustodyNetworkConfig, PrimaryVault},
 };
-use ramflux_protocol::custody::BindingMode;
+use ramflux_protocol::custody::{BindingMode, CustodyRefusal};
 use std::{path::PathBuf, sync::Arc};
 
 type SessionStream = Box<dyn ramflux_transport::GatewaySessionTransport + Send>;
@@ -31,11 +31,11 @@ impl std::fmt::Debug for GatewayCustodyConfig {
             .finish_non_exhaustive()
     }
 }
-pub(super) struct Prepared {
+pub(crate) struct Prepared {
     network: CustodyNetworkConfig,
     vault: Arc<dyn PrimaryVault>,
 }
-pub(super) async fn prepare(
+pub(crate) async fn prepare(
     config: &GatewaySessionConfig,
 ) -> Result<Option<Box<Prepared>>, SdkError> {
     let Some(custody) = &config.custody else { return Ok(None) };
@@ -65,6 +65,22 @@ pub(crate) fn proof_network_config(
     })
 }
 
+pub(crate) async fn probe_deleted_anchor(config: &GatewaySessionConfig, anchor: &str) -> bool {
+    let Ok(network) = proof_network_config(config) else {
+        return false;
+    };
+    let Ok((transport, stream, _)) = super::engine::open_gateway_session_transport(config).await
+    else {
+        return false;
+    };
+    let deleted = matches!(
+        CustodyConnection::probe_anchor_deleted_over(&network, stream, anchor).await,
+        Ok(true)
+    );
+    drop(transport);
+    deleted
+}
+
 async fn refresh_local_publication(
     config: &GatewaySessionConfig,
     custody: &GatewayCustodyConfig,
@@ -84,11 +100,13 @@ async fn refresh_local_publication(
     >(config, &format!("/mvp1/device-manifest/{anchor}"))
     .await?;
     let Some(manifest) = manifest else {
-        return if state == crate::custody::CreationState::NetworkingPending {
-            Ok(())
-        } else {
-            Err(SdkError::InboundPending("native current head unavailable".into()))
-        };
+        if state == crate::custody::CreationState::NetworkingPending {
+            return Ok(());
+        }
+        if probe_deleted_anchor(config, &anchor).await {
+            return Err(CustodyRefusal::AccountDeleted.into());
+        }
+        return Err(SdkError::InboundPending("native current head unavailable".into()));
     };
     if manifest.principal_commitment != anchor {
         return Err(SdkError::CustodySetupInvalid);

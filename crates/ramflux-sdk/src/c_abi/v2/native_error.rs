@@ -353,5 +353,7 @@ pub(super) fn auth_failure(name: &str) -> bool {
             | "wrong_passphrase"
             | "reauth_required"
             | "AccountCodeRequired"
+            | "recovery_anchor_not_found"
+            | "stale_authority_epoch"
     )
 }

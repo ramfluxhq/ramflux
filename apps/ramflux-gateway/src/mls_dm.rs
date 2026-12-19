@@ -45,6 +45,7 @@ async fn authorized(
 
 fn failed(error: &TransportError) -> Server {
     match error {
+        TransportError::HttpStatus { status: 410, .. } => nack("account_deleted"),
         TransportError::HttpStatus { status: 429, .. } => nack("rate_limited"),
         TransportError::HttpStatus { status: 502, .. } => nack("orderer_unreachable"),
         _ => nack("mls_dm_request_failed"),

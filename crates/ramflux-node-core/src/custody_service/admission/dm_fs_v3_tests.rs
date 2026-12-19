@@ -29,24 +29,22 @@ fn dm_fs_v3_custody_proof_grammar_vectors() -> Result {
         let proof: Envelope<BranchProofV3> = serde_json::from_value(row["proof_envelope"].clone())?;
         let seed: Vec<u8> = hex_bytes(row["branch_seed"].as_str().ok_or("seed")?)?;
         let seed: [u8; 32] = seed.try_into().map_err(|_| "seed width")?;
-        let branch = ramflux_crypto::DeviceBranch {
-            principal_id: "fixture-only".into(),
-            device_id: proof.body.device_ref.device_id.clone(),
-            device_epoch: proof.body.device_ref.device_epoch,
-            signing_key: SigningKey::from_bytes(&seed),
-        };
+        let branch = ramflux_crypto::create_custody_device_branch(
+            "fixture-only",
+            &proof.body.device_ref.device_id,
+            proof.body.device_ref.device_epoch,
+            seed,
+        );
         assert_eq!(sign_branch_proof_v3(&branch, proof.body.clone())?, proof);
         let bytes = signing_bytes(domain::BRANCH_PROOF_V3, &proof.body)?;
         assert_eq!(bytes, hex_bytes(row["proof_transcript"].as_str().ok_or("transcript")?)?);
         // Grammar oracle only: the fixed record/certificate hashes have no authority behind them.
         assert_eq!(
-            branch.signing_key.verifying_key().to_bytes().as_slice(),
+            branch.hybrid_public_key_bytes()?.as_slice(),
             hex_bytes(row["branch_public"].as_str().ok_or("public")?)?
         );
-        let signature = ed25519_dalek::Signature::from_slice(&ramflux_protocol::decode_base64url(
-            &proof.signature,
-        )?)?;
-        branch.signing_key.verifying_key().verify_strict(&bytes, &signature)?;
+        let branch_pk = branch.hybrid_public_key()?;
+        ramflux_crypto::custody::verify_hybrid_signature(&bytes, &proof.signature, &branch_pk)?;
         let action: CustodyProofAction = serde_json::from_value(row["action"].clone())?;
         assert_eq!(proof.body.action_hash, custody_action_hash(&action)?);
         // Immutable grammar control: decoding and re-encoding reproduces the committed JSON.
@@ -54,18 +52,24 @@ fn dm_fs_v3_custody_proof_grammar_vectors() -> Result {
         assert_eq!(serde_json::to_value(&proof)?, row["proof_envelope"]);
         let mut wrong = proof.body.clone();
         wrong.action_hash = encode_base64url([0; 32]);
-        let verifying = branch.signing_key.verifying_key();
-        match verifying.verify_strict(&signing_bytes(domain::BRANCH_PROOF_V3, &wrong)?, &signature)
-        {
-            Err(error) => assert_eq!(error.to_string(), "signature error"),
-            Ok(()) => return Err("mutated action hash verified".into()),
-        }
-        match verifying
-            .verify_strict(&signing_bytes(domain::DM_FS_V3_REQUEST, &proof.body)?, &signature)
-        {
-            Err(error) => assert_eq!(error.to_string(), "signature error"),
-            Ok(()) => return Err("foreign domain verified".into()),
-        }
+        assert!(
+            ramflux_crypto::custody::verify_hybrid_signature(
+                &signing_bytes(domain::BRANCH_PROOF_V3, &wrong)?,
+                &proof.signature,
+                &branch_pk,
+            )
+            .is_err(),
+            "mutated action hash verified"
+        );
+        assert!(
+            ramflux_crypto::custody::verify_hybrid_signature(
+                &signing_bytes(domain::DM_FS_V3_REQUEST, &proof.body)?,
+                &proof.signature,
+                &branch_pk,
+            )
+            .is_err(),
+            "foreign domain verified"
+        );
     }
     Ok(())
 }
@@ -310,15 +314,13 @@ fn forged_receipt(
 /// mutated proof, so only the exporter comparison can refuse it.
 fn transport_refusal(
     driver: &Driver,
-    branch: &SigningKey,
+    branch: &ramflux_crypto::DeviceBranch,
     proof: &Envelope<BranchProofV3>,
 ) -> Result<(Envelope<BranchProofV3>, Envelope<RelayAcceptance>)> {
     let mut body = proof.body.clone();
     body.transport_binding = encode_base64url([1; 32]);
     let bad = Envelope {
-        signature: encode_base64url(
-            branch.sign(&signing_bytes(domain::BRANCH_PROOF_V3, &body)?).to_bytes(),
-        ),
+        signature: branch.sign_hybrid(&signing_bytes(domain::BRANCH_PROOF_V3, &body)?)?,
         body,
     };
     let receipt = forged_receipt(driver, &bad, &branch_exporter_hash(&[5; 32]))?;
@@ -374,9 +376,8 @@ fn dm_fs_v3_custody_fixed_actions_production_verifier_exact_reasons() -> Result 
     store.bootstrap_router(&router)?;
     let driver = Driver::new("dm-fs-verifier", 11)?;
     // Authorized branch key: Driver derives it from seed + 2.
-    let branch = ramflux_crypto::create_device_branch("dm-fs-verifier", "primary", 1, [13; 32])
-        .signing_key
-        .clone();
+    let branch =
+        ramflux_crypto::create_custody_device_branch("dm-fs-verifier", "primary", 1, [13; 32]);
     let service = CustodyService::new(driver.node.clone(), false, &store, NOW)?;
     assert!(matches!(
         run(&driver, &service, &router, &store, driver.publish())?,
@@ -460,14 +461,12 @@ fn dm_fs_v3_custody_fixed_actions_production_verifier_exact_reasons() -> Result 
 /// one exact stage reason. Mutated bodies are re-signed by a foreign key on purpose.
 fn mutated_refusals(
     proof: &Envelope<BranchProofV3>,
-    branch: &SigningKey,
+    branch: &ramflux_crypto::DeviceBranch,
 ) -> Result<Vec<(Envelope<BranchProofV3>, Refusal)>> {
     let signed = |body: &BranchProofV3| -> Result<Envelope<BranchProofV3>> {
         Ok(Envelope {
             body: body.clone(),
-            signature: encode_base64url(
-                branch.sign(&signing_bytes(domain::BRANCH_PROOF_V3, body)?).to_bytes(),
-            ),
+            signature: branch.sign_hybrid(&signing_bytes(domain::BRANCH_PROOF_V3, body)?)?,
         })
     };
     let future = NOW + 301;
@@ -534,7 +533,10 @@ fn mutated_refusals(
         reason("custody device unavailable"),
     ));
     table.push((
-        Envelope { body: proof.body.clone(), signature: encode_base64url([0; 64]) },
+        Envelope {
+            body: proof.body.clone(),
+            signature: encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]),
+        },
         Refusal::Signature,
     ));
     Ok(table)
@@ -598,8 +600,12 @@ fn with_live_authority<T>(
 
 fn live_row(driver: &Driver, index: u8, row: &Value) -> Result<Value> {
     let action: CustodyProofAction = serde_json::from_value(row["action"].clone())?;
-    let branch =
-        ramflux_crypto::create_device_branch(LIVE_PRINCIPAL, "primary", 1, [LIVE_SEED + 2; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(
+        LIVE_PRINCIPAL,
+        "primary",
+        1,
+        [LIVE_SEED + 2; 32],
+    );
     let cert =
         driver.publication.record.body.devices[0].branch_certificate.as_ref().ok_or("cert")?;
     let challenge = BranchChallenge {
@@ -644,7 +650,7 @@ fn live_row(driver: &Driver, index: u8, row: &Value) -> Result<Value> {
         "operation": row["action"]["operation"],
         "action": row["action"],
         "action_hash": challenge.action_hash,
-        "branch_public": hex_text(&branch.signing_key.verifying_key().to_bytes()),
+        "branch_public": hex_text(branch.hybrid_public_key_bytes()?.as_slice()),
         "proof_transcript": hex_text(&signing_bytes(domain::BRANCH_PROOF_V3, &proof.body)?),
         "challenge": serde_json::to_value(&challenge)?,
         "proof_envelope": serde_json::to_value(&proof)?,

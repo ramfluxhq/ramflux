@@ -27,6 +27,7 @@ pub(super) struct AccountView {
     pub native: Option<Box<crate::custody::BornAccount>>,
     pub account_root: Option<std::path::PathBuf>,
     pub connection: Option<super::super::connection_manager::ConnectionHandle>,
+    mobile_primary_allowed: bool,
     principal: String,
     anchor: String,
     status: Value,
@@ -86,6 +87,7 @@ impl AccountView {
             account_root: native.as_ref().map(|_| client.account_index().map(|index| index.root().to_path_buf())).transpose()?,
             native,
             connection: account.connection.clone(),
+            mobile_primary_allowed: crate::custody::mobile_primary_allowed(&state.config),
             principal: account.gateway_config.principal_id.clone(),
             anchor: account.principal_commitment.clone(),
             status,
@@ -225,6 +227,11 @@ fn native_status(
             &client.account_db()?.local_account_id,
             now,
         )?;
+        crate::custody::AccountDeleteCapabilities::for_account(
+            &native,
+            view.mobile_primary_allowed,
+        )
+        .write_into(status);
         if let Some(custodian) = native.custodian_account_id() {
             status["custodian_account_id"] = serde_json::Value::from(custodian);
         }
@@ -370,19 +377,19 @@ fn verification(
     request: &LocalBusFrame,
 ) -> Result<Value, SdkError> {
     let body: LocalBusContactSafetyRequest = serde_json::from_value(request.body.clone())?;
+    let commitment =
+        client.resolve_contact_verification_commitment(&body.contact_identity_commitment)?;
     if let Some(connection) = &view.connection {
-        connection.refresh_contact_safety(&body.contact_identity_commitment);
+        connection.refresh_contact_safety(&commitment);
     }
-    let compared = crate::client::contact_verification_cas::compared_safety_json(
-        client,
-        &body.contact_identity_commitment,
-    )?;
-    let stored = client.contact_verification_status(&body.contact_identity_commitment)?;
+    let compared =
+        crate::client::contact_verification_cas::compared_safety_json(client, &commitment)?;
+    let stored = client.contact_verification_status(&commitment)?;
     let state = compared.get("verification_state").cloned().ok_or_else(|| {
         SdkError::LocalBus("contact safety snapshot missing verification_state".into())
     })?;
     let mut value = json!({
-        "contact_identity_commitment": body.contact_identity_commitment,
+        "contact_identity_commitment": commitment,
         "verification_state": state,
         "stored_verification_state": stored.as_ref().map_or("unverified", |record| record.verification_state.as_str()),
         "verified_at": stored.as_ref().map(|record| record.verified_at),
@@ -395,12 +402,7 @@ fn verification(
     }
     let verified =
         stored.as_ref().is_some_and(|record| record.verification_state.as_str() == "verified");
-    crate::client::trust_pins::apply_identity(
-        &mut value,
-        client,
-        Some(&body.contact_identity_commitment),
-        verified,
-    )?;
+    crate::client::trust_pins::apply_identity(&mut value, client, Some(&commitment), verified)?;
     Ok(value)
 }
 

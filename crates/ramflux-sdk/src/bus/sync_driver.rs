@@ -629,6 +629,9 @@ fn hold_receive_error(
         return Ok(None);
     }
     let error = contact_capacity_refusal(error);
+    if matches!(error, SdkError::PairingCode("Busy")) {
+        return Err(error);
+    }
     if matches!(error, SdkError::PairingCode("HeadChanged")) {
         return park_head_changed(account, engine, entry, key, &error, context.now);
     }
@@ -931,7 +934,8 @@ pub(crate) fn inbound_failure_kind(error: &SdkError) -> &'static str {
         SdkError::InboundPending(_)
         | SdkError::ReceiveSnapshotChanged
         | SdkError::SenderManifestRequired { .. }
-        | SdkError::FreshHeadRequired { .. } => "InboundPending",
+        | SdkError::FreshHeadRequired { .. }
+        | SdkError::PairingCode("PublicationPending") => "InboundPending",
         SdkError::InboundRejected(_) => "InboundRejected",
         source => local_bus_error_code(source),
     }

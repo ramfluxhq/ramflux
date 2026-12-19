@@ -368,7 +368,7 @@ impl RamfluxClient {
                         }
                     };
                     let bytes: usize = bodies.iter().map(Vec::len).sum();
-                    if size.saturating_add(bytes) > 4 * 1024 * 1024
+                    if size.saturating_add(bytes) > 8 * 1024 * 1024
                         || packets.len().saturating_add(bodies.len()) > 100
                     {
                         self.record_task_history_skip(&cursor, "task_export_page_budget")?;
@@ -430,7 +430,7 @@ impl RamfluxClient {
         &self,
         packets: &[TaskOwnPacket],
     ) -> Result<(), SdkError> {
-        if packets.len() > 100 || serde_json::to_vec(packets)?.len() > 4 * 1024 * 1024 {
+        if packets.len() > 100 || serde_json::to_vec(packets)?.len() > 12 * 1024 * 1024 {
             self.record_task_history_skip("task_import", "task_snapshot_budget_exceeded")?;
             return Ok(());
         }

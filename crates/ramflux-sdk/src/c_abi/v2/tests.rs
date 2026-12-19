@@ -4,7 +4,7 @@
 use super::runtime::{Client, Command};
 use super::state::{self, MAX_FRAME_BYTES, MAX_OPERATIONS, Operation};
 use super::*;
-use crate::c_abi::RamfluxBuffer;
+use crate::c_abi::{RamfluxBuffer, RamfluxErrorCode};
 use crate::{LocalBusConfig, LocalBusFrame};
 use serde_json::Value;
 use serde_json::json;
@@ -1008,6 +1008,138 @@ fn local_search_is_refused_before_native_supervisor_admission() {
         0,
         "refused search must leave the real supervisor usable"
     );
+}
+
+#[test]
+fn network_changed_c_abi_advances_generation_and_validates_inputs() {
+    use crate::{ConnectionRace, NetworkChangeKind, NetworkKey};
+    assert_eq!(ConnectionRace::default(), ConnectionRace::Raced, "Auto must default to Raced");
+    let mut negotiated_buf = std::ptr::null_mut();
+    assert_eq!(ramflux_v2_negotiate(2, 3, &raw mut negotiated_buf), 0, "negotiate minor 3");
+    let negotiated = take_buffer(negotiated_buf);
+    assert_eq!(negotiated["abi_minor"], 3);
+    assert!(
+        negotiated["methods"]
+            .as_array()
+            .expect("test: methods")
+            .iter()
+            .any(|name| name == "network.changed"),
+        "network.changed must be advertised in v2 inventory"
+    );
+
+    let fixture = Fixture::open();
+    let monitor = super::exports::test_network_monitor(fixture.handle);
+    assert_eq!(monitor.snapshot().generation, 0);
+
+    let empty: &[u8] = &[];
+    for (expected_gen, kind, label, expected) in [
+        (
+            1_u64,
+            RAMFLUX_V2_NETWORK_CHANGED,
+            b"wifi:home".as_slice(),
+            NetworkChangeKind::Changed(NetworkKey::from_host_label(b"wifi:home")),
+        ),
+        (2, RAMFLUX_V2_NETWORK_LOST, empty, NetworkChangeKind::Lost),
+        (
+            3,
+            RAMFLUX_V2_NETWORK_AVAILABLE,
+            empty,
+            NetworkChangeKind::Available(NetworkKey::unknown()),
+        ),
+    ] {
+        let ptr = if label.is_empty() { std::ptr::null() } else { label.as_ptr() };
+        assert_eq!(ramflux_v2_network_changed(fixture.handle, kind, ptr, label.len()), 0);
+        let snap = monitor.snapshot();
+        assert_eq!(snap.generation, expected_gen);
+        assert_eq!(snap.kind, expected);
+    }
+
+    let oversized = vec![b'x'; RAMFLUX_V2_NETWORK_MAX_LABEL_BYTES + 1];
+    for (handle, kind, ptr, len) in [
+        (fixture.handle, 99, std::ptr::null(), 0),
+        (fixture.handle, RAMFLUX_V2_NETWORK_AVAILABLE, oversized.as_ptr(), oversized.len()),
+        (fixture.handle, RAMFLUX_V2_NETWORK_AVAILABLE, std::ptr::null(), 3),
+        (u64::MAX, RAMFLUX_V2_NETWORK_LOST, std::ptr::null(), 0),
+    ] {
+        assert_eq!(
+            ramflux_v2_network_changed(handle, kind, ptr, len),
+            RamfluxErrorCode::InvalidArgument as i32
+        );
+    }
+    assert_eq!(monitor.snapshot().generation, 3, "invalid calls cannot advance generation");
+
+    assert_eq!(ramflux_v2_client_suspend(fixture.handle), 0);
+    let resumed = b"wifi:resumed";
+    let status = ramflux_v2_network_changed(
+        fixture.handle,
+        RAMFLUX_V2_NETWORK_AVAILABLE,
+        resumed.as_ptr(),
+        resumed.len(),
+    );
+    assert_eq!(status, 0, "network_changed stays valid while suspended");
+    assert_eq!(monitor.snapshot().generation, 4);
+    assert_eq!(ramflux_v2_client_resume(fixture.handle), 0);
+
+    let shared = super::exports::test_shared(fixture.handle);
+    shared.closed.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        ramflux_v2_network_changed(fixture.handle, RAMFLUX_V2_NETWORK_LOST, std::ptr::null(), 0),
+        RamfluxV2Status::Closed as i32
+    );
+    shared.closed.store(false, std::sync::atomic::Ordering::Release);
+}
+
+#[test]
+fn network_changed_local_bus_advances_generation_and_rejects_malformed_bodies() {
+    use crate::{NetworkChangeKind, NetworkKey};
+    let fixture = Fixture::open();
+    let monitor = super::exports::test_network_monitor(fixture.handle);
+    assert_eq!(monitor.snapshot().generation, 0);
+
+    let changed = fixture.result(fixture.submit_body(
+        "network.changed",
+        &json!({"kind": "changed", "network_label": "cell:lte"}),
+        deadline(),
+    ));
+    assert_eq!(changed["code"], 0);
+    assert_eq!(changed["response"]["body"]["generation"], 1);
+    assert_eq!(
+        monitor.snapshot().kind,
+        NetworkChangeKind::Changed(NetworkKey::from_host_label(b"cell:lte"))
+    );
+
+    let camel = fixture.result(fixture.submit_body(
+        "network.changed",
+        &json!({"kind": "available", "networkLabel": "wifi:work"}),
+        deadline(),
+    ));
+    assert_eq!(camel["code"], 0);
+    assert_eq!(camel["response"]["body"]["generation"], 2);
+    assert_eq!(
+        monitor.snapshot().kind,
+        NetworkChangeKind::Available(NetworkKey::from_host_label(b"wifi:work"))
+    );
+
+    let lost = fixture.result(fixture.submit_body(
+        "network.changed",
+        &json!({"kind": "lost"}),
+        deadline(),
+    ));
+    assert_eq!(lost["code"], 0);
+    assert_eq!(lost["response"]["body"]["generation"], 3);
+    assert_eq!(monitor.snapshot().kind, NetworkChangeKind::Lost);
+
+    for bad_body in [
+        json!({"kind": "bogus"}),
+        json!({"kind": "lost", "extra": 1}),
+        json!({"kind": "available", "network_label": "a".repeat(257)}),
+        json!({"kind": "available", "network_label": 42}),
+        json!(["available"]),
+    ] {
+        let refused = fixture.result(fixture.submit_body("network.changed", &bad_body, deadline()));
+        assert_ne!(refused["code"], 0, "invalid network.changed body must fail: {bad_body}");
+    }
+    assert_eq!(monitor.snapshot().generation, 3, "rejected bus requests leave generation intact");
 }
 
 /// Test data roots must be private (0700) whatever the runner's umask; the

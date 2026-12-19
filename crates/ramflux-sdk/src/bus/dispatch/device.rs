@@ -40,6 +40,7 @@ pub(crate) async fn dispatch_device_bus_request(
         "device.pair.compare" => dispatch_sas_compare(request, state).await,
         "device.pair.begin"
         | "device.pair.join"
+        | "device.pair.join_qr.accept"
         | "device.pair.confirm"
         | "device.pair.approve"
         | "device.pair.cancel"

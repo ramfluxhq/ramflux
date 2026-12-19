@@ -162,9 +162,7 @@ fn custodian_change_fences_native_participant_owner_during_lookup() -> TestResul
     system.route(&participant, "participant-token", now)?;
     let body = ramflux_protocol::WakeV2 {
         version: 2,
-        signing_key_id: ramflux_protocol::encode_base64url(
-            participant.branch.signing_key.verifying_key().to_bytes(),
-        ),
+        signing_key_id: ramflux_crypto::public_key_base64url_from_seed(&[81; 32]),
         signature_alg: ramflux_protocol::WakeSignatureAlg::Ed25519,
         audience: ramflux_protocol::NOTIFY_WAKE_AUDIENCE.into(),
         action: ramflux_protocol::WakeAction::Enqueue,
@@ -177,9 +175,9 @@ fn custodian_change_fences_native_participant_owner_during_lookup() -> TestResul
         expires_at: now + 60,
         call_intent_digest: None,
     };
-    let signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
         &ramflux_protocol::wake_signing_bytes(&body)?,
-        &participant.branch,
+        [81; 32],
     );
     let signed = ramflux_protocol::SignedWakeV2 { body, signature };
     system.notify.claim_signed_wake(&signed, now + 60)?;
@@ -309,9 +307,9 @@ fn restarted_notify_refuses_preboot_call_even_with_new_wake_identity() -> TestRe
     };
     let system = NativeScenario::new(temp.path())?;
     signed.body.wake_id = ramflux_protocol::encode_base64url([74; 16]);
-    signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+    signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
         &ramflux_protocol::wake_signing_bytes(&signed.body)?,
-        &caller.branch,
+        [73; 32],
     );
     assert!(
         system.notify.claim_signed_wake(&signed, signed.body.expires_at).is_err(),
@@ -343,9 +341,9 @@ fn restarted_notify_refuses_preboot_call_even_with_new_wake_identity() -> TestRe
         &target.target,
         &signed.body.wake_id,
     )?;
-    signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+    signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
         &ramflux_protocol::wake_signing_bytes(&signed.body)?,
-        &caller.branch,
+        [73; 32],
     );
     assert!(
         system.notify.claim_signed_wake(&signed, signed.body.expires_at)?.is_some(),
@@ -422,6 +420,118 @@ fn native_gateway_accepts_maximum_invite_and_refuses_one_extra_byte() -> TestRes
     assert!(
         matches!(result, Err(crate::NodeCoreError::PayloadTooLarge)),
         "gateway failed to enforce the original invite byte ceiling: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn owner_terminal_permitted_distinguishes_already_terminal_from_refused() -> TestResult {
+    let temp = tempfile::TempDir::new()?;
+    let system = NativeScenario::new(temp.path())?;
+    let now = crate::now_unix_seconds();
+    let caller = NativeDevice::new("caller.example", 10, now)?;
+    let target = NativeDevice::new("callee.example", 30, now)?;
+    system.publish(&caller, now)?;
+    system.publish(&target, now)?;
+
+    let start = caller.call_start(&target, "terminal-race-invite", 9, now)?;
+    let digest = ramflux_protocol::call_intent_digest(&start)?;
+    system.gateway.admit_verified_call_intent(&crate::CallIntentAdmission {
+        signed: &start,
+        start_digest: &digest,
+        envelope_id: "terminal-race-invite",
+        source_identity: &caller.target,
+        source_epoch: 1,
+        encrypted_invite: b"encrypted invite",
+    })?;
+
+    let caller_lookup = crate::WakeOwnerLookup {
+        owner_device: &caller.target,
+        owner_epoch: 1,
+        wake_id: None,
+        call_ref: Some(&start.body.call_ref),
+        now,
+    };
+    assert_eq!(
+        system.gateway.owner_terminal_permitted(&caller_lookup, None)?,
+        Some(()),
+        "open unexpired call must permit non-terminal control"
+    );
+
+    let illegal_answer = system.gateway.owner_terminal_permitted(&caller_lookup, Some("answer"));
+    assert!(
+        matches!(
+            illegal_answer,
+            Err(crate::NodeCoreError::InvalidConfiguration(ref msg)) if msg == "call resolution refused"
+        ),
+        "caller attempting answer must return 'call resolution refused', got {illegal_answer:?}"
+    );
+
+    system.gateway.apply_owner_terminal(&caller_lookup, "end")?;
+    let after_end = system.gateway.owner_terminal_permitted(&caller_lookup, None);
+    assert!(
+        matches!(
+            after_end,
+            Err(crate::NodeCoreError::InvalidConfiguration(ref msg))
+                if msg == crate::CALL_ALREADY_TERMINAL_REASON
+        ),
+        "non-terminal control after Ended must return CALL_ALREADY_TERMINAL_REASON, got {after_end:?}"
+    );
+
+    // Rejected state also returns CALL_ALREADY_TERMINAL_REASON.
+    let reject_start = caller.call_start(&target, "terminal-race-reject", 10, now)?;
+    let reject_digest = ramflux_protocol::call_intent_digest(&reject_start)?;
+    system.gateway.admit_verified_call_intent(&crate::CallIntentAdmission {
+        signed: &reject_start,
+        start_digest: &reject_digest,
+        envelope_id: "terminal-race-reject",
+        source_identity: &caller.target,
+        source_epoch: 1,
+        encrypted_invite: b"encrypted invite",
+    })?;
+    let target_lookup = crate::WakeOwnerLookup {
+        owner_device: &target.target,
+        owner_epoch: 1,
+        wake_id: None,
+        call_ref: Some(&reject_start.body.call_ref),
+        now,
+    };
+    system.gateway.apply_owner_terminal(&target_lookup, "reject")?;
+    let after_reject = system.gateway.owner_terminal_permitted(&target_lookup, None);
+    assert!(
+        matches!(
+            after_reject,
+            Err(crate::NodeCoreError::InvalidConfiguration(ref msg))
+                if msg == crate::CALL_ALREADY_TERMINAL_REASON
+        ),
+        "non-terminal control after Rejected must return CALL_ALREADY_TERMINAL_REASON, got {after_reject:?}"
+    );
+
+    // Expired Open state must still return "call resolution refused".
+    let open_start = caller.call_start(&target, "terminal-race-expired", 11, now)?;
+    let open_digest = ramflux_protocol::call_intent_digest(&open_start)?;
+    system.gateway.admit_verified_call_intent(&crate::CallIntentAdmission {
+        signed: &open_start,
+        start_digest: &open_digest,
+        envelope_id: "terminal-race-expired",
+        source_identity: &caller.target,
+        source_epoch: 1,
+        encrypted_invite: b"encrypted invite",
+    })?;
+    let expired_lookup = crate::WakeOwnerLookup {
+        owner_device: &caller.target,
+        owner_epoch: 1,
+        wake_id: None,
+        call_ref: Some(&open_start.body.call_ref),
+        now: open_start.body.expires_at,
+    };
+    let expired_res = system.gateway.owner_terminal_permitted(&expired_lookup, None);
+    assert!(
+        matches!(
+            expired_res,
+            Err(crate::NodeCoreError::InvalidConfiguration(ref msg)) if msg == "call resolution refused"
+        ),
+        "expired Open call must still return 'call resolution refused', got {expired_res:?}"
     );
     Ok(())
 }

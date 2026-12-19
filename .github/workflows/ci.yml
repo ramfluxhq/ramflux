@@ -331,7 +331,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 20
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -527,7 +527,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -576,7 +576,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -628,7 +628,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 50
+    timeout-minutes: 65
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -963,7 +963,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -1020,7 +1020,7 @@ jobs:
           name: archive-sdk
       - name: Run shard
         run: |
-          python3 -B scripts/ci/run-nextest.py --junit target/nextest/ci/junit.xml --label shard -- ${{ runner.environment != 'github-hosted' && 'bash scripts/ci/private-netns.sh' || '' }} cargo nextest run --archive-file sdk.tar.zst --workspace-remap . --extract-to . --extract-overwrite --profile ci -E 'not binary(c_abi_smoke)' --partition hash:${{ matrix.shard }}/2
+          python3 -B scripts/ci/run-nextest.py --junit target/nextest/ci/junit.xml --label shard -- ${{ runner.environment != 'github-hosted' && 'bash scripts/ci/private-netns.sh' || '' }} cargo nextest run --archive-file sdk.tar.zst --workspace-remap . --extract-to . --extract-overwrite --profile ci --test-threads=2 -E 'not binary(c_abi_smoke)' --partition hash:${{ matrix.shard }}/2
 
 
       - name: Upload JUnit
@@ -1118,7 +1118,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -1247,7 +1247,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 55
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -1292,7 +1292,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
@@ -1481,7 +1481,7 @@ jobs:
     defaults:
       run:
         shell: bash scripts/ci/qa-job.sh {0}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22

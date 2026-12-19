@@ -659,6 +659,24 @@ impl RamfluxClient {
         Ok(Some(value))
     }
 
+    pub(crate) fn has_in_process_media_work(&self) -> bool {
+        if self.media_reservation.borrow().is_some()
+            || self.voice_calls.values().any(|call| call.row.state != "ended")
+        {
+            return true;
+        }
+        let Some(owned) = self.in_process_media.as_deref() else {
+            return false;
+        };
+        let snapshot = owned.snapshot();
+        if !snapshot.gate.retired {
+            return true;
+        }
+        let seq = self.voice_calls.get(&owned.receipt.call_id).map_or(0, |call| call.row.seq);
+        let current = media_view(&snapshot, owned.token(), seq, owned.host_state());
+        owned.journal_due(&control_part(&current), &content_part(&current), STATS_INTERVAL)
+    }
+
     pub(crate) fn reconcile_in_process_media(&self) -> Result<(), SdkError> {
         if let Some(owned) = &self.in_process_media {
             self.reconcile_owned_media(owned);

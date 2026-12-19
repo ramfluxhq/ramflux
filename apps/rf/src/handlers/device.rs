@@ -6,6 +6,14 @@
 use super::*;
 
 pub(crate) async fn handle_device(socket: PathBuf, command: DeviceCommand) -> Result<(), RfError> {
+    if let DeviceAction::UnlinkSelf(unlink) = &command.action {
+        #[cfg(feature = "itest-memory-vault")]
+        if unlink.itest_noninteractive {
+            crate::cli::require_itest_noninteractive()?;
+            return super::account_ceremony::send_unlink_self_frame(&socket, unlink).await;
+        }
+        return super::account_ceremony::unlink_self(&socket, unlink).await;
+    }
     let mut bus = LocalBusClient::connect(socket).await?;
     match command.action {
         DeviceAction::Refresh(refresh) => print_json(
@@ -70,6 +78,9 @@ pub(crate) async fn handle_device(socket: PathBuf, command: DeviceCommand) -> Re
             )
             .await?,
         ),
+        DeviceAction::UnlinkSelf(_) => {
+            Err(RfError::Message("device.unlink_self requires terminal confirmation.".into()))
+        }
     }
 }
 

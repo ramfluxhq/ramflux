@@ -4,6 +4,7 @@
 //! Full-profile SAS bootstrap: local grant validation precedes the real branch signer.
 use super::{PairingNative, transport::wire};
 use crate::SdkError;
+use ramflux_crypto::custody::verify_hybrid_signature;
 use ramflux_crypto::custody::{
     VerifiedNodeRecord,
     pairing::{
@@ -11,7 +12,6 @@ use ramflux_crypto::custody::{
         verify_full_grant_offer,
     },
 };
-use ramflux_crypto::verify_canonical_signature;
 use ramflux_protocol::{
     custody::{
         Envelope,
@@ -139,8 +139,12 @@ impl FullBootstrap {
             issuer_seq: self.context.initiator.common.issuer_seq,
             transcript_hash: encode_base64url(self.channel.transcript_hash()),
             grant,
-            source_signature: encode_base64url([0; 64]),
-            destination_signature: encode_base64url([0; 64]),
+            source_signature: encode_base64url(
+                [0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES],
+            ),
+            destination_signature: encode_base64url(
+                [0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES],
+            ),
         };
         request
             .bind_transcript(&self.context, &encode_base64url(self.channel.transcript_hash()))
@@ -190,7 +194,7 @@ impl FullBootstrap {
             context: &self.context,
             role: "initiator",
         })?;
-        verify_canonical_signature(
+        verify_hybrid_signature(
             &request.signing_bytes("initiator").map_err(|error| wire(&error))?,
             &request.source_signature,
             &self.context.initiator.branch_key,
@@ -258,7 +262,7 @@ impl FullBootstrap {
                     context: &self.context,
                     role: "responder",
                 })?;
-                verify_canonical_signature(
+                verify_hybrid_signature(
                     &request.signing_bytes("responder").map_err(|error| wire(&error))?,
                     &request.destination_signature,
                     &self.context.responder.branch_key,
@@ -274,7 +278,7 @@ impl FullBootstrap {
             }
             (PairingRole::Initiator, Phase::Signed, FullSasControl::GrantSigned(signed)) => {
                 let request = self.request.as_mut().ok_or(SdkError::PairingCode("WrongContext"))?;
-                verify_canonical_signature(
+                verify_hybrid_signature(
                     &request.signing_bytes("responder").map_err(|error| wire(&error))?,
                     &signed.destination_signature,
                     &self.context.responder.branch_key,

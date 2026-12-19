@@ -391,11 +391,7 @@ impl BornAccount {
             device_id: device.device_id.clone(),
             device_epoch: device.device_epoch,
         };
-        if branch.signing.signing_key.verifying_key()
-            != ramflux_crypto::verifying_key_from_base64url(
-                &certificate.body.branch_signing_public_key,
-            )?
-        {
+        if branch.signing.hybrid_public_key()? != certificate.body.branch_signing_public_key {
             return Err(invalid());
         }
         let previous_sequence = self
@@ -423,7 +419,7 @@ impl BornAccount {
             ramflux_protocol::domain::CUSTODY_MESSAGE_LAYER_DECLARATION,
             &signed.declaration,
         )?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &body_bytes,
             &signed.branch_signature,
             &certificate.body.branch_signing_public_key,
@@ -570,9 +566,7 @@ impl BornAccount {
             &self.record().body.principal_id,
             reference,
         )?;
-        if ramflux_protocol::encode_base64url(
-            credentials.signing.signing_key.verifying_key().to_bytes(),
-        ) != certificate.body.branch_signing_public_key
+        if credentials.signing.hybrid_public_key()? != certificate.body.branch_signing_public_key
             || ramflux_protocol::encode_base64url(credentials.agreement.public)
                 != certificate.body.agreement_identity_public_key
         {
@@ -652,7 +646,7 @@ impl BornAccount {
         canonical_body: &[u8],
     ) -> Result<String, SdkError> {
         let lease = self.primary_lease(vault, self.hosts_agent_locally()?)?;
-        Ok(lease.sign_avatar_author(canonical_body))
+        Ok(lease.sign_avatar_author(canonical_body)?)
     }
 
     pub(crate) fn sign_contact_card(
@@ -898,9 +892,12 @@ impl BornAccount {
         self.summary_at(super::capacity_hint::unix_now())
     }
     pub(crate) fn summary_at(&self, now: u64) -> serde_json::Value {
-        serde_json::json!({"local_account_id":self.local_account_id(),"principal_id":self.stored.record.body.principal_id,
+        let mut value = serde_json::json!({"local_account_id":self.local_account_id(),"principal_id":self.stored.record.body.principal_id,
             "account_anchor":self.stored.record.body.account_anchor,"kind":self.stored.record.body.principal_kind,"display_name":self.stored.record.body.profile.display_name,
-            "state":self.state(),"networking_reason":self.networking_view(now),"authority_blocked":self.authority_blocked,"custody_v3_observed":true,"vault_class":self.stored.vault_class,"custodian_account_id":self.stored.custodian_account_id})
+            "state":self.state(),"networking_reason":self.networking_view(now),"authority_blocked":self.authority_blocked,"custody_v3_observed":true,"vault_class":self.stored.vault_class,"custodian_account_id":self.stored.custodian_account_id});
+        super::AccountDeleteCapabilities::for_account(self, super::mobile_primary_build_allowed())
+            .write_into(&mut value);
+        value
     }
 }
 fn directory(root: &Path, id: &str) -> Result<PathBuf, SdkError> {
@@ -1739,9 +1736,7 @@ impl BornAccount {
             &self.record().body.principal_id,
             &reference,
         )?;
-        if ramflux_protocol::encode_base64url(
-            credentials.signing.signing_key.verifying_key().to_bytes(),
-        ) != cert.branch_signing_public_key
+        if credentials.signing.hybrid_public_key()? != cert.branch_signing_public_key
             || ramflux_protocol::encode_base64url(credentials.agreement.public)
                 != cert.agreement_identity_public_key
         {

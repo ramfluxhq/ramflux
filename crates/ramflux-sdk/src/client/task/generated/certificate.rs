@@ -87,7 +87,7 @@ impl RamfluxClient {
             .map_err(|_| invalid("invalid generated task certificate"))?;
         native_certificate(&generated)?;
         let public = self.task_signer_key(&generated.assignee, &generated.issuer_device)?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &transcript(&generated)?,
             &generated.signature,
             &public,

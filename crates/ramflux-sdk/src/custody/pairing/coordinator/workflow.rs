@@ -5,8 +5,7 @@
 
 use super::{
     ApprovalState, Arc, Close, DeviceRef, PairingActor, PairingRole, PairingWire, RelayFrame,
-    SasHold, SdkError, Zeroize, decode_base64url, encode_base64url, verify_canonical_signature,
-    wire,
+    SasHold, SdkError, Zeroize, decode_base64url, encode_base64url, wire,
 };
 use crate::custody::pairing::{LocalPairingParticipant, ParticipantContext};
 use ramflux_protocol::custody::object_hash;
@@ -15,17 +14,22 @@ use ramflux_protocol::custody::pairing::channel::{Channel, ChannelContext, Paylo
 impl PairingActor {
     pub(super) async fn refresh_generation(&mut self) -> Result<(), SdkError> {
         if let Some(participant) = self.participant.clone() {
+            let recover_idle = self.ceremony.as_ref().is_none_or(|c| super::terminal(&c.phase))
+                && self.tail_jobs.is_empty()
+                && self.recovered_installation.is_none()
+                && self.recovered_tail_status.is_none();
             let runtime = self.full_runtime.clone();
             if let Some(writer) = &self.local_writer {
-                let generation =
-                    writer.request(move |db| participant.next_generation_in(db)).await?;
+                let generation = writer
+                    .request(move |db| participant.prepare_next_generation_in(db, recover_idle))
+                    .await?;
                 self.actor_generation = self.actor_generation.max(generation);
                 return Ok(());
             }
             self.actor_generation = self.actor_generation.max(
                 block(self.full_runtime.clone(), move || {
                     let _local = runtime.local_work()?;
-                    let generation = participant.next_generation()?;
+                    let generation = participant.prepare_next_generation(recover_idle)?;
                     runtime.require_live()?;
                     Ok(generation)
                 })
@@ -205,7 +209,7 @@ impl PairingActor {
         match channel.payload {
             Payload::Enrollment { proposal } => {
                 let body = &proposal.body;
-                verify_canonical_signature(
+                ramflux_crypto::custody::verify_hybrid_signature(
                     &ramflux_protocol::custody::signing_bytes(&body.schema, body)?,
                     &proposal.signature,
                     &body.branch_signing_key,
@@ -243,23 +247,14 @@ impl PairingActor {
                 }
             }
             Payload::Published { operation_id, record_hash, device_set_epoch, recipient_ref } => {
-                let context = self.participant_context()?;
-                let hash = record_hash.clone();
-                block(self.full_runtime.clone(), move || {
-                    participant.install_enrollment(&context, &hash, device_set_epoch)
-                })
-                .await?;
-                self.with_ceremony_mut(|c| {
-                    c.phase = "locally_installed".into();
-                    c.record_hash = Some(record_hash.clone());
-                    c.record_epoch = Some(device_set_epoch);
-                    Ok(())
-                })?;
-                self.queue_channel(Payload::Installed {
+                self.apply_published(
+                    participant,
                     operation_id,
                     record_hash,
+                    device_set_epoch,
                     recipient_ref,
-                })?;
+                )
+                .await?;
             }
             Payload::Installed { operation_id, record_hash, .. } => {
                 let op = operation_id.clone();
@@ -300,6 +295,29 @@ impl PairingActor {
             _ => return Err(SdkError::PairingCode("WrongContext")),
         }
         Ok(())
+    }
+
+    async fn apply_published(
+        &mut self,
+        participant: Arc<LocalPairingParticipant>,
+        operation_id: String,
+        record_hash: String,
+        device_set_epoch: u64,
+        recipient_ref: DeviceRef,
+    ) -> Result<(), SdkError> {
+        let context = self.participant_context()?;
+        let hash = record_hash.clone();
+        block(self.full_runtime.clone(), move || {
+            participant.install_enrollment(&context, &hash, device_set_epoch)
+        })
+        .await?;
+        self.with_ceremony_mut(|c| {
+            c.phase = "locally_installed".into();
+            c.record_hash = Some(record_hash.clone());
+            c.record_epoch = Some(device_set_epoch);
+            Ok(())
+        })?;
+        self.queue_channel(Payload::Installed { operation_id, record_hash, recipient_ref })
     }
 
     pub(super) async fn publish_workflow(&mut self) -> Result<(), SdkError> {

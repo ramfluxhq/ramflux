@@ -17,7 +17,8 @@ pub(super) fn native(principal: &str, seed: u8) -> TestResult<crate::CustodyPubl
 fn native_at(principal: &str, seed: u8, now: u64) -> TestResult<crate::CustodyPublication> {
     let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[seed; 32])?)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
-    let branch = ramflux_crypto::create_device_branch(principal, "primary", 1, [seed + 2; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
     let agreement = ramflux_crypto::X25519KeyPair::from_seed([seed + 3; 32]);
     let record = create_genesis(
         &master,
@@ -41,7 +42,8 @@ fn native_with_message_layer(
     now: u64,
 ) -> TestResult<(crate::CustodyPublication, ramflux_protocol::custody::SignedLayerDeclaration)> {
     let mut publication = native_at(principal, seed, now)?;
-    let branch = ramflux_crypto::create_device_branch(principal, "primary", 1, [seed + 2; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
     let declaration = ramflux_protocol::custody::LayerDeclaration {
         device: ramflux_protocol::custody::DeviceRef {
             account_anchor: publication.record.body.account_anchor.clone(),
@@ -59,10 +61,7 @@ fn native_with_message_layer(
     )?;
     let signed = ramflux_protocol::custody::SignedLayerDeclaration {
         declaration,
-        branch_signature: ramflux_crypto::sign_canonical_bytes_with_device_branch(
-            &declaration_bytes,
-            &branch,
-        ),
+        branch_signature: branch.sign_hybrid(&declaration_bytes)?,
     };
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
     let mut body = publication.record.body.clone();
@@ -348,11 +347,13 @@ fn custody_ordinary_directory_uses_native_authority_and_current_signed_prekeys()
     let path = temp_store_path("custody-ordinary-directory")?;
     let now = crate::now_unix_seconds();
     let (publication, signed_declaration) = native_with_message_layer("ordinary-alice", 10, now)?;
-    let branch = ramflux_crypto::create_device_branch("ordinary-alice", "primary", 1, [12; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("ordinary-alice", "primary", 1, [12; 32]);
     let agreement = ramflux_crypto::X25519KeyPair::from_seed([13; 32]);
     let signed = ramflux_crypto::X25519KeyPair::from_seed([99; 32]);
-    let bundle =
-        ramflux_crypto::create_prekey_bundle(&branch, &agreement, "signed-1", &signed, None, None)?;
+    let bundle = ramflux_crypto::create_custody_prekey_bundle(
+        &branch, &agreement, "signed-1", &signed, None, None,
+    )?;
     let address =
         ramflux_protocol::qualified_device_id(&publication.record.body.account_anchor, "primary")?;
     {
@@ -364,16 +365,16 @@ fn custody_ordinary_directory_uses_native_authority_and_current_signed_prekeys()
             .message_layer
             .as_mut()
             .ok_or("layer declaration")?
-            .branch_signature = ramflux_protocol::encode_base64url([0; 64]);
+            .branch_signature = ramflux_protocol::encode_base64url(
+            [0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES],
+        );
         invalid.record.body.section_hashes =
             ramflux_protocol::custody::section_hashes(&invalid.record.body)?;
-        invalid.record.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-            &ramflux_protocol::custody::signing_bytes(
+        invalid.record.signature = ramflux_crypto::custody::HybridSigningKey::from_seed(&[11; 32])?
+            .try_sign_base64url(&ramflux_protocol::custody::signing_bytes(
                 ramflux_protocol::domain::SIGNED_DEVICE_SET_V3,
                 &invalid.record.body,
-            )?,
-            [11; 32],
-        );
+            )?)?;
         assert!(matches!(
             router.publish_custody_record(&invalid, now, &store),
             Err(NodeCoreError::ItestHttp(reason))
@@ -451,8 +452,12 @@ fn native_registered_envelope_uses_current_custody_without_a_legacy_device_set()
     let router = RouterCore::new();
     store.bootstrap_router(&router)?;
     router.publish_custody_record(&publication, now, &store)?;
-    let branch =
-        ramflux_crypto::create_device_branch("native-envelope-alice", "primary", 1, [seed + 2; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(
+        "native-envelope-alice",
+        "primary",
+        1,
+        [seed + 2; 32],
+    );
     let mut envelope =
         envelope("native-envelope", "recipient", ramflux_protocol::DeliveryClass::Message);
     envelope.source_principal_id = branch.principal_id.clone();
@@ -510,8 +515,12 @@ fn forwarded_unregistered_at_b_v3_sender_is_admitted_via_native_foreign_authorit
     let b = RouterCore::new();
     b_store.bootstrap_router(&b)?;
     a.publish_custody_record(&publication, now, &a_store)?;
-    let branch =
-        ramflux_crypto::create_device_branch("foreign-native-sender", "primary", 1, [seed + 2; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(
+        "foreign-native-sender",
+        "primary",
+        1,
+        [seed + 2; 32],
+    );
     let mut message =
         envelope("native-forward", "recipient", ramflux_protocol::DeliveryClass::Message);
     message.source_principal_id = branch.principal_id.clone();
@@ -575,8 +584,12 @@ fn forwarded_evidence_with_newer_revocation_or_fork_floor_persists_floor_and_ref
     let b = RouterCore::new();
     b_store.bootstrap_router(&b)?;
     a.publish_custody_record(&publication, now, &a_store)?;
-    let branch =
-        ramflux_crypto::create_device_branch("forwarded-floors", "primary", 1, [seed + 2; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(
+        "forwarded-floors",
+        "primary",
+        1,
+        [seed + 2; 32],
+    );
     let mut message =
         envelope("native-floors", "recipient", ramflux_protocol::DeliveryClass::Message);
     message.source_principal_id = branch.principal_id.clone();

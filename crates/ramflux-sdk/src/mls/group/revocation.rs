@@ -60,12 +60,14 @@ fn removal_check(client: &RamfluxClient) -> Option<()> {
     };
     let now = crate::custody::network_now().ok()?;
     let cert = authority.authorize(&reference, "group", now).ok()?;
-    let key = host::b64_fixed::<32>(&cert.branch_signing_public_key).ok()?;
-    (branch.device_id == own.device_id() && key == branch.signing_key.verifying_key().to_bytes())
+    let branch_pk = branch.hybrid_public_key().ok()?;
+    (branch.device_id == own.device_id() && cert.branch_signing_public_key == branch_pk)
         .then_some(())
 }
 
-fn credential_binding(credential: &[u8]) -> Result<(DeviceRef, [u8; 32]), SdkError> {
+fn credential_binding(
+    credential: &[u8],
+) -> Result<(DeviceRef, Box<[u8; ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES]>), SdkError> {
     let mut dec = LgReader::new(credential);
     if dec.u8().map_err(|error| host::fail("bad_request", error.to_string()))?
         != ramflux_mls::CREDENTIAL_VERSION
@@ -84,8 +86,12 @@ fn credential_binding(credential: &[u8]) -> Result<(DeviceRef, [u8; 32]), SdkErr
         device_epoch: dec.u64().map_err(|error| host::fail("bad_request", error.to_string()))?,
     };
     let _set_epoch = dec.u64().map_err(|error| host::fail("bad_request", error.to_string()))?;
-    let pk = host::read_fixed::<32>(&mut dec)?;
-    let _signature = host::read_fixed::<64>(&mut dec)?;
+    let pk = Box::new(host::read_fixed::<{ ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES }>(
+        &mut dec,
+    )?);
+    let _signature = Box::new(host::read_fixed::<
+        { ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES },
+    >(&mut dec)?);
     host::finish_dec(&dec)?;
     Ok((reference, pk))
 }
@@ -111,9 +117,7 @@ fn check_admission(
     let certificate = authority
         .authorize(&reference, "group", now)
         .map_err(|error| Refusal::Denied(error.into()))?;
-    let key =
-        host::b64_fixed::<32>(&certificate.branch_signing_public_key).map_err(Refusal::Denied)?;
-    if key != pk {
+    if host::b64(pk.as_slice()) != certificate.branch_signing_public_key {
         return Err(Refusal::Denied(host::fail(
             "credential_rejected",
             "group admission branch key",

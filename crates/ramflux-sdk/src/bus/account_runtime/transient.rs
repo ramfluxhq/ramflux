@@ -166,7 +166,12 @@ impl AccountRuntime {
             })
             .collect::<Vec<_>>();
         let (accepted, _done) = tokio::sync::oneshot::channel();
-        permit.send(crate::bus::events::EventBatch { events, access: Some(access), accepted });
+        permit.send(crate::bus::events::EventBatch {
+            events,
+            access: Some(access),
+            accepted,
+            remote_deleted: None,
+        });
     }
 
     pub(super) fn publish_transient_updates(&self) {
@@ -213,6 +218,11 @@ impl AccountRuntime {
             return;
         }
         let (accepted, _done) = tokio::sync::oneshot::channel();
-        permit.send(crate::bus::events::EventBatch { events, access: Some(access), accepted });
+        permit.send(crate::bus::events::EventBatch {
+            events,
+            access: Some(access),
+            accepted,
+            remote_deleted: None,
+        });
     }
 }

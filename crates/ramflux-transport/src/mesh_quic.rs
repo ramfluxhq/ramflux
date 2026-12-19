@@ -50,9 +50,9 @@ fn raw_attachment_body(
     let raw = serde_json::from_slice::<crate::mesh_quic_limited::RawBodyOnly>(frame)
         .map_err(ramflux_protocol::ProtocolError::IJson)?;
     if raw.body.get().len() > limit {
-        return Err(ramflux_protocol::ProtocolError::TransportProtocol(
-            "authority body exceeds 8KiB".into(),
-        ));
+        return Err(ramflux_protocol::ProtocolError::TransportProtocol(format!(
+            "mesh control body exceeds {limit}B cap"
+        )));
     }
     Ok(raw.body.get().as_bytes().to_vec())
 }

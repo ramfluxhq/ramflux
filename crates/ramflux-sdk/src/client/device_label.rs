@@ -132,6 +132,10 @@ fn pending_path(root: &Path, account_id: &str) -> PathBuf {
     root.join("device-label-pending").join(format!("{name}.json"))
 }
 
+pub(crate) fn clear_pending_declaration(root: &Path, account_id: &str) {
+    let _ = std::fs::remove_file(pending_path(root, account_id));
+}
+
 fn refused(reason: &str) -> SdkError {
     SdkError::LocalBus(reason.to_owned())
 }
@@ -153,7 +157,11 @@ pub(crate) fn pairing_declaration(
 ) -> Result<Option<PairingDeclaration>, SdkError> {
     if !matches!(
         method,
-        "device.pair.begin" | "device.pair.join" | "device.transfer.begin" | "device.transfer.join"
+        "device.pair.begin"
+            | "device.pair.join"
+            | "device.pair.join_qr.accept"
+            | "device.transfer.begin"
+            | "device.transfer.join"
     ) {
         return Ok(None);
     }
@@ -428,8 +436,7 @@ impl RamfluxClient {
             )
         };
         let branch = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-        let local_key =
-            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+        let local_key = branch.hybrid_public_key().map_err(|_| SdkError::IdentityRootMissing)?;
         if local_key != writer_key || branch.device_id != local {
             return Err(SdkError::IdentityRootMissing);
         }
@@ -594,7 +601,7 @@ fn verify_stored(client: &RamfluxClient, signed: &SignedLabel) -> Result<LabelBo
         .as_ref()
         .ok_or_else(|| refused("device label writer has no branch"))?;
     let bytes = ramflux_protocol::signed_bytes(&signed.body)?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &bytes,
         &signed.signature,
         &certificate.body.branch_signing_public_key,

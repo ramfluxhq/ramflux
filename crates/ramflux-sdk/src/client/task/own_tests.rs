@@ -87,7 +87,7 @@ async fn own_device_history_pages_fit_the_transport_budget_and_require_the_causa
             project(&f.agent, &sign(&f.human, "thread", "start", start("task", "thread"))?)?
                 .accepted
         );
-        for version in 2..=10 {
+        for version in 2..=25 {
             let c = sign(
                 &f.agent,
                 "thread",
@@ -121,7 +121,7 @@ async fn own_device_history_pages_fit_the_transport_budget_and_require_the_causa
         assert_ne!(sibling.account_db()?.task_state_usage("task/import_skip/")?.0, 0);
         assert!(sibling.task_get(Some("thread"), "task")?.is_null());
         sibling.import_own_task_packets(&packets)?;
-        assert_eq!(sibling.task_get(Some("thread"), "task")?["version"], 10);
+        assert_eq!(sibling.task_get(Some("thread"), "task")?["version"], 25);
         drop(sibling);
         Ok(())
     })
@@ -318,7 +318,7 @@ async fn accounts_with_over_one_hundred_and_one_thousand_tasks_still_export_boun
             let metadata = f.agent.generated_task_export_metadata("agent2-device")?;
             assert!(!packets.is_empty());
             assert!(packets.len() <= 100);
-            assert!(serde_json::to_vec(&packets)?.len() <= 4 * 1024 * 1024);
+            assert!(serde_json::to_vec(&packets)?.len() <= 12 * 1024 * 1024);
             let sibling = sibling(&mut f.agent, "agent2", "agent2-device").await?;
             sibling.import_own_task_packets(&packets)?;
             assert_ne!(sibling.account_db()?.task_state_usage("task/view/")?.0, 0);

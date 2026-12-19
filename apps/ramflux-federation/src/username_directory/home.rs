@@ -12,6 +12,40 @@ use std::{
 
 static HOME: OnceLock<Arc<HomeService>> = OnceLock::new();
 
+pub(crate) fn is_configured() -> bool {
+    HOME.get().is_some()
+}
+
+pub(crate) fn abort_local_root(root: &str) {
+    if let Some(owner) = HOME.get() {
+        let _ = owner.directory.abort_and_tombstone(root);
+    }
+}
+
+pub(crate) fn delete_account_with_snapshot(
+    root: &str,
+    authorization: ramflux_protocol::custody::AccountDeleteAuthorizationV1,
+    node_tombstone_committed_at: u64,
+    history: ramflux_protocol::home_migration::ResolveResult,
+    reach: Option<ramflux_protocol::account_reach::ReachRecord>,
+) -> std::result::Result<Option<ramflux_protocol::custody::CentralAccountDeleteReceiptV1>, String> {
+    let Some(owner) = HOME.get() else {
+        return Ok(None);
+    };
+    let _ = owner.directory.abort_and_tombstone(root);
+    owner
+        .client
+        .delete_account_with_snapshot(
+            root,
+            authorization,
+            node_tombstone_committed_at,
+            history,
+            reach,
+        )
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
 pub(super) struct HomeService {
     pub directory: Arc<directory::HomeDirectory>,
     pub client: Arc<CenterClient>,
@@ -163,10 +197,10 @@ impl HomeService {
         let root = call.history.home.record.account_anchor();
         let _permit = self.budgets.acquire(root)?;
         self.client.verify_history(root, &call.history)?;
-        let master = ramflux_crypto::verifying_key_from_base64url(
+        let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
             &call.history.home.authority.record.body.master_certificate.body.master_public_key,
         )?;
-        if ramflux_crypto::identity_root_commitment(&master) != *root {
+        if ramflux_crypto::custody::root_commitment(&master) != *root {
             return refuse("username master/root mismatch");
         }
         self.directory.enrol(root)?;
@@ -235,7 +269,7 @@ impl HomeService {
                 directory::CheckpointError::Directory(w::DirectoryCode::InvalidProfile).into()
             );
         }
-        let master = ramflux_crypto::verifying_key_from_base64url(
+        let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
             &native.master_certificate.body.master_public_key,
         )?;
         let operation_id = operation.body.operation_id.clone();

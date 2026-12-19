@@ -23,7 +23,7 @@ impl RamfluxClient {
         Ok(())
     }
 
-    pub(super) fn require_pair_device_active(
+    pub(crate) fn require_pair_device_active(
         &self,
         local: &ramflux_crypto::RootQualifiedDeviceRef,
     ) -> Result<(), SdkError> {
@@ -31,7 +31,7 @@ impl RamfluxClient {
             return Err(super::invalid("pair local root mismatch"));
         }
         if self.born_v3_account.is_some() {
-            self.require_current_device_authorization(local)?;
+            self.require_active_own_pair_device(local)?;
         }
         if self
             .account_db()?

@@ -23,7 +23,7 @@ pub(super) fn cancelled(result: &LocalResult) -> bool {
 
 pub(super) fn outcome(result: &LocalResult) -> i32 {
     match &result.outcome {
-        Outcome::Begin { .. } => 0,
+        Outcome::Begin { .. } | Outcome::Rendezvous { .. } | Outcome::RendezvousStatus { .. } => 0,
         Outcome::Update { value } => code(value.result.as_deref()),
         Outcome::FullStatus { value } => code(value.result.map(
             ramflux_protocol::custody::pairing::full_transfer::FullError::legacy_update_result,
@@ -48,6 +48,7 @@ const KNOWN_CODES: &[&str] = &[
     "UpdateRequired",
     "VaultUnavailable",
     "NotFound",
+    "NodeMismatch",
     "InvalidInput",
     "UntrustedPeer",
     "LeaseExpired",

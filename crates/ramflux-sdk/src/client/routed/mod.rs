@@ -456,7 +456,7 @@ impl RamfluxClient {
         if route.kind == Kind::Direct {
             Box::pin(self.ensure_contact_request_before_direct(engine, message)).await?;
         }
-        self.seal_admitted_routed(engine, message, body, route).await
+        Box::pin(self.seal_admitted_routed(engine, message, body, route)).await
     }
 
     pub(crate) async fn seal_open_message(
@@ -467,7 +467,7 @@ impl RamfluxClient {
     ) -> Result<SealedRouted, SdkError> {
         // Only the verified username/reply outbox calls this. Destination reach/work admission
         // remains mandatory; opening a conversation does not manufacture contact consent.
-        self.seal_admitted_routed(engine, message, body, Route::direct()).await
+        Box::pin(self.seal_admitted_routed(engine, message, body, Route::direct())).await
     }
 
     async fn seal_admitted_routed(
@@ -480,7 +480,7 @@ impl RamfluxClient {
         let recipient = Self::qualified_recipient(message)?;
         // Only user content (a direct send) forces a fresh authority fetch; pair resets and
         // other control sends keep the cached-authority gate of their existing authorization.
-        self.send_authority_gate(engine, message, route.kind == Kind::Direct).await?;
+        Box::pin(self.send_authority_gate(engine, message, route.kind == Kind::Direct)).await?;
         self.account_db()?.write_transaction(|| {
             self.bind_outgoing_delivery(
                 &self.local_device_identity(&engine.config().device_id)?,
@@ -504,7 +504,7 @@ impl RamfluxClient {
         _url: Option<&str>,
         route: Route,
     ) -> Result<SealedRouted, SdkError> {
-        self.send_authority_gate(engine, message, route.kind == Kind::Direct).await?;
+        Box::pin(self.send_authority_gate(engine, message, route.kind == Kind::Direct)).await?;
         let recipient = Self::qualified_recipient(message)?;
         let local = self.local_device_identity(&engine.config().device_id)?;
         self.require_pair_device_active(&local)?;
@@ -528,7 +528,7 @@ impl RamfluxClient {
             .write_transaction(|| self.seal_routed_with_route_in(message, body, route, pair, None))
     }
 
-    fn require_generated_send_layer(
+    pub(crate) fn require_generated_send_layer(
         &self,
         message: &GatewayDirectMessage,
         body: &[u8],
@@ -547,10 +547,17 @@ impl RamfluxClient {
                 i32::try_from(inner.kind).map_err(|_| invalid("invalid generated kind"))?,
             )
             .map_err(|_| invalid("unsupported generated kind"))?;
-            self.require_dm_layer(
+            let decoded_call = if kind == ramflux_protocol::message::KindId::KindCall {
+                <ramflux_protocol::message::Call as prost::Message>::decode(inner.body.as_slice())
+                    .ok()
+            } else {
+                None
+            };
+            self.require_dm_layer_with_call_proof(
                 message,
-                Self::candidate_target_plan(|| self.dm_selection_request(message, kind))?,
+                kind,
                 inner.layer,
+                decoded_call.as_ref(),
             )?;
         }
         Ok(())

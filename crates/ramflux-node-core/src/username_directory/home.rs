@@ -6,7 +6,7 @@ use super::{
     CenterPin, CheckpointError, Result, canonical, fixed, require, storage,
     transitions::{after, ensure},
 };
-use ed25519_dalek::VerifyingKey;
+use ramflux_crypto::custody::HybridVerifyingKey;
 use ramflux_crypto::username_directory as crypto;
 use ramflux_protocol::username_directory::{self as w, DirectoryCode as Code};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -149,6 +149,39 @@ impl HomeDirectory {
         Ok(())
     }
 
+    /// Irreversibly cancel queued home outbox/due items and tombstone local home directory state.
+    /// # Errors
+    /// Refuses malformed roots, capacity exhaustion and unavailable durable storage.
+    pub fn abort_and_tombstone(&self, root: &str) -> Result<()> {
+        fixed(root)?;
+        let _serving = self.publication_guard()?;
+        let mut tx = self.db.begin_write().map_err(storage)?;
+        tx.set_durability(redb::Durability::Immediate).map_err(storage)?;
+        let mut roots = tx.open_table(ROOTS).map_err(storage)?;
+        let mut state = read_root(&roots, root)?.unwrap_or_default();
+        state.deleted = true;
+        state.suppressed = true;
+        state.binding_hash = None;
+        state.committed = None;
+        state.intent = None;
+        if roots.get(root).map_err(storage)?.is_none() {
+            ensure(roots.len().map_err(storage)? < 100_000, Code::Capacity)?;
+        }
+        put_root(&mut roots, root, &state)?;
+        drop(roots);
+        tx.open_table(META)
+            .map_err(storage)?
+            .remove(format!("preempted:{root}").as_str())
+            .map_err(storage)?;
+        if let Some(old) = tx.open_table(OUTBOX).map_err(storage)?.remove(root).map_err(storage)? {
+            let at: u64 = ramflux_protocol::custody::decode(old.value(), 32)
+                .map_err(|_| CheckpointError::Directory(Code::DirectoryUnavailable))?;
+            tx.open_table(DUE).map_err(storage)?.remove((at, root)).map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+        Ok(())
+    }
+
     /// # Errors
     /// Refuses corrupt/unavailable local floors; this is never positive currentness evidence.
     pub fn directory_epoch(&self, root: &str) -> Result<u64> {
@@ -206,7 +239,7 @@ impl HomeDirectory {
         crate::durability_io::sync_dir(
             path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")),
         )?;
-        let db = redb::Database::create(path).map_err(storage)?;
+        let db = crate::redb_open::create_service(path).map_err(storage)?;
         let mut tx = db.begin_write().map_err(storage)?;
         tx.set_durability(redb::Durability::Immediate).map_err(storage)?;
         tx.open_table(ROOTS).map_err(storage)?;
@@ -226,7 +259,7 @@ impl HomeDirectory {
         center.validate()?;
         super::config::validate_node(home)?;
         require(path.is_file(), "home_missing")?;
-        let db = redb::Database::open(path).map_err(storage)?;
+        let db = crate::redb_open::open_service(path).map_err(storage)?;
         {
             let tx = db.begin_read().map_err(storage)?;
             tx.open_table(ROOTS).map_err(storage)?;
@@ -251,7 +284,7 @@ impl HomeDirectory {
     /// Refuses stale floors, concurrent edits, invalid signatures and avatar candidates.
     pub fn begin(
         &self,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         operation: w::UsernameOperation,
         profile: Option<w::SignedIdentityProfileV2>,
         now: u64,
@@ -402,7 +435,7 @@ impl HomeDirectory {
         &self,
         root: &str,
         live: LiveHomeRevalidation,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         now: u64,
     ) -> Result<HomeProfileView> {
         self.read_profile(root, live, master, now, true)?
@@ -417,7 +450,7 @@ impl HomeDirectory {
         &self,
         root: &str,
         live: LiveHomeRevalidation,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         now: u64,
     ) -> Result<Option<HomeProfileView>> {
         self.read_profile(root, live, master, now, false)
@@ -427,7 +460,7 @@ impl HomeDirectory {
         &self,
         root: &str,
         live: LiveHomeRevalidation,
-        master: &VerifyingKey,
+        master: &HybridVerifyingKey,
         now: u64,
         require_lookup: bool,
     ) -> Result<Option<HomeProfileView>> {
@@ -672,7 +705,7 @@ impl HomeDirectory {
                 .get(key.as_str())
                 .map_err(storage)?
                 .map(|bytes| {
-                    require(bytes.value().len() <= 16384, "home_intent_size")?;
+                    require(bytes.value().len() <= 65536, "home_intent_size")?;
                     let old: HomeIntent = serde_json::from_slice(bytes.value())?;
                     Ok::<_, CheckpointError>(old.operation == committed.operation)
                 })
@@ -706,7 +739,7 @@ fn read_root(
         .get(root)
         .map_err(storage)?
         .map(|v| {
-            require(v.value().len() <= 32768, "home_record_size")?;
+            require(v.value().len() <= 131_072, "home_record_size")?;
             let row: HomeRoot = serde_json::from_slice(v.value())?;
             require(canonical(&row)? == v.value(), "home_record_canonical")?;
             Ok(row)
@@ -716,7 +749,7 @@ fn read_root(
 
 fn put_root(table: &mut redb::Table<&str, &[u8]>, root: &str, state: &HomeRoot) -> Result<()> {
     let bytes = canonical(state)?;
-    ensure(bytes.len() <= 32768, Code::Capacity)?;
+    ensure(bytes.len() <= 131_072, Code::Capacity)?;
     table.insert(root, bytes.as_slice()).map_err(storage)?;
     Ok(())
 }
@@ -729,7 +762,7 @@ fn restrictive(op: &w::UsernameOperation) -> bool {
 }
 
 fn verify_candidate(
-    master: &VerifyingKey,
+    master: &HybridVerifyingKey,
     op: &w::UsernameOperation,
     profile: &w::SignedIdentityProfileV2,
 ) -> Result<()> {

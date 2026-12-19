@@ -91,7 +91,7 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let public =
             self.task_signer_key_for(purpose, &certificate.assignee, &certificate.issuer_device)?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &certificate.signing_bytes()?,
             &certificate.signature,
             &public,

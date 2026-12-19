@@ -11,16 +11,21 @@ use crate::{
 };
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod account_delete;
+pub use account_delete::{
+    MAX_NOTIFY_ACCOUNT_DELETE_BYTES, NOTIFY_ACCOUNT_DELETE_PATH, NotifyAccountDeleteRequest,
+    NotifyAccountDeleteResponse,
+};
 mod bootstrap;
 mod delivery_gate;
 pub(crate) mod retention;
@@ -544,9 +549,11 @@ pub struct NotifyRedbStore {
     commit_writer: NotifyCommitWriter,
     runtime_state: Mutex<NotifyRuntimeState>,
     wal_shards: Option<Vec<NotifyWalShard>>,
+    wal_scan_cursor: AtomicUsize,
     delivery_gate: delivery_gate::DeliveryGate,
     policy_presence: Mutex<BTreeMap<String, u64>>,
     policy_applied: Mutex<Option<PushPolicy>>,
+    policy_groups: Mutex<Option<BTreeMap<String, BTreeSet<String>>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -832,7 +839,7 @@ impl NotifyRedbStore {
                 source,
             })?;
         }
-        let db = redb::Database::create(path)
+        let db = crate::redb_open::create_service(path)
             .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
         let route_key = route_key_override.map_or_else(routes::configured_key, Ok)?;
         format::validate_store(&db)?;
@@ -906,9 +913,11 @@ impl NotifyRedbStore {
             commit_writer,
             runtime_state: Mutex::new(NotifyRuntimeState::default()),
             wal_shards,
+            wal_scan_cursor: AtomicUsize::new(0),
             delivery_gate: delivery_gate::DeliveryGate::new(),
             policy_presence: Mutex::new(BTreeMap::new()),
             policy_applied: Mutex::new(None),
+            policy_groups: Mutex::new(None),
         })
     }
 
@@ -1781,6 +1790,9 @@ impl NotifyRedbStore {
             if row.terminal || row.sent {
                 false
             } else {
+                // Claim in-memory send authority before durably burning `row.sent = true` so
+                // transient claim errors leave the wake retryable.
+                self.send_authority.claim_attempt(wake_id)?;
                 row.sent = true;
                 write_ledger_row(&txn, &mut table, wake_id, &row)?;
                 true
@@ -1788,9 +1800,6 @@ impl NotifyRedbStore {
         };
         if allowed {
             txn.commit().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
-        }
-        if allowed {
-            self.send_authority.claim_attempt(wake_id)?;
         }
         Ok(allowed)
     }
@@ -1945,22 +1954,62 @@ impl NotifyRedbStore {
         &self,
         limit: usize,
     ) -> Result<Vec<NotifyQueueEntry>, NodeCoreError> {
+        const MAX_PENDING_SCAN: usize = 8_192;
         if limit == 0 {
             return Ok(Vec::new());
         }
-        // Muted and dropped holds are not live: page the raw scan until `limit` live rows are
-        // found or the scan is exhausted, so terminal rows never hide live ones.
+        // Muted and dropped holds are not live: page the raw scan until `limit` routable rows
+        // are found, the scan is exhausted, or `MAX_PENDING_SCAN` is evaluated. Unroutable rows
+        // are still returned after routable ones when fewer than `limit` routable rows exist.
         let mut want = limit;
+        let mut route_cache: BTreeMap<String, bool> = BTreeMap::new();
         loop {
             let raw = self.pending_entries_without_attempts_raw(want)?;
             let exhausted = raw.len() < want;
-            let mut kept = self.apply_policy_to_pending(raw)?;
-            if kept.len() >= limit || exhausted {
-                kept.truncate(limit);
-                return Ok(kept);
+            let kept = self.apply_policy_to_pending(raw)?;
+            let mut tier_urgent_routable = Vec::new();
+            let mut tier_routable = Vec::new();
+            let mut tier_unroutable = Vec::new();
+            for entry in kept {
+                if !self.cached_has_notify_route(&mut route_cache, &entry.device_delivery_id)? {
+                    tier_unroutable.push(entry);
+                    continue;
+                }
+                if matches!(
+                    entry.wake.delivery_class,
+                    ramflux_protocol::NotificationDeliveryClass::CallWakeNotification
+                        | ramflux_protocol::NotificationDeliveryClass::ConferenceWakeNotification
+                ) {
+                    tier_urgent_routable.push(entry);
+                } else {
+                    tier_routable.push(entry);
+                }
             }
-            want = want.saturating_mul(2);
+            let routable_count = tier_urgent_routable.len() + tier_routable.len();
+            if routable_count >= limit || exhausted || want >= MAX_PENDING_SCAN {
+                let total = (routable_count + tier_unroutable.len()).min(limit);
+                let mut result = Vec::with_capacity(total);
+                result.extend(tier_urgent_routable);
+                result.extend(tier_routable);
+                result.extend(tier_unroutable);
+                result.truncate(limit);
+                return Ok(result);
+            }
+            want = want.saturating_mul(2).min(MAX_PENDING_SCAN);
         }
+    }
+
+    fn cached_has_notify_route(
+        &self,
+        cache: &mut BTreeMap<String, bool>,
+        device_delivery_id: &str,
+    ) -> Result<bool, NodeCoreError> {
+        if let Some(&cached) = cache.get(device_delivery_id) {
+            return Ok(cached);
+        }
+        let exists = !self.load_notify_routes(device_delivery_id)?.is_empty();
+        cache.insert(device_delivery_id.to_owned(), exists);
+        Ok(exists)
     }
 
     fn pending_entries_without_attempts_raw(
@@ -1971,15 +2020,37 @@ impl NotifyRedbStore {
             return Ok(Vec::new());
         }
         if let Some(shards) = &self.wal_shards {
+            if shards.is_empty() {
+                return Ok(Vec::new());
+            }
+            let start = self.wal_scan_cursor.fetch_add(1, Ordering::Relaxed) % shards.len();
+            let mut per_shard = Vec::with_capacity(shards.len());
+            for offset in 0..shards.len() {
+                let shard_id = (start + offset) % shards.len();
+                let Some(shard) = shards.get(shard_id) else {
+                    continue;
+                };
+                let shard_entries =
+                    self.pending_wal_entries_without_attempts(shard_id, &shard.store, limit)?;
+                if !shard_entries.is_empty() {
+                    per_shard.push(VecDeque::from(shard_entries));
+                }
+            }
             let mut entries = Vec::with_capacity(limit);
-            for (shard_id, shard) in shards.iter().enumerate() {
-                if entries.len() >= limit {
+            while entries.len() < limit {
+                let mut progressed = false;
+                for queue in &mut per_shard {
+                    if entries.len() >= limit {
+                        break;
+                    }
+                    if let Some(entry) = queue.pop_front() {
+                        entries.push(entry);
+                        progressed = true;
+                    }
+                }
+                if !progressed {
                     break;
                 }
-                let remaining = limit - entries.len();
-                let mut shard_entries =
-                    self.pending_wal_entries_without_attempts(shard_id, &shard.store, remaining)?;
-                entries.append(&mut shard_entries);
             }
             return Ok(entries);
         }
@@ -2253,6 +2324,17 @@ impl NotifyRedbStore {
                 )
             },
         );
+        let rate_now = now_unix_seconds().max(entry.queued_at);
+        let is_urgent_call = matches!(
+            entry.wake.delivery_class,
+            ramflux_protocol::NotificationDeliveryClass::CallWakeNotification
+                | ramflux_protocol::NotificationDeliveryClass::ConferenceWakeNotification
+        );
+        let rate_alias_key = if is_urgent_call {
+            format!("call:{}", entry.push_alias_hash)
+        } else {
+            entry.push_alias_hash.clone()
+        };
         let mut pushes = Vec::new();
         for route in routes {
             let action = delivery_action_for_wake(&entry.wake, entry.dnd_active);
@@ -2263,14 +2345,14 @@ impl NotifyRedbStore {
             ) {
                 continue;
             }
-            if self.notify_rate_limited(&route.provider, &entry.push_alias_hash, entry.queued_at)? {
+            if self.notify_rate_limited(&route.provider, &rate_alias_key, rate_now)? {
                 continue;
             }
             let credential = self.provider_credential_for_route(&mut credential_cache, &route)?;
             self.record_notify_rate_event(
-                entry.push_alias_hash.clone(),
+                rate_alias_key.clone(),
                 route.provider.clone(),
-                entry.queued_at,
+                rate_now,
             )?;
             pushes.push(self.finish_prepared_push(route, credential, entry, action)?);
         }

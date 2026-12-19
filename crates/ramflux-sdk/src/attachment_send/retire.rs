@@ -393,7 +393,7 @@ pub(crate) fn sweep(
     source: &Source<'_>,
     now: u64,
 ) -> Result<Delivery, SdkError> {
-    ctx.store.cleanup_cancelled()?;
+    ctx.store.cleanup_cancelled(now)?;
     deliver(ctx, plane, source, now)
 }
 

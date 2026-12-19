@@ -104,7 +104,7 @@ fn enroll_phone(
     now: u64,
 ) -> TestResult<Envelope<DeviceSet>> {
     let signer = primary(fixture)?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &current.body.principal_id,
         "phone",
         1,
@@ -119,8 +119,11 @@ fn enroll_phone(
         .clone();
     certificate.device_id = "phone".into();
     certificate.device_epoch = 1;
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+    certificate.capabilities = ramflux_protocol::custody::LINKED_SECONDARY_BRANCH_CAPABILITIES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(&agreement.public);
     certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
@@ -212,9 +215,69 @@ async fn post_revocation_card_refuses_an_older_same_certificate_manifest() -> Te
             "a same-epoch fork must be refused"
         );
         // The exact head and any later head are accepted.
-        verify_native_card_head(Some(&card), &manifest_at(&peer, &revoked)?)?;
+        let exact_manifest = manifest_at(&peer, &revoked)?;
+        verify_native_card_head(Some(&card), &exact_manifest)?;
+        let mut wrong_kind = card.clone();
+        wrong_kind.kind_asserted = Some("bot".into());
+        assert!(
+            matches!(
+                verify_native_card_head(Some(&wrong_kind), &exact_manifest),
+                Err(SdkError::ContactInput(ContactReason::ManifestInvalid))
+            ),
+            "test: mismatched kind_asserted must be refused as ManifestInvalid"
+        );
+        let mut wrong_name = card.clone();
+        wrong_name.display_name = Some("Spoofed display name".into());
+        assert!(
+            matches!(
+                verify_native_card_head(Some(&wrong_name), &exact_manifest),
+                Err(SdkError::ContactInput(ContactReason::ManifestInvalid))
+            ),
+            "test: same-epoch display_name mismatch must be refused as ManifestInvalid"
+        );
         let later = renamed(&peer, &revoked, "Later name", true)?;
         verify_native_card_head(Some(&card), &manifest_at(&peer, &later)?)?;
+        let mut unsigned_v4 = wrong_name;
+        unsigned_v4.root_public_key.clear();
+        unsigned_v4.kind_asserted = Some("bot".into());
+        let mut verified_identity = serde_json::json!({
+            "kind_verified": true,
+            "display_name": "Later name",
+            "kind_asserted": "human",
+        });
+        peer.client.decorate_contact_identity(
+            &serde_json::json!({}),
+            &mut verified_identity,
+            Some(&unsigned_v4),
+            false,
+        )?;
+        assert_eq!(
+            verified_identity["display_name"], "Later name",
+            "test: decorate_contact_identity must never overwrite verified display_name"
+        );
+        assert_eq!(
+            verified_identity["kind_asserted"], "human",
+            "test: decorate_contact_identity must never overwrite verified kind_asserted"
+        );
+        let mut unverified_identity = serde_json::json!({
+            "kind_verified": false,
+            "display_name": "Original",
+            "kind_asserted": "human",
+        });
+        peer.client.decorate_contact_identity(
+            &serde_json::json!({}),
+            &mut unverified_identity,
+            Some(&unsigned_v4),
+            false,
+        )?;
+        assert_eq!(
+            unverified_identity["display_name"], "Original",
+            "test: unsigned v4 card must never overwrite display_name"
+        );
+        assert_eq!(
+            unverified_identity["kind_asserted"], "human",
+            "test: unsigned v4 card must never overwrite kind_asserted"
+        );
         Ok(())
     })
     .await
@@ -370,7 +433,7 @@ fn pins_refuse_rollback_fork_resurrection_and_key_rollback() -> TestResult {
         body.device_set_epoch = ramflux_protocol::custody::encode_epoch(range, revision + 1)?;
         body.previous_record_hash = Some(ramflux_protocol::custody::object_hash(&base)?);
         body.issued_at += 1;
-        let replacement = ramflux_crypto::create_device_branch(
+        let replacement = ramflux_crypto::create_custody_device_branch(
             &base.body.principal_id,
             &body.devices[0].device_id,
             body.devices[0].device_epoch,
@@ -378,8 +441,7 @@ fn pins_refuse_rollback_fork_resurrection_and_key_rollback() -> TestResult {
         );
         let mut certificate =
             body.devices[0].branch_certificate.as_ref().ok_or("test: certificate")?.body.clone();
-        certificate.branch_signing_public_key =
-            ramflux_protocol::encode_base64url(replacement.signing_key.verifying_key().as_bytes());
+        certificate.branch_signing_public_key = replacement.hybrid_public_key()?;
         certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
         let (signing, agreement) = ramflux_crypto::device_key_commitments(
             &certificate.branch_signing_public_key,

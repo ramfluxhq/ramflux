@@ -22,11 +22,18 @@ pub(crate) async fn fetch_client_record(input: &str) -> Result<WellKnownClientRe
             "discovery",
             "discovery.http",
             1,
-            fetch_client_record_once(input),
+            fetch_client_record_once(input, None),
         )
         .await;
     }
-    fetch_client_record_once(input).await
+    fetch_client_record_once(input, None).await
+}
+
+pub(crate) async fn fetch_client_record_with_ca(
+    input: &str,
+    extra_root_ca_pem: Option<&str>,
+) -> Result<WellKnownClientRecord, SdkError> {
+    fetch_client_record_once(input, extra_root_ca_pem).await
 }
 
 /// Signed client record of the node `node_id`, reached through the origin `root` stores for it.
@@ -117,13 +124,26 @@ pub(crate) fn forget_node_client_record(node_id: &str) {
     kept_records().retain(|_, entry| entry.record.node_id != node_id);
 }
 
-async fn fetch_client_record_once(input: &str) -> Result<WellKnownClientRecord, SdkError> {
+async fn fetch_client_record_once(
+    input: &str,
+    extra_root_ca_pem: Option<&str>,
+) -> Result<WellKnownClientRecord, SdkError> {
     let mut url = reqwest::Url::parse(&record_origin(input)?)
         .map_err(|_| node_error("invalid discovery origin"))?;
     url.set_path("/.well-known/ramflux/client");
     url.set_query(None);
     url.set_fragment(None);
-    let client = shared_client(&url)?;
+    let client = if let Some(pem) = extra_root_ca_pem {
+        let cert = reqwest::Certificate::from_pem(pem.as_bytes())
+            .map_err(|error| node_error(&error.to_string()))?;
+        discovery_builder(reqwest::Client::builder(), &url)
+            .https_only(true)
+            .add_root_certificate(cert)
+            .build()
+            .map_err(discovery_error)?
+    } else {
+        shared_client(&url)?
+    };
     #[cfg(test)]
     let client = super::DISCOVERY_CLIENT.try_with(Clone::clone).unwrap_or(client);
     let mut response = client

@@ -26,7 +26,7 @@ pub(crate) const REFILL_TARGET: usize = 50;
 /// Largest `KeyPackage` the node accepts or a fetch hands out.
 pub(crate) const KEY_PACKAGE_MAX_BYTES: usize = 64 * 1024;
 /// Most devices one fetch answer may name.
-pub(crate) const FETCH_DEVICES_MAX: usize = 64;
+pub(crate) const FETCH_DEVICES_MAX: usize = 16;
 
 /// Base64url form of binary fields in the JSON frames.
 pub(crate) mod b64 {
@@ -254,14 +254,44 @@ pub(crate) enum TopUpOutcome {
     NotYetAvailable,
 }
 
+/// Most one-time `KeyPackages` sent in a single gateway JSON frame so born-hybrid `0xF0D1`
+/// packages (`~34.5 KiB` base64url each) keep every publish frame well below `1 MiB`.
+const PUBLISH_FRAME_ONE_TIME_MAX: usize = 16;
+
 /// Ask the node what it holds and publish what the plan asks for.
 ///
 /// # Errors
 /// Gateway failures other than the not-yet-available answer, a refused publish, minting errors.
+#[cfg(test)]
 pub(crate) async fn top_up<K: MlsKv>(
     access: &mut impl MlsFrameAccess,
     mls: &Mls<K>,
     now: u64,
+) -> Result<TopUpOutcome, SdkError> {
+    top_up_batched(access, mls, now, None).await
+}
+
+/// Ask the node what it holds and publish what the plan asks for on the active account's MLS
+/// runtime, coalescing each frame's `KeyPackage` mint savepoints into one `AccountDb` transaction.
+///
+/// # Errors
+/// Missing active account database, MLS runtime open failure, gateway failures other than the
+/// not-yet-available answer, a refused publish, or minting errors.
+pub(crate) async fn top_up_client(
+    client: &crate::RamfluxClient,
+    access: &mut impl MlsFrameAccess,
+    now: u64,
+) -> Result<TopUpOutcome, SdkError> {
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    top_up_batched(access, runtime.mls(), now, Some(client.account_db()?)).await
+}
+
+async fn top_up_batched<K: MlsKv>(
+    access: &mut impl MlsFrameAccess,
+    mls: &Mls<K>,
+    now: u64,
+    db: Option<&ramflux_storage::AccountDb>,
 ) -> Result<TopUpOutcome, SdkError> {
     let status = match access.key_package_status().await {
         Ok(status) => Some(status),
@@ -272,15 +302,34 @@ pub(crate) async fn top_up<K: MlsKv>(
     if plan.is_empty() {
         return Ok(TopUpOutcome::Sufficient);
     }
-    let request = mint(mls, plan)?;
-    match access.publish_key_packages(request).await {
-        Ok(KeyPackagePublishOutcome::Stored { status }) => Ok(TopUpOutcome::Published(status)),
-        Ok(KeyPackagePublishOutcome::Refused { code }) => {
-            Err(SdkError::Mls { code: code.code(), detail: format!("publish refused: {code:?}") })
+    let mut remaining = plan.one_time.min(PUBLISH_ONE_TIME_MAX);
+    let mut include_last_resort = plan.last_resort;
+    let mut last_status = None;
+    while remaining > 0 || include_last_resort {
+        let chunk = remaining.min(PUBLISH_FRAME_ONE_TIME_MAX);
+        let chunk_plan = TopUpPlan { one_time: chunk, last_resort: include_last_resort };
+        let request = match db {
+            Some(db) => db.join_write(|| mint(mls, chunk_plan))?,
+            None => mint(mls, chunk_plan)?,
+        };
+        remaining -= chunk;
+        include_last_resort = false;
+        match access.publish_key_packages(request).await {
+            Ok(KeyPackagePublishOutcome::Stored { status }) => last_status = Some(status),
+            Ok(KeyPackagePublishOutcome::Refused { code }) => {
+                return Err(SdkError::Mls {
+                    code: code.code(),
+                    detail: format!("publish refused: {code:?}"),
+                });
+            }
+            Err(error) if is_not_yet_available(&error) => return Ok(TopUpOutcome::NotYetAvailable),
+            Err(error) => return Err(error),
         }
-        Err(error) if is_not_yet_available(&error) => Ok(TopUpOutcome::NotYetAvailable),
-        Err(error) => Err(error),
     }
+    let Some(status) = last_status else {
+        return Ok(TopUpOutcome::Sufficient);
+    };
+    Ok(TopUpOutcome::Published(status))
 }
 
 /// How a fetch ended.

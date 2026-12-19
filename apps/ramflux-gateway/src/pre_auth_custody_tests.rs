@@ -4,7 +4,7 @@
 //! Native custody handoff continues over the same authenticated transport into signed Open.
 use super::*;
 use crate::pre_auth_transport_tests::{
-    auth_for,
+    auth_for_branch,
     support::{Client, Fixture as Gateway, Route},
 };
 use ramflux_node_core::{GatewayOpenFrame, GatewayServerFrame};
@@ -207,7 +207,14 @@ async fn exchange_open(
         source_ip_hash: Some("native-signed-hint".into()),
         pre_auth_now: Some(1),
     };
-    let auth = auth_for(&open, if control == 3 { [55; 32] } else { [3; 32] }, "alice", anchor)?;
+    let wrong_branch;
+    let signer = if control == 3 {
+        wrong_branch = ramflux_crypto::create_custody_device_branch(anchor, "primary", 1, [55; 32]);
+        &wrong_branch
+    } else {
+        &account.branch
+    };
+    let auth = auth_for_branch(&open, signer, "alice", anchor)?;
     if control == 1 {
         open.source_ip_hash = Some("native-changed-after-sign".into());
     }

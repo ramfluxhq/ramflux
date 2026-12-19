@@ -183,7 +183,7 @@ fn enroll_sibling(
     let current =
         ramflux_crypto::custody::verify_record(&native.publication.record, now, None, None)?;
     let signing_seed = zeroize::Zeroizing::new(ramflux_crypto::random_32()?);
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &own.manifest.principal_id,
         "sibling",
         1,
@@ -197,8 +197,11 @@ fn enroll_sibling(
         .body
         .clone();
     certificate.device_id = "sibling".into();
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+    certificate.capabilities = ramflux_protocol::custody::LINKED_SECONDARY_BRANCH_CAPABILITIES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(&agreement.public);
     certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);

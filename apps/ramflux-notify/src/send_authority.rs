@@ -21,6 +21,7 @@ pub(crate) struct Surface {
     clients: BTreeMap<String, ramflux_transport::MeshAuthorityClient>,
     budget: Arc<tokio::sync::Semaphore>,
     default_router: Option<String>,
+    local_node_id: Option<String>,
 }
 
 fn error(error: impl std::fmt::Display) -> NodeCoreError {
@@ -80,7 +81,7 @@ impl Surface {
                 ),
             );
         }
-        Ok(Self { clients, budget, default_router })
+        Ok(Self { clients, budget, default_router, local_node_id: Some(config.node_id.clone()) })
     }
 
     pub(crate) fn configure_reader(&self, store: &mut NotifyRedbStore) {
@@ -107,7 +108,7 @@ impl Surface {
                 )
                 .map_err(error)?;
             let bytes = ramflux_protocol::canonical_json_bytes(&value).map_err(error)?;
-            if bytes.len() > 65536 {
+            if bytes.len() > 2 * 1024 * 1024 + 131_072 {
                 return Err(NodeCoreError::PayloadTooLarge);
             }
             decode(&bytes)
@@ -118,7 +119,11 @@ impl Surface {
         &self,
         identity: &str,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, NodeCoreError> {
-        if !self.clients.contains_key(identity) {
+        let same_node_router = self
+            .local_node_id
+            .as_deref()
+            .is_some_and(|local| crate::account_delete::is_authorized_router(local, identity));
+        if !self.clients.contains_key(identity) && !same_node_router {
             return Err(NodeCoreError::Unauthorized("unconfigured notification origin".into()));
         }
         Arc::clone(&self.budget).try_acquire_owned().map_err(|_| SendAuthorityError::Busy.into())
@@ -130,6 +135,7 @@ impl Surface {
             clients: BTreeMap::new(),
             budget: Arc::new(tokio::sync::Semaphore::new(64)),
             default_router: None,
+            local_node_id: None,
         }
     }
 
@@ -141,6 +147,14 @@ impl Surface {
         bytes: &[u8],
         _admission: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<serde_json::Value, NodeCoreError> {
+        if crate::account_delete::is_path(path) {
+            return crate::account_delete::handle(
+                self.local_node_id.as_deref(),
+                store,
+                identity,
+                bytes,
+            );
+        }
         let client = self.clients.get(identity).ok_or_else(|| {
             NodeCoreError::Unauthorized("unconfigured notification origin".into())
         })?;
@@ -182,7 +196,7 @@ impl Surface {
                             .map_err(error)?;
                         let bytes =
                             ramflux_protocol::canonical_json_bytes(&value).map_err(error)?;
-                        if bytes.len() > 65536 {
+                        if bytes.len() > 2 * 1024 * 1024 + 131_072 {
                             return Err(NodeCoreError::PayloadTooLarge);
                         }
                         decode(&bytes)
@@ -204,4 +218,17 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, NodeCoreErr
 
 pub(crate) fn is_path(path: &str) -> bool {
     path.as_bytes().starts_with(b"/internal/notify/send-authority")
+        || crate::account_delete::is_path(path)
+}
+
+pub(crate) fn request_bytes(
+    accepted: &ramflux_transport::MeshQuicAcceptedRequest,
+) -> Option<Vec<u8>> {
+    if let Some(raw) = accepted.raw_body.as_deref() {
+        return Some(raw.to_vec());
+    }
+    if crate::account_delete::is_path(&accepted.request.path) {
+        return ramflux_protocol::canonical_json_bytes(&accepted.request.body).ok();
+    }
+    None
 }

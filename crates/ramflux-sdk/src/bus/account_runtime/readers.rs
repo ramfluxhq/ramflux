@@ -8,6 +8,17 @@ use crate::bus::readers::AccountReaders;
 use crate::prelude::{LocalBusFrame, SdkError, now_unix_timestamp};
 
 impl AccountRuntime {
+    pub(super) fn install_journal_observer(&self) {
+        if let Some(account) = self.state.accounts.get(&self.id)
+            && let Ok(db) = account.client.account_db()
+        {
+            let sender = self.journal_wake.clone();
+            db.set_journal_observer(Some(std::sync::Arc::new(move || {
+                sender.send_modify(|seq| *seq = seq.wrapping_add(1));
+            })));
+        }
+    }
+
     pub(super) fn initialize_readers(&mut self) -> Result<(), SdkError> {
         let missing = self.readers.lock().map_err(|_| stopped())?.is_none();
         if missing && let Some(account) = self.state.accounts.get_mut(&self.id) {
@@ -32,6 +43,8 @@ impl AccountRuntime {
             let pool = AccountReaders::start(db, account.client.owned_device_identity().ok())?;
             pool.set_account_view(&self.state, &self.id)?;
             *self.readers.lock().map_err(|_| stopped())? = Some(pool);
+            self.install_journal_observer();
+            self.journal_wake.send_modify(|seq| *seq = seq.wrapping_add(1));
         }
         Ok(())
     }

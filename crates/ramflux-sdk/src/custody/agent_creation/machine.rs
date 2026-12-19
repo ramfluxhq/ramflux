@@ -10,7 +10,7 @@ use crate::SdkError;
 use crate::custody::vault::AGENT_MASTER_PREFIX;
 use crate::custody::{AgentDecisionSigning, PrimaryVault, valid_id};
 use ramflux_crypto::custody::{MasterKey, SelfSigningKey, master_anchor, verify_register_decision};
-use ramflux_crypto::{X25519KeyPair, create_device_branch_from_seed, random_32};
+use ramflux_crypto::{X25519KeyPair, create_custody_device_branch_from_seed, random_32};
 use ramflux_protocol::custody::{
     AGENT_REGISTER_VERSION, AgentDecisionRequest, AgentRegisterProfile, DeviceRef,
     GENESIS_BRANCH_CAPABILITIES, MAX_BRANCH_LEASE_SECONDS, REGISTER_PLAN_SCHEMA,
@@ -353,7 +353,8 @@ fn stage_secrets(
     let agreement_seed =
         Zeroizing::new(random_32().map_err(|_| SdkError::CustodyRandomUnavailable)?);
     let provisioning = agent_passphrase()?;
-    let branch = create_device_branch_from_seed(&input.principal_id, &device_id, 1, &signing_seed);
+    let branch =
+        create_custody_device_branch_from_seed(&input.principal_id, &device_id, 1, &signing_seed);
     let agreement = X25519KeyPair::from_seed_ref(&agreement_seed);
 
     vault.store_agent_master(&refs.master, master)?;
@@ -388,7 +389,9 @@ fn stage_secrets(
         agent_device: DeviceRef { account_anchor: anchor, device_id, device_epoch: 1 },
         master_public_key: master.public_key(),
         self_signing_public_key: self_signing.public_key(),
-        branch_signing_public_key: encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+        branch_signing_public_key: branch
+            .hybrid_public_key()
+            .map_err(|_| SdkError::CustodySetupInvalid)?,
         agreement_public_key: encode_base64url(agreement.public),
         capabilities: GENESIS_BRANCH_CAPABILITIES.iter().map(|value| (*value).to_owned()).collect(),
         display_name,

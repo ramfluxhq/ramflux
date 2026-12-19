@@ -234,10 +234,27 @@ fn assert_retained_devices(
         let old = before.branch_certificate.as_ref().ok_or("test: old branch certificate")?;
         let new = after.branch_certificate.as_ref().ok_or("test: new branch certificate")?;
         let mut certificate = new.body.clone();
-        certificate.master_certificate_hash.clone_from(&old.body.master_certificate_hash);
-        certificate.cert_id.clone_from(&old.body.cert_id);
+        let mut expected_old = old.body.clone();
+        if before.device_id == destination.device_id {
+            certificate
+                .capabilities
+                .retain(|cap| cap != ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE);
+        } else {
+            assert!(
+                !certificate
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE),
+                "test: non-primary device retained mobile_account_delete capability"
+            );
+        }
+        expected_old
+            .capabilities
+            .retain(|cap| cap != ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE);
+        certificate.master_certificate_hash.clone_from(&expected_old.master_certificate_hash);
+        certificate.cert_id.clone_from(&expected_old.cert_id);
         assert_eq!(
-            certificate, old.body,
+            certificate, expected_old,
             "test: full transfer changed a surviving branch lease or capabilities"
         );
         let mut normalized = after.clone();

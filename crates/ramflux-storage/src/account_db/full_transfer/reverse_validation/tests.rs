@@ -61,8 +61,10 @@ pub(in crate::account_db::full_transfer) fn staged_with_vetoes(
         family.source_rows = U64(family.source_rows.0 + 1);
         family.portable_records = U64(family.portable_records.0 + 1);
     }
-    reverse.source_signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&reverse.manifest.signing_bytes()?, [8; 32]);
+    reverse.source_signature = crate::account_db::full_transfer::stage_tests::hybrid_sign(
+        &reverse.manifest.signing_bytes()?,
+        8,
+    )?;
     let mut transcript = TranscriptV3::from_wire_bytes(&record.transcript)?;
     transcript.initiator.common.recipient_mode = "existing".into();
     transcript.initiator.common.destination_ref = Some(record.grant.destination_ref.clone());

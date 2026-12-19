@@ -452,7 +452,14 @@ async fn admit_frame(
     let mut incoming = match frame {
         None => return Ok(Admit::Done(Ok(()))),
         Some(Ok(request)) => request,
-        Some(Err(SdkError::Io(error))) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+        Some(Err(SdkError::Io(error)))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
             return Ok(Admit::Done(Ok(())));
         }
         Some(Err(error)) => return Ok(Admit::Done(Err(error))),

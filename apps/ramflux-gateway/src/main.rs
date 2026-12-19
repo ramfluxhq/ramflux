@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
+mod account_delete;
 mod attachment;
 mod attachment_renewal;
 mod call_intent;
@@ -17,6 +18,7 @@ mod durable_ingress_registry;
 mod durable_mode;
 mod ephemeral;
 mod ephemeral_forward;
+mod federated_deliver;
 mod group_direct;
 mod group_gate;
 mod group_gate_config;
@@ -60,6 +62,7 @@ mod session_response;
 mod state;
 mod submit_source;
 mod submit_target;
+mod tcp_keepalive;
 mod turn_credentials;
 mod voice;
 #[cfg(test)]
@@ -94,6 +97,7 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "startup coordinates gateway runtime services")]
 fn run_service(service: &'static str) -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--health-check") {
         println!("{service}:healthy");

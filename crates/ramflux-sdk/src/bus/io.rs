@@ -100,8 +100,12 @@ pub(crate) fn local_bus_error_unlogged(request: &LocalBusFrame, error: &SdkError
             let mut body = local_bus_error_body(error);
             // Storage/provider errors can include paths or key-bearing SQL in their prose.
             // Backup callers use body.failure and the stable outer code instead.
-            "backup operation refused".clone_into(&mut body.message);
-            body.details = None;
+            let is_mobile_gate = body.code == "PermissionDenied"
+                && body.reason_code.as_deref() == Some("mobile_client_required");
+            if !is_mobile_gate {
+                "backup operation refused".clone_into(&mut body.message);
+                body.details = None;
+            }
             body
         } else {
             local_bus_error_body(error)

@@ -10,6 +10,8 @@ use crate::tls_config::compio_quic_gateway_server_config;
 use crate::{MeshTlsConfig, TransportError};
 
 const COMP_IO_GATEWAY_FRAME_MAX_BYTES: usize = crate::MAX_GATEWAY_FRAME_BYTES;
+const COMP_IO_GATEWAY_CUSTODY_FRAME_MAX_BYTES: usize =
+    ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES;
 const _: () = assert!(
     COMP_IO_GATEWAY_FRAME_MAX_BYTES == ramflux_protocol::message::outer::MAX_COMPLETE_FRAME_BYTES
 );
@@ -102,7 +104,13 @@ impl CompioGatewaySendStream {
     /// # Errors
     /// Returns an error when a frame cannot be written to the local compio QUIC stream.
     pub async fn write_frame(&mut self, frame: &[u8]) -> Result<(), TransportError> {
-        compio_write_raw_frame(&mut self.send, frame).await
+        compio_write_raw_frame(&mut self.send, frame, COMP_IO_GATEWAY_FRAME_MAX_BYTES).await
+    }
+
+    /// # Errors
+    /// Returns an error when a custody/directory frame cannot be written to the local compio QUIC stream.
+    pub async fn write_custody_frame(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        compio_write_raw_frame(&mut self.send, frame, COMP_IO_GATEWAY_CUSTODY_FRAME_MAX_BYTES).await
     }
 
     /// # Errors
@@ -113,6 +121,16 @@ impl CompioGatewaySendStream {
     {
         let body = serde_json::to_vec(value)?;
         self.write_frame(&body).await
+    }
+
+    /// # Errors
+    /// Returns an error when a custody/directory JSON frame cannot be serialized or written.
+    pub async fn write_custody_json_message<T>(&mut self, value: &T) -> Result<(), TransportError>
+    where
+        T: Serialize,
+    {
+        let body = serde_json::to_vec(value)?;
+        self.write_custody_frame(&body).await
     }
 
     /// # Errors
@@ -143,10 +161,11 @@ impl CompioGatewayRecvStream {
 async fn compio_write_raw_frame(
     send: &mut compio_quic::SendStream,
     frame: &[u8],
+    max_bytes: usize,
 ) -> Result<(), TransportError> {
     let len = u32::try_from(frame.len())
         .map_err(|_error| TransportError::FrameTooLarge { len: frame.len() })?;
-    if frame.len() > COMP_IO_GATEWAY_FRAME_MAX_BYTES {
+    if frame.len() > max_bytes {
         return Err(TransportError::FrameTooLarge { len: frame.len() });
     }
     let mut encoded = Vec::with_capacity(4 + frame.len());

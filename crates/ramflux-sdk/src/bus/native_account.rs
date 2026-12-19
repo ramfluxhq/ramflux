@@ -79,9 +79,14 @@ pub(super) fn unlock(
         }
         NativeUnlockSecret::Device => client.unlock_account_with_device(id)?,
     }
-    if let Some(node_id) = home_node_id {
+    let resolved_home_node = match home_node_id {
+        Some(node_id) => Some(node_id),
+        None => super::pairing::home_node::load_pending_home_node(&root, id)?,
+    };
+    if let Some(node_id) = resolved_home_node {
         client.account_db()?.persist_actor_state("account/node-id", &node_id)?;
         client.account_db()?.persist_actor_state("sync/node-id", &Some(&node_id))?;
+        super::pairing::home_node::clear_pending_home_node(&root, id);
     }
     drop(secret);
     // A crash inside a layer head's local installation is repaired before admission, so the
@@ -314,12 +319,23 @@ pub(super) fn response(account: &LocalBusAccountState) -> Result<LocalBusCreated
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn locked_status(
     root: &std::path::Path,
     id: &str,
 ) -> Result<serde_json::Value, SdkError> {
+    locked_status_with_mobile(root, id, crate::custody::mobile_primary_build_allowed())
+}
+
+pub(super) fn locked_status_with_mobile(
+    root: &std::path::Path,
+    id: &str,
+    mobile_allowed: bool,
+) -> Result<serde_json::Value, SdkError> {
     let native = crate::custody::load_data_account(root, id, crate::custody::network_now()?)?;
     let mut status = native.summary();
+    crate::custody::AccountDeleteCapabilities::for_account(&native, mobile_allowed)
+        .write_into(&mut status);
     status["account_id"] = id.into();
     status["state"] = "locked".into();
     status["networking"] = serde_json::to_value(native.state())?;
@@ -380,6 +396,12 @@ pub(super) fn status_at(
         "active_transport_kind":account.engine.as_ref().map(|engine|engine.active_transport_kind().wire_name()),
         "pending_deliveries":account.pending_deliveries.len(),
     });
+    let mobile_allowed = account.native_setup.as_ref().map_or_else(
+        crate::custody::mobile_primary_build_allowed,
+        crate::custody::mobile_primary_allowed,
+    );
+    crate::custody::AccountDeleteCapabilities::for_account(&current, mobile_allowed)
+        .write_into(&mut status);
     if let Some(custodian) = native.custodian_account_id() {
         status["custodian_account_id"] = serde_json::Value::from(custodian);
     }
@@ -532,7 +554,11 @@ pub(super) async fn configure_pending(account: &mut LocalBusAccountState) -> Res
     }
     let setup = account.native_setup.as_ref().ok_or(SdkError::NetworkingPending)?;
     let root = &setup.data_root;
-    let saved = account.client.account_db()?.load_actor_state::<String>("account/node-id")?;
+    let account_id = account.client.account_db()?.local_account_id.clone();
+    let saved = match account.client.account_db()?.load_actor_state::<String>("account/node-id")? {
+        Some(id) => Some(id),
+        None => super::pairing::home_node::load_pending_home_node(root, &account_id)?,
+    };
     let nodes = crate::node::NodeStore::load(root, &setup.builtin_nodes)?;
     let profile = if let Some(id) = saved.as_deref() {
         nodes.profiles.get(id).cloned().ok_or(SdkError::NoNodeSelected)?
@@ -568,6 +594,7 @@ pub(super) async fn configure_pending(account: &mut LocalBusAccountState) -> Res
     let relay = profile.relay_options(root, &gateway.principal_id).await?;
     account.client.account_db()?.persist_actor_state("account/node-id", &profile.node_id)?;
     account.client.account_db()?.persist_actor_state("sync/node-id", &Some(&profile.node_id))?;
+    super::pairing::home_node::clear_pending_home_node(root, &account_id);
     account.client.node_relay_options = Some(relay);
     account.gateway_config = gateway;
     Ok(())

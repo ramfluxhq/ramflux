@@ -12,16 +12,27 @@ pub(super) struct Queue {
     sender: mpsc::Sender<AccountCommand>,
     receiver: mpsc::Receiver<AccountCommand>,
     service_gate: std::sync::Arc<super::writer_slice::CommandServiceGate>,
+    media_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for Queue {
     fn default() -> Self {
-        let (sender, receiver) = mpsc::channel(READY_CAPACITY);
-        Self { sender, receiver, service_gate: std::sync::Arc::default() }
+        Self::with_media_active(std::sync::Arc::default())
     }
 }
 
 impl Queue {
+    pub(super) fn with_media_active(
+        media_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel(READY_CAPACITY);
+        Self { sender, receiver, service_gate: std::sync::Arc::default(), media_active }
+    }
+
+    pub(super) fn set_media_active(&self, active: bool) {
+        self.media_active.store(active, std::sync::atomic::Ordering::Release);
+    }
+
     pub(super) fn sender(&self) -> mpsc::Sender<AccountCommand> {
         self.sender.clone()
     }

@@ -121,9 +121,20 @@ pub struct AccountDb {
     volatile_typing: RefCell<BTreeMap<(String, String), TypingStateRecord>>,
     segment_reconciled: std::cell::OnceCell<()>,
     volatile_presence: RefCell<BTreeMap<String, ContactPresenceRecord>>,
+    journal_dirty: std::cell::Cell<bool>,
+    journal_observer: RefCell<Option<JournalWakeObserver>>,
 }
 
+/// Synchronous callback invoked on the writer thread right after a transaction commits new
+/// journal rows.
+pub type JournalWakeObserver = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 impl AccountDb {
+    /// Installs or clears the post-commit callback fired when a transaction inserts journal rows.
+    pub fn set_journal_observer(&self, observer: Option<JournalWakeObserver>) {
+        *self.journal_observer.borrow_mut() = observer;
+    }
+
     /// Copies the key that opened this database.
     #[must_use]
     pub fn copy_current_key(&self) -> AccountDbKey {
@@ -201,6 +212,8 @@ impl AccountDb {
             volatile_typing: RefCell::new(BTreeMap::new()),
             segment_reconciled: std::cell::OnceCell::new(),
             volatile_presence: RefCell::new(BTreeMap::new()),
+            journal_dirty: std::cell::Cell::new(false),
+            journal_observer: RefCell::new(None),
         };
         crate::schema_contact_requests::upgrade(&db.connection)?;
         db.enable_runtime()?;

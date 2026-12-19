@@ -51,6 +51,31 @@ impl RamfluxClient {
         verify_native_authority(manifest, expected, crate::custody::network_now()?)
     }
 
+    pub(crate) fn check_custody_manifest_pins(
+        &self,
+        manifest: &CustodyManifest,
+        expected: &str,
+    ) -> Result<(), SdkError> {
+        let verified = verify_native_authority(manifest, expected, crate::custody::network_now()?)?;
+        let Some(db) = self.active_account_db.as_ref() else {
+            return Ok(());
+        };
+        let Some(mut probed) = db.load_actor_state::<RetainedAuthority>(&key(expected)?)? else {
+            return Ok(());
+        };
+        let outcome = probed
+            .pins
+            .observe_with_previous(
+                &verified,
+                probed.publication.as_ref().map(|publication| &publication.record),
+            )
+            .map_err(|_| SdkError::ContactInput(crate::ContactReason::AuthorityStale))?;
+        if matches!(outcome, PinOutcome::Fenced(_)) {
+            return Err(crate::ContactReason::AuthorityStale.into());
+        }
+        Ok(())
+    }
+
     /// Record candidate pins inside the caller's transaction. The public authority file and
     /// the principal pin stay unchanged until that transaction commits.
     /// # Errors
@@ -489,20 +514,6 @@ impl RamfluxClient {
         Ok(Some(ramflux_protocol::custody::CustodyAuthority { publication, custodian_publication }))
     }
 
-    fn require_owned_custody_floor(
-        &self,
-        anchor: &str,
-        cached: &VerifiedRecord,
-        now: u64,
-    ) -> Result<(), SdkError> {
-        if self.owned_custody_floor_mismatch(anchor, cached, now)?.is_some() {
-            return Err(SdkError::InboundPending(
-                "own custody cache is behind the durable authority floor".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// For this account's own root, returns the durable authority when it differs from the
     /// cached directory authority. The same mismatch asks the head refresh for an immediate
     /// network observation (rate limited), so the cache follows the floor without waiting
@@ -544,16 +555,84 @@ impl RamfluxClient {
         identity: &RootQualifiedDeviceRef,
         now: u64,
     ) -> Result<bool, SdkError> {
-        let Some(verified) = self.current_custody_authority(identity.root_commitment(), now)?
-        else {
+        self.check_custody_device(purpose, identity, now, false)
+    }
+
+    pub(crate) fn require_active_own_pair_device(
+        &self,
+        identity: &RootQualifiedDeviceRef,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        if db.load_actor_state::<bool>(&Self::device_revocation_key(identity))?.unwrap_or(false) {
+            return Err(invalid("device is locally fenced by a pending root revocation"));
+        }
+        let now = u64::try_from(crate::time::now_unix_timestamp())
+            .map_err(|_| invalid("invalid authority clock"))?;
+        if !self.check_custody_device(HeadUse::NewAuthorization, identity, now, true)? {
+            return Err(SdkError::InboundPending("custody device authority unavailable".into()));
+        }
+        Ok(())
+    }
+
+    fn check_custody_device(
+        &self,
+        purpose: HeadUse,
+        identity: &RootQualifiedDeviceRef,
+        now: u64,
+        allow_newer_own_floor: bool,
+    ) -> Result<bool, SdkError> {
+        let Some(cached) = self.current_custody_authority(identity.root_commitment(), now)? else {
             return Ok(false);
         };
-        self.require_owned_custody_floor(identity.root_commitment(), &verified, now)?;
-        self.require_fresh_custody_head(purpose, identity.root_commitment(), verified.envelope())?;
-        let row = self
-            .account_db()?
-            .client_record("device", identity.storage_key())?
-            .ok_or_else(|| invalid("custody device metadata absent"))?;
+        let (verified, preloaded_row) = if let Some(durable) =
+            self.owned_custody_floor_mismatch(identity.root_commitment(), &cached, now)?
+        {
+            if !allow_newer_own_floor
+                || durable.envelope().body.device_set_epoch
+                    <= cached.envelope().body.device_set_epoch
+            {
+                return Err(SdkError::InboundPending(
+                    "own custody cache is behind the durable authority floor".into(),
+                ));
+            }
+            if self
+                .account_db()?
+                .load_actor_state::<bool>(&Self::device_revocation_key(identity))?
+                .unwrap_or(false)
+            {
+                return Err(invalid("device is locally fenced by a pending root revocation"));
+            }
+            let Some(row) = self.account_db()?.client_record("device", identity.storage_key())?
+            else {
+                return Err(SdkError::InboundPending(
+                    "own custody cache is behind the durable authority floor".into(),
+                ));
+            };
+            let reference = DeviceRef {
+                account_anchor: identity.root_commitment().into(),
+                device_id: identity.device_id().into(),
+                device_epoch: row["device_epoch"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("custody device epoch absent"))?,
+            };
+            if durable.authorize(&reference, "message", now).is_err() {
+                return Err(SdkError::InboundPending(
+                    "own custody cache is behind the durable authority floor".into(),
+                ));
+            }
+            (durable, Some(row))
+        } else {
+            (cached.clone(), None)
+        };
+        // Freshness tracks the fetched directory head while any newer local floor stands in.
+        self.require_fresh_custody_head(purpose, identity.root_commitment(), cached.envelope())?;
+        let row = match preloaded_row {
+            Some(row) => row,
+            None => self
+                .account_db()?
+                .client_record("device", identity.storage_key())?
+                .ok_or_else(|| invalid("custody device metadata absent"))?,
+        };
         let reference = DeviceRef {
             account_anchor: identity.root_commitment().into(),
             device_id: identity.device_id().into(),
@@ -669,10 +748,7 @@ pub(super) fn verify_native_material(
         {
             return Err(invalid("custody prekey or delivery binding mismatch"));
         }
-        ramflux_crypto::verify_prekey_bundle(
-            &ramflux_crypto::verifying_key_from_base64url(&cert.branch_signing_public_key)?,
-            &bundle,
-        )?;
+        ramflux_crypto::verify_custody_prekey_bundle(&cert.branch_signing_public_key, &bundle)?;
     }
     Ok(())
 }

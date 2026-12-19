@@ -29,16 +29,16 @@ fn pairing_full_receiver_dv_requires_durable_materialized_generation_and_origina
     );
     copy.project(&stage)?;
     let application = copy.commit_application(&mut stage, 1000)?;
-    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+    let signature = crate::account_db::full_transfer::stage_tests::hybrid_sign(
         &application.packet().data_verified_signing_bytes()?,
-        [8; 32],
-    );
+        8,
+    )?;
     assert!(
         application
-            .signed_packet(ramflux_crypto::sign_canonical_bytes_with_seed(
+            .signed_packet(crate::account_db::full_transfer::stage_tests::hybrid_sign(
                 &application.packet().data_verified_signing_bytes()?,
-                [7; 32]
-            ))
+                7,
+            )?)
             .is_err(),
         "A signed B's semantic receipt"
     );

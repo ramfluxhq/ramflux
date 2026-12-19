@@ -233,18 +233,14 @@ async fn dispatch_contact_verification_status(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account = local_bus_account_mut(state, account_id)?;
     let body = contact_safety_request(request)?;
-    let engine = account.session_client().await?;
-    let safety = account
+    let commitment = account
         .client
-        .fetch_compared_contact_safety(&engine.config, &body.contact_identity_commitment)
-        .await;
+        .resolve_contact_verification_commitment(&body.contact_identity_commitment)?;
+    let engine = account.session_client().await?;
+    let safety = account.client.fetch_compared_contact_safety(&engine.config, &commitment).await;
     account.apply_session_metadata(engine);
     let safety = safety?;
-    Ok(local_bus_ok(verification_body(
-        &account.client,
-        &body.contact_identity_commitment,
-        &safety,
-    )?))
+    Ok(local_bus_ok(verification_body(&account.client, &commitment, &safety)?))
 }
 
 fn verification_body(

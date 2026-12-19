@@ -1031,6 +1031,98 @@ fn dm_group_members(
     Ok(Some(runtime.mls().status(&state.group_id)?.members))
 }
 
+/// Resolves a peer device manifest for surface sends, cross-checking any reused
+/// manifest against the active MLS DM group roster so peer device additions or
+/// removals committed over MLS trigger an immediate directory refetch.
+pub(super) async fn surface_peer_manifest(
+    client: &RamfluxClient,
+    config: &GatewaySessionConfig,
+    conversation: &str,
+    root: &str,
+    purpose: &'static str,
+) -> Result<crate::prekey::SdkDeviceManifestResponse, SdkError> {
+    let mut fetched = client.device_manifest_for_send(config, root, purpose).await;
+    let stale = match &fetched {
+        Ok((manifest, true)) => {
+            surface_manifest_disagrees_with_dm_group(client, manifest, conversation, root)
+                .unwrap_or(true)
+        }
+        _ => false,
+    };
+    if stale {
+        tracing::debug!(
+            step = "manifest_reuse",
+            "kept surface manifest disagrees with the DM group; refetched"
+        );
+        fetched = client
+            .cache_verified_device_manifest(config, root, purpose)
+            .await
+            .map(|manifest| (manifest, false));
+    }
+    fetched.map(|(manifest, _)| manifest)
+}
+
+fn surface_manifest_disagrees_with_dm_group(
+    client: &RamfluxClient,
+    manifest: &crate::prekey::SdkDeviceManifestResponse,
+    conversation: &str,
+    peer_root: &str,
+) -> Result<bool, SdkError> {
+    let kv = crate::mls::SqlMlsKv::new(client.account_db()?.mls_kv());
+    let Some(state) = crate::mls::order::ConvStore::new(&kv).get(conversation.as_bytes())? else {
+        return Ok(false);
+    };
+    if state.removed {
+        return Ok(true);
+    }
+    let fingerprint = dm_group_state_fingerprint(&kv, &state.group_id, state.log_seq)?;
+    if let Some(fp) = &fingerprint
+        && client.manifest_agrees_with_dm_group(peer_root, conversation, fp)
+    {
+        return Ok(false);
+    }
+    let runtime = crate::mls::MlsRuntime::open_on(client, &[peer_root], kv)?;
+    let members = runtime.mls().status(&state.group_id)?.members;
+    let disagrees = !missing_devices(manifest, &members, peer_root).is_empty()
+        || holds_unlisted_device(manifest, &members, peer_root);
+    if !disagrees && let Some(fp) = fingerprint {
+        client.note_manifest_agreed_dm_group(peer_root, conversation, fp);
+    }
+    Ok(disagrees)
+}
+
+fn dm_group_state_fingerprint(
+    kv: &crate::mls::SqlMlsKv,
+    group_id: &[u8],
+    log_seq: u64,
+) -> Result<Option<String>, SdkError> {
+    let Ok(row_key) = ramflux_mls::storage::message_secrets_row_key(group_id) else {
+        return Ok(None);
+    };
+    let Some(context) = ramflux_mls::MlsKv::get(kv, "GroupContext", &row_key)
+        .map_err(ramflux_mls::MlsError::from)?
+    else {
+        return Ok(None);
+    };
+    let Some(group_state) =
+        ramflux_mls::MlsKv::get(kv, "GroupState", &row_key).map_err(ramflux_mls::MlsError::from)?
+    else {
+        return Ok(None);
+    };
+    let mut preimage = Vec::with_capacity(24 + group_id.len() + context.len() + group_state.len());
+    preimage.extend_from_slice(&(group_id.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(group_id);
+    preimage.extend_from_slice(&log_seq.to_le_bytes());
+    preimage.extend_from_slice(&(context.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(&context);
+    preimage.extend_from_slice(&(group_state.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(&group_state);
+    Ok(Some(ramflux_crypto::blake3_256_base64url(
+        "ramflux.sdk.manifest_reuse.dm_group_state.v1",
+        &preimage,
+    )))
+}
+
 pub(super) fn delivery(target: &str, result: Result<String, SdkError>) -> Value {
     match result {
         Ok(message_id) => {

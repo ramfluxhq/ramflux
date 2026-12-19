@@ -222,7 +222,7 @@ pub(super) struct Fixture {
     pub source: LocalBusAccountState,
     pub peer: LocalBusAccountState,
     pub sibling: LocalBusAccountState,
-    _stalled: LocalBusAccountState,
+    _stalled: Option<LocalBusAccountState>,
     /// A second device of the peer principal, present only for `with_second_peer`.
     /// Read only by the durability-gated refusal tests; other builds never read it.
     #[cfg_attr(not(feature = "durability-test-hooks"), allow(dead_code))]
@@ -277,14 +277,28 @@ pub(super) fn seed_pair(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), SdkE
 
 impl Fixture {
     pub async fn new(label: &str) -> Case<Self> {
-        Box::pin(Self::build(label, false, None)).await
+        Box::pin(Self::build_inner(label, false, false, None)).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn with_stalled(label: &str) -> Case<Self> {
+        Box::pin(Self::build_inner(label, false, true, None)).await
     }
 
     /// `second_peer` adds a second peer device so a control plan has three targets.
-    #[allow(clippy::too_many_lines)]
     pub async fn build(
         label: &str,
         second_peer: bool,
+        frame_timeout: Option<Duration>,
+    ) -> Case<Self> {
+        Box::pin(Self::build_inner(label, second_peer, false, frame_timeout)).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn build_inner(
+        label: &str,
+        second_peer: bool,
+        include_stalled: bool,
         frame_timeout: Option<Duration>,
     ) -> Case<Self> {
         use crate::client::native_test_support::{
@@ -369,25 +383,41 @@ impl Fixture {
         if let Some(second) = &peer2 {
             seed_pair(&source.client, &second.client)?;
         }
-        let mut stalled =
-            Box::pin(Native::with_principal("stalled-peer", "device-stalled-peer", "stalled-peer"))
-                .await?;
-        Box::pin(publish_layer_four(&mut stalled)).await?;
-        let stalled = stalled.into_bus();
-        let stalled_manifest =
-            stalled.client.native_bus_fixture.as_ref().ok_or("stalled fixture")?.manifest.clone();
-        source.client.persist_observed_identity_directory_now(&stalled_manifest)?;
-        let scope = ramflux_protocol::message::dm_scope::derive(
-            &own.principal_commitment,
-            &stalled_manifest.principal_commitment,
-        )?;
-        source.client.account_db()?.persist_actor_state("fixture/stalled-conversation", &scope)?;
-        source.client.account_db()?.persist_client_record("conversation", &scope, &json!({"kind":"direct","group_id":null,"participants":["sender","stalled-peer"],"participant_roots":[own.principal_commitment,stalled_manifest.principal_commitment]}))?;
-        source.client.establish_friend_link(
-            "stalled-task-link",
-            &own.principal_commitment,
-            &stalled_manifest.principal_commitment,
-        )?;
+        let stalled = if include_stalled {
+            let mut stalled = Box::pin(Native::with_principal(
+                "stalled-peer",
+                "device-stalled-peer",
+                "stalled-peer",
+            ))
+            .await?;
+            Box::pin(publish_layer_four(&mut stalled)).await?;
+            let stalled = stalled.into_bus();
+            let stalled_manifest = stalled
+                .client
+                .native_bus_fixture
+                .as_ref()
+                .ok_or("stalled fixture")?
+                .manifest
+                .clone();
+            source.client.persist_observed_identity_directory_now(&stalled_manifest)?;
+            let scope = ramflux_protocol::message::dm_scope::derive(
+                &own.principal_commitment,
+                &stalled_manifest.principal_commitment,
+            )?;
+            source
+                .client
+                .account_db()?
+                .persist_actor_state("fixture/stalled-conversation", &scope)?;
+            source.client.account_db()?.persist_client_record("conversation", &scope, &json!({"kind":"direct","group_id":null,"participants":["sender","stalled-peer"],"participant_roots":[own.principal_commitment,stalled_manifest.principal_commitment]}))?;
+            source.client.establish_friend_link(
+                "stalled-task-link",
+                &own.principal_commitment,
+                &stalled_manifest.principal_commitment,
+            )?;
+            Some(stalled)
+        } else {
+            None
+        };
         let gateway = Arc::new(Mutex::new(Gateway {
             manifests: BTreeMap::from([
                 (own.principal_commitment.clone(), serde_json::to_value(own)?),

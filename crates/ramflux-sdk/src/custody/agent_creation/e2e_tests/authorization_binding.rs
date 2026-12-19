@@ -79,10 +79,20 @@ fn plan_mutations(plan: &RegisterPlan) -> Vec<(&'static str, RegisterPlan)> {
     push("agent_anchor", |p| p.agent_anchor = encode_base64url([0x53; 32]));
     push("principal_id", |p| p.principal_id.push('x'));
     push("agent_device", |p| p.agent_device.device_id.push('x'));
-    push("master_public_key", |p| p.master_public_key = encode_base64url([0x54; 32]));
-    push("self_signing_public_key", |p| p.self_signing_public_key = encode_base64url([0x55; 32]));
+    push("master_public_key", |p| {
+        p.master_public_key =
+            ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[0x54; 32])
+                .public_key_base64url();
+    });
+    push("self_signing_public_key", |p| {
+        p.self_signing_public_key =
+            ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[0x55; 32])
+                .public_key_base64url();
+    });
     push("branch_signing_public_key", |p| {
-        p.branch_signing_public_key = encode_base64url([0x56; 32]);
+        p.branch_signing_public_key =
+            ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[0x56; 32])
+                .public_key_base64url();
     });
     push("agreement_public_key", |p| p.agreement_public_key = encode_base64url([0x57; 32]));
     push("capabilities", |p| p.capabilities.push("extra".into()));
@@ -189,8 +199,12 @@ async fn decision_case(pair: &mut Pair) -> TestResult {
         AgentCreationState::AuthorizationPending
     );
 
-    let forger_key =
-        ramflux_crypto::create_device_branch_from_seed("forger", "forger-device", 1, &[0x66; 32]);
+    let forger_key = ramflux_crypto::create_custody_device_branch_from_seed(
+        "forger",
+        "forger-device",
+        1,
+        &[0x66; 32],
+    );
     let genuine = decode_register_decision(&decision)?;
     let forged_envelope =
         ramflux_crypto::custody::sign_register_decision(&forger_key, genuine.body.clone())?;
@@ -200,7 +214,8 @@ async fn decision_case(pair: &mut Pair) -> TestResult {
             .is_err()
     );
 
-    let swapped = encode_base64url([0x42; 32]);
+    let swapped = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[0x42; 32])
+        .public_key_base64url();
     assert!(
         apply_decision(&store, vault.as_ref(), &first.request_id, &decision, &swapped, at_decision)
             .is_err()

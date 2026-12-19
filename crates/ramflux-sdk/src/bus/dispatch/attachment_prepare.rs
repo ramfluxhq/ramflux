@@ -145,7 +145,7 @@ pub(in crate::bus) async fn publish_prepares(
         .clone();
     let (journal, mut calls) = JournalSink::channel();
     let job = Arc::new(Job { store, plane, owner, key, pin, caption: caption.to_owned(), journal });
-    let scope = Scope::of(account, thread, principal, &job.pin)?;
+    let mut scope = Scope::of(account, thread, principal, &job.pin)?;
 
     let planned = scope.plan(account, &job.pin).await?;
     remember_roster(&account.client, message_id, &planned)?;
@@ -466,6 +466,7 @@ fn recipient_ok(recipient: &Recipient, peer: Option<&str>, conversation: &str) -
 struct Scope {
     roots: Vec<String>,
     homes: BTreeMap<String, String>,
+    peer_principal: String,
     kind: ScopeKind,
 }
 
@@ -483,10 +484,24 @@ impl Scope {
         let own_root = account.client.own_account_anchor()?;
         let mut homes = BTreeMap::from([(own_root.clone(), pin.home.clone())]);
         let (peer, root) = super::conversation_send::peer_root(account, thread, principal)?;
-        homes.insert(root.clone(), home_of(&account.client, &peer)?);
+        match home_of(&account.client, &peer) {
+            Ok(peer_home) => {
+                homes.insert(root.clone(), peer_home);
+            }
+            Err(error) => {
+                let accepted_sibling_contact =
+                    account.client.account_db()?.friend_link_for_peer(&root)?.is_some_and(|link| {
+                        link.state == "accepted" && !crate::client::contact_link_restricted(&link)
+                    });
+                if !accepted_sibling_contact {
+                    return Err(error);
+                }
+            }
+        }
         Ok(Self {
             roots: vec![root.clone(), own_root],
             homes,
+            peer_principal: peer,
             kind: ScopeKind::Dm { peer_root: root },
         })
     }
@@ -495,9 +510,9 @@ impl Scope {
     /// reusable), then plans from the verified cache. The two reads are one step so a plan is
     /// never made from an older roster than the one just verified.
     async fn plan(
-        &self,
+        &mut self,
         account: &mut LocalBusAccountState,
-        _pin: &AuthorityPin,
+        pin: &AuthorityPin,
     ) -> Result<MediaRoster, SdkError> {
         let engine = account.session_client().await?;
         let mut failure = None;
@@ -517,15 +532,32 @@ impl Scope {
         }
         match &self.kind {
             ScopeKind::Dm { peer_root } => {
+                if !self.homes.contains_key(peer_root) {
+                    let verified_home = match account.client.pinned_manifest_origin(peer_root)? {
+                        crate::client::foreign_manifest::SenderManifestOrigin::Remote {
+                            home,
+                            ..
+                        } => home,
+                        crate::client::foreign_manifest::SenderManifestOrigin::Local => {
+                            pin.home.clone()
+                        }
+                    };
+                    account.client.pin_contact_home(&self.peer_principal, &verified_home)?;
+                    self.homes.insert(peer_root.clone(), verified_home);
+                }
                 account.client.plan_media_roster(&RosterScope::Dm { peer_root }, &self.homes, 0)
             }
         }
     }
 }
 
-/// The home node pinned for a contact when its card was accepted. Nothing else names it: a
-/// contact with no pinned home has reason `home_unpinned`, never this node by assumption.
+/// The home node pinned for a contact when its card was accepted (or verified remote source).
+/// Nothing else names it without a verified manifest fetch: a contact with no pinned home has
+/// reason `home_unpinned`, never this node by assumption.
 fn home_of(client: &RamfluxClient, principal: &str) -> Result<String, SdkError> {
+    if let Some(home) = crate::client::recipient_home::pinned_home(client, principal)? {
+        return Ok(home);
+    }
     let row = client.account_db()?.client_record("identity", principal)?;
     row.as_ref()
         .and_then(|row| row.get("home_node_id"))

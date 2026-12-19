@@ -21,7 +21,7 @@ impl ramflux_sdk::custody::pairing::LocalCredentialProvider for TerminalProvider
             let prompt = match request.action.as_str() {
                 "setup" => "New account code, 6 digits (hidden): ",
                 "unlock" => "Account code, 6 digits (hidden): ",
-                "phrase" => "Recovery phrase for this primary transfer (hidden): ",
+                "phrase" => "Recovery phrase (hidden): ",
                 _ => return Ok(CredentialOutcome::Refused),
             };
             let pass = terminal.line(prompt, true)?;

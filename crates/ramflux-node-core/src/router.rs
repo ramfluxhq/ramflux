@@ -402,6 +402,61 @@ impl RouterCore {
         lock_unpoisoned(&self.node_service_signer).clone()
     }
 
+    pub(crate) fn sign_account_delete_receipt_if_matching(
+        &self,
+        expected_pub: &str,
+        body: ramflux_protocol::custody::NodeAccountDeleteReceiptBodyV1,
+    ) -> Option<Result<ramflux_protocol::custody::NodeAccountDeleteReceiptV1, NodeCoreError>> {
+        let signer = self.node_service_signer()?;
+        if signer.public_key_base64url() != expected_pub {
+            return None;
+        }
+        Some(signer.sign_node_account_delete_receipt(body))
+    }
+
+    pub(crate) fn apply_account_delete_tombstones(
+        &self,
+        tombstones: &[crate::DeletedAccountTombstoneV1],
+        targets: &[String],
+    ) {
+        {
+            let mut control = lock_unpoisoned(&self.control);
+            for tombstone in tombstones {
+                let _ = control.mvp1_identities.apply_deleted_account_tombstone(
+                    tombstone.account_anchor.clone(),
+                    tombstone.clone(),
+                );
+            }
+            self.refresh_migration_read_snapshot_from_control(&control);
+        }
+        for target in targets {
+            {
+                let mut shard = self.target_shard(target);
+                shard.registry.remove_target(target);
+                shard.inbox.remove_target(target);
+                shard.deactivated_delivery_targets.remove(target);
+                shard.deleted_delivery_targets.insert(target.clone());
+            }
+            self.remove_target_index(target);
+        }
+    }
+
+    pub fn update_deleted_account_tombstone(&self, tombstone: crate::DeletedAccountTombstoneV1) {
+        let mut control = lock_unpoisoned(&self.control);
+        let _ = control
+            .mvp1_identities
+            .apply_deleted_account_tombstone(tombstone.account_anchor.clone(), tombstone);
+    }
+
+    pub(crate) fn wipe_single_device_runtime(&self, target: &str) {
+        {
+            let mut shard = self.target_shard(target);
+            shard.registry.remove_target(target);
+            shard.inbox.clear_pending_for_self_revoked_target(target);
+        }
+        self.remove_target_index(target);
+    }
+
     pub fn set_local_home_node_id(&self, node_id: Option<String>) {
         *lock_unpoisoned(&self.local_home_node_id) = node_id;
     }
@@ -1209,6 +1264,11 @@ impl RouterCore {
                 reason: error.to_string(),
             };
         }
+        if self.is_custody_anchor_deleted(source.root_commitment()) {
+            return RouterSubmitOutcome::RejectedDeleted {
+                target_delivery_id: envelope.target_delivery_id,
+            };
+        }
         let forwarding_key = forwarding_submission_key(source, &envelope.envelope_id);
         let mut forwarding = lock_unpoisoned(
             &self.forwarding_reservations.shards
@@ -1269,6 +1329,7 @@ impl RouterCore {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = "serialized replay and migration forward")]
     #[must_use]
     pub fn prepare_envelope_with_home_node_forward_at(
         &self,
@@ -1288,6 +1349,11 @@ impl RouterCore {
             return complete_forward_preparation(RouterSubmitOutcome::RejectedSecurity {
                 target_delivery_id: envelope.target_delivery_id,
                 reason: error.to_string(),
+            });
+        }
+        if self.is_custody_anchor_deleted(source.root_commitment()) {
+            return complete_forward_preparation(RouterSubmitOutcome::RejectedDeleted {
+                target_delivery_id: envelope.target_delivery_id,
             });
         }
         let shard_index = envelope_target_index_shard_index(&envelope.envelope_id);
@@ -1462,6 +1528,15 @@ impl RouterCore {
             return RouterSubmitOutcome::RejectedSecurity {
                 target_delivery_id: envelope.target_delivery_id,
                 reason: NodeCoreError::from(error).to_string(),
+            };
+        }
+        if ramflux_protocol::parse_qualified_device_id(&envelope.target_delivery_id)
+            .ok()
+            .flatten()
+            .is_some_and(|(root, _)| self.is_custody_anchor_deleted(&root))
+        {
+            return RouterSubmitOutcome::RejectedDeleted {
+                target_delivery_id: envelope.target_delivery_id,
             };
         }
         let mut shard = self.target_shard(&envelope.target_delivery_id);

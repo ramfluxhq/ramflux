@@ -171,7 +171,7 @@ impl RamfluxClient {
                         return Err(invalid("task acknowledgement source mismatch"));
                     }
                     let public = self.task_signer_key(&ack.signer_principal, &ack.signer_device)?;
-                    ramflux_crypto::verify_canonical_signature(
+                    ramflux_crypto::verify_device_transport_signature(
                         &ack.signing_bytes()?,
                         &ack.signature,
                         &public,
