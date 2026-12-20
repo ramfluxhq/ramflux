@@ -196,17 +196,15 @@ pub(super) async fn add(
         .await;
     account.apply_session_metadata(engine);
     let contact = result?;
-    if let (Some(home), Some(principal)) = (verified_home, contact["principal_id"].as_str()) {
-        if let Some(card) = card.as_ref() {
-            account.client.pin_verified_card_home(
-                principal,
-                &home,
-                &card.node.url,
-                &card.node.key_fingerprint,
-            )?;
-        } else {
-            account.client.pin_contact_home(principal, &home)?;
-        }
+    if let (Some(home), Some(card), Some(principal)) =
+        (verified_home, card.as_ref(), contact["principal_id"].as_str())
+    {
+        account.client.pin_verified_card_home(
+            principal,
+            &home,
+            &card.node.url,
+            &card.node.key_fingerprint,
+        )?;
     }
     #[cfg(test)]
     if let Err(error) = Box::pin(crate::client::contact_requests::flush(account)).await {

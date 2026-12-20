@@ -592,8 +592,17 @@ pub(super) async fn configure_pending(account: &mut LocalBusAccountState) -> Res
     gateway.push.set_node_public_key(profile.node_public_key.clone());
     crate::push_keyset::restore_keyset(&account.client, &gateway)?;
     let relay = profile.relay_options(root, &gateway.principal_id).await?;
+    let own_url =
+        profile.discovery_origin().unwrap_or_else(|_| format!("https://{}", profile.node_id));
+    let own_fingerprint = crate::contact_node_fingerprint(&profile.node_public_key)?;
     account.client.account_db()?.persist_actor_state("account/node-id", &profile.node_id)?;
+    account.client.account_db()?.persist_actor_state("account/node-url", &own_url)?;
+    account
+        .client
+        .account_db()?
+        .persist_actor_state("account/node-fingerprint", &own_fingerprint)?;
     account.client.account_db()?.persist_actor_state("sync/node-id", &Some(&profile.node_id))?;
+    account.client.heal_same_node_contact_pins(&profile.node_id, &own_url, &own_fingerprint)?;
     super::pairing::home_node::clear_pending_home_node(root, &account_id);
     account.client.node_relay_options = Some(relay);
     account.gateway_config = gateway;

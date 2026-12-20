@@ -529,3 +529,137 @@ async fn legacy_card_origin_case_and_trailing_slash_still_resolve_the_pinned_hom
     assert_eq!(added["contact"]["reachable"], true);
     Ok(())
 }
+
+async fn assert_foreign_without_fingerprint_fails_closed(
+    bob: &LocalBusAccountState,
+    local_env: &ramflux_protocol::Envelope,
+    foreign_root: &str,
+) -> Result<(), SdkError> {
+    bob.client.account_db()?.persist_client_record(
+        "commitment",
+        foreign_root,
+        &json!({"principal_id": "mallory"}),
+    )?;
+    bob.client.account_db()?.persist_client_record(
+        "identity",
+        "mallory",
+        &json!({
+            "principal_id": "mallory",
+            "contact_identity_commitment": foreign_root,
+            "root_source": "lookup",
+            "home_node_id": "foreign.example",
+            "node": null,
+        }),
+    )?;
+    let send_err = bob
+        .client
+        .pinned_manifest_origin(foreign_root)
+        .expect_err("foreign contact without fingerprint must fail closed on send");
+    assert!(crate::client::recipient_home::pinned_fingerprint_required(&send_err));
+    let recv_err = bob
+        .client
+        .sender_manifest_origin(local_env, foreign_root)
+        .expect_err("foreign contact without fingerprint must fail closed on receive");
+    assert!(crate::client::recipient_home::pinned_fingerprint_required(&recv_err));
+    let dir_err =
+        crate::client::recipient_home::directory_base(&bob.client, foreign_root, None, true)
+            .await
+            .expect_err("foreign contact without fingerprint must fail closed on directory_base");
+    assert!(crate::client::recipient_home::pinned_fingerprint_required(&dir_err));
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_node_contact_without_node_fingerprint_sends_receives_and_self_heals_while_foreign_stays_fail_closed()
+-> Result<(), SdkError> {
+    let mut a = crate::client::native_test_support::Fixture::named("alice", "alice", "alice")
+        .await
+        .map_err(native_account)?;
+    let mut b = crate::client::native_test_support::Fixture::named("bob", "bob", "bob")
+        .await
+        .map_err(native_account)?;
+    let alice_root = a.manifest.principal_commitment.clone();
+    let bob_root = b.manifest.principal_commitment.clone();
+    let directory =
+        Directory::from_records(&a.root.0, vec![a.manifest.clone(), b.manifest.clone()]).await?;
+    let origin = Origin::new(&directory).await?;
+    let own_fp = crate::contact_node_fingerprint(&origin.record.node_public_key)?;
+    let vault = a.vault.clone();
+    let mut state = born_card_state(&mut a, &mut b, &directory)?;
+    state.config.custody_vault = Some(vault);
+    install_native_home(&origin, &mut state, "alice")?;
+    install_native_home(&origin, &mut state, "bob")?;
+
+    let _ = call(&mut state, "alice", "contact.add", json!({"principal_id": "bob"})).await?;
+    let _ = call(&mut state, "bob", "contact.accept", json!({"principal_id": "alice"})).await?;
+
+    {
+        let bob = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+        bob.client.pin_contact_home("alice", &origin.record.node_id)?;
+        let alice_row = bob
+            .client
+            .account_db()?
+            .client_record("identity", "alice")?
+            .ok_or_else(|| invalid("alice identity"))?;
+        assert_eq!(alice_row["home_node_id"], origin.record.node_id);
+        assert!(alice_row.get("node").is_none_or(serde_json::Value::is_null));
+
+        assert_eq!(
+            bob.client.pinned_manifest_origin(&alice_root)?,
+            crate::client::foreign_manifest::SenderManifestOrigin::Local
+        );
+        let local_env =
+            crate::client::reply_outbox::reply_outbox_crash_tests::envelope("env-same-node-1");
+        assert_eq!(
+            bob.client.sender_manifest_origin(&local_env, &alice_root)?,
+            crate::client::foreign_manifest::SenderManifestOrigin::Local
+        );
+        assert_eq!(
+            crate::client::recipient_home::pin_choice(&bob.client, &alice_root, None)?,
+            None
+        );
+        assert_eq!(
+            crate::client::recipient_home::directory_base(&bob.client, &alice_root, None, true)
+                .await?,
+            None
+        );
+        let gw = bob.gateway_config.clone();
+        bob.client.send_device_manifest(&gw, &alice_root, "attachment_roster").await?;
+        bob.client
+            .cache_inbound_sender_manifest(&gw, &local_env, &alice_root, "inbound_dm")
+            .await?;
+
+        let mut spoofed_env = local_env.clone();
+        spoofed_env.ext.ext.insert(
+            ramflux_protocol::VERIFIED_SOURCE_HOME.to_owned(),
+            json!({ "node_id": "evil.foreign", "key_fingerprint": "f".repeat(64) }),
+        );
+        let spoof_err = bob
+            .client
+            .sender_manifest_origin(&spoofed_env, &alice_root)
+            .expect_err("foreign source stamp on same-node contact must fail closed");
+        assert!(spoof_err.to_string().contains("pinned home disagrees with the verified source"));
+
+        let foreign_root = "foreign_root_commitment_0001";
+        assert_foreign_without_fingerprint_fails_closed(bob, &local_env, foreign_root).await?;
+
+        bob.client.account_db()?.persist_actor_state("account/node-fingerprint", &own_fp)?;
+        let healed =
+            bob.client.heal_same_node_contact_pins(&origin.record.node_id, &origin.url, &own_fp)?;
+        assert_eq!(healed, 1);
+        assert_eq!(
+            crate::client::recipient_home::pinned_node_fingerprint(&bob.client, &alice_root)?,
+            own_fp
+        );
+        let mallory_fp_err =
+            crate::client::recipient_home::pinned_node_fingerprint(&bob.client, foreign_root)
+                .expect_err("foreign mallory must still fail closed after self-heal");
+        assert!(crate::client::recipient_home::pinned_fingerprint_required(&mallory_fp_err));
+    }
+
+    let alice = state.accounts.get_mut("alice").ok_or_else(|| invalid("alice"))?;
+    alice.client.pin_verified_contact_home("bob", &origin.record.node_id, &origin.url, &own_fp)?;
+    let gw = alice.gateway_config.clone();
+    alice.client.send_device_manifest(&gw, &bob_root, "attachment_roster").await?;
+    Ok(())
+}

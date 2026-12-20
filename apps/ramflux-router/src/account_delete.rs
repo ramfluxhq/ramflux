@@ -10,11 +10,13 @@ use ramflux_node_core::{
     AccountDeleteCoordinator, AttachmentCall, AttachmentMeshReply, AttachmentMeshRequest,
     FEDERATION_ACCOUNT_DELETE_PATH, FederationAccountDeleteRequest,
     FederationAccountDeleteResponse, GATEWAY_PURGE_SESSIONS_PATH, GatewayPurgeSessionsRequest,
-    GatewayPurgeSessionsResponse, MAX_FEDERATION_ACCOUNT_DELETE_BYTES, NOTIFY_ACCOUNT_DELETE_PATH,
-    NodeCoreError, NodeServiceConfig, NotifyAccountDeleteRequest, NotifyAccountDeleteResponse,
+    GatewayPurgeSessionsResponse, MAX_FEDERATION_ACCOUNT_DELETE_BYTES,
+    MAX_FEDERATION_ACCOUNT_DELETE_RESPONSE_BYTES, NOTIFY_ACCOUNT_DELETE_PATH, NodeCoreError,
+    NodeServiceConfig, NotifyAccountDeleteRequest, NotifyAccountDeleteResponse,
 };
 use ramflux_transport::{
-    MeshHttpClient, MeshTlsConfig, RawMeshPost, mesh_quic_post_json_with_peer_ca_pems,
+    MAX_RAW_MESH_BODY_BYTES, MeshHttpClient, MeshTlsConfig, RawMeshPost,
+    mesh_quic_post_json_with_peer_ca_pems,
 };
 use std::{
     sync::Arc,
@@ -26,6 +28,8 @@ const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 const FEDERATION_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOX_TICK_INTERVAL: Duration = Duration::from_secs(5);
 const OUTBOX_BATCH_LIMIT: usize = 16;
+const _: () = assert!(MAX_FEDERATION_ACCOUNT_DELETE_BYTES <= MAX_RAW_MESH_BODY_BYTES);
+const _: () = assert!(MAX_FEDERATION_ACCOUNT_DELETE_RESPONSE_BYTES <= MAX_RAW_MESH_BODY_BYTES);
 
 pub(crate) struct RouterAccountDeleteCoordinator {
     tls: MeshTlsConfig,
@@ -204,7 +208,7 @@ impl AccountDeleteCoordinator for RouterAccountDeleteCoordinator {
                 server_name: "ramflux-federation",
                 headers: &[],
                 body: &body,
-                max_response_bytes: MAX_FEDERATION_ACCOUNT_DELETE_BYTES,
+                max_response_bytes: MAX_FEDERATION_ACCOUNT_DELETE_RESPONSE_BYTES,
                 deadline: Instant::now() + FEDERATION_TIMEOUT,
             })
             .map_err(mesh_err)?;
@@ -214,8 +218,11 @@ impl AccountDeleteCoordinator for RouterAccountDeleteCoordinator {
                 response.status
             )));
         }
-        ramflux_protocol::custody::decode(&response.body, MAX_FEDERATION_ACCOUNT_DELETE_BYTES)
-            .map_err(mesh_err)
+        ramflux_protocol::custody::decode(
+            &response.body,
+            MAX_FEDERATION_ACCOUNT_DELETE_RESPONSE_BYTES,
+        )
+        .map_err(mesh_err)
     }
 }
 

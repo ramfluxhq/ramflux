@@ -536,19 +536,70 @@ impl Scope {
                     let verified_home = match account.client.pinned_manifest_origin(peer_root)? {
                         crate::client::foreign_manifest::SenderManifestOrigin::Remote {
                             home,
-                            ..
-                        } => home,
+                            fingerprint,
+                        } => {
+                            let url = format!("https://{home}");
+                            account.client.pin_verified_contact_home(
+                                &self.peer_principal,
+                                &home,
+                                &url,
+                                &fingerprint,
+                            )?;
+                            home
+                        }
                         crate::client::foreign_manifest::SenderManifestOrigin::Local => {
+                            if let Some((url, fingerprint)) = own_home_locator(account, &pin.home)?
+                            {
+                                account.client.pin_verified_contact_home(
+                                    &self.peer_principal,
+                                    &pin.home,
+                                    &url,
+                                    &fingerprint,
+                                )?;
+                            } else {
+                                account.client.pin_contact_home(&self.peer_principal, &pin.home)?;
+                            }
                             pin.home.clone()
                         }
                     };
-                    account.client.pin_contact_home(&self.peer_principal, &verified_home)?;
                     self.homes.insert(peer_root.clone(), verified_home);
+                } else if self.homes.get(peer_root) == Some(&pin.home)
+                    && !account.client.contact_has_node_fingerprint(&self.peer_principal)?
+                    && let Some((url, fingerprint)) = own_home_locator(account, &pin.home)?
+                {
+                    account.client.pin_verified_contact_home(
+                        &self.peer_principal,
+                        &pin.home,
+                        &url,
+                        &fingerprint,
+                    )?;
                 }
                 account.client.plan_media_roster(&RosterScope::Dm { peer_root }, &self.homes, 0)
             }
         }
     }
+}
+
+fn own_home_locator(
+    account: &LocalBusAccountState,
+    home: &str,
+) -> Result<Option<(String, String)>, SdkError> {
+    let db = account.client.account_db()?;
+    let url = db
+        .load_actor_state::<String>("account/node-url")?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("https://{home}"));
+    if let Some(own) = account.gateway_config.custody.as_ref().filter(|own| own.node_id == home) {
+        let fingerprint = crate::contact_node_fingerprint(&own.node_public_key)?;
+        return Ok(Some((url, fingerprint)));
+    }
+    if db.load_actor_state::<String>("account/node-id")?.as_deref() == Some(home)
+        && let Some(stored_fp) = db.load_actor_state::<String>("account/node-fingerprint")?
+        && let Ok(fingerprint) = crate::client::recipient_home::require_card_fingerprint(&stored_fp)
+    {
+        return Ok(Some((url, fingerprint)));
+    }
+    Ok(None)
 }
 
 /// The home node pinned for a contact when its card was accepted (or verified remote source).
@@ -606,6 +657,92 @@ mod tests {
             "a pinned home is never overwritten by another one"
         );
         assert_eq!(home_of(&account.client, "peer")?, "node-a", "the pin is unchanged");
+        Ok(())
+    }
+
+    #[test]
+    fn verified_contact_home_and_self_heal_preserve_lookup_source_and_skip_foreign_nodes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_root, account) = account()?;
+        let db = account.client.account_db()?;
+        let own_fp = "a".repeat(64);
+        db.persist_actor_state("account/node-id", &"node-a")?;
+        db.persist_actor_state("account/node-url", &"https://node-a.example")?;
+        db.persist_actor_state("account/node-fingerprint", &own_fp)?;
+
+        // 1. Lookup contact (accepted friend request without card) gets full node locator pinned
+        // without changing ContactRootSource::Lookup into Card.
+        db.persist_client_record(
+            "identity",
+            "lookup-peer",
+            &json!({
+                "principal_id": "lookup-peer",
+                "contact_identity_commitment": "root-lookup-peer",
+                "root_source": "lookup",
+            }),
+        )?;
+        let (url, fp) = own_home_locator(&account, "node-a")?.ok_or("missing own_home_locator")?;
+        assert_eq!(url, "https://node-a.example");
+        assert_eq!(fp, own_fp);
+        account.client.pin_verified_contact_home("lookup-peer", "node-a", &url, &fp)?;
+        let saved = db.client_record("identity", "lookup-peer")?.ok_or("missing lookup-peer")?;
+        assert_eq!(saved["home_node_id"], "node-a");
+        assert_eq!(saved["node"]["url"], "https://node-a.example");
+        assert_eq!(saved["node"]["key_fingerprint"], own_fp);
+        assert_eq!(account.client.contact_root_source(&saved)?, crate::ContactRootSource::Lookup);
+
+        // 2. Poisoned same-node contact (`home_node_id == "node-a"`, `node == null`) is healed in
+        // place and nudges waiting backoff retries, while foreign contact (`"node-b"`) is untouched.
+        db.persist_client_record(
+            "identity",
+            "poisoned-same",
+            &json!({
+                "principal_id": "poisoned-same",
+                "contact_identity_commitment": "root-poisoned-same",
+                "root_source": "lookup",
+                "home_node_id": "node-a",
+                "node": null,
+            }),
+        )?;
+        db.persist_client_record(
+            "identity",
+            "foreign-unpinned-fp",
+            &json!({
+                "principal_id": "foreign-unpinned-fp",
+                "contact_identity_commitment": "root-foreign-unpinned",
+                "root_source": "lookup",
+                "home_node_id": "node-b",
+                "node": null,
+            }),
+        )?;
+        let now = now_unix_timestamp();
+        let attempts = db.defer_inbox_entry(
+            "retry-key-1",
+            br#"{"envelope":{"created_at":4102444800,"ttl":3600}}"#,
+            now,
+        )?;
+        assert_eq!(attempts, 1);
+        assert!(db.due_inbox_retry_keys(now)?.is_empty(), "backoff must start in the future");
+
+        let healed = account.client.heal_same_node_contact_pins(
+            "node-a",
+            "https://node-a.example",
+            &own_fp,
+        )?;
+        assert_eq!(healed, 1);
+        let healed_row =
+            db.client_record("identity", "poisoned-same")?.ok_or("missing poisoned-same")?;
+        assert_eq!(healed_row["node"]["key_fingerprint"], own_fp);
+        assert_eq!(
+            account.client.contact_root_source(&healed_row)?,
+            crate::ContactRootSource::Lookup
+        );
+        assert_eq!(db.due_inbox_retry_keys(now)?, vec!["retry-key-1".to_owned()]);
+
+        let foreign_row = db
+            .client_record("identity", "foreign-unpinned-fp")?
+            .ok_or("missing foreign-unpinned-fp")?;
+        assert!(foreign_row["node"].is_null(), "foreign contact must never be healed with own fp");
         Ok(())
     }
 }

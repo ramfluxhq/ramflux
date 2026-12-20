@@ -21,7 +21,7 @@ pub(crate) enum SenderManifestOrigin {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HomePin {
     home: String,
-    fingerprint: String,
+    fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -160,7 +160,7 @@ pub(crate) fn stored_source(
     client: &RamfluxClient,
     root: &str,
 ) -> Result<Option<(String, String)>, SdkError> {
-    Ok(load_stored(client, root)?.map(|pin| (pin.home, pin.fingerprint)))
+    Ok(load_stored_raw(client, root)?.map(|pin| (pin.home, pin.key_fingerprint)))
 }
 
 /// Fetch and verify `root` from the selected origin.
@@ -203,8 +203,20 @@ fn card_pin(client: &RamfluxClient, root: &str) -> Result<Option<HomePin>, SdkEr
     let Some(home) = crate::client::recipient_home::pinned_home(client, &principal)? else {
         return Ok(None);
     };
-    let fingerprint = crate::client::recipient_home::pinned_node_fingerprint(client, root)?;
-    Ok(Some(HomePin { home, fingerprint }))
+    match crate::client::recipient_home::pinned_node_fingerprint(client, root) {
+        Ok(fingerprint) => Ok(Some(HomePin { home, fingerprint: Some(fingerprint) })),
+        Err(error)
+            if crate::client::recipient_home::pinned_fingerprint_required(&error)
+                && client
+                    .account_db()?
+                    .load_actor_state::<String>("account/node-id")?
+                    .as_deref()
+                    == Some(home.as_str()) =>
+        {
+            Ok(Some(HomePin { home, fingerprint: None }))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn verified_stamp(envelope: &ramflux_protocol::Envelope) -> Result<Option<HomePin>, SdkError> {
@@ -224,7 +236,7 @@ fn verified_stamp(envelope: &ramflux_protocol::Envelope) -> Result<Option<HomePi
                 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         })
         .ok_or_else(malformed_source)?;
-    Ok(Some(HomePin { home, fingerprint: fingerprint.to_owned() }))
+    Ok(Some(HomePin { home, fingerprint: Some(fingerprint.to_owned()) }))
 }
 
 fn malformed_source() -> SdkError {
@@ -236,13 +248,19 @@ fn origin_for(client: &RamfluxClient, selected: HomePin) -> Result<SenderManifes
     if own.as_deref() == Some(selected.home.as_str()) {
         Ok(SenderManifestOrigin::Local)
     } else {
-        Ok(SenderManifestOrigin::Remote { home: selected.home, fingerprint: selected.fingerprint })
+        let fingerprint =
+            selected.fingerprint.ok_or_else(crate::client::recipient_home::fingerprint_required)?;
+        Ok(SenderManifestOrigin::Remote { home: selected.home, fingerprint })
     }
 }
 
 fn agree(left: Option<&HomePin>, right: Option<&HomePin>) -> Result<(), SdkError> {
     if let (Some(left), Some(right)) = (left, right)
-        && (left.home != right.home || left.fingerprint != right.fingerprint)
+        && (left.home != right.home
+            || matches!(
+                (left.fingerprint.as_deref(), right.fingerprint.as_deref()),
+                (Some(l), Some(r)) if l != r
+            ))
     {
         return Err(SdkError::LocalBus("pinned home disagrees with the verified source".into()));
     }
@@ -250,6 +268,14 @@ fn agree(left: Option<&HomePin>, right: Option<&HomePin>) -> Result<(), SdkError
 }
 
 fn load_stored(client: &RamfluxClient, root: &str) -> Result<Option<HomePin>, SdkError> {
+    Ok(load_stored_raw(client, root)?
+        .map(|stored| HomePin { home: stored.home, fingerprint: Some(stored.key_fingerprint) }))
+}
+
+fn load_stored_raw(
+    client: &RamfluxClient,
+    root: &str,
+) -> Result<Option<StoredSourceHome>, SdkError> {
     if !root_key_ok(root) {
         return Ok(None);
     }
@@ -263,7 +289,7 @@ fn load_stored(client: &RamfluxClient, root: &str) -> Result<Option<HomePin>, Sd
     {
         return Err(malformed_source());
     }
-    Ok(Some(HomePin { home: stored.home, fingerprint: stored.key_fingerprint }))
+    Ok(Some(stored))
 }
 
 fn source_key(root: &str) -> String {

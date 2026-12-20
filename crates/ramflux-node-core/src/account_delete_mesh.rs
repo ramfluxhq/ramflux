@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const FEDERATION_ACCOUNT_DELETE_PATH: &str = "/internal/federation/account-delete";
 pub const MAX_FEDERATION_ACCOUNT_DELETE_BYTES: usize =
     crate::username_directory::MAX_REPORT_BYTES + 256 * 1024;
+pub const MAX_FEDERATION_ACCOUNT_DELETE_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

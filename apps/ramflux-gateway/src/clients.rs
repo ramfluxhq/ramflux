@@ -488,6 +488,7 @@ pub(crate) fn post_signed_wake(
     signed_wake: ramflux_protocol::SignedWakeV2,
     now: u64,
 ) -> anyhow::Result<()> {
+    const BUSY_BACKOFF_MS: [u64; 4] = [15, 30, 60, 120];
     #[cfg(test)]
     notify.wake_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let request = S13WakeRequest {
@@ -495,27 +496,49 @@ pub(crate) fn post_signed_wake(
         signed_wake,
         queued_at: now,
     };
-    let response = if let Some(mesh) = &notify.mesh {
+    let mut attempt = 0_usize;
+    let response = loop {
+        match post_signed_wake_once(notify, &request) {
+            Ok(response) => break response,
+            Err(error)
+                if error.to_string().contains("call_authority_busy")
+                    && BUSY_BACKOFF_MS.get(attempt).is_some() =>
+            {
+                if let Some(&delay_ms) = BUSY_BACKOFF_MS.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                attempt = attempt.saturating_add(1);
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    observe_s13_wake_response(&response);
+    Ok(())
+}
+
+fn post_signed_wake_once(
+    notify: &NotifyHttpClient,
+    request: &S13WakeRequest,
+) -> anyhow::Result<S13WakeResponse> {
+    if let Some(mesh) = &notify.mesh {
         match ramflux_transport::mesh_quic_post_json_with_peer_ca_pems(
             &mesh.endpoint,
             "/s13/notify/wake",
             &mesh.tls,
             &mesh.server_name,
             &mesh.peer_ca_pems,
-            &request,
+            request,
         ) {
-            Ok(response) => response,
+            Ok(response) => Ok(response),
             Err(error @ ramflux_transport::TransportError::Quic(_)) => {
                 tracing::warn!(%error, "notify QUIC mesh failed; falling back to HTTP notify path");
-                notify_offline_wake_http(notify, &request)?
+                notify_offline_wake_http(notify, request)
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => Err(error.into()),
         }
     } else {
-        notify_offline_wake_http(notify, &request)?
-    };
-    observe_s13_wake_response(&response);
-    Ok(())
+        notify_offline_wake_http(notify, request)
+    }
 }
 
 fn notify_offline_wake_http(
@@ -693,6 +716,99 @@ pub(crate) mod tests {
         assert_ne!(request.signed_wake.body.wake_id, "wake_env_notify_mesh_fallback");
         assert!(!request.signed_wake.body.wake_id.contains("env_notify_mesh_fallback"));
         signer.verify_wake_v2(&request.signed_wake)?;
+        Ok(())
+    }
+
+    #[test]
+    fn notify_offline_wake_retries_transient_call_authority_busy_and_fails_on_non_busy_500()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = listener.local_addr()?.to_string();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for idx in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let Ok(Some(req)) = ramflux_node_core::read_itest_http_request(&mut stream) else {
+                    break;
+                };
+                server_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match idx {
+                    0 | 1 => {
+                        let _ = ramflux_node_core::write_itest_json_response(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            &serde_json::json!({ "error": "call_authority_busy" }),
+                        );
+                    }
+                    2 => {
+                        let Ok(parsed) = serde_json::from_slice::<S13WakeRequest>(&req.body) else {
+                            break;
+                        };
+                        let resp = S13WakeResponse {
+                            entry: notify_queue_entry_from_request(&parsed),
+                            attempts: Vec::new(),
+                        };
+                        let _ = ramflux_node_core::write_itest_json_response(
+                            &mut stream,
+                            "200 OK",
+                            &resp,
+                        );
+                    }
+                    _ => {
+                        let _ = ramflux_node_core::write_itest_json_response(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            &serde_json::json!({ "error": "send_authority_invalid" }),
+                        );
+                    }
+                }
+            }
+        });
+
+        let signer = ramflux_node_core::NodeServiceSigningKey::from_seed(test_signing_seed());
+        let client = NotifyHttpClient {
+            endpoint: format!("http://{endpoint}"),
+            signer,
+            mesh: None,
+            wake_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let (store, _temp) = wake_store("busy_retry")?;
+        let now = ramflux_node_core::now_unix_seconds();
+
+        // Positive case: 2 transient `call_authority_busy` 500s followed by 200 OK succeeds.
+        let env_ok = test_envelope("env_notify_busy_ok");
+        notify_offline_wake(
+            &client,
+            &store,
+            &crate::notify_wake::OfflineWakeInput {
+                source_identity: "source-busy",
+                source_epoch: 1,
+                target_owner_epoch: 4,
+                target_delivery_id: "target_notify_busy",
+                envelope: &env_ok,
+                now,
+            },
+        )?;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Negative control: non-busy 500 (`send_authority_invalid`) fails immediately after 1 try.
+        let env_fail = test_envelope("env_notify_non_busy_fail");
+        let err = notify_offline_wake(
+            &client,
+            &store,
+            &crate::notify_wake::OfflineWakeInput {
+                source_identity: "source-busy",
+                source_epoch: 1,
+                target_owner_epoch: 4,
+                target_delivery_id: "target_notify_busy",
+                envelope: &env_fail,
+                now,
+            },
+        )
+        .expect_err("non-busy 500 must not be swallowed");
+        assert!(err.to_string().contains("send_authority_invalid"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
         Ok(())
     }
 

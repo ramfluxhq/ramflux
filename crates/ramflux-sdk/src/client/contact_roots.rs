@@ -142,6 +142,98 @@ impl RamfluxClient {
         Ok(())
     }
 
+    pub(crate) fn contact_has_node_fingerprint(&self, principal: &str) -> Result<bool, SdkError> {
+        Ok(self
+            .account_db()?
+            .client_record("identity", principal)?
+            .as_ref()
+            .and_then(stored_fingerprint)
+            .is_some())
+    }
+
+    /// Pins a verified home node and node-key fingerprint learned from a non-card source
+    /// (such as attachment roster planning) while preserving existing lookup provenance.
+    pub(crate) fn pin_verified_contact_home(
+        &self,
+        principal: &str,
+        home: &str,
+        node_url: &str,
+        key_fingerprint: &str,
+    ) -> Result<(), SdkError> {
+        let fingerprint = crate::client::recipient_home::require_card_fingerprint(key_fingerprint)?;
+        if node_url.is_empty() {
+            return Err(ContactReason::InvalidCard.into());
+        }
+        let db = self.account_db()?;
+        let Some(mut identity) = db.client_record("identity", principal)? else {
+            return Err(ContactReason::UnknownPrincipal.into());
+        };
+        match identity.get("home_node_id").and_then(Value::as_str) {
+            Some(existing) if existing == home => {}
+            Some(_) => return Err(ContactReason::RootConflict.into()),
+            None => identity["home_node_id"] = json!(home),
+        }
+        match stored_fingerprint(&identity) {
+            Some(existing) if existing != fingerprint => {
+                return Err(ContactReason::NodeFingerprintMismatch.into());
+            }
+            Some(_) => {}
+            None => {
+                if identity.get("root_source").is_none_or(Value::is_null)
+                    && identity.get("node").is_none_or(Value::is_null)
+                {
+                    let source = self.contact_root_source(&identity)?;
+                    identity["root_source"] = json!(source);
+                }
+                identity["node"] = json!({"url": node_url, "key_fingerprint": fingerprint});
+            }
+        }
+        db.persist_client_record("identity", principal, &identity)?;
+        Ok(())
+    }
+
+    /// Backfills `identity.node.key_fingerprint` on same-node contacts that previously recorded
+    /// `home_node_id == own_home` without a `node` locator, and nudges waiting backoff retries.
+    pub(crate) fn heal_same_node_contact_pins(
+        &self,
+        own_home: &str,
+        own_url: &str,
+        own_fingerprint: &str,
+    ) -> Result<usize, SdkError> {
+        let fingerprint = crate::client::recipient_home::require_card_fingerprint(own_fingerprint)?;
+        if own_url.is_empty() {
+            return Err(ContactReason::InvalidCard.into());
+        }
+        let db = self.account_db()?;
+        let mut healed = 0_usize;
+        for key in db.actor_state_keys("directory/identity/")? {
+            let Some(principal) = key.strip_prefix("directory/identity/") else {
+                continue;
+            };
+            let Some(mut identity) = db.client_record("identity", principal)? else {
+                continue;
+            };
+            if identity.get("home_node_id").and_then(Value::as_str) != Some(own_home)
+                || stored_fingerprint(&identity).is_some()
+            {
+                continue;
+            }
+            if identity.get("root_source").is_none_or(Value::is_null)
+                && identity.get("node").is_none_or(Value::is_null)
+            {
+                let source = self.contact_root_source(&identity)?;
+                identity["root_source"] = json!(source);
+            }
+            identity["node"] = json!({"url": own_url, "key_fingerprint": fingerprint});
+            db.persist_client_record("identity", principal, &identity)?;
+            healed = healed.saturating_add(1);
+        }
+        if healed > 0 {
+            let _ = db.nudge_inbox_retries(now_unix_timestamp())?;
+        }
+        Ok(healed)
+    }
+
     pub(crate) fn contact_root_source(
         &self,
         identity: &Value,
