@@ -40,6 +40,9 @@ enum Observation {
     Commit,
 }
 
+#[derive(Default)]
+pub(crate) struct VerifiedEnvelopeCache(std::collections::VecDeque<[u8; 32]>);
+
 impl RamfluxClient {
     pub(super) async fn ensure_prepared_inbound_device(
         &self,
@@ -521,13 +524,13 @@ impl RamfluxClient {
             .verified_envelope_signatures
             .borrow()
             .as_deref()
-            .is_some_and(|cache| cache.contains(&digest))
+            .is_some_and(|cache| cache.0.contains(&digest))
         {
             return Ok(principal.to_owned());
         }
         let verified = verify_sender_record(entry, record)?;
         let mut slot = self.verified_envelope_signatures.borrow_mut();
-        let cache = slot.get_or_insert_with(|| Box::new(std::collections::VecDeque::new()));
+        let cache = &mut slot.get_or_insert_with(|| Box::new(VerifiedEnvelopeCache::default())).0;
         if !cache.contains(&digest) {
             if cache.len() >= MAX_VERIFIED_ENVELOPE_SIGNATURES {
                 cache.pop_front();
@@ -638,11 +641,7 @@ mod tests {
             "verified principal must match envelope source_principal_id"
         );
         assert_eq!(
-            client
-                .verified_envelope_signatures
-                .borrow()
-                .as_deref()
-                .map_or(0, std::collections::VecDeque::len),
+            client.verified_envelope_signatures.borrow().as_deref().map_or(0, |c| c.0.len()),
             1,
             "first verification must populate bounded memoization cache"
         );
@@ -651,11 +650,7 @@ mod tests {
             .expect("test: repeated identical tuple must hit cache");
         assert_eq!(second, first, "cached verification principal mismatch");
         assert_eq!(
-            client
-                .verified_envelope_signatures
-                .borrow()
-                .as_deref()
-                .map_or(0, std::collections::VecDeque::len),
+            client.verified_envelope_signatures.borrow().as_deref().map_or(0, |c| c.0.len()),
             1,
             "repeated verification must not duplicate digest entry"
         );
@@ -715,11 +710,7 @@ mod tests {
                 .expect("test: distinct valid fixture must verify");
         }
         assert_eq!(
-            client
-                .verified_envelope_signatures
-                .borrow()
-                .as_deref()
-                .map_or(0, std::collections::VecDeque::len),
+            client.verified_envelope_signatures.borrow().as_deref().map_or(0, |c| c.0.len()),
             64,
             "verified_envelope_signatures cache must stay strictly bounded at 64 entries"
         );

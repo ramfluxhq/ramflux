@@ -11,7 +11,7 @@ pub(crate) use federated_async::SealForward;
 mod archive;
 mod auth;
 mod authored_origin;
-pub(crate) use auth::{PreparedInbound, verify_sender_record};
+pub(crate) use auth::{PreparedInbound, VerifiedEnvelopeCache, verify_sender_record};
 pub(crate) mod bootstrap_sequence;
 mod committed;
 mod contact_consent;
