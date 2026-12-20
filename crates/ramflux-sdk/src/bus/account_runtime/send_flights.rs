@@ -758,8 +758,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wait_until_due_instant_is_ready_on_first_poll_and_wake_retries_preserves_land_hold() {
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_due_instant_is_ready_on_first_poll_and_wake_retries_preserves_land_hold() {
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
 
