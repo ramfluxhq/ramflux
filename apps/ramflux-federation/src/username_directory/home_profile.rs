@@ -296,7 +296,10 @@ pub(super) fn listen(home: Arc<HomeService>) -> Result<()> {
                                     tcp::accept(socket, tls, &owner.client.discovery.node_id, seed)
                                 })?;
                                 stage = "request";
-                                if incoming.path != PROFILE_PATH || incoming.body.len() > 8192 {
+                                if incoming.path != PROFILE_PATH
+                                    || incoming.body.len()
+                                        > directory::MAX_PROFILE_FETCH_REQUEST_BYTES
+                                {
                                     return refuse("username profile request bound");
                                 }
                                 let request: FetchRequest = wire::decode(&incoming.body)?;

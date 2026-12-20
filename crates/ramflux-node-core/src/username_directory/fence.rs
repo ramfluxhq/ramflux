@@ -8,7 +8,7 @@ mod refusal;
 
 const LEASE_MILLIS: u64 = 10_000;
 const CALL_MILLIS: u64 = 10_000;
-const MAX_RESPONSE_BYTES: usize = 16384;
+const MAX_RESPONSE_BYTES: usize = super::MAX_AUTHORITY_RESPONSE_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,4 +325,57 @@ pub(super) fn random_id() -> Result<String> {
     Ok(ramflux_protocol::encode_base64url(
         ramflux_crypto::random_32().map_err(|_| CheckpointError::Refused("randomness"))?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serving_fence_admits_born_pq_reach_resolution_and_rejects_over_cap() -> Result<()> {
+        let mut fence = ServingFence::new(1)?;
+        let time = CheckpointTime { monotonic: 1_000, wall: 1_700_000_000 };
+        let head = CheckpointHead::genesis("centre-a", 1, time.wall)?;
+        let writer = fence.acquire(time)?;
+        fence.primary_applied(&writer, &head, &head, time)?;
+
+        let root = ramflux_protocol::encode_base64url([7_u8; 32]);
+        let channel = ramflux_protocol::encode_base64url([9_u8; 32]);
+        let nonce = ramflux_protocol::encode_base64url([5_u8; 32]);
+        let call = ServingCall {
+            root,
+            home: "vd2.example.org".into(),
+            channel: channel.clone(),
+            request: super::super::DirectoryRequest::Resolve { name: "alice".into(), nonce },
+        };
+
+        // Positive: a ~40 KiB Born-PQ Resolved payload carrying a ReachRecord + DeviceSet (>16 KiB)
+        // must be admitted by the fence.
+        let call_ok = fence.admit(&writer, &head, call.clone(), time)?;
+        let born_pq_payload = vec![b'x'; 40 * 1024];
+        fence.queue(
+            ServingState { identity: &writer, head: &head, time },
+            &call_ok,
+            &channel,
+            born_pq_payload,
+        )?;
+
+        // Negative control: a candidate 1 byte above MAX_AUTHORITY_RESPONSE_BYTES must fail closed
+        // with `CheckpointError::Refused("candidate_size")`.
+        let call_over = fence.admit(&writer, &head, call, time)?;
+        let oversized = vec![b'x'; super::super::MAX_AUTHORITY_RESPONSE_BYTES + 1];
+        let err = fence
+            .queue(
+                ServingState { identity: &writer, head: &head, time },
+                &call_over,
+                &channel,
+                oversized,
+            )
+            .expect_err("payload above MAX_AUTHORITY_RESPONSE_BYTES must fail closed");
+        assert!(
+            matches!(err, CheckpointError::Refused("candidate_size")),
+            "unexpected error: {err:?}"
+        );
+        Ok(())
+    }
 }

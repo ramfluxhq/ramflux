@@ -216,6 +216,7 @@ crates/ramflux-sdk/src/client/delivery_receipts.rs | restage_failed_delivery_rec
 crates/ramflux-sdk/src/client/device_label.rs | pending_from_checkpoint | 1 | E | excluded=account-local pending label written by this device; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/client/device_label.rs | read_pending_file | 1 | E | excluded=account-local pending label written by this device; not signed Envelope/Ack/Nack ingress
 crates/ramflux-sdk/src/client/device_label.rs | receive_device_label | 1 | A | strict=parse_i_json; admission=own-device signed label verified before the local label store
+crates/ramflux-sdk/src/client/device_label.rs | receive_device_label | 2 | C | admission=crates/ramflux-sdk/src/client/device_label.rs#receive_device_label#1
 crates/ramflux-sdk/src/client/dm.rs | franking_report_metadata_for_delivery | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/client/dm.rs | receive_gateway_plaintext_deliveries | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/generated_fields.rs | shape | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -243,6 +244,7 @@ crates/ramflux-sdk/src/client/object/relay_transport.rs | fetch_dm_attachment_ch
 crates/ramflux-sdk/src/client/object/relay_transport.rs | get_object_chunk_via_relay_quic | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/object/relay_transport.rs | put_object_chunk_via_relay_quic | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-sdk/src/client/object_history_ownership.rs | from_bytes | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/client/own_contact/home_pin.rs | receive_own_contact_home_pin | 1 | A | strict=parse_i_json; admission=own-device branch-signed foreign contact home pin verified before source-home persistence
 crates/ramflux-sdk/src/client/own_device_copy.rs | open | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/client/own_device_copy.rs | own_copy_target_messages | 1 | E | excluded=typed application, media or own-copy adapter outside Envelope/Ack/Nack containment; native evidence is validated by its dedicated strict verifier
 crates/ramflux-sdk/src/client/own_sent_message/unsupported.rs | reparse_own_sent_attestation | 1 | D | admitted-before-persist; private provenance, repair fingerprint or retirement metadata is read without granting fresh authority

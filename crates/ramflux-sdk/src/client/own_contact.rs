@@ -10,12 +10,14 @@ mod backfill_retry;
 #[path = "own_contact/cas_tests.rs"]
 mod cas_tests;
 mod generated;
+mod home_pin;
 #[cfg(test)]
 mod native_tests;
 #[cfg(test)]
 #[path = "own_contact/retry_tests.rs"]
 mod retry_tests;
 mod tombstone;
+pub(crate) use home_pin::SIGNED_CONTACT_HOME_PIN_SCHEMA;
 pub(crate) use tombstone::is_restricted as contact_link_restricted;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +77,8 @@ impl RamfluxClient {
             return Ok(());
         }
         let body = Contact { manifest: manifest.clone(), link }.bytes()?;
-        self.stage_own_contact_body(&body)
+        self.stage_own_contact_body(&body)?;
+        self.stage_own_contact_home_pin_for_root(&manifest.principal_commitment)
     }
     pub(crate) fn stage_exact_own_contact_inner(&self, body: &[u8]) -> Result<bool, SdkError> {
         let Some((_, active, _)) = self.own_contact_roster()? else {
@@ -449,6 +452,7 @@ impl RamfluxClient {
         if !self.directory_snapshot_is_obsolete(&contact.manifest)? {
             self.persist_identity_directory(&contact.manifest)?;
         }
+        self.hydrate_contact_from_stored_source(peer, &contact.manifest.principal_id)?;
         if link_by_id.as_ref().is_some_and(|link| link.state == "accepted") {
             return Ok(OwnContactReceiveOutcome::AlreadyPresent);
         }

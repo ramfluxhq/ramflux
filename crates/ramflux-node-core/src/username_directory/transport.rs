@@ -15,7 +15,31 @@ pub const MAX_EVIDENCE_BYTES: usize = ramflux_protocol::home_migration::MAX_RESO
 pub const MAX_REPORT_BYTES: usize = MAX_EVIDENCE_BYTES
     + ramflux_protocol::custody::MAX_ACCOUNT_DELETE_AUTHORIZATION_BYTES
     + 16 * 1024;
+pub const MAX_REACH_RECORD_BYTES: usize = ramflux_protocol::custody::MAX_RECORD_BYTES + 16_384;
+pub const MAX_PROFILE_FETCH_REQUEST_BYTES: usize = MAX_REACH_RECORD_BYTES + 32_768;
+pub const MAX_AUTHORITY_RESPONSE_BYTES: usize = MAX_REACH_RECORD_BYTES + 65_536;
+pub const MAX_LOCAL_USERNAME_FRAME_BYTES: usize = MAX_REPORT_BYTES + 16_384;
 pub const REPORT_PROOF_DOMAIN: &str = "ramflux.identity.username_reporting_home.v1";
+
+const _: () = assert!(
+    MAX_PROFILE_FETCH_REQUEST_BYTES
+        >= MAX_REACH_RECORD_BYTES
+            + ramflux_protocol::custody::HYBRID_SIGNATURE_BASE64URL_LEN
+            + 8192
+);
+const _: () = assert!(
+    MAX_AUTHORITY_RESPONSE_BYTES
+        >= MAX_REACH_RECORD_BYTES
+            + ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+            + ramflux_protocol::custody::HYBRID_SIGNATURE_BASE64URL_LEN
+            + 16_384
+);
+const _: () = assert!(
+    MAX_AUTHORITY_RESPONSE_BYTES
+        >= ramflux_protocol::custody::MAX_ACCOUNT_DELETE_RECEIPT_BYTES + 4096
+);
+const _: () =
+    assert!(MAX_LOCAL_USERNAME_FRAME_BYTES >= ramflux_protocol::home_migration::MAX_FRAME_BYTES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

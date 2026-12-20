@@ -326,7 +326,14 @@ impl RamfluxClient {
         if bytes.is_empty() || bytes.len() > MAX_SIGNED_RECORD_BYTES {
             return Err(refused("device label record is empty or too large"));
         }
-        let signed: SignedLabel = ramflux_protocol::parse_i_json(bytes)
+        let raw: serde_json::Value = ramflux_protocol::parse_i_json(bytes)
+            .map_err(|_| refused("device label record is not canonical JSON"))?;
+        if raw.get("schema").and_then(serde_json::Value::as_str)
+            == Some(crate::client::own_contact::SIGNED_CONTACT_HOME_PIN_SCHEMA)
+        {
+            return self.receive_own_contact_home_pin(source, bytes);
+        }
+        let signed: SignedLabel = serde_json::from_value(raw)
             .map_err(|_| refused("device label record is not canonical JSON"))?;
         if canonical_record(&signed)? != bytes {
             return Err(refused("device label record is not canonical"));

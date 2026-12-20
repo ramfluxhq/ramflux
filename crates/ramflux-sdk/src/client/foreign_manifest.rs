@@ -123,6 +123,25 @@ impl RamfluxClient {
         home: &str,
         fingerprint: &str,
     ) -> Result<(), SdkError> {
+        self.remember_source_home_inner(root, home, fingerprint, true)
+    }
+
+    pub(crate) fn remember_source_home_from_sibling(
+        &self,
+        root: &str,
+        home: &str,
+        fingerprint: &str,
+    ) -> Result<(), SdkError> {
+        self.remember_source_home_inner(root, home, fingerprint, false)
+    }
+
+    fn remember_source_home_inner(
+        &self,
+        root: &str,
+        home: &str,
+        fingerprint: &str,
+        sync_siblings: bool,
+    ) -> Result<(), SdkError> {
         if !root_key_ok(root) {
             return Err(SdkError::LocalBus("source home root is malformed".into()));
         }
@@ -146,10 +165,19 @@ impl RamfluxClient {
         }
         db.persist_actor_state(
             &key,
-            &StoredSourceHome { home, key_fingerprint: fingerprint.to_owned() },
+            &StoredSourceHome { home: home.clone(), key_fingerprint: fingerprint.to_owned() },
         )?;
+        let _ = db.nudge_inbox_retries(now_unix_timestamp())?;
+        if sync_siblings {
+            self.stage_own_contact_home_pin_for_root(root)?;
+        }
         Ok(())
     }
+}
+
+#[must_use]
+pub(crate) fn is_valid_source_root(root: &str) -> bool {
+    root_key_ok(root)
 }
 
 /// Remembered verified source for `root`, if one was stored.

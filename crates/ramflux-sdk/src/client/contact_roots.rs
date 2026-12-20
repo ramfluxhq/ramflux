@@ -15,6 +15,16 @@ fn stored_fingerprint(identity: &Value) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+#[derive(Clone, Copy)]
+struct VerifiedHomePinInput<'a> {
+    principal: &'a str,
+    home: &'a str,
+    node_url: &'a str,
+    key_fingerprint: &'a str,
+    preserve_lookup_provenance: bool,
+    sync_siblings: bool,
+}
+
 impl RamfluxClient {
     pub(crate) fn contact_own_commitment(&self) -> Result<String, SdkError> {
         self.own_account_anchor()
@@ -116,30 +126,14 @@ impl RamfluxClient {
         node_url: &str,
         key_fingerprint: &str,
     ) -> Result<(), SdkError> {
-        let fingerprint = crate::client::recipient_home::require_card_fingerprint(key_fingerprint)?;
-        if node_url.is_empty() {
-            return Err(ContactReason::InvalidCard.into());
-        }
-        let db = self.account_db()?;
-        let Some(mut identity) = db.client_record("identity", principal)? else {
-            return Err(ContactReason::UnknownPrincipal.into());
-        };
-        match identity.get("home_node_id").and_then(Value::as_str) {
-            Some(existing) if existing == home => {}
-            Some(_) => return Err(ContactReason::RootConflict.into()),
-            None => identity["home_node_id"] = json!(home),
-        }
-        match stored_fingerprint(&identity) {
-            Some(existing) if existing != fingerprint => {
-                return Err(ContactReason::NodeFingerprintMismatch.into());
-            }
-            Some(_) => {}
-            None => {
-                identity["node"] = json!({"url": node_url, "key_fingerprint": fingerprint});
-            }
-        }
-        db.persist_client_record("identity", principal, &identity)?;
-        Ok(())
+        self.pin_verified_home_inner(VerifiedHomePinInput {
+            principal,
+            home,
+            node_url,
+            key_fingerprint,
+            preserve_lookup_provenance: false,
+            sync_siblings: true,
+        })
     }
 
     pub(crate) fn contact_has_node_fingerprint(&self, principal: &str) -> Result<bool, SdkError> {
@@ -152,7 +146,8 @@ impl RamfluxClient {
     }
 
     /// Pins a verified home node and node-key fingerprint learned from a non-card source
-    /// (such as attachment roster planning) while preserving existing lookup provenance.
+    /// (such as `@username` lookup or attachment roster planning) while preserving existing lookup
+    /// provenance.
     pub(crate) fn pin_verified_contact_home(
         &self,
         principal: &str,
@@ -160,6 +155,42 @@ impl RamfluxClient {
         node_url: &str,
         key_fingerprint: &str,
     ) -> Result<(), SdkError> {
+        self.pin_verified_home_inner(VerifiedHomePinInput {
+            principal,
+            home,
+            node_url,
+            key_fingerprint,
+            preserve_lookup_provenance: true,
+            sync_siblings: true,
+        })
+    }
+
+    pub(crate) fn pin_verified_contact_home_from_sibling(
+        &self,
+        principal: &str,
+        home: &str,
+        node_url: &str,
+        key_fingerprint: &str,
+    ) -> Result<(), SdkError> {
+        self.pin_verified_home_inner(VerifiedHomePinInput {
+            principal,
+            home,
+            node_url,
+            key_fingerprint,
+            preserve_lookup_provenance: true,
+            sync_siblings: false,
+        })
+    }
+
+    fn pin_verified_home_inner(&self, input: VerifiedHomePinInput<'_>) -> Result<(), SdkError> {
+        let VerifiedHomePinInput {
+            principal,
+            home,
+            node_url,
+            key_fingerprint,
+            preserve_lookup_provenance,
+            sync_siblings,
+        } = input;
         let fingerprint = crate::client::recipient_home::require_card_fingerprint(key_fingerprint)?;
         if node_url.is_empty() {
             return Err(ContactReason::InvalidCard.into());
@@ -168,10 +199,27 @@ impl RamfluxClient {
         let Some(mut identity) = db.client_record("identity", principal)? else {
             return Err(ContactReason::UnknownPrincipal.into());
         };
+        let commitment =
+            identity.get("contact_identity_commitment").and_then(Value::as_str).map(str::to_owned);
+        if let Some(ref root) = commitment
+            && let Some((stored_home, stored_fp)) =
+                crate::client::foreign_manifest::stored_source(self, root)?
+        {
+            if stored_home != home {
+                return Err(ContactReason::RootConflict.into());
+            }
+            if stored_fp != fingerprint {
+                return Err(ContactReason::NodeFingerprintMismatch.into());
+            }
+        }
+        let mut changed = false;
         match identity.get("home_node_id").and_then(Value::as_str) {
             Some(existing) if existing == home => {}
             Some(_) => return Err(ContactReason::RootConflict.into()),
-            None => identity["home_node_id"] = json!(home),
+            None => {
+                identity["home_node_id"] = json!(home);
+                changed = true;
+            }
         }
         match stored_fingerprint(&identity) {
             Some(existing) if existing != fingerprint => {
@@ -179,16 +227,33 @@ impl RamfluxClient {
             }
             Some(_) => {}
             None => {
-                if identity.get("root_source").is_none_or(Value::is_null)
+                if preserve_lookup_provenance
+                    && identity.get("root_source").is_none_or(Value::is_null)
                     && identity.get("node").is_none_or(Value::is_null)
                 {
                     let source = self.contact_root_source(&identity)?;
                     identity["root_source"] = json!(source);
                 }
                 identity["node"] = json!({"url": node_url, "key_fingerprint": fingerprint});
+                changed = true;
             }
         }
         db.persist_client_record("identity", principal, &identity)?;
+        if let Some(ref root) = commitment {
+            let own_home = db.load_actor_state::<String>("account/node-id")?;
+            if own_home.as_deref() != Some(home)
+                && crate::client::recipient_home::node_id(Some(home)).is_some()
+                && crate::client::foreign_manifest::is_valid_source_root(root)
+            {
+                self.remember_source_home_from_sibling(root, home, &fingerprint)?;
+            }
+            if sync_siblings {
+                self.stage_own_contact_home_pin_for_root(root)?;
+            }
+        }
+        if changed {
+            let _ = db.nudge_inbox_retries(now_unix_timestamp())?;
+        }
         Ok(())
     }
 

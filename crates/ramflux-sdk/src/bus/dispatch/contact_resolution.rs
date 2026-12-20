@@ -90,7 +90,8 @@ fn pin_username_home(
 ) -> Result<(), SdkError> {
     // Same-home resolution is checked above. Use the trusted home profile's key,
     // rather than the directory centre's key or a caller-supplied fingerprint.
-    client.pin_verified_card_home(
+    // `pin_verified_contact_home` preserves `ContactRootSource::Lookup` provenance.
+    client.pin_verified_contact_home(
         principal,
         &home.node_id,
         &home.discovery_origin()?,

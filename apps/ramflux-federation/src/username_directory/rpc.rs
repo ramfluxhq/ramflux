@@ -60,7 +60,7 @@ pub fn center(
         request.path(),
         &body,
         deadline,
-        8192,
+        directory::MAX_AUTHORITY_RESPONSE_BYTES,
     )?;
     let expected = if let directory::AuthorityResponse::Refused { failure } = &response {
         directory::http_status(failure.code)
