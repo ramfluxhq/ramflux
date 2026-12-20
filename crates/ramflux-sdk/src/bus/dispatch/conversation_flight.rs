@@ -459,14 +459,14 @@ pub(crate) async fn seal_queued(
     super::super::secrets::wipe(&mut request.body);
     let result = sealed?;
     let staged = account.send_flight.staged.iter().any(|row| row.operation == queued.operation);
-    let db = account.client.account_db()?;
-    db.write_transaction(|| {
-        db.remove_actor_state(&queued_key(&queued.operation))?;
-        if !staged {
+    if !staged {
+        let db = account.client.account_db()?;
+        db.write_transaction(|| {
+            db.remove_actor_state(&queued_key(&queued.operation))?;
             publish(db, &queued.operation, result.response_body.clone())?;
-        }
-        Ok::<_, SdkError>(())
-    })?;
+            Ok::<_, SdkError>(())
+        })?;
+    }
     Ok(Sealed::Done)
 }
 

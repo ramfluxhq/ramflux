@@ -490,6 +490,7 @@ pub(super) fn publish_metadata(handle: &ConnectionHandle, engine: &GatewaySessio
             session: engine.session().clone(),
             mode: engine.mode.clone(),
             generation: handle.generation(),
+            established_manifest: None,
         });
 }
 fn failed(handle: &ConnectionHandle, retry: &AdmissionRetry, error: &SdkError) {
@@ -609,7 +610,8 @@ async fn connect_attempt(
             let prepared_config=prepare(handle,config.clone(),deadline).await?;
             let mut connected=connector.connect(prepared_config,deadline).await?;
             reconcile_receive_epoch(handle, &mut connected).await?;
-            install(handle,SessionMetadata {ephemeral_negotiated:connected.ephemeral_negotiated,config:connected.config.clone(),session:connected.session().clone(),mode:connected.mode.clone(),generation:handle.generation()}).await?;
+            let established_manifest = connected.established_manifest.take();
+            install(handle,SessionMetadata {ephemeral_negotiated:connected.ephemeral_negotiated,config:connected.config.clone(),session:connected.session().clone(),mode:connected.mode.clone(),generation:handle.generation(),established_manifest}).await?;
             Ok(connected)
         })=>match result {
             Ok(result)=>result,

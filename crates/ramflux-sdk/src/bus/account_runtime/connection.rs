@@ -353,13 +353,16 @@ impl AccountRuntime {
             super::super::media::reconcile(account);
         }
         let publish_networking = result?;
-        // A courier that refused with `FreshHeadRequired` waits for a wake; a head that became
-        // current in this step (refresh, receive, another courier) is that wake.
+        // A courier or send flight that refused with `FreshHeadRequired` waits for a wake; a head
+        // that became current in this step (refresh, receive, another courier) is that wake.
         if let Some(account) = self.state.accounts.get(&self.id)
             && account.client.take_newly_fresh_head()
-            && let Some(connection) = &account.connection
         {
-            connection.wake_couriers();
+            if let Some(connection) = &account.connection {
+                connection.wake_couriers();
+            }
+            self.send_flights.wake_retries();
+            self.start_send_flight();
         }
         if let Some(pool) = self.readers.lock().map_err(|_| super::stopped())?.as_ref() {
             pool.set_account_view(&self.state, &self.id)?;
@@ -1018,6 +1021,7 @@ impl AccountRuntime {
             call.bind_gateway_generation(metadata.session.call_session_generation.as_deref())?;
         }
         super::super::media::reconcile(account);
+        let established_manifest = metadata.established_manifest;
         let verified = metadata.mode.push_incarnation().map(str::to_owned);
         account.gateway_config = metadata.config;
         account.target_delivery_id.clone_from(&account.gateway_config.target_delivery_id);
@@ -1027,7 +1031,10 @@ impl AccountRuntime {
         if account.client.born_v3_account.is_some() {
             short_step(
                 account.timeouts.network_wait,
-                super::super::native_account::finish_connection(account),
+                Box::pin(super::super::native_account::finish_connection(
+                    account,
+                    established_manifest,
+                )),
             )
             .await?;
             super::super::native_account::record_networking(account, None)?;
@@ -1036,6 +1043,8 @@ impl AccountRuntime {
         account.client.complete_backup_activation()?;
         account.persist_push_route_seq();
         self.start_courier();
+        self.send_flights.wake_retries();
+        self.start_send_flight();
         Ok(())
     }
 }

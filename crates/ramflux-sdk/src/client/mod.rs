@@ -134,6 +134,8 @@ pub struct RamfluxClient {
     pub(crate) verified_authority_cache:
         std::cell::RefCell<identity_authority::VerifiedAuthorityCache>,
     pub(crate) verified_durable_authority: std::cell::RefCell<crate::custody::PublicAuthorityCache>,
+    pub(crate) verified_envelope_signatures:
+        std::cell::RefCell<Option<Box<std::collections::VecDeque<[u8; 32]>>>>,
     pub(crate) born_v3_account: Option<Box<crate::custody::BornAccount>>,
     pub(crate) born_v3_vault: Option<std::sync::Arc<dyn crate::custody::PrimaryVault>>,
     // Fetched compare material. Preview keeps it here; only a successful CAS commit stores it.
@@ -200,6 +202,7 @@ impl Default for RamfluxClient {
             scaffold_seal_without_fetch: std::cell::Cell::new(true),
             verified_authority_cache: std::cell::RefCell::default(),
             verified_durable_authority: std::cell::RefCell::default(),
+            verified_envelope_signatures: std::cell::RefCell::default(),
             born_v3_account: None,
             born_v3_vault: None,
             held_manifests: std::cell::RefCell::new(BTreeMap::new()),

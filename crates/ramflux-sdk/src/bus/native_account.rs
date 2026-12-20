@@ -429,7 +429,10 @@ pub(super) fn unlock_request(
     unlock(state, id, NativeUnlockSecret::Code(Zeroizing::new(passphrase.to_owned())), None)
 }
 
-pub(super) async fn finish_connection(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
+pub(super) async fn finish_connection(
+    account: &mut LocalBusAccountState,
+    established_manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
+) -> Result<(), SdkError> {
     if let Some(engine) = &account.engine {
         account.gateway_config = engine.config.clone();
         engine.target_delivery_id().clone_into(&mut account.target_delivery_id);
@@ -439,17 +442,32 @@ pub(super) async fn finish_connection(account: &mut LocalBusAccountState) -> Res
         &account.client.account_db()?.local_account_id,
         crate::custody::network_now()?,
     )?));
-    let native = account.client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
-    if account
-        .client
-        .require_fresh_custody_head(
-            HeadUse::NewAuthorization,
-            &native.record().body.account_anchor,
-            native.record(),
+    let (anchor, local_record_hash) = {
+        let native =
+            account.client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
+        (
+            native.record().body.account_anchor.clone(),
+            ramflux_protocol::custody::object_hash(native.record())?,
         )
-        .is_err()
-    {
-        let anchor = native.record().body.account_anchor.clone();
+    };
+    let mut reload_born_account = false;
+    if let Some(manifest) = established_manifest {
+        let adopted_hash = adopt_established_manifest(&account.client, &anchor, *manifest)?;
+        reload_born_account = adopted_hash.as_deref() != Some(local_record_hash.as_str());
+    }
+    let needs_network_fetch = {
+        let native =
+            account.client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
+        account
+            .client
+            .require_fresh_custody_head(
+                HeadUse::NewAuthorization,
+                &native.record().body.account_anchor,
+                native.record(),
+            )
+            .is_err()
+    };
+    if needs_network_fetch {
         account
             .client
             .cache_verified_device_manifest(
@@ -458,12 +476,15 @@ pub(super) async fn finish_connection(account: &mut LocalBusAccountState) -> Res
                 "native_session_current_head",
             )
             .await?;
+        reload_born_account = true;
     }
-    account.client.born_v3_account = Some(Box::new(crate::custody::load_account(
-        account.client.account_index()?.root(),
-        &account.client.account_db()?.local_account_id,
-        crate::custody::network_now()?,
-    )?));
+    if reload_born_account {
+        account.client.born_v3_account = Some(Box::new(crate::custody::load_account(
+            account.client.account_index()?.root(),
+            &account.client.account_db()?.local_account_id,
+            crate::custody::network_now()?,
+        )?));
+    }
     account.activation_pending = false;
     if let Some(custody) = &account.gateway_config.custody {
         crate::custody::finish_recovery(
@@ -474,6 +495,34 @@ pub(super) async fn finish_connection(account: &mut LocalBusAccountState) -> Res
         )?;
     }
     Ok(())
+}
+
+fn adopt_established_manifest(
+    client: &RamfluxClient,
+    anchor: &str,
+    manifest: crate::prekey::SdkDeviceManifestResponse,
+) -> Result<Option<String>, SdkError> {
+    if manifest.principal_commitment != anchor {
+        return Err(SdkError::CustodySetupInvalid);
+    }
+    crate::client::contact::verify_device_manifest(&manifest, anchor)?;
+    let ready = crate::client::identity_authority::ready_manifest(
+        manifest,
+        crate::time::now_unix_timestamp(),
+    );
+    let record_hash = ready
+        .custody
+        .as_ref()
+        .map(|custody| ramflux_protocol::custody::object_hash(&custody.publication.record))
+        .transpose()?;
+    let accepted =
+        client.accept_fetched_device_manifest(ready, anchor, "native_session_current_head")?;
+    client.keep_verified_manifest(
+        anchor,
+        crate::client::foreign_manifest::SenderManifestOrigin::Local,
+        &accepted,
+    );
+    Ok(record_hash)
 }
 
 fn fetched_directory_revokes(
@@ -767,5 +816,27 @@ mod pairing_provider_unlock {
         };
         assert!(matches!(error, SdkError::PairingCode("credential_input_refused")));
         Ok(())
+    }
+
+    #[test]
+    fn adopt_established_manifest_rejects_mismatched_anchor_fail_closed() {
+        let client = RamfluxClient::new();
+        let mismatched = crate::prekey::SdkDeviceManifestResponse {
+            custody: None,
+            signed_device_set: None,
+            principal_id: "pr_other".to_owned(),
+            principal_commitment: encode_base64url([0x11_u8; 32]),
+            root_public_key: String::new(),
+            devices: Vec::new(),
+            fetched_after: crate::prekey::FetchStamp(Some(std::time::Instant::now())),
+            send_cost: None,
+            reach: None,
+        };
+        let expected_anchor = encode_base64url([0x22_u8; 32]);
+        let result = super::adopt_established_manifest(&client, &expected_anchor, mismatched);
+        assert!(
+            matches!(result, Err(SdkError::CustodySetupInvalid)),
+            "mismatched established_manifest anchor must fail closed with CustodySetupInvalid"
+        );
     }
 }

@@ -43,7 +43,7 @@ impl Carrier<'_> {
                 .device_epoch,
         };
         let certificate = current.authorize(&source, "message", now)?;
-        crate::client::routed::verify_sender_record(
+        self.client.verify_sender_record_cached(
             self.entry,
             &serde_json::json!({
                 "principal_id":current.envelope().body.principal_id,

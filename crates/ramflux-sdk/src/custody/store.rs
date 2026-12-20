@@ -1766,6 +1766,16 @@ impl BornAccount {
         if current.record() != self.record() {
             return Err(invalid());
         }
+        if current.stored.last_registration_hash == self.stored.last_registration_hash
+            && current.stored.state == CreationState::Live
+            && current.stored.networking_reason.is_none()
+            && current.stored.capacity_retry_at.is_none()
+        {
+            self.stored.state = CreationState::Live;
+            self.stored.networking_reason = None;
+            self.stored.capacity_retry_at = None;
+            return Ok(());
+        }
         current.stored.last_registration_hash.clone_from(&self.stored.last_registration_hash);
         current.stored.state = CreationState::Live;
         current.stored.networking_reason = None;

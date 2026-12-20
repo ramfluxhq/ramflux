@@ -98,8 +98,15 @@ impl RamfluxClient {
         source: &str,
     ) -> Result<SdkDeviceManifestResponse, SdkError> {
         let origin = self.sender_manifest_origin(envelope, root)?;
-        let manifest = fetch_sender_manifest(gateway, origin, root).await?;
-        self.accept_fetched_device_manifest(manifest, root, source)
+        if let Some(manifest) = self.reusable_device_manifest(root, &origin)
+            && manifest.devices.iter().any(|device| device.device_id == envelope.source_device_id)
+        {
+            return self.accept_fetched_device_manifest(manifest, root, source);
+        }
+        let manifest = fetch_sender_manifest(gateway, origin.clone(), root).await?;
+        let accepted = self.accept_fetched_device_manifest(manifest, root, source)?;
+        self.keep_verified_manifest(root, origin, &accepted);
+        Ok(accepted)
     }
 
     /// Fetch `root` from its card pin or remembered verified source.
@@ -217,8 +224,10 @@ async fn remote_manifest(
     fingerprint: &str,
     root: &str,
 ) -> Result<SdkDeviceManifestResponse, SdkError> {
-    let manifest =
+    let started = std::time::Instant::now();
+    let mut manifest =
         crate::client::recipient_home::public_device_manifest(home, fingerprint, root).await?;
+    manifest.fetched_after = crate::prekey::FetchStamp(Some(started));
     crate::client::contact::verify_device_manifest(&manifest, root)?;
     Ok(crate::client::identity_authority::ready_manifest(manifest, now_unix_timestamp()))
 }

@@ -283,6 +283,15 @@ impl Flights {
         }
     }
 
+    /// Clears pending session and seal-retry timers when a session becomes live or a demanded
+    /// authority head becomes fresh, while preserving `held_until` landing-error backoffs.
+    pub(super) fn wake_retries(&mut self) {
+        self.retry_at = None;
+        for lane in self.lanes.values_mut() {
+            lane.retry = None;
+        }
+    }
+
     /// Drops an empty lane, forgets the numbers of completed sends and wakes the attachment
     /// sends that wait for earlier ones.
     fn tidy(&mut self, conversation: &str) {
@@ -297,9 +306,11 @@ impl Flights {
     }
 }
 
-/// Sleeps until `at`; never returns without one.
+/// Completes immediately when `at` is already due so Tokio's 1 ms timer wheel cannot defer
+/// a ready seal behind lower-priority background work; sleeps until future `at` otherwise.
 pub(super) async fn wait_until(at: Option<Instant>) {
     match at {
+        Some(at) if at <= Instant::now() => {}
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
@@ -577,7 +588,7 @@ impl AccountRuntime {
     /// Starts the flights that can run: the head sealed send of every lane without a running
     /// flight, oldest seal first, up to [`MAX_FLIGHTS`]. A send whose receipt expired is
     /// completed instead.
-    fn start_send_flight(&mut self) {
+    pub(super) fn start_send_flight(&mut self) {
         let flights = &mut self.send_flights;
         while flights.running.len() < MAX_FLIGHTS {
             if flights.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -745,5 +756,56 @@ mod tests {
                 "generic NetworkingPending seal retry must scale up to SEAL_RETRY_MAX"
             );
         }
+    }
+
+    #[test]
+    fn wait_until_due_instant_is_ready_on_first_poll_and_wake_retries_preserves_land_hold() {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        let now = Instant::now();
+        let mut due_fut = Box::pin(wait_until(Some(now)));
+        assert!(
+            matches!(due_fut.as_mut().poll(&mut cx), Poll::Ready(())),
+            "due seal wake must resolve on the first poll without timer-wheel deferral"
+        );
+
+        // Negative control: a future deadline must remain Pending on first poll.
+        let mut future_fut = Box::pin(wait_until(Some(now + Duration::from_secs(10))));
+        assert!(
+            matches!(future_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "future seal wake must not resolve early"
+        );
+
+        let mut flights = Flights::default();
+        flights.retry_at = Some(now + SESSION_RETRY);
+        let land_hold = now + LAND_RETRY;
+        flights.lanes.insert(
+            "dm:conv-1".to_owned(),
+            Lane {
+                intents: VecDeque::from([Queued {
+                    account_id: "acct-1".to_owned(),
+                    operation: "op-1".to_owned(),
+                    conversation_id: "dm:conv-1".to_owned(),
+                    body: "{}".to_owned(),
+                    accepted_at: 1,
+                    expires_at: 999_999,
+                    response: "{}".to_owned(),
+                }]),
+                retry: Some((now + SEAL_RETRY, SEAL_RETRY)),
+                outbox: VecDeque::new(),
+                flying: None,
+                held_until: Some(land_hold),
+            },
+        );
+        flights.wake_retries();
+        assert!(flights.retry_at.is_none(), "session retry wait must clear on wake");
+        let lane = flights.lanes.get("dm:conv-1").expect("test: inserted lane");
+        assert!(lane.retry.is_none(), "seal retry wait must clear on fresh-head/session wake");
+        assert_eq!(
+            lane.held_until,
+            Some(land_hold),
+            "negative control: storage landing-failure hold must not be bypassed by network wake"
+        );
     }
 }

@@ -92,6 +92,7 @@ impl TcpTlsFrameHandshake {
         handshake_timeout: Duration,
         frame_timeout: Duration,
     ) -> Result<TcpTlsGatewayBidiStream, TransportError> {
+        let _ = tcp.set_nodelay(true);
         let stream = tokio::time::timeout(handshake_timeout, self.acceptor.accept(tcp))
             .await
             .map_err(|error| {

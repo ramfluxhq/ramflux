@@ -34,14 +34,19 @@ impl std::fmt::Debug for GatewayCustodyConfig {
 pub(crate) struct Prepared {
     network: CustodyNetworkConfig,
     vault: Arc<dyn PrimaryVault>,
+    established_manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
 }
 pub(crate) async fn prepare(
     config: &GatewaySessionConfig,
 ) -> Result<Option<Box<Prepared>>, SdkError> {
     let Some(custody) = &config.custody else { return Ok(None) };
-    refresh_local_publication(config, custody).await?;
+    let established_manifest = refresh_local_publication(config, custody).await?;
     let network = proof_network_config(config)?;
-    Ok(Some(Box::new(Prepared { network, vault: Arc::clone(&custody.vault) })))
+    Ok(Some(Box::new(Prepared {
+        network,
+        vault: Arc::clone(&custody.vault),
+        established_manifest,
+    })))
 }
 /// Build a separate proof connection without sharing the ordinary session transport.
 pub(crate) fn proof_network_config(
@@ -84,7 +89,7 @@ pub(crate) async fn probe_deleted_anchor(config: &GatewaySessionConfig, anchor: 
 async fn refresh_local_publication(
     config: &GatewaySessionConfig,
     custody: &GatewayCustodyConfig,
-) -> Result<(), SdkError> {
+) -> Result<Option<Box<crate::prekey::SdkDeviceManifestResponse>>, SdkError> {
     let root = custody.account_root.clone();
     let id = custody.account_id.clone();
     let (anchor, state) = tokio::task::spawn_blocking(move || {
@@ -95,23 +100,25 @@ async fn refresh_local_publication(
     .map_err(|_| SdkError::CustodySetupInvalid)??;
     // This is a public directory read over the configured TLS/QUIC peer. It does not
     // enter either identity-proof mode and remains possible before initial registration.
+    let started = std::time::Instant::now();
     let manifest = crate::prekey::sdk_gateway_get_json::<
         Option<crate::prekey::SdkDeviceManifestResponse>,
     >(config, &format!("/mvp1/device-manifest/{anchor}"))
     .await?;
-    let Some(manifest) = manifest else {
+    let Some(mut manifest) = manifest else {
         if state == crate::custody::CreationState::NetworkingPending {
-            return Ok(());
+            return Ok(None);
         }
         if probe_deleted_anchor(config, &anchor).await {
             return Err(CustodyRefusal::AccountDeleted.into());
         }
         return Err(SdkError::InboundPending("native current head unavailable".into()));
     };
+    manifest.fetched_after = crate::prekey::FetchStamp(Some(started));
     if manifest.principal_commitment != anchor {
         return Err(SdkError::CustodySetupInvalid);
     }
-    let native = manifest.custody.ok_or(SdkError::CustodyModeDowngrade)?;
+    let native = manifest.custody.clone().ok_or(SdkError::CustodyModeDowngrade)?;
     let root = custody.account_root.clone();
     let id = custody.account_id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -151,19 +158,19 @@ async fn refresh_local_publication(
     if matches!(outcome, ramflux_crypto::custody::PinOutcome::Fenced(_)) {
         return Err(SdkError::InboundRejected("native current head is fenced".into()));
     }
-    Ok(())
+    Ok(Some(Box::new(manifest)))
 }
 
 pub(super) async fn authenticate<T, F, Fut>(
     prepared: Box<Prepared>,
     open: F,
     config: &mut GatewaySessionConfig,
-) -> Result<(T, SessionStream), SdkError>
+) -> Result<(T, SessionStream, Option<Box<crate::prekey::SdkDeviceManifestResponse>>), SdkError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<(T, SessionStream), SdkError>>,
 {
-    let Prepared { network, vault } = *prepared;
+    let Prepared { network, vault, established_manifest } = *prepared;
     let mut retry = crate::custody::retry::AdmissionRetry::default();
     let (transport, connection) =
         Box::pin(CustodyConnection::connect_with(network, vault, &mut retry, open)).await?;
@@ -191,7 +198,13 @@ where
     config.source_identity = Some(source);
     config.custody_networking_pending = false;
     config.native_grant_expires_at = grant_expires_at;
-    Ok((transport, Box::new(NativeSessionStream(stream))))
+    let established_manifest = established_manifest.filter(|manifest| {
+        manifest
+            .custody
+            .as_ref()
+            .is_some_and(|custody| custody.publication.record == *account.record())
+    });
+    Ok((transport, Box::new(NativeSessionStream(stream)), established_manifest))
 }
 
 // The native directory can carry checkpoint evidence beyond the ordinary frame budget.

@@ -186,7 +186,7 @@ impl RamfluxClient {
                 return Err(self.absent_sender_refusal(entry, manifest, &commitment)?);
             };
             let record = serde_json::json!({"principal_id":manifest.principal_id,"signing_public_key":device.branch_public_key,"x25519_identity_public":device.prekey_bundle.identity_key});
-            verify_sender_record(entry, &record)?;
+            self.verify_sender_record_cached(entry, &record)?;
             if let Ok(packet) = decode(&entry.envelope)
                 && let Some(header) = packet.x3dh
                 && header.initiator_identity_public != device.prekey_bundle.identity_key
@@ -303,7 +303,7 @@ impl RamfluxClient {
         else {
             return Ok(None);
         };
-        verify_sender_record(
+        self.verify_sender_record_cached(
             entry,
             &serde_json::json!({
                 "principal_id": body.principal_id,
@@ -454,7 +454,7 @@ impl RamfluxClient {
         {
             return Err(invalid("sender Root hint differs from verified device owner"));
         }
-        verify_sender_record(entry, &record)?;
+        self.verify_sender_record_cached(entry, &record)?;
         Ok(record)
     }
 
@@ -485,6 +485,56 @@ impl RamfluxClient {
             return Err(invalid("X3DH initiator differs from verified device identity"));
         }
         Ok(())
+    }
+
+    /// Verifies `(entry.envelope, record["signing_public_key"])` once and memoizes only the
+    /// mathematical envelope signature + ciphertext digest verification under a domain-separated
+    /// BLAKE3 digest of the full serialized `(envelope, signing_public_key)` tuple.
+    ///
+    /// Authority, revocation, principal matching, and device-directory bindings still run on
+    /// every call.
+    pub(crate) fn verify_sender_record_cached(
+        &self,
+        entry: &GatewayInboxEntry,
+        record: &Value,
+    ) -> Result<String, SdkError> {
+        const MAX_VERIFIED_ENVELOPE_SIGNATURES: usize = 64;
+        const VERIFIED_ENVELOPE_SENDER_DOMAIN: &str = "ramflux.sdk.verified-envelope-sender.v1";
+
+        let envelope = &entry.envelope;
+        let principal = record
+            .get("principal_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("sender principal missing"))?;
+        if envelope.source_principal_id != principal {
+            return Err(invalid("sender principal differs from verified device owner"));
+        }
+        let key = record
+            .get("signing_public_key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("sender signing key missing"))?;
+        let digest = ramflux_crypto::blake3_256(
+            VERIFIED_ENVELOPE_SENDER_DOMAIN,
+            &serde_json::to_vec(&(envelope, key))?,
+        );
+        if self
+            .verified_envelope_signatures
+            .borrow()
+            .as_deref()
+            .is_some_and(|cache| cache.contains(&digest))
+        {
+            return Ok(principal.to_owned());
+        }
+        let verified = verify_sender_record(entry, record)?;
+        let mut slot = self.verified_envelope_signatures.borrow_mut();
+        let cache = slot.get_or_insert_with(|| Box::new(std::collections::VecDeque::new()));
+        if !cache.contains(&digest) {
+            if cache.len() >= MAX_VERIFIED_ENVELOPE_SIGNATURES {
+                cache.pop_front();
+            }
+            cache.push_back(digest);
+        }
+        Ok(verified)
     }
 }
 
@@ -541,4 +591,137 @@ pub(crate) fn verify_sender_record(
         return Err(invalid("envelope payload hash mismatch"));
     }
     Ok(principal.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed_fixture_entry(seed_byte: u8, envelope_suffix: usize) -> (GatewayInboxEntry, Value) {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../ramflux-protocol/src/sender_transcript_vectors.json"
+        ))
+        .expect("test: parse sender_transcript_vectors.json");
+        let mut envelope: ramflux_protocol::Envelope =
+            serde_json::from_value(fixture["envelope"].clone())
+                .expect("test: decode fixture envelope");
+        envelope.envelope_id = format!("{}-{envelope_suffix}", envelope.envelope_id);
+        let seed = [seed_byte; 32];
+        let public = ramflux_crypto::public_key_base64url_from_seed(&seed);
+        let transcript = ramflux_protocol::envelope_sender_signed_bytes(&envelope)
+            .expect("test: canonical sender transcript");
+        envelope.signed.signature =
+            ramflux_crypto::sign_canonical_bytes_with_seed(&transcript, seed);
+        let record = serde_json::json!({
+            "principal_id": envelope.source_principal_id,
+            "signing_public_key": public,
+        });
+        let entry = GatewayInboxEntry {
+            forwarded: false,
+            inbox_seq: 1,
+            target_delivery_id: envelope.target_delivery_id.clone(),
+            envelope,
+        };
+        (entry, record)
+    }
+
+    #[test]
+    fn cached_sender_verification_hits_on_identical_tuple_and_fails_closed_on_mutations() {
+        let client = RamfluxClient::new();
+        let (entry, record) = signed_fixture_entry(29, 0);
+
+        let first = client
+            .verify_sender_record_cached(&entry, &record)
+            .expect("test: valid signed envelope must verify");
+        assert_eq!(
+            first, entry.envelope.source_principal_id,
+            "verified principal must match envelope source_principal_id"
+        );
+        assert_eq!(
+            client
+                .verified_envelope_signatures
+                .borrow()
+                .as_deref()
+                .map_or(0, std::collections::VecDeque::len),
+            1,
+            "first verification must populate bounded memoization cache"
+        );
+        let second = client
+            .verify_sender_record_cached(&entry, &record)
+            .expect("test: repeated identical tuple must hit cache");
+        assert_eq!(second, first, "cached verification principal mismatch");
+        assert_eq!(
+            client
+                .verified_envelope_signatures
+                .borrow()
+                .as_deref()
+                .map_or(0, std::collections::VecDeque::len),
+            1,
+            "repeated verification must not duplicate digest entry"
+        );
+
+        // Negative control 1: mutated encrypted_payload must miss cache and fail closed.
+        let mut mutated_payload = entry.clone();
+        mutated_payload.envelope.encrypted_payload =
+            ramflux_protocol::encode_base64url(b"tampered-ciphertext-bytes");
+        assert!(
+            client.verify_sender_record_cached(&mutated_payload, &record).is_err(),
+            "tampered encrypted_payload must miss cache and fail verification"
+        );
+
+        // Negative control 2: mutated sender signature must miss cache and fail closed.
+        let mut mutated_sig = entry.clone();
+        let mut sig_chars: Vec<char> = mutated_sig.envelope.signed.signature.chars().collect();
+        sig_chars[0] = if sig_chars[0] == 'A' { 'B' } else { 'A' };
+        mutated_sig.envelope.signed.signature = sig_chars.into_iter().collect();
+        assert!(
+            client.verify_sender_record_cached(&mutated_sig, &record).is_err(),
+            "tampered signature must miss cache and fail verification"
+        );
+
+        // Negative control 3: mutated payload_hash must miss cache and fail closed.
+        let mut mutated_hash = entry.clone();
+        mutated_hash.envelope.payload_hash =
+            ramflux_crypto::blake3_256_base64url(ramflux_protocol::domain::ENVELOPE, b"other");
+        assert!(
+            client.verify_sender_record_cached(&mutated_hash, &record).is_err(),
+            "tampered payload_hash must miss cache and fail verification"
+        );
+
+        // Negative control 4: mutated source_device_id must miss cache and fail closed.
+        let mut mutated_device = entry.clone();
+        mutated_device.envelope.source_device_id = "dev-tampered".to_owned();
+        assert!(
+            client.verify_sender_record_cached(&mutated_device, &record).is_err(),
+            "tampered source_device_id must miss cache and fail verification"
+        );
+
+        // Negative control 5: different signing_public_key must miss cache and fail closed.
+        let wrong_key = ramflux_crypto::public_key_base64url_from_seed(&[91; 32]);
+        let wrong_record = serde_json::json!({
+            "principal_id": entry.envelope.source_principal_id,
+            "signing_public_key": wrong_key,
+        });
+        assert!(
+            client.verify_sender_record_cached(&entry, &wrong_record).is_err(),
+            "different signing_public_key must miss cache and fail verification"
+        );
+
+        // Bounded capacity check: >64 distinct valid envelopes stay capped at 64 entries.
+        for idx in 1..=70 {
+            let (distinct_entry, distinct_record) = signed_fixture_entry(29, idx);
+            client
+                .verify_sender_record_cached(&distinct_entry, &distinct_record)
+                .expect("test: distinct valid fixture must verify");
+        }
+        assert_eq!(
+            client
+                .verified_envelope_signatures
+                .borrow()
+                .as_deref()
+                .map_or(0, std::collections::VecDeque::len),
+            64,
+            "verified_envelope_signatures cache must stay strictly bounded at 64 entries"
+        );
+    }
 }

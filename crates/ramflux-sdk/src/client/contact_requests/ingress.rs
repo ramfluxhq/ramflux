@@ -221,7 +221,7 @@ impl RamfluxClient {
             .iter()
             .find(|device| device.device_id == entry.envelope.source_device_id)
             .ok_or_else(|| invalid("contact requester device is not current"))?;
-        crate::client::routed::verify_sender_record(
+        self.verify_sender_record_cached(
             entry,
             &serde_json::json!({
             "principal_id":manifest.principal_id,"signing_public_key":sender.branch_public_key}),

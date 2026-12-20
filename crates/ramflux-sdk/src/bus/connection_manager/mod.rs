@@ -98,6 +98,7 @@ pub(crate) struct SessionMetadata {
     pub session: GatewaySessionState,
     pub mode: crate::gateway::session_push::SessionMode,
     pub generation: u64,
+    pub established_manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
 }
 
 impl SessionMetadata {
@@ -125,6 +126,7 @@ impl SessionMetadata {
             },
             mode: crate::gateway::session_push::SessionMode::Direct,
             generation: 0,
+            established_manifest: None,
         }
     }
 
