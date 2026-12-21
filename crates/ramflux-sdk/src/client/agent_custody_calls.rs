@@ -27,8 +27,8 @@ const PERSONA_DOMAIN: &str = "ramflux.agent.persona.v1";
 
 struct ValidatedCreate<'a> {
     persona: &'a g::AgentPersona,
-    config: &'a g::AgentConfig,
-    access: &'a g::AgentAccess,
+    config: &'a g::AgentConfigData,
+    access: &'a g::AgentAccessSet,
     parent: Option<String>,
 }
 
