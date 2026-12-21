@@ -90,6 +90,9 @@ pub fn begin(
     }
     let display_name = normalize_profile_display_name(&input.display_name)
         .map_err(|_| SdkError::CustodySetupInvalid)?;
+    if crate::agent_record::config::is_reserved_agent_name(&display_name) {
+        return Err(SdkError::CustodySetupInvalid);
+    }
     let master = MasterKey::generate().map_err(|_| SdkError::CustodyRandomUnavailable)?;
     let anchor = master_anchor(&master).map_err(|_| SdkError::CustodySetupInvalid)?;
     let account_id = random_id()?;
@@ -226,6 +229,9 @@ pub fn receive_plan(
 ) -> Result<AgentCreationRecord, SdkError> {
     let plan = decode_register_plan(plan_bytes).map_err(|_| SdkError::CustodySetupInvalid)?;
     validate_register_plan(&plan).map_err(|_| SdkError::CustodySetupInvalid)?;
+    if crate::agent_record::config::is_reserved_agent_name(&plan.display_name) {
+        return Err(SdkError::CustodySetupInvalid);
+    }
     valid_id(&plan.request_id)?;
     let hash = register_plan_hash(&plan).map_err(|_| SdkError::CustodySetupInvalid)?;
     if let Some(existing) = store.load(&plan.request_id)? {
@@ -315,6 +321,9 @@ pub fn primary_sign_decision(
     now: u64,
 ) -> Result<Vec<u8>, SdkError> {
     let plan = decode_register_plan(plan_bytes).map_err(|_| SdkError::CustodySetupInvalid)?;
+    if crate::agent_record::config::is_reserved_agent_name(&plan.display_name) {
+        return Err(SdkError::CustodySetupInvalid);
+    }
     if plan.human_primary != *signing.primary_device {
         return Err(SdkError::CustodySetupInvalid);
     }
