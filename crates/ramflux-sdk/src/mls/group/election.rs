@@ -672,59 +672,65 @@ mod tests {
         enc.finish()
     }
 
+    fn roster_member(
+        p: [u8; 32],
+        anchor: &str,
+        device: &str,
+        role: u8,
+        leaf: u32,
+    ) -> super::super::store::RosterEntry {
+        super::super::store::RosterEntry {
+            p,
+            anchor: anchor.into(),
+            self_name: Some(anchor.into()),
+            role,
+            ai_flag: 0,
+            mention_key: [1; 32],
+            devices: vec![device.into()],
+            leaf: Some(leaf),
+        }
+    }
+
+    fn opened_stub(p: [u8; 32], anchor: &str, device: &str) -> join::OpenedRoster {
+        join::OpenedRoster {
+            p,
+            credential: credential_stub(anchor, device),
+            device_chain: Vec::new(),
+            ai_flag: 0,
+            role: super::super::host::ROLE_MEMBER,
+            mention_key: [9; 32],
+            self_name: Some(device.into()),
+            member_proof: Vec::new(),
+            key_ack: [0; 64],
+        }
+    }
+
     #[test]
     fn immediate_approval_bypasses_time_slot_only_for_eligible_committers_not_foreign_sibling_removal()
     -> TestResult {
         let group = sample_group(true);
-        let second_admin_p = [0x88_u8; 32];
-        let foreign_member_p = [0x77_u8; 32];
         let roster = vec![
-            super::super::store::RosterEntry {
-                p: group.owner_p,
-                anchor: "anchor-admin-1".into(),
-                self_name: Some("Admin 1".into()),
-                role: super::super::host::ROLE_ADMIN,
-                ai_flag: 0,
-                mention_key: [1; 32],
-                devices: vec!["ios-1".into()],
-                leaf: Some(0),
-            },
-            super::super::store::RosterEntry {
-                p: second_admin_p,
-                anchor: "anchor-admin-2".into(),
-                self_name: Some("Admin 2".into()),
-                role: super::super::host::ROLE_ADMIN,
-                ai_flag: 0,
-                mention_key: [2; 32],
-                devices: vec!["ios-2".into()],
-                leaf: Some(1),
-            },
-            super::super::store::RosterEntry {
-                p: foreign_member_p,
-                anchor: "anchor-foreign".into(),
-                self_name: Some("Foreign".into()),
-                role: super::super::host::ROLE_MEMBER,
-                ai_flag: 0,
-                mention_key: [3; 32],
-                devices: vec!["desk-1".into()],
-                leaf: Some(2),
-            },
+            roster_member(
+                group.owner_p,
+                "anchor-admin-1",
+                "ios-1",
+                super::super::host::ROLE_ADMIN,
+                0,
+            ),
+            roster_member([0x88; 32], "anchor-admin-2", "ios-2", super::super::host::ROLE_ADMIN, 1),
+            roster_member(
+                [0x77; 32],
+                "anchor-foreign",
+                "desk-1",
+                super::super::host::ROLE_MEMBER,
+                2,
+            ),
         ];
 
         // 1. Positive control: two admins split the 60s window into two 30s slots, so at one of
         // `t = 1_500` or `t = 31_500` passive `immediate = false` is outside our slot, while
         // `immediate = true` succeeds at both timestamps.
-        let invite_opened = join::OpenedRoster {
-            p: [0x55; 32],
-            credential: credential_stub("anchor-admin-1", "desk-2"),
-            device_chain: Vec::new(),
-            ai_flag: 0,
-            role: super::super::host::ROLE_MEMBER,
-            mention_key: [9; 32],
-            self_name: Some("qa-desktop-2".into()),
-            member_proof: Vec::new(),
-            key_ack: [0; 64],
-        };
+        let invite_opened = opened_stub([0x55; 32], "anchor-admin-1", "desk-2");
         let passive_a = commit::election_ready(
             &group,
             &roster,
@@ -745,37 +751,21 @@ mod tests {
             !passive_a || !passive_b,
             "with 2 admins, passive election_ready must hold outside our 30s slot"
         );
-        assert!(commit::election_ready(
-            &group,
-            &roster,
-            &invite_opened,
-            JoinKind::Invite,
-            1_500,
-            true
-        )?);
-        assert!(commit::election_ready(
-            &group,
-            &roster,
-            &invite_opened,
-            JoinKind::Invite,
-            31_500,
-            true
-        )?);
+        for ts in [1_500, 31_500] {
+            assert!(commit::election_ready(
+                &group,
+                &roster,
+                &invite_opened,
+                JoinKind::Invite,
+                ts,
+                true
+            )?);
+        }
 
         // 2. Negative control: a foreign member's `JoinKind::OwnDevice` sibling-replacement
         // (`("anchor-foreign", "desk-1")` already in roster) must remain `false` even with
         // `immediate = true`, because `GroupPolicy::may_remove` forbids cross-anchor OwnSibling removal.
-        let foreign_replace = join::OpenedRoster {
-            p: [0x66; 32],
-            credential: credential_stub("anchor-foreign", "desk-1"),
-            device_chain: Vec::new(),
-            ai_flag: 0,
-            role: super::super::host::ROLE_MEMBER,
-            mention_key: [8; 32],
-            self_name: Some("Foreign Replace".into()),
-            member_proof: Vec::new(),
-            key_ack: [0; 64],
-        };
+        let foreign_replace = opened_stub([0x66; 32], "anchor-foreign", "desk-1");
         assert!(
             !commit::election_ready(
                 &group,
