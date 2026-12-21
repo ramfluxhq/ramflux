@@ -621,7 +621,6 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
         // 2. Corrupted/invalid plan payload (`CustodySetupInvalid`) must settle as `schema_invalid`.
         let owner = laptop.client.own_account_anchor()?;
         let target = phone.client.owned_device_identity()?;
-        let fake_agent = ramflux_protocol::encode_base64url([0x44_u8; 32]);
         let mut invalid_plan = decode_register_plan(
             &laptop
                 .client
@@ -642,7 +641,6 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
             },
             now: base_now,
         })?;
-        let _ = fake_agent;
         let invalid_entry = outbound(&mut laptop, 5).await?;
         let invalid_err = receive_copy(&mut phone.client, &phone.gateway_config, &invalid_entry)
             .await
