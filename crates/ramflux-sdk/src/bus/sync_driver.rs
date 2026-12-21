@@ -936,6 +936,7 @@ pub(crate) fn inbound_failure_kind(error: &SdkError) -> &'static str {
         | SdkError::SenderManifestRequired { .. }
         | SdkError::FreshHeadRequired { .. }
         | SdkError::PairingCode("PublicationPending")
+        | SdkError::AgentCreationRefused("reassociation_pending" | "rebind_pending")
         | SdkError::UsernameDirectoryRefused(
             ramflux_protocol::username_directory::DirectoryCode::DirectoryUnavailable
             | ramflux_protocol::username_directory::DirectoryCode::RateLimited

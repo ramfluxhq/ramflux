@@ -555,6 +555,7 @@ pub(super) fn election_ready(
     opened: &super::join::OpenedRoster,
     kind: ramflux_crypto::large_group::JoinKind,
     now_ms: u64,
+    immediate: bool,
 ) -> Result<bool, SdkError> {
     let own_anchor = roster
         .iter()
@@ -589,6 +590,9 @@ pub(super) fn election_ready(
     let Some(position) = order.iter().position(|item| item.leaf == group.own_leaf) else {
         return Ok(false);
     };
+    if immediate {
+        return Ok(true);
+    }
     let windows = order.len().div_ceil(ramflux_crypto::large_group::ELECT_WINDOW_SIZE);
     let windows = u64::try_from(windows).map_err(|_| fail("internal", "election windows"))?;
     let cycle = windows.saturating_mul(ramflux_crypto::large_group::ELECT_WINDOW_MS).max(1);

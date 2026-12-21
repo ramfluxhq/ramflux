@@ -140,6 +140,7 @@ pub(crate) async fn approve(
     group_id: &[u8; 32],
     request_id: &str,
     now_ms: u64,
+    events: &mut Vec<super::GroupEvent>,
 ) -> Result<u64, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
@@ -164,6 +165,18 @@ pub(crate) async fn approve(
         super::election::approve(store, &group, &row, now_ms)?;
         super::fill::approved_at(store, &group, &ready, now_ms)
     })?;
+    if let Err(error) =
+        Box::pin(super::apply::maintain(client, parts, group_id, now_ms, events)).await
+    {
+        tracing::debug!(%error, "immediate approved group admission deferred to background poll");
+        return Ok(0);
+    }
+    let updated = commit::load_group(parts.store, group_id)?;
+    if !super::election::approved(parts.store, &updated, &row)?
+        && updated.applied_seq > group.applied_seq
+    {
+        return Ok(updated.applied_seq);
+    }
     Ok(0)
 }
 

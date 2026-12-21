@@ -76,7 +76,10 @@ pub(super) fn approve(
         if existing.authority == group.authority_hash
             && existing.approver == super::display::our_p(&group.owner_seed)
         {
-            return Ok(());
+            return store.project(|pending| {
+                pending.write(HOT, &group.group_id, &true)?;
+                pending.remove("rf/lg/election-polled-at", &group.group_id)
+            });
         }
     }
     approvals.retain(|approval| {
@@ -96,6 +99,8 @@ pub(super) fn approve(
     });
     store.project(|pending| {
         pending.write(APPROVALS, &group.group_id, &approvals)?;
+        pending.write(HOT, &group.group_id, &true)?;
+        pending.remove("rf/lg/election-polled-at", &group.group_id)?;
         let mut view = pending.view(&group.group_id)?;
         if let Some(rows) = &mut view.pending {
             let id = host::b64(&row.p);
@@ -195,6 +200,26 @@ pub(super) fn retire(
         });
         pending.write(APPROVALS, &group.group_id, &approvals)
     })
+}
+
+pub(super) fn ready_explicitly_approved(
+    store: &Store,
+    group: &GroupRow,
+    ready: &Ready,
+) -> Result<bool, SdkError> {
+    if !group.admin {
+        return Ok(false);
+    }
+    let p = join::parse_opened(&ready.entry.admission.raw)?.p;
+    let approvals: Vec<Approval> = store.read(APPROVALS, &group.group_id)?.unwrap_or_default();
+    Ok(approvals.iter().any(|approval| {
+        !approval.withdrawn
+            && approval.p == p
+            && approval.nonce == ready.entry.nonce
+            && approval.request_hash == ready.request_hash
+            && approval.authority == group.authority_hash
+            && approval.approver == super::display::our_p(&group.owner_seed)
+    }))
 }
 
 pub(super) fn ready_allowed(
@@ -358,18 +383,32 @@ pub(super) async fn run(
     let mut selected = select(client, parts, group, queued, &rejected, now)?;
     let oldest = fill::observe(parts.store, group, &selected, now)?;
     if !selected.is_empty() {
-        let (limit, remaining) = tokens::commit_balance(parts.store, group, now)?;
-        let delay = fill::delay(limit, remaining);
-        if (selected.len() == admission::MAX_ENTRIES || now.saturating_sub(oldest) >= delay)
-            && fill::funded(parts.store, group, &selected, now)?
-        {
-            let roster = parts.store.roster(&group.group_id)?;
-            let mut eligible = Vec::new();
-            for request in selected.drain(..) {
+        let roster = parts.store.roster(&group.group_id)?;
+        let mut has_explicit_approval = false;
+        for request in &selected {
+            if ready_explicitly_approved(parts.store, group, request)? {
                 let opened = join::parse_opened(&request.entry.admission.raw)?;
                 let kind = JoinKind::from_code(request.entry.admission.kind)
                     .map_err(|error| host::fail("internal", error.to_string()))?;
-                if commit::election_ready(group, &roster, &opened, kind, now)? {
+                if commit::election_ready(group, &roster, &opened, kind, now, true)? {
+                    has_explicit_approval = true;
+                    break;
+                }
+            }
+        }
+        let (limit, remaining) = tokens::commit_balance(parts.store, group, now)?;
+        let delay = if has_explicit_approval { 0 } else { fill::delay(limit, remaining) };
+        if (selected.len() == admission::MAX_ENTRIES || now.saturating_sub(oldest) >= delay)
+            && fill::funded(parts.store, group, &selected, now)?
+        {
+            let mut eligible = Vec::new();
+            for request in selected.drain(..) {
+                let explicitly_approved = ready_explicitly_approved(parts.store, group, &request)?;
+                let opened = join::parse_opened(&request.entry.admission.raw)?;
+                let kind = JoinKind::from_code(request.entry.admission.kind)
+                    .map_err(|error| host::fail("internal", error.to_string()))?;
+                if commit::election_ready(group, &roster, &opened, kind, now, explicitly_approved)?
+                {
                     eligible.push(request);
                 }
             }
@@ -481,4 +520,267 @@ fn select(
         }
     }
     Ok(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mls::group::store::GroupRow;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn sample_group(admin: bool) -> GroupRow {
+        let owner_seed = [7_u8; 32];
+        let owner_p = super::super::display::our_p(&owner_seed);
+        GroupRow {
+            group_id: [1_u8; 32],
+            host_node_id: "https://vd2.example.org".into(),
+            name: "QA-Group-01".into(),
+            approval: true,
+            admin,
+            member: true,
+            removed: false,
+            dissolved_seq: None,
+            epoch: 1,
+            te: 1,
+            log_seq: 4,
+            applied_seq: 4,
+            floor_seq: 0,
+            read_log_seq: 4,
+            leaf_count: 4,
+            own_leaf: 0,
+            owner_p,
+            owner_seed,
+            join_pk: vec![2_u8; 32],
+            join_sk: [3_u8; 32],
+            authority_hash: [4_u8; 32],
+            ban_set_hash: [5_u8; 32],
+            created_at_ms: 1_000,
+            last_commit_ms: 1_000,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn sample_ready_and_queued(
+        p: [u8; 32],
+        nonce: [u8; 16],
+        hash: [u8; 32],
+    ) -> (QueuedJoin, Ready) {
+        let opened = join::OpenedRoster {
+            p,
+            credential: vec![1, 2, 3],
+            device_chain: vec![4, 5],
+            ai_flag: 0,
+            role: super::super::host::ROLE_MEMBER,
+            mention_key: [8_u8; 32],
+            self_name: Some("qa-desktop-2".into()),
+            member_proof: Vec::new(),
+            key_ack: [9_u8; 64],
+        };
+        let queued = QueuedJoin {
+            p,
+            join_pk_id: [6_u8; 32],
+            key_package: Vec::new(),
+            sealed: Vec::new(),
+            kind: JoinKind::Invite,
+            requested_at: 2_000,
+            expires_at: 90_000,
+            request_nonce: nonce,
+            reply_hpke_pk: Vec::new(),
+            request_hash: hash,
+            outcome: None,
+        };
+        let ready = Ready {
+            entry: admission::Entry {
+                admission: roster::Admission {
+                    kind: JoinKind::Invite.code(),
+                    join_pk_id: [6_u8; 32],
+                    raw: roster::raw(&opened),
+                },
+                nonce,
+                package_ref: vec![10_u8; 16],
+            },
+            package: Vec::new(),
+            request_hash: hash,
+            expires: 90_000,
+        };
+        (queued, ready)
+    }
+
+    #[test]
+    fn explicit_admin_approval_marks_hot_clears_poll_cooldown_and_tracks_eligibility() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let index = ramflux_storage::AccountIndex::open(dir.path())?;
+        index.create_account("acct", "principal")?;
+        let db = ramflux_storage::AccountDb::open(
+            &index,
+            "acct",
+            &ramflux_storage::AccountDbKey::from_bytes([0x33; 32]),
+        )?;
+        let store = Store::open(db.mls_kv());
+        let group = sample_group(true);
+        let (queued, ready) = sample_ready_and_queued([0x11; 32], [0x22; 16], [0x44; 32]);
+
+        // Seed a recent poll cooldown that previously throttled immediate post-approve election.
+        store.write("rf/lg/election-polled-at", &group.group_id, &5_000_u64)?;
+        assert!(!hot(&store, &group.group_id)?);
+        assert!(!ready_explicitly_approved(&store, &group, &ready)?);
+
+        approve(&store, &group, &queued, 5_500)?;
+        assert!(hot(&store, &group.group_id)?, "approval must mark the group hot for maintenance");
+        assert_eq!(
+            store.read::<u64>("rf/lg/election-polled-at", &group.group_id)?,
+            None,
+            "approval must clear election-polled-at so maintenance runs without a 10s throttle"
+        );
+        assert!(ready_explicitly_approved(&store, &group, &ready)?);
+
+        // Negative control 1: non-admin view or mismatched request nonce is never explicitly approved.
+        let non_admin = sample_group(false);
+        assert!(!ready_explicitly_approved(&store, &non_admin, &ready)?);
+        let (_, other_ready) = sample_ready_and_queued([0x11; 32], [0x99; 16], [0x44; 32]);
+        assert!(!ready_explicitly_approved(&store, &group, &other_ready)?);
+
+        // Negative control 2: declining/withdrawing immediately revokes explicit approval eligibility.
+        withdraw(
+            &store,
+            &group,
+            Withdrawal {
+                p: queued.p,
+                nonce: queued.request_nonce,
+                request_hash: queued.request_hash,
+                expires: queued.expires_at,
+            },
+            5_600,
+        )?;
+        assert!(!ready_explicitly_approved(&store, &group, &ready)?);
+        Ok(())
+    }
+
+    fn credential_stub(anchor: &str, device: &str) -> Vec<u8> {
+        let mut enc = ramflux_crypto::large_group::LgWriter::default();
+        enc.u8(ramflux_mls::CREDENTIAL_VERSION);
+        super::super::host::put_var(&mut enc, anchor.as_bytes());
+        super::super::host::put_var(&mut enc, device.as_bytes());
+        enc.finish()
+    }
+
+    #[test]
+    fn immediate_approval_bypasses_time_slot_only_for_eligible_committers_not_foreign_sibling_removal()
+    -> TestResult {
+        let group = sample_group(true);
+        let second_admin_p = [0x88_u8; 32];
+        let foreign_member_p = [0x77_u8; 32];
+        let roster = vec![
+            super::super::store::RosterEntry {
+                p: group.owner_p,
+                anchor: "anchor-admin-1".into(),
+                self_name: Some("Admin 1".into()),
+                role: super::super::host::ROLE_ADMIN,
+                ai_flag: 0,
+                mention_key: [1; 32],
+                devices: vec!["ios-1".into()],
+                leaf: Some(0),
+            },
+            super::super::store::RosterEntry {
+                p: second_admin_p,
+                anchor: "anchor-admin-2".into(),
+                self_name: Some("Admin 2".into()),
+                role: super::super::host::ROLE_ADMIN,
+                ai_flag: 0,
+                mention_key: [2; 32],
+                devices: vec!["ios-2".into()],
+                leaf: Some(1),
+            },
+            super::super::store::RosterEntry {
+                p: foreign_member_p,
+                anchor: "anchor-foreign".into(),
+                self_name: Some("Foreign".into()),
+                role: super::super::host::ROLE_MEMBER,
+                ai_flag: 0,
+                mention_key: [3; 32],
+                devices: vec!["desk-1".into()],
+                leaf: Some(2),
+            },
+        ];
+
+        // 1. Positive control: two admins split the 60s window into two 30s slots, so at one of
+        // `t = 1_500` or `t = 31_500` passive `immediate = false` is outside our slot, while
+        // `immediate = true` succeeds at both timestamps.
+        let invite_opened = join::OpenedRoster {
+            p: [0x55; 32],
+            credential: credential_stub("anchor-admin-1", "desk-2"),
+            device_chain: Vec::new(),
+            ai_flag: 0,
+            role: super::super::host::ROLE_MEMBER,
+            mention_key: [9; 32],
+            self_name: Some("qa-desktop-2".into()),
+            member_proof: Vec::new(),
+            key_ack: [0; 64],
+        };
+        let passive_a = commit::election_ready(
+            &group,
+            &roster,
+            &invite_opened,
+            JoinKind::Invite,
+            1_500,
+            false,
+        )?;
+        let passive_b = commit::election_ready(
+            &group,
+            &roster,
+            &invite_opened,
+            JoinKind::Invite,
+            31_500,
+            false,
+        )?;
+        assert!(
+            !passive_a || !passive_b,
+            "with 2 admins, passive election_ready must hold outside our 30s slot"
+        );
+        assert!(commit::election_ready(
+            &group,
+            &roster,
+            &invite_opened,
+            JoinKind::Invite,
+            1_500,
+            true
+        )?);
+        assert!(commit::election_ready(
+            &group,
+            &roster,
+            &invite_opened,
+            JoinKind::Invite,
+            31_500,
+            true
+        )?);
+
+        // 2. Negative control: a foreign member's `JoinKind::OwnDevice` sibling-replacement
+        // (`("anchor-foreign", "desk-1")` already in roster) must remain `false` even with
+        // `immediate = true`, because `GroupPolicy::may_remove` forbids cross-anchor OwnSibling removal.
+        let foreign_replace = join::OpenedRoster {
+            p: [0x66; 32],
+            credential: credential_stub("anchor-foreign", "desk-1"),
+            device_chain: Vec::new(),
+            ai_flag: 0,
+            role: super::super::host::ROLE_MEMBER,
+            mention_key: [8; 32],
+            self_name: Some("Foreign Replace".into()),
+            member_proof: Vec::new(),
+            key_ack: [0; 64],
+        };
+        assert!(
+            !commit::election_ready(
+                &group,
+                &roster,
+                &foreign_replace,
+                JoinKind::OwnDevice,
+                1_500,
+                true
+            )?,
+            "explicit approval must never bypass cross-anchor OwnSibling committer eligibility"
+        );
+        Ok(())
+    }
 }

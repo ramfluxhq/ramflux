@@ -273,7 +273,11 @@ impl GroupEngine<'_> {
     ) -> Result<u64, SdkError> {
         self.require_current_policy(group_id, now_ms, true).await?;
         open_parts!(self, store, parts);
-        admin::approve(self.client, &parts, group_id, request_id, now_ms).await
+        let mut events = Vec::new();
+        let seq =
+            admin::approve(self.client, &parts, group_id, request_id, now_ms, &mut events).await?;
+        self.push_events(events);
+        Ok(seq)
     }
 
     pub(super) async fn require_current(

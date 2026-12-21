@@ -22,6 +22,9 @@ use ramflux_protocol::custody::{
 use ramflux_protocol::{encode_base64url, normalize_profile_display_name};
 use zeroize::Zeroizing;
 
+/// Bounded forward clock skew tolerated on an incoming plan's `issued_at` while still `< expires_at`.
+const CLOCK_SKEW_SECONDS: u64 = 60;
+
 /// Public inputs of a creation request, all known on the desktop before the phone is asked.
 pub struct BeginInput {
     pub request_id: String,
@@ -232,7 +235,7 @@ pub fn receive_plan(
             Err(SdkError::CustodySetupInvalid)
         };
     }
-    if now < plan.issued_at || now >= plan.expires_at {
+    if plan.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS) || now >= plan.expires_at {
         return Err(SdkError::CustodyExpired);
     }
     let record = AgentCreationRecord {
@@ -241,7 +244,7 @@ pub fn receive_plan(
         request_hash: hash,
         plan_b64: encode_base64url(plan_bytes),
         state: AgentCreationState::AuthorizationPending,
-        issued_at: plan.issued_at,
+        issued_at: now.min(plan.issued_at),
         expires_at: plan.expires_at,
         vault_refs: Vec::new(),
         intended: None,
@@ -315,7 +318,11 @@ pub fn primary_sign_decision(
     if plan.human_primary != *signing.primary_device {
         return Err(SdkError::CustodySetupInvalid);
     }
-    if now < plan.issued_at || now >= plan.expires_at {
+    if plan.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS) || now >= plan.expires_at {
+        return Err(SdkError::CustodyExpired);
+    }
+    let issued_at = now.max(plan.issued_at);
+    if issued_at >= plan.expires_at {
         return Err(SdkError::CustodyExpired);
     }
     let request = AgentDecisionRequest {
@@ -323,7 +330,7 @@ pub fn primary_sign_decision(
         plan_hash: register_plan_hash(&plan).map_err(|_| SdkError::CustodySetupInvalid)?,
         decision,
         signer: plan.human_primary.clone(),
-        issued_at: now,
+        issued_at,
         expires_at: plan.expires_at,
     };
     let signed = vault.sign_agent_register_decision(AgentDecisionSigning {

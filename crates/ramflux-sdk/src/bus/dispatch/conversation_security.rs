@@ -1242,6 +1242,7 @@ async fn submit_welcome(
     );
     // An authority-only response proves the head but contains no prekey directory entries.
     // Welcome recipients need current message authorization, not another prekey lookup.
+    let mut delivered = 0usize;
     for device in &roster.authority.envelope().body.devices {
         if !roster.devices.contains(&device.device_id) {
             continue;
@@ -1249,15 +1250,15 @@ async fn submit_welcome(
         if anchor == own.root_commitment() && device.device_id == own.device_id() {
             continue;
         }
-        roster.authority.authorize(
-            &ramflux_protocol::custody::DeviceRef {
-                account_anchor: anchor.into(),
-                device_id: device.device_id.clone(),
-                device_epoch: device.device_epoch,
-            },
-            "message",
+        if !welcome_wait::message_device_live(
+            &roster.authority,
+            anchor,
+            &device.device_id,
+            device.device_epoch,
             now,
-        )?;
+        ) {
+            continue;
+        }
         let target = ramflux_protocol::qualified_device_id(anchor, &device.device_id)?;
         let envelope = welcome_envelope(client, &target, pending)?;
         crate::bus::username_directory::open_messages::submit_or_queue(
@@ -1268,6 +1269,10 @@ async fn submit_welcome(
             pending.expires_at,
         )
         .await?;
+        delivered = delivered.saturating_add(1);
+    }
+    if anchor != own.root_commitment() && delivered == 0 {
+        return Err(SdkError::NetworkingPending);
     }
     Ok(())
 }
@@ -1283,9 +1288,9 @@ async fn fetch_packages(
 ) -> Result<FetchOutcome, SdkError> {
     Box::pin(client.cache_verified_device_manifest(engine.config(), anchor, "mls-key-packages"))
         .await?;
-    let authority = client
-        .current_custody_authority(anchor, crate::custody::network_now()?)?
-        .ok_or(SdkError::NetworkingPending)?;
+    let now = crate::custody::network_now()?;
+    let authority =
+        client.current_custody_authority(anchor, now)?.ok_or(SdkError::NetworkingPending)?;
     let roster = client
         .custody_message_roster(anchor, &authority.envelope().body.principal_id)?
         .ok_or(SdkError::NetworkingPending)?;
@@ -1297,9 +1302,21 @@ async fn fetch_packages(
         key_packages::fetch(engine, anchor).await?
     };
     let FetchOutcome::Fetched(mut packages) = outcome else { return Ok(outcome) };
-    // A home can retain packages published before a device was revoked. Selecting only its
-    // current message roster avoids poisoning the whole Add; MLS still verifies each package.
-    packages.retain(|package| roster.devices.contains(&package.device_id));
+    // A home can retain packages published before a device was revoked or after its branch lease
+    // lapsed. Selecting only live message devices avoids poisoning Add or Welcome delivery.
+    packages.retain(|package| {
+        roster.devices.contains(&package.device_id)
+            && authority.envelope().body.devices.iter().any(|device| {
+                device.device_id == package.device_id
+                    && welcome_wait::message_device_live(
+                        &authority,
+                        anchor,
+                        &device.device_id,
+                        device.device_epoch,
+                        now,
+                    )
+            })
+    });
     Ok(FetchOutcome::Fetched(packages))
 }
 
@@ -1574,7 +1591,8 @@ async fn ensure_dm_scope(
             return Ok(());
         }
         ReconcileOutcome::WaitingForWelcome { group_id }
-            if quiet::replaceable(client, &scope, anchor, &group_id)? =>
+            if quiet::replaceable(client, &scope, anchor, &group_id)?
+                || welcome_wait::self_group_replaceable(client, &scope, &group_id)? =>
         {
             let send = EstablishSend {
                 scope: &scope,
@@ -1920,6 +1938,7 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
         Box::pin(recovery::recover_marked(account, &mut engine)).await?;
         if let Err(error) = ensure_self_group(account, &mut engine).await
             && !order::is_not_yet_available(&error)
+            && !matches!(error, SdkError::NetworkingPending)
         {
             tracing::warn!(%error, "mls self group");
         }

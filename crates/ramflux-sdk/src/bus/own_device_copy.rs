@@ -76,6 +76,15 @@ pub(crate) fn status(client: &RamfluxClient, id: &str) -> Result<String, SdkErro
         .and_then(|value| value["state"].as_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".into()))
 }
+pub(crate) fn clear_failed_status(client: &RamfluxClient, id: &str) -> Result<(), SdkError> {
+    let cid = copy_id(client, id)?;
+    let key = format!("{PREFIX}{cid}");
+    let db = client.account_db()?;
+    if !db.actor_state_exists(&key)? && status(client, id)? == "failed" {
+        db.remove_actor_state(&format!("own-device/status/{cid}"))?;
+    }
+    Ok(())
+}
 pub(crate) fn stage(
     client: &RamfluxClient,
     input: OwnMessageInput<'_>,

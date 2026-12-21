@@ -129,9 +129,20 @@ pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
         SdkError::Crypto(ramflux_crypto::CryptoError::Protocol(_))
         | SdkError::Json(_)
         | SdkError::Protocol(_)
+        | SdkError::CustodySetupInvalid
         // An oversized body stays oversized on every retry.
         | SdkError::PayloadTooLarge => Some("schema_invalid"),
-        SdkError::InboundRejected(_) | SdkError::CallControlReceiptCapacity { .. } => {
+        // Transient local file-copy / rebind fences (`reassociation_pending` / `rebind_pending`)
+        // stay retryable as `InboundPending` (`sync_driver::inbound_failure_kind`).
+        SdkError::AgentCreationRefused(code)
+            if !matches!(*code, "reassociation_pending" | "rebind_pending") =>
+        {
+            Some("schema_invalid")
+        }
+        SdkError::InboundRejected(_)
+        | SdkError::CustodyExpired
+        | SdkError::AgentCustodyUnsupported
+        | SdkError::CallControlReceiptCapacity { .. } => {
             Some("routing_rejected")
         }
         SdkError::UsernameDirectoryRefused(code)
@@ -425,6 +436,22 @@ mod tests {
         ] {
             let err = SdkError::UsernameDirectoryRefused(permanent);
             assert_eq!(deterministic(&err), Some("routing_rejected"));
+        }
+        assert_eq!(deterministic(&SdkError::CustodySetupInvalid), Some("schema_invalid"));
+        assert_eq!(
+            deterministic(&SdkError::AgentCreationRefused("field_invalid")),
+            Some("schema_invalid")
+        );
+        assert_eq!(deterministic(&SdkError::CustodyExpired), Some("routing_rejected"));
+        assert_eq!(deterministic(&SdkError::AgentCustodyUnsupported), Some("routing_rejected"));
+        // Negative controls: local vault, publication, or transient reassociation/rebind fences
+        // must remain retryable (`deterministic == None`).
+        assert_eq!(deterministic(&SdkError::CustodyVaultUnavailable), None);
+        assert_eq!(deterministic(&SdkError::CustodyPublicationFailed), None);
+        for fenced in ["reassociation_pending", "rebind_pending"] {
+            let err = SdkError::AgentCreationRefused(fenced);
+            assert_eq!(deterministic(&err), None, "transient fence {fenced} must not dead-letter");
+            assert_eq!(crate::bus::sync_driver::inbound_failure_kind(&err), "InboundPending");
         }
     }
 

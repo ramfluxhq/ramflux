@@ -588,3 +588,108 @@ fn create_refuses_reserved_names_case_insensitively_before_any_effect_and_allows
     }
     Ok(())
 }
+
+#[test]
+fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_skewed_plan_applies()
+-> TestResult {
+    let (mut phone, mut laptop) = pair("stale-plan-settle")?;
+    block_on(crate::bus::credentials::contract_tests::deadline(Box::pin(async {
+        let base_now = now()?;
+        let desk = vault_of(&laptop.client)?;
+
+        // 1. Stale plan created far in the past (`expires_at <= now` on primary).
+        let mut stale_body = create_body(Some(true));
+        if let Some(persona) = stale_body.persona.as_mut() {
+            persona.name = "QA-Bot-Stale".into();
+        }
+        let stale = laptop.client.agent_create(
+            desk.as_ref(),
+            &stale_body,
+            base_now.saturating_sub(3_600),
+        )?;
+        let stale_entry = outbound(&mut laptop, 4).await?;
+        let stale_err = receive_copy(&mut phone.client, &phone.gateway_config, &stale_entry)
+            .await
+            .err()
+            .ok_or("expired inbound plan must refuse")?;
+        assert_eq!(
+            crate::client::inbox_failure::deterministic(&stale_err),
+            Some("routing_rejected"),
+            "expired inbound plan ({stale:?}) must settle deterministically without trace.1087: {stale_err:?}"
+        );
+
+        // 2. Corrupted/invalid plan payload (`CustodySetupInvalid`) must settle as `schema_invalid`.
+        let owner = laptop.client.own_account_anchor()?;
+        let target = phone.client.owned_device_identity()?;
+        let fake_agent = ramflux_protocol::encode_base64url([0x44_u8; 32]);
+        let mut invalid_plan = decode_register_plan(
+            &laptop
+                .client
+                .agent_creation_store()?
+                .load(&stale.request_id)?
+                .ok_or("stale record")?
+                .plan_bytes()?,
+        )?;
+        invalid_plan.display_name = "catalog".into();
+        let invalid_bytes = ramflux_protocol::custody::encode_register_plan(&invalid_plan)?;
+        laptop.client.stage_agent_custody(AgentCustodySend {
+            target: &target,
+            owner_anchor: &owner,
+            agent_anchor: &invalid_plan.agent_anchor,
+            correlation_id: "invalid-reserved-plan",
+            custody: g::AgentCustodyPacket {
+                value: Some(g::agent_custody_packet::Value::RequestJson(invalid_bytes)),
+            },
+            now: base_now,
+        })?;
+        let _ = fake_agent;
+        let invalid_entry = outbound(&mut laptop, 5).await?;
+        let invalid_err = receive_copy(&mut phone.client, &phone.gateway_config, &invalid_entry)
+            .await
+            .err()
+            .ok_or("reserved-name inbound plan must refuse")?;
+        assert_eq!(
+            crate::client::inbox_failure::deterministic(&invalid_err),
+            Some("schema_invalid"),
+            "invalid inbound plan must settle deterministically without trace.1087: {invalid_err:?}"
+        );
+
+        // 3. Negative control: excessive forward clock skew (> 60s) refuses deterministically.
+        let mut far_future_body = create_body(Some(true));
+        if let Some(persona) = far_future_body.persona.as_mut() {
+            persona.name = "QA-Bot-FarFuture".into();
+        }
+        let _far = laptop.client.agent_create(desk.as_ref(), &far_future_body, base_now + 120)?;
+        let far_entry = outbound(&mut laptop, 6).await?;
+        let far_err = receive_copy(&mut phone.client, &phone.gateway_config, &far_entry)
+            .await
+            .err()
+            .ok_or("plan >60s in future must refuse")?;
+        assert_eq!(crate::client::inbox_failure::deterministic(&far_err), Some("routing_rejected"));
+
+        // 4. Positive control: live plan with +15s desktop forward clock skew applies and signs cleanly.
+        let mut live_body = create_body(Some(true));
+        if let Some(persona) = live_body.persona.as_mut() {
+            persona.name = "QA-Bot-Live".into();
+        }
+        let live = laptop.client.agent_create(desk.as_ref(), &live_body, base_now + 15)?;
+        deliver(&mut laptop, &mut phone, 7).await?;
+        let waiting = phone.client.agent_operation_status(&live.request_id)?;
+        assert_eq!(waiting.state, "authorization_pending");
+        phone
+            .client
+            .native_bus_fixture
+            .as_ref()
+            .ok_or("primary fixture vault")?
+            .vault
+            .arm_agent_decision(&waiting.request_hash)?;
+        let primary_vault = vault_of(&phone.client)?;
+        let decided = phone.client.agent_creation_decide(
+            primary_vault.as_ref(),
+            &decide_body(&waiting.request_id, &waiting.request_hash, Some(true)),
+            base_now,
+        )?;
+        assert_eq!(decided.state, "authorized");
+        Ok(())
+    })))
+}
