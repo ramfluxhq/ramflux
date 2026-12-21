@@ -797,7 +797,7 @@ fn custody_cancel_during_persistence_removes_new_primary_and_branch_credentials(
 
 #[test]
 fn list_accounts_distinguishes_in_progress_pairing_staging_from_failed_pre_authority_setup()
--> TestResult {
+-> Result {
     let root = Root::new()?;
     let pairing_dir = root.0.join("custody_accounts").join("joining-device");
     std::fs::create_dir_all(&pairing_dir)?;

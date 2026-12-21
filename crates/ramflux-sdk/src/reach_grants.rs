@@ -182,12 +182,14 @@ mod tests {
     use super::*;
     use crate::client::native_test_support::people::native_person;
     use ramflux_protocol::account_reach::{ReachMode, ReachPolicy, ReachPolicyBody, ReachRecord};
-    use ramflux_protocol::custody::{CustodyRefusal, Signature};
+    use ramflux_protocol::custody::CustodyRefusal;
 
     fn test_center_pin() -> w::NativeDirectoryPin {
         w::NativeDirectoryPin {
-            directory_id: "central.example.org".into(),
+            url: "https://central.example.org".into(),
+            id: "central.example.org".into(),
             public_key: ramflux_protocol::encode_base64url([0x5a_u8; 32]),
+            generation: 1,
         }
     }
 
@@ -277,11 +279,7 @@ mod tests {
                         operation_id: "op-1".into(),
                         mode: ReachMode::ContactsOnly,
                     },
-                    signature: Signature {
-                        algorithm: ramflux_protocol::custody::SignatureAlgorithm::Ed25519MlDsa65,
-                        key_id: "k".into(),
-                        signature: "s".into(),
-                    },
+                    signature: "sig".into(),
                 },
                 authority,
             },

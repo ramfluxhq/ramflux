@@ -356,7 +356,7 @@ fn signed_new_join_body(now: u64) -> Result<serde_json::Value, Box<dyn std::erro
         token: InviteToken {
             schema: "ramflux.pairing.InviteToken.v2".into(),
             version: 2,
-            invitation: ramflux_protocol::custody::pairing::native::Envelope {
+            invitation: ramflux_protocol::custody::types::Envelope {
                 body: invitation_body,
                 signature,
             },
@@ -388,7 +388,7 @@ fn non_pairing_node_store() -> crate::node::NodeStore {
         },
         key_package_http_url: "https://vd2.example.org:8443".into(),
         signaling_turn_addr: String::new(),
-        protocol_versions: vec![2],
+        protocol_versions: vec!["2".into()],
         client_capabilities: vec!["key_package".into()],
         discovered_at: 0,
         expires_at: u64::MAX,
@@ -429,9 +429,10 @@ async fn start_pairing_begin_refreshes_runtime_nodes_from_command_snapshot() -> 
         second.nodes = Some(non_pairing_node_store());
         runtime.apply(second).await?;
         let outcome = second_rx.await?;
+        let outcome_err = outcome.err();
         assert!(
-            matches!(outcome, Err(SdkError::CapabilityDenied(ref msg)) if msg.contains("device_pairing_v2")),
-            "expected refreshed NodeStore to advance past NoNodeSelected to capability check, got {outcome:?}"
+            matches!(outcome_err, Some(SdkError::CapabilityDenied(ref msg)) if msg.contains("device_pairing_v2")),
+            "expected refreshed NodeStore to advance past NoNodeSelected to capability check, got {outcome_err:?}"
         );
         assert_eq!(
             runtime.state.nodes.default_node_id.as_deref(),

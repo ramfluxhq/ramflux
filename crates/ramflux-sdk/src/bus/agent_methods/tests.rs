@@ -518,8 +518,10 @@ fn same_account_agent_create_delivers_and_approves_when_primary_has_mismatched_r
         phone.client.account_db()?.persist_actor_state(
             "reach/center",
             &ramflux_protocol::username_directory::NativeDirectoryPin {
-                directory_id: "central.example.org".into(),
+                url: "https://central.example.org".into(),
+                id: "central.example.org".into(),
                 public_key: ramflux_protocol::encode_base64url([0x7b_u8; 32]),
+                generation: 1,
             },
         )?;
         let desk = vault_of(&laptop.client)?;

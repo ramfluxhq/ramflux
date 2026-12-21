@@ -25,6 +25,13 @@ use ramflux_protocol::{decode_base64url, encode_base64url, hash_base64url};
 /// Domain of the persona hash that the plan carries.
 const PERSONA_DOMAIN: &str = "ramflux.agent.persona.v1";
 
+struct ValidatedCreate<'a> {
+    persona: &'a g::AgentPersona,
+    config: &'a g::AgentConfig,
+    access: &'a g::AgentAccess,
+    parent: Option<String>,
+}
+
 fn refuse(token: &'static str) -> SdkError {
     SdkError::AgentCreationRefused(token)
 }
@@ -192,30 +199,8 @@ impl RamfluxClient {
         {
             return Err(refuse("creation_pairing_required"));
         }
-        let (Some(persona), Some(config), Some(access)) =
-            (&body.persona, &body.config, &body.access)
-        else {
-            return Err(refuse("metadata_pending"));
-        };
-        if persona.responsibility.is_empty()
-            || config.provider.is_empty()
-            || config.model.is_empty()
-        {
-            return Err(refuse("metadata_pending"));
-        }
-        if crate::agent_record::config::is_reserved_agent_name(&persona.name) {
-            return Err(refuse("field_invalid"));
-        }
-        refuse_bad_config(config)?;
-        crate::agent_record::check_access(access)?;
-        let parent = crate::agent_record::normalize_parent(body.parent.as_deref())?;
-        if let Some(id) = &parent {
-            let records = self.agent_record_store()?.records()?;
-            crate::agent_record::check_link(
-                &records,
-                &crate::agent_record::LinkCheck { agent: None, parent: Some(id), create: true },
-            )?;
-        }
+        let ValidatedCreate { persona, config, access, parent } =
+            self.validate_create_metadata(body)?;
         let persona_bytes = serde_json::to_vec(&serde_json::json!({
             "avatar": persona.avatar,
             "name": persona.name,
@@ -273,6 +258,37 @@ impl RamfluxClient {
         })?;
         let record = store.load(&request_id)?.ok_or(SdkError::CustodySetupInvalid)?;
         status_of(&record)
+    }
+
+    fn validate_create_metadata<'a>(
+        &self,
+        body: &'a g::AgentCreate,
+    ) -> Result<ValidatedCreate<'a>, SdkError> {
+        let (Some(persona), Some(config), Some(access)) =
+            (&body.persona, &body.config, &body.access)
+        else {
+            return Err(refuse("metadata_pending"));
+        };
+        if persona.responsibility.is_empty()
+            || config.provider.is_empty()
+            || config.model.is_empty()
+        {
+            return Err(refuse("metadata_pending"));
+        }
+        if crate::agent_record::config::is_reserved_agent_name(&persona.name) {
+            return Err(refuse("field_invalid"));
+        }
+        refuse_bad_config(config)?;
+        crate::agent_record::check_access(access)?;
+        let parent = crate::agent_record::normalize_parent(body.parent.as_deref())?;
+        if let Some(id) = &parent {
+            let records = self.agent_record_store()?.records()?;
+            crate::agent_record::check_link(
+                &records,
+                &crate::agent_record::LinkCheck { agent: None, parent: Some(id), create: true },
+            )?;
+        }
+        Ok(ValidatedCreate { persona, config, access, parent })
     }
 
     /// Closes a create that PRX refused: stage a cancel to the primary first (so its pending

@@ -1459,8 +1459,9 @@ async fn failed_pairing_join_discards_shell_actor_and_recovers_after_selecting_d
         DeviceRef,
         pairing::{
             local_dto::Join,
-            native::{Envelope, Invitation, InviteToken, invitation_signing_bytes},
+            native::{Invitation, InviteToken, invitation_signing_bytes},
         },
+        types::Envelope,
     };
     let work = crate::bus::credentials::contract_tests::deadline(async {
         let root = root("pairing-join-node-poison");
@@ -1522,7 +1523,12 @@ async fn failed_pairing_join_discards_shell_actor_and_recovers_after_selecting_d
         // Step 1: initial `device.pair.join` without a default node fails with NoNodeSelected
         // and MUST discard the transient shell actor instead of poisoning `supervisor.accounts`.
         let first = client
-            .request_frame(request("join-1", "qa-desktop", "device.pair.join", join_body.clone()))
+            .request_frame_response(request(
+                "join-1",
+                "qa-desktop",
+                "device.pair.join",
+                join_body.clone(),
+            ))
             .await?;
         assert_eq!(first.ok, Some(false), "join without default node must fail");
         assert_eq!(
@@ -1553,7 +1559,7 @@ async fn failed_pairing_join_discards_shell_actor_and_recovers_after_selecting_d
             },
             key_package_http_url: "https://vd2.example.org:8443".into(),
             signaling_turn_addr: String::new(),
-            protocol_versions: vec![2],
+            protocol_versions: vec!["2".into()],
             client_capabilities: vec!["key_package".into()],
             discovered_at: 0,
             expires_at: u64::MAX,
@@ -1563,7 +1569,7 @@ async fn failed_pairing_join_discards_shell_actor_and_recovers_after_selecting_d
         };
         supervisor.nodes.borrow_mut().profiles.insert("vd2-live".into(), profile);
         let set_default = client
-            .request_frame(LocalBusFrame::request(
+            .request_frame_response(LocalBusFrame::request(
                 "set-node",
                 None,
                 "test",
@@ -1575,7 +1581,7 @@ async fn failed_pairing_join_discards_shell_actor_and_recovers_after_selecting_d
 
         // Step 3: retry `device.pair.join` on the same daemon; must NOT stay stuck on NoNodeSelected.
         let second = client
-            .request_frame(request("join-2", "qa-desktop", "device.pair.join", join_body))
+            .request_frame_response(request("join-2", "qa-desktop", "device.pair.join", join_body))
             .await?;
         assert_eq!(second.ok, Some(false));
         assert_ne!(
@@ -1624,7 +1630,7 @@ async fn account_unlock_during_pairing_staging_refuses_publication_pending_witho
         // 1. Live `account.list` on Supervisor must keep `joining-device` free of false
         //    `CustodySetupInvalid` while still flagging `abandoned-genesis`.
         let listed = client
-            .request_frame(LocalBusFrame::request(
+            .request_frame_response(LocalBusFrame::request(
                 "list-1",
                 None,
                 "account",
@@ -1663,7 +1669,7 @@ async fn account_unlock_during_pairing_staging_refuses_publication_pending_witho
         // 2. Private-channel `account.unlock` (no passphrase -> `credentials::unlock_secret`)
         //    must refuse with `PublicationPending` and leave `pairing-reservation.json` intact.
         let unlock_code = client
-            .request_frame(request(
+            .request_frame_response(request(
                 "unlock-code",
                 "joining-device",
                 "account.unlock",
@@ -1686,7 +1692,7 @@ async fn account_unlock_during_pairing_staging_refuses_publication_pending_witho
         // 3. Passphrase `account.unlock` (`dispatch_account_bus_request`) must likewise
         //    refuse with `PublicationPending` and discard the shell actor.
         let unlock_pass = client
-            .request_frame(request(
+            .request_frame_response(request(
                 "unlock-pass",
                 "joining-device",
                 "account.unlock",
@@ -1704,7 +1710,7 @@ async fn account_unlock_during_pairing_staging_refuses_publication_pending_witho
 
         // 4. Negative control: abandoned pre-authority directory still refuses with CustodySetupFailed.
         let unlock_abandoned = client
-            .request_frame(request(
+            .request_frame_response(request(
                 "unlock-abandoned",
                 "abandoned-genesis",
                 "account.unlock",
