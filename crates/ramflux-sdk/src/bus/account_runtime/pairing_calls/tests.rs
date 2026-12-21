@@ -356,10 +356,7 @@ fn signed_new_join_body(now: u64) -> Result<serde_json::Value, Box<dyn std::erro
         token: InviteToken {
             schema: "ramflux.pairing.InviteToken.v2".into(),
             version: 2,
-            invitation: ramflux_protocol::custody::types::Envelope {
-                body: invitation_body,
-                signature,
-            },
+            invitation: ramflux_protocol::custody::Envelope { body: invitation_body, signature },
             recipient_token: ramflux_protocol::encode_base64url([0x24_u8; 32]),
         },
         display_name: "QA-Desktop".into(),

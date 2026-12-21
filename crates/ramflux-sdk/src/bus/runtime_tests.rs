@@ -1456,12 +1456,11 @@ async fn failed_pairing_join_discards_shell_actor_and_recovers_after_selecting_d
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::node::{NodeGateway, NodePinSource, NodeProfile, NodeRelay};
     use ramflux_protocol::custody::{
-        DeviceRef,
+        DeviceRef, Envelope,
         pairing::{
             local_dto::Join,
             native::{Invitation, InviteToken, invitation_signing_bytes},
         },
-        types::Envelope,
     };
     let work = crate::bus::credentials::contract_tests::deadline(async {
         let root = root("pairing-join-node-poison");
