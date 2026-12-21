@@ -250,7 +250,7 @@ pub fn receive_plan(
         request_hash: hash,
         plan_b64: encode_base64url(plan_bytes),
         state: AgentCreationState::AuthorizationPending,
-        issued_at: now.min(plan.issued_at),
+        issued_at: plan.issued_at,
         expires_at: plan.expires_at,
         vault_refs: Vec::new(),
         intended: None,
@@ -427,9 +427,11 @@ fn stage_secrets(
     Ok(plan)
 }
 
-/// Refuse a deadline that has passed, and a clock that moved behind the stored issue time.
+/// Refuse a deadline that has passed, and a clock that moved behind the stored issue time
+/// (allowing bounded remote-issuer skew on phone-received plans where `account_id` is `None`).
 fn deadline_passed(record: &AgentCreationRecord, now: u64) -> bool {
-    now < record.issued_at || now >= record.expires_at
+    let skew = if record.account_id.is_none() { CLOCK_SKEW_SECONDS } else { 0 };
+    record.issued_at > now.saturating_add(skew) || now >= record.expires_at
 }
 
 /// The ids of create requests (not rebinds) still waiting for a decision or a commit whose
