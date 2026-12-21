@@ -589,6 +589,14 @@ fn create_refuses_reserved_names_case_insensitively_before_any_effect_and_allows
     Ok(())
 }
 
+fn named_create_body(name: &str) -> g::AgentCreate {
+    let mut body = create_body(Some(true));
+    if let Some(persona) = body.persona.as_mut() {
+        persona.name = name.into();
+    }
+    body
+}
+
 #[test]
 fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_skewed_plan_applies()
 -> TestResult {
@@ -597,21 +605,21 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
         let base_now = now()?;
         let desk = vault_of(&laptop.client)?;
 
-        // 1. Stale plan created far in the past (`expires_at <= now` on primary).
-        let mut stale_body = create_body(Some(true));
-        if let Some(persona) = stale_body.persona.as_mut() {
-            persona.name = "QA-Bot-Stale".into();
-        }
+        // 1. Stale plan created at `base_now` and received past its 5-minute `REGISTER_TTL_SECONDS`.
         let stale = laptop.client.agent_create(
             desk.as_ref(),
-            &stale_body,
-            base_now.saturating_sub(3_600),
+            &named_create_body("QA-Bot-Stale"),
+            base_now,
         )?;
         let stale_entry = outbound(&mut laptop, 4).await?;
-        let stale_err = receive_copy(&mut phone.client, &phone.gateway_config, &stale_entry)
-            .await
-            .err()
-            .ok_or("expired inbound plan must refuse")?;
+        let stale_err = {
+            let _late =
+                crate::time::FixedClock::set(i64::try_from(base_now.saturating_add(1_000))?);
+            receive_copy(&mut phone.client, &phone.gateway_config, &stale_entry)
+                .await
+                .err()
+                .ok_or("expired inbound plan must refuse")?
+        };
         assert_eq!(
             crate::client::inbox_failure::deterministic(&stale_err),
             Some("routing_rejected"),
@@ -653,11 +661,11 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
         );
 
         // 3. Negative control: excessive forward clock skew (> 60s) refuses deterministically.
-        let mut far_future_body = create_body(Some(true));
-        if let Some(persona) = far_future_body.persona.as_mut() {
-            persona.name = "QA-Bot-FarFuture".into();
-        }
-        let _far = laptop.client.agent_create(desk.as_ref(), &far_future_body, base_now + 120)?;
+        let _far = laptop.client.agent_create(
+            desk.as_ref(),
+            &named_create_body("QA-Bot-FarFuture"),
+            base_now + 120,
+        )?;
         let far_entry = outbound(&mut laptop, 6).await?;
         let far_err = receive_copy(&mut phone.client, &phone.gateway_config, &far_entry)
             .await
@@ -666,11 +674,11 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
         assert_eq!(crate::client::inbox_failure::deterministic(&far_err), Some("routing_rejected"));
 
         // 4. Positive control: live plan with +15s desktop forward clock skew applies and signs cleanly.
-        let mut live_body = create_body(Some(true));
-        if let Some(persona) = live_body.persona.as_mut() {
-            persona.name = "QA-Bot-Live".into();
-        }
-        let live = laptop.client.agent_create(desk.as_ref(), &live_body, base_now + 15)?;
+        let live = laptop.client.agent_create(
+            desk.as_ref(),
+            &named_create_body("QA-Bot-Live"),
+            base_now + 15,
+        )?;
         deliver(&mut laptop, &mut phone, 7).await?;
         let waiting = phone.client.agent_operation_status(&live.request_id)?;
         assert_eq!(waiting.state, "authorization_pending");

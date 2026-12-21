@@ -250,15 +250,19 @@ mod tests {
             .iter()
             .find(|d| d.device_id == desk_id.device_id())
             .ok_or("desktop entry")?;
-        let expires_at =
-            desk_entry.branch_certificate.as_ref().ok_or("desktop cert")?.body.expires_at;
+        let desk_ref = ramflux_protocol::custody::DeviceRef {
+            account_anchor: own.clone(),
+            device_id: desk_entry.device_id.clone(),
+            device_epoch: desk_entry.device_epoch,
+        };
+        let deadline = authority.authorization_deadline(&desk_ref, "message", now)?;
 
         assert!(message_device_live(
             &authority,
             &own,
             &desk_entry.device_id,
             desk_entry.device_epoch,
-            now
+            deadline
         ));
         assert!(
             !message_device_live(
@@ -266,7 +270,7 @@ mod tests {
                 &own,
                 &desk_entry.device_id,
                 desk_entry.device_epoch,
-                expires_at
+                deadline.saturating_add(1)
             ),
             "expired sibling lease must be skipped so Welcome delivery to live siblings proceeds"
         );
