@@ -196,7 +196,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_before_receive_skips_same_account_sibling_even_with_mismatched_center_pin()
     -> Result<(), Box<dyn std::error::Error>> {
-        crate::bus::credentials::contract_tests::deadline(async {
+        Box::pin(crate::bus::credentials::contract_tests::deadline(Box::pin(async {
             let phone = native_person("reach-own-skip", "phone")?;
             let own = phone.client.own_account_anchor()?;
             phone.client.account_db()?.persist_actor_state("reach/center", &test_center_pin())?;
@@ -205,7 +205,7 @@ mod tests {
             // envelopes attempted `ReachGet`, this call would fail instead of short-circuiting.
             refresh_before_receive(&phone.client, &phone.gateway_config, &own).await?;
             Ok(())
-        })
+        })))
         .await
     }
 

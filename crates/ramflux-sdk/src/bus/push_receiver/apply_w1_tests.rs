@@ -1539,7 +1539,7 @@ fn inactive_account_skips_w2_and_ack_flush() -> Result<(), SdkError> {
 #[tokio::test(flavor = "current_thread")]
 async fn spoofed_stranger_claiming_own_root_settles_routing_rejected_without_blocking_following_own_copy()
 -> Result<(), Box<dyn std::error::Error>> {
-    crate::bus::credentials::contract_tests::deadline(async {
+    Box::pin(crate::bus::credentials::contract_tests::deadline(Box::pin(async {
         let mut harness = open_real().await?;
         let valid_second = {
             let mut copy = real_entry(&harness)?;
@@ -1587,6 +1587,6 @@ async fn spoofed_stranger_claiming_own_root_settles_routing_rejected_without_blo
         assert_eq!(cursor(&harness.account)?, 2, "valid own-copy behind spoofed entry must apply");
         assert_eq!(snap(&harness.account)?.intents, vec![1, 2]);
         Ok(())
-    })
+    })))
     .await
 }
