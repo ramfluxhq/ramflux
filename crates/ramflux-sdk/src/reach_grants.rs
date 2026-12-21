@@ -193,20 +193,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn refresh_before_receive_skips_same_account_sibling_even_with_mismatched_center_pin()
+    #[test]
+    fn refresh_before_receive_skips_same_account_sibling_even_with_mismatched_center_pin()
     -> Result<(), Box<dyn std::error::Error>> {
-        Box::pin(crate::bus::credentials::contract_tests::deadline(Box::pin(async {
-            let phone = native_person("reach-own-skip", "phone")?;
-            let own = phone.client.own_account_anchor()?;
-            phone.client.account_db()?.persist_actor_state("reach/center", &test_center_pin())?;
+        let phone = native_person("reach-own-skip", "phone")?;
+        let own = phone.client.own_account_anchor()?;
+        phone.client.account_db()?.persist_actor_state("reach/center", &test_center_pin())?;
 
-            // `phone.gateway_config` has no live username directory backend; if same-account
-            // envelopes attempted `ReachGet`, this call would fail instead of short-circuiting.
-            refresh_before_receive(&phone.client, &phone.gateway_config, &own).await?;
-            Ok(())
-        })))
-        .await
+        // `phone.gateway_config` has no live username directory backend; if same-account
+        // envelopes attempted `ReachGet`, this call would fail instead of short-circuiting.
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(
+            crate::bus::credentials::contract_tests::deadline(Box::pin(async move {
+                refresh_before_receive(&phone.client, &phone.gateway_config, &own).await?;
+                Ok(())
+            })),
+        )
     }
 
     #[test]

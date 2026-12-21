@@ -538,6 +538,13 @@ fn same_account_agent_create_delivers_and_approves_when_primary_has_mismatched_r
         assert_eq!(waiting.request_id, created.request_id);
         assert_eq!(waiting.state, "authorization_pending");
 
+        phone
+            .client
+            .native_bus_fixture
+            .as_ref()
+            .ok_or("the primary fixture vault")?
+            .vault
+            .arm_agent_decision(&waiting.request_hash)?;
         let primary_vault = vault_of(&phone.client)?;
         let approved = phone.client.agent_creation_decide(
             primary_vault.as_ref(),
@@ -545,7 +552,7 @@ fn same_account_agent_create_delivers_and_approves_when_primary_has_mismatched_r
             now()?,
         )?;
         assert_eq!(approved.state, "authorized");
-        deliver(&mut phone, &mut laptop, 1).await?;
+        deliver(&mut phone, &mut laptop, 2).await?;
         assert_eq!(laptop.client.agent_operation_status(&created.request_id)?.state, "authorized");
         Ok(())
     })

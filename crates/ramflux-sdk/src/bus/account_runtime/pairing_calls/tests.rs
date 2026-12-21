@@ -337,7 +337,7 @@ fn signed_new_join_body(now: u64) -> Result<serde_json::Value, Box<dyn std::erro
         },
         base_record_hash: ramflux_protocol::encode_base64url([0x23_u8; 32]),
         base_epoch: 1,
-        purpose: "device_pairing".into(),
+        purpose: "enroll".into(),
         recipient_mode: "new".into(),
         destination_ref: None,
         capabilities: vec!["message".into(), "register".into(), "sync".into()],

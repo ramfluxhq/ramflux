@@ -1480,7 +1480,7 @@ fn signed_pairing_join_fixture(
         },
         base_record_hash: ramflux_protocol::encode_base64url([0x34_u8; 32]),
         base_epoch: 1,
-        purpose: "device_pairing".into(),
+        purpose: "enroll".into(),
         recipient_mode: "new".into(),
         destination_ref: None,
         capabilities: vec!["message".into(), "register".into(), "sync".into()],
