@@ -77,9 +77,7 @@ impl RamfluxClient {
             crate::client::foreign_manifest::fetch_sender_manifest(gateway, origin, &root).await?;
         let conversation =
             ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
-                .map_err(|_| {
-                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
-                })?;
+                .map_err(|_| invalid("contact requester root matches local root"))?;
         let own = if self.open_direct_allowed(&root, &conversation)? {
             self.confirm_contact_candidate_manifest(entry, &manifest)?;
             self.own_account_anchor()?
@@ -97,9 +95,7 @@ impl RamfluxClient {
         let root = self.contact_candidate_root(entry)?;
         let conversation =
             ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
-                .map_err(|_| {
-                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
-                })?;
+                .map_err(|_| invalid("contact requester root matches local root"))?;
         if self.open_direct_allowed(&root, &conversation)? {
             return Ok(root);
         }
@@ -131,9 +127,7 @@ impl RamfluxClient {
         }
         let conversation =
             ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
-                .map_err(|_| {
-                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
-                })?;
+                .map_err(|_| invalid("contact requester root matches local root"))?;
         let open = self.open_direct_allowed(&root, &conversation)?;
         if !open && entry.envelope.encrypted_payload.len() > 262_144 {
             return Err(invalid("contact envelope exceeds its byte budget"));
@@ -169,9 +163,7 @@ impl RamfluxClient {
         self.confirm_contact_candidate_manifest(entry, manifest)?;
         let conversation =
             ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
-                .map_err(|_| {
-                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
-                })?;
+                .map_err(|_| invalid("contact requester root matches local root"))?;
         if self.open_direct_allowed(&root, &conversation)? {
             return self.own_account_anchor();
         }

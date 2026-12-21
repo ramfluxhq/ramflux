@@ -203,6 +203,9 @@ impl RamfluxClient {
         {
             return Err(refuse("metadata_pending"));
         }
+        if crate::agent_record::config::is_reserved_agent_name(&persona.name) {
+            return Err(refuse("field_invalid"));
+        }
         refuse_bad_config(config)?;
         crate::agent_record::check_access(access)?;
         let parent = crate::agent_record::normalize_parent(body.parent.as_deref())?;

@@ -86,6 +86,17 @@ fn an_invalid_access_policy_or_persona_refuses_and_writes_nothing() -> TestResul
     no_name.name = "  ".into();
     let refused = create_from_plan(&records, &plan, &AgentIntent::new(no_name, owner_access()));
     assert!(matches!(refused, Err(SdkError::AgentCreationRefused("persona_invalid"))));
+
+    for reserved in ["catalog", "CATALOG", " main "] {
+        let mut bad_name = persona();
+        bad_name.name = reserved.into();
+        let refused =
+            create_from_plan(&records, &plan, &AgentIntent::new(bad_name, owner_access()));
+        assert!(
+            matches!(refused, Err(SdkError::AgentCreationRefused("field_invalid"))),
+            "reserved persona name {reserved:?} must refuse with field_invalid"
+        );
+    }
     assert!(records.load(&plan.agent_anchor)?.is_none(), "no record after a refusal");
     Ok(())
 }

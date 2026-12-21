@@ -20,6 +20,15 @@ const TOOL_NAME_MAX_BYTES: usize = 128;
 /// The prompt and the tool names together stay far below the 64 KiB record file cap.
 const CONFIG_TEXT_MAX_BYTES: usize = 40 * 1024;
 const WILDCARD: &str = "*";
+/// Reserved agent names advertised by `agent.catalog` and rejected by PRX.
+pub(crate) const RESERVED_AGENT_NAMES: [&str; 2] = ["catalog", "main"];
+
+/// True when `name` normalizes (trimmed, ASCII case-insensitive) to a reserved agent name.
+#[must_use]
+pub(crate) fn is_reserved_agent_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    RESERVED_AGENT_NAMES.iter().any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
+}
 
 /// A non-empty provider or model name within bounds.
 pub(crate) fn text_ok(text: &str) -> bool {

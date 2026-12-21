@@ -1535,3 +1535,58 @@ fn inactive_account_skips_w2_and_ack_flush() -> Result<(), SdkError> {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn spoofed_stranger_claiming_own_root_settles_routing_rejected_without_blocking_following_own_copy()
+-> Result<(), Box<dyn std::error::Error>> {
+    crate::bus::credentials::contract_tests::deadline(async {
+        let mut harness = open_real().await?;
+        let valid_second = {
+            let mut copy = real_entry(&harness)?;
+            copy.entry.inbox_seq = 2;
+            copy
+        };
+
+        // Construct a remote unauthenticated stranger envelope at seq=1 whose inner cryptobox
+        // sidecar claims `source_principal_commitment == victim_own_root` (`dm_scope::derive`
+        // equal-roots attack). It MUST settle deterministically as `routing_rejected` and
+        // advance C=1 so the valid sibling own-copy at seq=2 applies cleanly.
+        let mut spoofed = real_entry(&harness)?;
+        spoofed.entry.inbox_seq = 1;
+        spoofed.entry.envelope.envelope_id = "spoofed-own-root-stranger-1".into();
+        spoofed.entry.envelope.source_principal_id = "stranger-principal-untrusted".into();
+        spoofed.entry.envelope.source_device_id = "stranger-device-1".into();
+        spoofed.entry.envelope.ext.ext.remove("source_root_commitment");
+        let stranger_seed = [0x6d_u8; 32];
+        let transcript = ramflux_protocol::envelope_sender_signed_bytes(&spoofed.entry.envelope)?;
+        spoofed.entry.envelope.signed.signature =
+            ramflux_crypto::sign_canonical_bytes_with_seed(&transcript, stranger_seed);
+
+        assert!(
+            matches!(
+                harness.account.client.contact_candidate_manifest_request(&spoofed.entry),
+                Err(SdkError::InboundRejected(ref msg))
+                    if msg == "contact requester root matches local root"
+            ),
+            "spoofed equal-root stranger must be rejected as InboundRejected"
+        );
+
+        drive(&mut harness.account, spoofed, || 1).await?;
+        assert_eq!(
+            cursor(&harness.account)?,
+            1,
+            "spoofed entry must settle terminally and advance C"
+        );
+        assert_eq!(snap(&harness.account)?.intents, vec![1]);
+        assert!(
+            harness.account.client.account_db()?.due_inbox_retry_rows(i64::MAX)?.is_empty(),
+            "deterministic equal-root refusal must not allocate a retry row"
+        );
+
+        drive(&mut harness.account, valid_second, || 1).await?;
+        assert_eq!(cursor(&harness.account)?, 2, "valid own-copy behind spoofed entry must apply");
+        assert_eq!(snap(&harness.account)?.intents, vec![1, 2]);
+        Ok(())
+    })
+    .await
+}

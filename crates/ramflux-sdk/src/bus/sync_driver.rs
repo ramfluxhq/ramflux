@@ -935,7 +935,13 @@ pub(crate) fn inbound_failure_kind(error: &SdkError) -> &'static str {
         | SdkError::ReceiveSnapshotChanged
         | SdkError::SenderManifestRequired { .. }
         | SdkError::FreshHeadRequired { .. }
-        | SdkError::PairingCode("PublicationPending") => "InboundPending",
+        | SdkError::PairingCode("PublicationPending")
+        | SdkError::UsernameDirectoryRefused(
+            ramflux_protocol::username_directory::DirectoryCode::DirectoryUnavailable
+            | ramflux_protocol::username_directory::DirectoryCode::RateLimited
+            | ramflux_protocol::username_directory::DirectoryCode::OperationPending
+            | ramflux_protocol::username_directory::DirectoryCode::ClockUnsafe,
+        ) => "InboundPending",
         SdkError::InboundRejected(_) => "InboundRejected",
         source => local_bus_error_code(source),
     }

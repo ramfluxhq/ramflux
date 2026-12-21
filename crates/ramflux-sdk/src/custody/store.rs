@@ -1083,6 +1083,10 @@ pub(crate) fn list_accounts(root: &Path, now: u64) -> Result<Vec<serde_json::Val
             };
             let summary = if let Ok(account) = load_data_account(root, &id, now) {
                 account.summary_at(now)
+            } else if pairing_setup_in_progress(root, &id)? {
+                serde_json::json!({"local_account_id":id,"state":CreationState::NetworkingPending,
+                    "custody_v3_observed":true,"setup_incomplete":true,"setup_failed":false,
+                    "reason":"pairing_in_progress"})
             } else {
                 let failed = failed_setup(root, &id)?;
                 serde_json::json!({"local_account_id":id,"state":CreationState::NetworkingPending,
@@ -1095,14 +1099,34 @@ pub(crate) fn list_accounts(root: &Path, now: u64) -> Result<Vec<serde_json::Val
     accounts.sort_by(|a, b| a["local_account_id"].as_str().cmp(&b["local_account_id"].as_str()));
     Ok(accounts)
 }
+/// True while `id` is an unpublished pairing or transfer recipient staging directory (`proposal_pending`,
+/// `sas_pending`, `vault_durable`, or `adopt_prepared`) rather than an abandoned genesis reservation.
+/// # Errors
+/// Rejects invalid identifiers and filesystem failures.
+pub(crate) fn pairing_setup_in_progress(root: &Path, id: &str) -> Result<bool, SdkError> {
+    let dir = directory(root, id)?;
+    if !dir.try_exists()? || dir.join("authority.json").try_exists()? {
+        return Ok(false);
+    }
+    Ok(super::pairing::work_signal(root, id).is_some()
+        || super::pairing::local_credential::reservation_held(root, id)
+        || super::pairing::install_store::read_installed(root, id)?.is_some()
+        || !super::pairing::install_store::list_pending(root, id)?.is_empty()
+        || dir.join("pairing-reservation.json").try_exists()?)
+}
 /// A reservation whose creation failed before its authority was written stays latched and can
 /// never be unlocked. Returns the reason code for such an entry.
 /// # Errors
 /// Rejects invalid identifiers and filesystem failures.
 pub(crate) fn failed_setup(root: &Path, id: &str) -> Result<Option<&'static str>, SdkError> {
     let dir = directory(root, id)?;
-    Ok((dir.try_exists()? && !dir.join("authority.json").try_exists()?)
-        .then_some("setup_failed_before_authority"))
+    if !dir.try_exists()?
+        || dir.join("authority.json").try_exists()?
+        || pairing_setup_in_progress(root, id)?
+    {
+        return Ok(None);
+    }
+    Ok(Some("setup_failed_before_authority"))
 }
 /// Typed refusal for unlocking a failed setup, instead of a misleading networking state.
 pub(crate) fn failed_setup_error(id: &str, reason: &str) -> SdkError {

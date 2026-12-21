@@ -238,6 +238,9 @@ pub(super) async fn unlock_secret(
         if !crate::custody::account_exists(&root, &account)? {
             return Err(SdkError::AccountNotOpen(account));
         }
+        if crate::custody::pairing_setup_in_progress(&root, &account)? {
+            return Err(SdkError::PairingCode("PublicationPending"));
+        }
         if let Some(reason) = crate::custody::failed_setup(&root, &account)? {
             return Err(crate::custody::failed_setup_error(&account, reason));
         }

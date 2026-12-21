@@ -56,6 +56,9 @@ impl Calls {
 }
 impl AccountRuntime {
     pub(super) async fn start_pairing_begin(&mut self, command: AccountCommand, reply: Reply) {
+        if let Some(nodes) = &command.nodes {
+            self.state.nodes = nodes.clone();
+        }
         if self.pairing.task.is_some() {
             let _ = reply.send(Err(SdkError::PairingCode("Busy")));
             return;

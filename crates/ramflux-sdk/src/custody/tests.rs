@@ -794,3 +794,47 @@ fn custody_cancel_during_persistence_removes_new_primary_and_branch_credentials(
     assert_eq!(crate::custody::failed_setup(&root.0, "cancelled-commit")?, None);
     Ok(())
 }
+
+#[test]
+fn list_accounts_distinguishes_in_progress_pairing_staging_from_failed_pre_authority_setup()
+-> TestResult {
+    let root = Root::new()?;
+    let pairing_dir = root.0.join("custody_accounts").join("joining-device");
+    std::fs::create_dir_all(&pairing_dir)?;
+    std::fs::write(pairing_dir.join("pairing-reservation.json"), b"{}")?;
+
+    // Positive control: active `proposal_pending` / pairing reservation before `authority.json`
+    // is written must report `setup_incomplete: true`, `setup_failed: false`, and NO `setup_error`.
+    assert!(crate::custody::pairing_setup_in_progress(&root.0, "joining-device")?);
+    assert_eq!(crate::custody::failed_setup(&root.0, "joining-device")?, None);
+
+    // Negative control: a bare abandoned pre-authority directory with no pairing markers
+    // must still be flagged as `setup_failed: true` / `CustodySetupInvalid`.
+    let abandoned_dir = root.0.join("custody_accounts").join("abandoned-genesis");
+    std::fs::create_dir_all(&abandoned_dir)?;
+    assert!(!crate::custody::pairing_setup_in_progress(&root.0, "abandoned-genesis")?);
+    assert_eq!(
+        crate::custody::failed_setup(&root.0, "abandoned-genesis")?,
+        Some("setup_failed_before_authority")
+    );
+
+    let listed = list_accounts(&root.0, 100)?;
+    assert_eq!(listed.len(), 2, "both directories must appear in raw custody list_accounts");
+    let abandoned = &listed[0];
+    assert_eq!(abandoned["local_account_id"], "abandoned-genesis");
+    assert_eq!(abandoned["setup_incomplete"], true);
+    assert_eq!(abandoned["setup_failed"], true);
+    assert_eq!(abandoned["reason"], "setup_failed_before_authority");
+    assert_eq!(abandoned["setup_error"], "CustodySetupInvalid");
+
+    let joining = &listed[1];
+    assert_eq!(joining["local_account_id"], "joining-device");
+    assert_eq!(joining["setup_incomplete"], true);
+    assert_eq!(joining["setup_failed"], false);
+    assert_eq!(joining["reason"], "pairing_in_progress");
+    assert!(
+        joining.get("setup_error").is_none(),
+        "in-progress pairing staging must not emit false CustodySetupInvalid setup_error"
+    );
+    Ok(())
+}

@@ -911,7 +911,12 @@ impl Supervisor {
                 Ok(response)
             }
             Err(error) => {
-                if unlocking {
+                if unlocking
+                    || creating
+                    || (pairing
+                        && crate::custody::pairing::work_signal(&self.config.data_root, id)
+                            .is_none())
+                {
                     self.discard_started_actor(id, actor, started).await;
                 }
                 Err(error)

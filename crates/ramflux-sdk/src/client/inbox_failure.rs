@@ -134,6 +134,17 @@ pub(crate) fn deterministic(error: &SdkError) -> Option<&'static str> {
         SdkError::InboundRejected(_) | SdkError::CallControlReceiptCapacity { .. } => {
             Some("routing_rejected")
         }
+        SdkError::UsernameDirectoryRefused(code)
+            if !matches!(
+                code,
+                ramflux_protocol::username_directory::DirectoryCode::DirectoryUnavailable
+                    | ramflux_protocol::username_directory::DirectoryCode::RateLimited
+                    | ramflux_protocol::username_directory::DirectoryCode::OperationPending
+                    | ramflux_protocol::username_directory::DirectoryCode::ClockUnsafe
+            ) =>
+        {
+            Some("routing_rejected")
+        }
         // `HeadChanged` stays off this list. A stale observation is retryable until
         // a head refresh fails to advance the local epoch (`head_refresh::inbound`).
         _ => None,
@@ -396,6 +407,25 @@ mod tests {
             assert_eq!(deterministic(&SdkError::Protocol(error)), Some("authentication_failed"));
         }
         assert_eq!(deterministic(&SdkError::IdentityRootMissing), None);
+        for transient in [
+            ramflux_protocol::username_directory::DirectoryCode::DirectoryUnavailable,
+            ramflux_protocol::username_directory::DirectoryCode::RateLimited,
+            ramflux_protocol::username_directory::DirectoryCode::OperationPending,
+            ramflux_protocol::username_directory::DirectoryCode::ClockUnsafe,
+        ] {
+            let err = SdkError::UsernameDirectoryRefused(transient);
+            assert_eq!(deterministic(&err), None, "transient directory code must stay retryable");
+            assert_eq!(crate::bus::sync_driver::inbound_failure_kind(&err), "InboundPending");
+        }
+        for permanent in [
+            ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch,
+            ramflux_protocol::username_directory::DirectoryCode::ProfileEquivocation,
+            ramflux_protocol::username_directory::DirectoryCode::SignatureInvalid,
+            ramflux_protocol::username_directory::DirectoryCode::AccountDeleted,
+        ] {
+            let err = SdkError::UsernameDirectoryRefused(permanent);
+            assert_eq!(deterministic(&err), Some("routing_rejected"));
+        }
     }
 
     #[test]

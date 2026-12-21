@@ -507,3 +507,75 @@ fn an_agent_sync_packet_cannot_start_a_creation() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn same_account_agent_create_delivers_and_approves_when_primary_has_mismatched_reach_center_pin()
+-> TestResult {
+    let (mut phone, mut laptop) = pair("same-account-reach-pin")?;
+    block_on(async {
+        // Simulate C-ABI mobile runtime persisting production `central` in `reach/center`
+        // while connected to an isolated QA/self-hosted node (`NoNetwork` for directory RPCs).
+        phone.client.account_db()?.persist_actor_state(
+            "reach/center",
+            &ramflux_protocol::username_directory::NativeDirectoryPin {
+                directory_id: "central.example.org".into(),
+                public_key: ramflux_protocol::encode_base64url([0x7b_u8; 32]),
+            },
+        )?;
+        let desk = vault_of(&laptop.client)?;
+        let mut body = create_body(Some(true));
+        if let Some(persona) = body.persona.as_mut() {
+            persona.name = "QA-Bot-01".into();
+        }
+        let created = laptop.client.agent_create(desk.as_ref(), &body, now()?)?;
+        assert_eq!(created.state, "authorization_pending");
+
+        // Must apply cleanly on the primary without hitting pre-receive ReachGet / trace.1087.
+        deliver(&mut laptop, &mut phone, 1).await?;
+        let waiting = phone.client.agent_operation_status("")?;
+        assert_eq!(waiting.request_id, created.request_id);
+        assert_eq!(waiting.state, "authorization_pending");
+
+        let primary_vault = vault_of(&phone.client)?;
+        let approved = phone.client.agent_creation_decide(
+            primary_vault.as_ref(),
+            &decide_body(&waiting.request_id, &waiting.request_hash, Some(true)),
+            now()?,
+        )?;
+        assert_eq!(approved.state, "authorized");
+        deliver(&mut phone, &mut laptop, 1).await?;
+        assert_eq!(laptop.client.agent_operation_status(&created.request_id)?.state, "authorized");
+        Ok(())
+    })
+}
+
+#[test]
+fn create_refuses_reserved_names_case_insensitively_before_any_effect_and_allows_non_reserved()
+-> TestResult {
+    let (_phone, laptop) = pair("reserved-names")?;
+    let vault = vault_of(&laptop.client)?;
+    for reserved in ["catalog", "CATALOG", " catalog ", "main", "MAIN", "\tMain\n"] {
+        let mut body = create_body(Some(true));
+        if let Some(persona) = body.persona.as_mut() {
+            persona.name = reserved.into();
+        }
+        refused_with(laptop.client.agent_create(vault.as_ref(), &body, now()?), "field_invalid")?;
+    }
+    assert!(
+        laptop.client.agent_creation_store()?.pending()?.is_empty(),
+        "reserved-name refusals must leave zero pending creation records"
+    );
+
+    for allowed in ["QA-Bot-01", "catalog-helper", "main-assistant"] {
+        let mut body = create_body(Some(true));
+        if let Some(persona) = body.persona.as_mut() {
+            persona.name = allowed.into();
+        }
+        let status = laptop.client.agent_create(vault.as_ref(), &body, now()?)?;
+        assert_eq!(
+            status.state, "authorization_pending",
+            "non-reserved agent name {allowed:?} must be accepted"
+        );
+    }
+    Ok(())
+}
