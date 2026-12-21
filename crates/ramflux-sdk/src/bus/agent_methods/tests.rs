@@ -602,12 +602,12 @@ async fn create_and_flush_at(
     name: &str,
     at: u64,
     seq: u64,
-) -> Result<(g::AgentOperationStatus, GatewayInboxEntry), Box<dyn std::error::Error>> {
+) -> Result<(String, GatewayInboxEntry), Box<dyn std::error::Error>> {
     let _desk = crate::time::FixedClock::set(i64::try_from(at)?);
     let desk = vault_of(&laptop.client)?;
     let status = laptop.client.agent_create(desk.as_ref(), &named_create_body(name), at)?;
     let entry = outbound(laptop, seq).await?;
-    Ok((status, entry))
+    Ok((status.request_id, entry))
 }
 
 #[test]
@@ -618,7 +618,7 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
         let base_now = now()?;
 
         // 1. Stale plan created at `base_now` and received past its 5-minute `REGISTER_TTL_SECONDS`.
-        let (stale, stale_entry) =
+        let (stale_id, stale_entry) =
             create_and_flush_at(&mut laptop, "QA-Bot-Stale", base_now, 4).await?;
         let stale_err = {
             let _late =
@@ -631,7 +631,7 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
         assert_eq!(
             crate::client::inbox_failure::deterministic(&stale_err),
             Some("routing_rejected"),
-            "expired inbound plan ({stale:?}) must settle deterministically without trace.1087: {stale_err:?}"
+            "expired inbound plan ({stale_id}) must settle deterministically without trace.1087: {stale_err:?}"
         );
 
         // 2. Corrupted/invalid plan payload (`CustodySetupInvalid`) must settle as `schema_invalid`.
@@ -641,7 +641,7 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
             &laptop
                 .client
                 .agent_creation_store()?
-                .load(&stale.request_id)?
+                .load(&stale_id)?
                 .ok_or("stale record")?
                 .plan_bytes()?,
         )?;
@@ -678,10 +678,10 @@ fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_ske
         assert_eq!(crate::client::inbox_failure::deterministic(&far_err), Some("routing_rejected"));
 
         // 4. Positive control: live plan with +15s desktop forward clock skew applies and signs cleanly.
-        let (live, live_entry) =
+        let (live_id, live_entry) =
             create_and_flush_at(&mut laptop, "QA-Bot-Live", base_now + 15, 7).await?;
         assert!(receive_copy(&mut phone.client, &phone.gateway_config, &live_entry).await?);
-        let waiting = phone.client.agent_operation_status(&live.request_id)?;
+        let waiting = phone.client.agent_operation_status(&live_id)?;
         assert_eq!(waiting.state, "authorization_pending");
         phone
             .client
