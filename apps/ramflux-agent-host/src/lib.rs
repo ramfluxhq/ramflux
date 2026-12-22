@@ -42,9 +42,9 @@ pub use config::{
     Rule, SurfaceRule,
 };
 pub use engine::{
-    ActionInput, ConversationInput, EngineApproval, EngineApprovalDecider, EngineApprovalOutcome,
-    EngineEvent, EngineFailure, EngineInput, EngineProvider, InboundDisposition, Intent,
-    RuleEngine,
+    ActionInput, ConversationInput, CustodianApprovalScope, EngineApproval, EngineApprovalDecider,
+    EngineApprovalOutcome, EngineEvent, EngineFailure, EngineInput, EngineProvider,
+    InboundDisposition, Intent, RuleEngine,
 };
 pub use owner_stream::OwnerStream;
 pub use provisioning::{CredentialVault, import_provisioning_bundle, unlock_provisioned_account};

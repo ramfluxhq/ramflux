@@ -88,6 +88,24 @@ fn take(
             fallback,
         )));
     }
+    if client
+        .account_db()?
+        .client_record("conversation", &pending.carrier.conversation_id)?
+        .is_none_or(|row| row.get("group_id").and_then(Value::as_str).is_some())
+    {
+        store::with_session(account, session, |held| {
+            held.set_pending(None);
+            Ok(())
+        })?;
+        return Ok(SubmitPrep::Done(respond::stopped(
+            session,
+            fallback,
+            "refused",
+            "card_session_refused",
+            None,
+            None,
+        )));
+    }
     let preflight = client.preflight_surface(&pending.carrier)?;
     if !preflight.accepted {
         store::with_session(account, session, |held| {

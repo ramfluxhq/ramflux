@@ -331,7 +331,14 @@ impl State {
             self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
         });
     }
+    #[cfg(test)]
     pub(super) fn events(&self) -> Vec<EngineEvent> {
+        self.events_with_custodian(None)
+    }
+    pub(super) fn events_with_custodian(
+        &self,
+        custodian: Option<&crate::CustodianApprovalScope>,
+    ) -> Vec<EngineEvent> {
         let mut turns: Vec<_> = self.turns.iter().collect();
         turns.sort_by_key(|(_, turn)| turn.ordinal);
         let outputs = turns
@@ -393,7 +400,7 @@ impl State {
                 }
             })
             .collect::<Vec<_>>();
-        let mut events = self.approvals.events(&self.account);
+        let mut events = self.approvals.events_with_turns(&self.account, &self.turns, custodian);
         events.extend(outputs);
         events
     }
@@ -722,6 +729,7 @@ pub(super) struct Journal {
     fault: Mutex<Option<i64>>,
     pub files: attach::Queue,
     pub(super) rfd_socket: Option<std::path::PathBuf>,
+    custodian: Mutex<Option<crate::CustodianApprovalScope>>,
 }
 impl Journal {
     pub(super) fn new(state: State, store: Arc<CheckpointStore>) -> Result<Self> {
@@ -739,7 +747,15 @@ impl Journal {
             fault: Mutex::new(None),
             files,
             rfd_socket: None,
+            custodian: Mutex::new(None),
         })
+    }
+    pub(super) fn set_custodian(&self, scope: crate::CustodianApprovalScope) -> Result<()> {
+        *self.custodian.lock().map_err(|_| Error::Storage)? = Some(scope);
+        Ok(())
+    }
+    pub(super) fn custodian(&self) -> Result<Option<crate::CustodianApprovalScope>> {
+        Ok(self.custodian.lock().map_err(|_| Error::Storage)?.clone())
     }
     pub(super) fn fail(&self, code: i64) {
         if let Ok(mut fault) = self.fault.lock() {

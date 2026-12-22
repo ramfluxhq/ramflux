@@ -1374,3 +1374,191 @@ async fn transient_lifecycle_refusal_reconnects_and_replays_before_acceptance() 
     }).await??;
     Ok(())
 }
+
+fn setup_group_approval_journal(
+    store: Arc<CheckpointStore>,
+    group_id: &str,
+    decision_id: &str,
+) -> crate::Result<Journal> {
+    let args_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut initial = State::new("agent");
+    initial.turns.insert(
+        State::key(group_id, "m.post1"),
+        Turn {
+            id: "m.post1".into(),
+            ordinal: 1,
+            conversation: group_id.into(),
+            message: "post1".into(),
+            group_post: Some("post1".into()),
+            request: json!({
+                "conversation_id": group_id,
+                "message_id": "post1",
+                "turn_id": "m.post1",
+                "sender": {
+                    "principal_id": "group-member-anchor",
+                    "device_id": "group-member-anchor",
+                    "kind": "human"
+                },
+                "chat": {
+                    "conversation_id": group_id,
+                    "kind": "group",
+                    "member_count": 3,
+                    "mentioned": true
+                }
+            }),
+            accepted: true,
+            forwarded: true,
+            text: String::new(),
+            outputs: VecDeque::new(),
+            next_output: 0,
+            phase: TurnPhase::Running,
+            saw_final: false,
+            mentions: Vec::new(),
+        },
+    );
+    let journal = Journal::new(initial, store)?;
+    journal.update(|state| {
+        state.approvals.receive(
+            "agent",
+            "post1",
+            0,
+            super::approval::Request::parse(&json!({
+                "conversation_id": group_id,
+                "turn_id": "m.post1",
+                "approval_id": decision_id,
+                "tool_name": "shell.exec",
+                "arguments_redacted": {"cmd": "date"},
+                "args_hash": args_hash,
+                "risk": "high",
+                "expires_at_ms": 200_000,
+                "rationale": null
+            }))?,
+        )
+    })?;
+    Ok(journal)
+}
+
+fn denied_group_task(conv: &str, task_id: &str, arg_hash: &str, decider_principal: &str) -> Value {
+    json!({
+        "conversation_id": conv,
+        "task_id": task_id,
+        "assignee": "agent_principal",
+        "actors": {
+            "requester": {
+                "principal_id": decider_principal,
+                "actor_kind": "human",
+                "actor_kind_verified": true
+            }
+        },
+        "approval_decisions": [{
+            "status": "denied",
+            "delivery_state": "applied",
+            "reason_code": null,
+            "arguments_hash": arg_hash,
+            "expires_at": 200,
+            "grant_id": "grant_1",
+            "decider": {
+                "principal_id": decider_principal,
+                "device_id": "owner_device_1"
+            },
+            "task_binding": {
+                "conversation_id": conv,
+                "task_id": task_id,
+                "step_id": "approval",
+                "requester": decider_principal,
+                "assignee": "agent_principal"
+            }
+        }]
+    })
+}
+
+#[test]
+fn group_turn_approval_accepts_custodian_dm_decision_and_rejects_non_custodian_or_group_bound_task()
+-> TestResult {
+    let (_dir, store) = store()?;
+    let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let dm_id = "dm:agent-anchor:owner-anchor";
+    let decision_id = "dec_group_1";
+    let journal = setup_group_approval_journal(store, group_id, decision_id)?;
+
+    // Negative control 1: without custodian configured, group ApprovalRequired is withheld.
+    assert!(
+        journal.snapshot()?.events_with_custodian(None).is_empty(),
+        "group approval must not emit unroutable group-scoped ApprovalRequired without custodian"
+    );
+
+    let custodian = crate::CustodianApprovalScope {
+        owner_principal_id: "owner_principal_1".into(),
+        owner_anchor: "owner_anchor_1".into(),
+        dm_conversation_id: dm_id.into(),
+    };
+    journal.set_custodian(custodian.clone())?;
+    {
+        let mut stripped = journal.snapshot()?;
+        stripped.turns.clear();
+        assert!(
+            stripped.events_with_custodian(Some(&custodian)).is_empty(),
+            "busy turn stripped from snapshot must not emit group-scoped ApprovalRequired"
+        );
+    }
+    let emitted = journal.snapshot()?.events_with_custodian(Some(&custodian));
+    let Some(EngineEvent::ApprovalRequired { conversation_id, approval, .. }) = emitted.first()
+    else {
+        return Err("expected ApprovalRequired event".into());
+    };
+    assert_eq!(conversation_id, group_id);
+    assert_eq!(approval.arguments_summary["conversation_id"], json!(dm_id));
+
+    let expected_task_id = format!(
+        "prx-{}",
+        ramflux_protocol::hash_base64url(
+            "ramflux.agent.prx.task.v1",
+            &ramflux_protocol::canonical_json_bytes(&(dm_id, decision_id))?,
+        )
+    );
+    let arguments = crate::runner_approval::grant_arguments(decision_id, approval);
+    let expected_arg_hash = ramflux_protocol::hash_base64url(
+        ramflux_protocol::domain::MCP_GRANT,
+        &ramflux_protocol::canonical_json_bytes(&arguments)?,
+    );
+
+    // Negative control 2: non-custodian principal is rejected.
+    let intruder_task =
+        denied_group_task(dm_id, &expected_task_id, &expected_arg_hash, "group_member_intruder");
+    let intruder_res = journal.choose_task(
+        (group_id, "post1", decision_id),
+        false,
+        &intruder_task,
+        &Value::Null,
+        100_000,
+    );
+    assert!(matches!(intruder_res, Err(Error::Unauthorized)));
+
+    // Negative control 3: task bound to group_id instead of custodian dm_id is rejected.
+    let wrong_conv_task =
+        denied_group_task(group_id, &expected_task_id, &expected_arg_hash, "owner_principal_1");
+    let wrong_conv_res = journal.choose_task(
+        (group_id, "post1", decision_id),
+        false,
+        &wrong_conv_task,
+        &Value::Null,
+        100_000,
+    );
+    assert!(matches!(wrong_conv_res, Err(Error::Unauthorized)));
+
+    // Positive control: verified human custodian denial receipt on custodian DM queues Ready decision.
+    let valid_task =
+        denied_group_task(dm_id, &expected_task_id, &expected_arg_hash, "owner_principal_1");
+    let chosen_res = journal.choose_task(
+        (group_id, "post1", decision_id),
+        false,
+        &valid_task,
+        &Value::Null,
+        100_000,
+    );
+    assert!(
+        matches!(chosen_res, Err(Error::EngineUnavailable)),
+        "Ready phase returns EngineUnavailable until socket receipt confirms Matched, got {chosen_res:?}"
+    );
+    Ok(())
+}

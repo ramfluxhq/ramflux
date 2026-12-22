@@ -25,7 +25,8 @@ impl<E: EngineProvider> AgentHost<E> {
         &mut self,
         bus: &mut impl AgentBus,
     ) -> Result<()> {
-        if !self.engine.signed_bridge_approvals() {
+        let signed_bridge = self.engine.signed_bridge_approvals();
+        if !signed_bridge && (self.owner_account().is_none() || !self.config.socket.exists()) {
             return Ok(());
         }
         let own =
@@ -36,9 +37,42 @@ impl<E: EngineProvider> AgentHost<E> {
             })
             .await?
             .ok_or(Error::IdentityLost)?;
-        let anchor = field(&own, "contact_identity_commitment")?;
-        let owner = self.owner_account().ok_or(Error::Unauthorized)?;
-        let mut owner_bus = crate::RfdBus::connect_owner(&self.config.socket, owner).await?;
+        let anchor = field(&own, "contact_identity_commitment")?.to_owned();
+        let owner = self.owner_account().ok_or(Error::Unauthorized)?.to_owned();
+        let mut owner_bus = crate::RfdBus::connect_owner(&self.config.socket, &owner).await?;
+        let owner_status = owner_bus.request("account.status", json!({}), None).await?;
+        let (owner_principal_id, owner_anchor) = if let (Some(principal), Some(commitment)) = (
+            owner_status.get("principal_id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+            owner_status
+                .get("principal_commitment")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (principal.to_owned(), commitment.to_owned())
+        } else {
+            let owner_self = crate::participant::directory_find(
+                &mut owner_bus,
+                "identity.directory",
+                "identities",
+                |row| row.get("is_self").and_then(Value::as_bool) == Some(true),
+            )
+            .await?
+            .ok_or(Error::IdentityLost)?;
+            (
+                field(&owner_self, "principal_id")?.to_owned(),
+                field(&owner_self, "contact_identity_commitment")?.to_owned(),
+            )
+        };
+        let dm_conversation_id =
+            ramflux_protocol::message::dm_scope::derive(&owner_anchor, &anchor)
+                .map_err(|_| Error::Config)?;
+        let custodian =
+            crate::CustodianApprovalScope { owner_principal_id, owner_anchor, dm_conversation_id };
+        self.engine.configure_custodian_scope(custodian.clone())?;
+        self.custodian_scope = Some(custodian);
+        if !signed_bridge {
+            return Ok(());
+        }
         let value = owner_bus.request("agent.get", json!({"agent_anchor":anchor}), None).await?;
         let result: ramflux_protocol::message::AgentConfigResult =
             serde_json::from_value(value).map_err(|_| Error::Config)?;
@@ -51,6 +85,52 @@ impl<E: EngineProvider> AgentHost<E> {
             return Err(Error::Unauthorized);
         }
         self.engine.configure_authorization(&record)
+    }
+
+    async fn resolve_task_conversation(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation_id: &str,
+    ) -> Result<Option<String>> {
+        if !crate::participant::is_group_id(conversation_id) {
+            return Ok(None);
+        }
+        if crate::participant::directory_find(
+            bus,
+            "conversation.directory",
+            "conversations",
+            |row| {
+                row["id"] == conversation_id
+                    && row["kind"] == "direct"
+                    && row["group_id"].is_null()
+                    && row["removed"] != true
+                    && row["deleted"] != true
+            },
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(None);
+        }
+        let scope = self.custodian_scope.as_ref().ok_or(Error::Unauthorized)?.clone();
+        let has_dm = crate::participant::directory_find(
+            bus,
+            "conversation.directory",
+            "conversations",
+            |row| {
+                row["id"] == scope.dm_conversation_id
+                    && row["kind"] == "direct"
+                    && row["group_id"].is_null()
+                    && row["removed"] != true
+                    && row["deleted"] != true
+            },
+        )
+        .await?
+        .is_some();
+        if !has_dm {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Some(scope.dm_conversation_id))
     }
 
     pub(crate) async fn start_approval(
@@ -71,9 +151,12 @@ impl<E: EngineProvider> AgentHost<E> {
         if !self.engine.signed_bridge_approvals() && self.state.approvals.len() >= MAX_APPROVALS {
             return Err(Error::Limit);
         }
+        let task_conversation_id = self.resolve_task_conversation(bus, &conversation_id).await?;
+        let effective_task_conv =
+            task_conversation_id.as_deref().unwrap_or(conversation_id.as_str());
         let task_hash = ramflux_protocol::hash_base64url(
             "ramflux.agent.prx.task.v1",
-            &ramflux_protocol::canonical_json_bytes(&(&conversation_id, &decision_id))
+            &ramflux_protocol::canonical_json_bytes(&(effective_task_conv, &decision_id))
                 .map_err(|_| Error::State)?,
         );
         let task_id = format!("prx-{task_hash}");
@@ -128,6 +211,7 @@ impl<E: EngineProvider> AgentHost<E> {
             .map_or_else(|| format!("grant_{approval_id}"), str::to_owned);
         let bridge = ApprovalBridge {
             conversation_id: conversation_id.clone(),
+            task_conversation_id,
             message_id,
             decision_id,
             task_id,
@@ -155,7 +239,8 @@ impl<E: EngineProvider> AgentHost<E> {
         }
         let bridge = self.state.approvals.get(conversation).ok_or(Error::State)?;
         bus.request("agent.approval.publish", json!({
-            "approval_id":bridge.decision_id,"conversation_id":bridge.conversation_id,
+            "approval_id":bridge.decision_id,"conversation_id":bridge.task_conversation(),
+            "session":bridge.conversation_id,
             "source":"prx","status":"pending","tool":bridge.pending_tool,
             "preview":format!("Approval requested for {}", bridge.pending_tool),
             "bridge_binding":{"native_approval_id":bridge.approval_id,"task_id":bridge.task_id,"step_id":bridge.step_id}
@@ -177,7 +262,7 @@ impl<E: EngineProvider> AgentHost<E> {
         bus.request(
             "task.propose",
             json!({
-                "conversation_id":bridge.conversation_id,
+                "conversation_id":bridge.task_conversation(),
                 "task_id":bridge.task_id,
                 "message_id":format!("prx-propose-{operation}"),
                 "assignee":self.state.principal_id,
@@ -571,9 +656,22 @@ impl<E: EngineProvider> AgentHost<E> {
             ))
             .map_err(|_| Error::State)?,
         );
+        let task_conversation = self
+            .state
+            .approvals
+            .get(conversation_id)
+            .map(|bridge| bridge.task_conversation().to_owned())
+            .or_else(|| {
+                crate::participant::is_group_id(conversation_id)
+                    .then(|| {
+                        self.custodian_scope.as_ref().map(|scope| scope.dm_conversation_id.clone())
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| conversation_id.clone());
         // Update the admitted pending record; the peer observation never mints a grant.
         bus.request("agent.approval.publish", json!({
-            "approval_id":decision_id,"conversation_id":conversation_id,"session":conversation_id,
+            "approval_id":decision_id,"conversation_id":task_conversation,"session":conversation_id,
             "source":"prx","status":"decided","outcome":outcome,
             "decision":human_decision.then_some(outcome),
             "reason":error_code.is_none().then_some(reason),"error_code":error_code,
@@ -672,7 +770,7 @@ impl<E: EngineProvider> AgentHost<E> {
         bus.request(
             "task.update",
             json!({
-                "conversation_id":bridge.conversation_id,
+                "conversation_id":bridge.task_conversation(),
                 "task_id":bridge.task_id,
                 "message_id":format!("prx-update-{operation}"),
                 "version":version,
@@ -704,7 +802,7 @@ impl<E: EngineProvider> AgentHost<E> {
     ) -> Result<Value> {
         bus.request(
             "task.get",
-            json!({"conversation_id":bridge.conversation_id,"task_id":bridge.task_id}),
+            json!({"conversation_id":bridge.task_conversation(),"task_id":bridge.task_id}),
             None,
         )
         .await
@@ -715,6 +813,10 @@ pub(crate) fn valid(state: &crate::Checkpoint, signed_bridge: bool) -> bool {
     (signed_bridge || state.approvals.len() <= MAX_APPROVALS)
         && state.approvals.iter().all(|(conversation, bridge)| {
             conversation == &bridge.conversation_id
+                && bridge
+                    .task_conversation_id
+                    .as_deref()
+                    .is_none_or(|value| !value.is_empty() && value.len() <= 1024)
                 && [
                     bridge.conversation_id.as_str(),
                     bridge.message_id.as_str(),
@@ -737,7 +839,7 @@ pub(crate) fn grant_arguments(decision: &str, approval: &EngineApproval) -> Valu
 }
 
 fn validate_task(view: &Value, bridge: &ApprovalBridge, principal_id: &str) -> Result<()> {
-    if view["conversation_id"] != bridge.conversation_id
+    if view["conversation_id"] != bridge.task_conversation()
         || view["task_id"] != bridge.task_id
         || view["assignee"] != principal_id
     {
@@ -804,7 +906,7 @@ fn task_update(
         step["needs_me"] = json!({"kind":"approval","grant_id":grant_id});
     }
     json!({
-        "conversation_id":bridge.conversation_id,
+        "conversation_id":bridge.task_conversation(),
         "task_id":bridge.task_id,
         "message_id":format!("prx-task-{}-{version}",bridge.task_id),
         "version":version,
@@ -873,6 +975,7 @@ mod tests {
         requests: Vec<(String, Value)>,
         replies: Vec<Value>,
         removed: bool,
+        custom_conversations: Option<Vec<Value>>,
         refuse_method: Option<&'static str>,
     }
 
@@ -941,6 +1044,9 @@ mod tests {
                 }
                 "conversation.directory" if self.removed => {
                     json!({"conversations":[],"next_cursor":null})
+                }
+                "conversation.directory" if self.custom_conversations.is_some() => {
+                    json!({"conversations":self.custom_conversations.clone().unwrap_or_default(),"next_cursor":null})
                 }
                 "conversation.directory" => {
                     json!({"conversations":[{"id":"conversation","kind":"direct","participants":["agent-principal","human-principal"]},{"id":"other","kind":"direct","participants":["agent-principal","human-principal"]}],"next_cursor":null})
@@ -1505,6 +1611,114 @@ mod tests {
             deadline >= before + 600_000 && deadline <= crate::bus::now_ms() + 600_000,
             "HTTP recovery must still cap restored deadlines to the configured bound"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn group_turn_routes_supervised_approval_task_to_custodian_dm_and_rejects_missing_custodian()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dm_id = "dm:agent-anchor:owner-anchor";
+
+        // Negative control 1: without custodian_scope, fails closed even when a single direct DM exists.
+        {
+            let (_root, mut unconfigured_host) = host()?;
+            let mut single_dm_bus = TestBus {
+                custom_conversations: Some(vec![json!({
+                    "id": "dm:agent-anchor:stranger-anchor",
+                    "kind": "direct",
+                    "group_id": null,
+                    "participants": ["agent-principal", "stranger-principal"]
+                })]),
+                ..TestBus::default()
+            };
+            let err = unconfigured_host
+                .start_approval(
+                    &mut single_dm_bus,
+                    ApprovalRequest {
+                        conversation_id: group_id.into(),
+                        message_id: "msg-neg".into(),
+                        decision_id: "dec-neg".into(),
+                        approval: approval("shell.exec"),
+                        now_ms: 50,
+                    },
+                )
+                .await
+                .err()
+                .ok_or("group approval without custodian unexpectedly succeeded")?;
+            assert!(matches!(err, Error::Unauthorized), "expected Unauthorized, got {err:?}");
+            assert!(unconfigured_host.state.approvals.is_empty());
+        }
+
+        // Negative control 2: custodian_scope configured, but custodian DM missing/removed fails before state mutation.
+        {
+            let (_root, mut missing_dm_host) = host()?;
+            missing_dm_host.custodian_scope = Some(crate::CustodianApprovalScope {
+                owner_principal_id: "human-principal".into(),
+                owner_anchor: "human-commitment".into(),
+                dm_conversation_id: dm_id.into(),
+            });
+            let mut no_custodian_dm_bus = TestBus::default();
+            let err = missing_dm_host
+                .start_approval(
+                    &mut no_custodian_dm_bus,
+                    ApprovalRequest {
+                        conversation_id: group_id.into(),
+                        message_id: "msg-no-dm".into(),
+                        decision_id: "dec-no-dm".into(),
+                        approval: approval("shell.exec"),
+                        now_ms: 60,
+                    },
+                )
+                .await
+                .err()
+                .ok_or("group approval without active custodian DM unexpectedly succeeded")?;
+            assert!(matches!(err, Error::Unauthorized), "expected Unauthorized, got {err:?}");
+            assert!(missing_dm_host.state.approvals.is_empty());
+        }
+
+        // Positive control: configured custodian_scope + active custodian DM routes task.propose to dm_id.
+        let (_root, mut configured_host) = host()?;
+        configured_host.custodian_scope = Some(crate::CustodianApprovalScope {
+            owner_principal_id: "human-principal".into(),
+            owner_anchor: "human-commitment".into(),
+            dm_conversation_id: dm_id.into(),
+        });
+        let mut bus = TestBus {
+            custom_conversations: Some(vec![json!({
+                "id": dm_id,
+                "kind": "direct",
+                "group_id": null,
+                "participants": ["agent-principal", "human-principal"]
+            })]),
+            ..TestBus::default()
+        };
+        let started = configured_host
+            .start_approval(
+                &mut bus,
+                ApprovalRequest {
+                    conversation_id: group_id.into(),
+                    message_id: "msg-grp-1".into(),
+                    decision_id: "dec-grp-1".into(),
+                    approval: approval("shell.exec"),
+                    now_ms: 100,
+                },
+            )
+            .await?;
+        assert!(started);
+        let bridge = configured_host
+            .state
+            .approvals
+            .get(group_id)
+            .ok_or("group bridge missing under group_id key")?;
+        assert_eq!(bridge.conversation_id, group_id);
+        assert_eq!(bridge.task_conversation(), dm_id);
+        let propose = bus
+            .requests
+            .iter()
+            .find(|(method, _)| method == "task.propose")
+            .ok_or("missing task.propose")?;
+        assert_eq!(propose.1["conversation_id"], json!(dm_id));
         Ok(())
     }
 }

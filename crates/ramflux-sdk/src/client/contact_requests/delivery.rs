@@ -520,30 +520,44 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
                 }
             }
             Err(error) => {
-                if is_terminal_control_refusal(&error) {
-                    let db = account.client.account_db()?;
-                    db.persist_actor_state(
-                        &refused_key(intent.kind, &intent.peer_root),
-                        &intent.expires_at,
-                    )?;
-                    db.remove_actor_state(&id)?;
-                    continue;
-                }
-                let reason_code =
-                    if crate::client::recipient_home::pinned_fingerprint_required(&error) {
-                        crate::client::recipient_home::PINNED_FINGERPRINT_CODE
-                    } else {
-                        "contact_delivery_deferred"
-                    };
-                if matches!(error, SdkError::NetworkingPending | SdkError::InboundPending(_)) {
-                    tracing::debug!(reason_code, %error, "contact control delivery awaiting MLS readiness");
-                } else {
-                    tracing::warn!(reason_code, %error, "contact control delivery deferred; retry later");
-                }
+                handle_delivery_error(&account.client, &intent, &id, &error)?;
             }
         }
     }
     Ok(sent)
+}
+
+fn handle_delivery_error(
+    client: &RamfluxClient,
+    intent: &Intent,
+    id: &str,
+    error: &SdkError,
+) -> Result<(), SdkError> {
+    if is_unapprovable_secondary_human_intent(client, intent, error) {
+        client.account_db()?.remove_actor_state(id)?;
+        tracing::debug!(
+            peer_root = %intent.peer_root,
+            "dropped unsigned contact intent on secondary human device without primary signing key"
+        );
+        return Ok(());
+    }
+    if is_terminal_control_refusal(error) {
+        let db = client.account_db()?;
+        db.persist_actor_state(&refused_key(intent.kind, &intent.peer_root), &intent.expires_at)?;
+        db.remove_actor_state(id)?;
+        return Ok(());
+    }
+    let reason_code = if crate::client::recipient_home::pinned_fingerprint_required(error) {
+        crate::client::recipient_home::PINNED_FINGERPRINT_CODE
+    } else {
+        "contact_delivery_deferred"
+    };
+    if matches!(error, SdkError::NetworkingPending | SdkError::InboundPending(_)) {
+        tracing::debug!(reason_code, %error, "contact control delivery awaiting MLS readiness");
+    } else {
+        tracing::warn!(reason_code, %error, "contact control delivery deferred; retry later");
+    }
+    Ok(())
 }
 pub(in crate::client) async fn deliver(
     client: &RamfluxClient,
@@ -660,6 +674,25 @@ fn log_recipient_delivery_deferral(peer_root: &str, error: &SdkError) {
             "contact control recipient deferred; retry later"
         );
     }
+}
+
+fn is_unapprovable_secondary_human_intent(
+    client: &RamfluxClient,
+    intent: &Intent,
+    error: &SdkError,
+) -> bool {
+    if !matches!(error, SdkError::CustodyVaultUnavailable) || intent.native_approval.is_some() {
+        return false;
+    }
+    let Some(account) = client.born_v3_account.as_ref() else {
+        return false;
+    };
+    if account.record().body.principal_kind != ramflux_protocol::PrincipalKind::Human {
+        return false;
+    }
+    let primary_id =
+        account.record().body.master_certificate.body.primary_device_ref.device_id.as_str();
+    account.local_device_id().is_ok_and(|id| id != primary_id)
 }
 
 fn is_terminal_control_refusal(error: &SdkError) -> bool {
@@ -806,3 +839,67 @@ fn request_storage_error(error: StorageError) -> SdkError {
 }
 
 pub(super) mod background;
+
+#[cfg(test)]
+mod secondary_human_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn primary_vs_secondary_human_device_distinguishes_own_agent_accept_and_unsigned_intent_drop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primary =
+            Box::pin(crate::client::native_test_support::Fixture::new("owner-primary")).await?;
+        let secondary = Box::pin(primary.enroll_sibling("owner-secondary", "secondary")).await?;
+        assert!(
+            primary.client.local_device_is_owner_primary(),
+            "creator device holds MasterKey and must be recognized as owner primary"
+        );
+        assert!(
+            !secondary.client.local_device_is_owner_primary(),
+            "paired secondary device lacks MasterKey and must not claim primary status"
+        );
+
+        let unsigned_intent = Intent {
+            kind: Decision::Request,
+            request_id: "req-1".into(),
+            requester_root: "owner-root".into(),
+            target_root: "agent-root".into(),
+            peer_root: "agent-root".into(),
+            note: None,
+            expires_at: 9_999_999_999,
+            issued_at: 1,
+            nonce: "n1".into(),
+            attempts: 1,
+            next_at: 1,
+            delivered: BTreeSet::new(),
+            native_approval: None,
+        };
+        let vault_err = SdkError::CustodyVaultUnavailable;
+
+        // Positive control: secondary human device drops unapprovable unsigned CustodyVaultUnavailable intent.
+        assert!(
+            is_unapprovable_secondary_human_intent(&secondary.client, &unsigned_intent, &vault_err),
+            "secondary human device must drop unapprovable unsigned contact intent"
+        );
+
+        // Negative control 1: primary human device must NOT drop its own contact request intent.
+        assert!(
+            !is_unapprovable_secondary_human_intent(&primary.client, &unsigned_intent, &vault_err),
+            "primary device must never drop its own contact request intent"
+        );
+
+        // Negative control 2: transient network error on secondary device must NOT drop the intent.
+        assert!(
+            !is_unapprovable_secondary_human_intent(
+                &secondary.client,
+                &unsigned_intent,
+                &SdkError::NetworkingPending
+            ),
+            "transient networking error must defer rather than drop"
+        );
+
+        drop(secondary);
+        drop(primary);
+        Ok(())
+    }
+}

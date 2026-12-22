@@ -625,7 +625,10 @@ fn username_directory_selector(selector: &str) -> Result<(), SdkError> {
     Ok(())
 }
 
-fn account_home(state: &LocalBusDaemonState, id: &str) -> Result<crate::NodeProfile, SdkError> {
+pub(in crate::bus) fn account_home(
+    state: &LocalBusDaemonState,
+    id: &str,
+) -> Result<crate::NodeProfile, SdkError> {
     let account = local_bus_account(state, id)?;
     let _born = account.client.born_v3_account.as_ref().ok_or(SdkError::CustodyModeDowngrade)?;
     let node = account.client.account_db()?.load_actor_state::<String>("account/node-id")?;

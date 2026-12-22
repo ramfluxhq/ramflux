@@ -997,7 +997,8 @@ pub(crate) async fn send_tracked(
             if card.len() > CARD_JSON_MAX {
                 return Err(fail("bad_request", "card_json exceeds 64 KiB"));
             }
-            (KIND_CARD, "card", card.into_bytes(), Vec::new(), Vec::new(), None)
+            let canonical = super::card_surface::validate_outbound_card_json(group_id, &card)?;
+            (KIND_CARD, "card", canonical.into_bytes(), Vec::new(), Vec::new(), None)
         }
         Outbound::Native(draft) => {
             if draft.epoch != group.epoch {

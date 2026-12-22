@@ -1597,13 +1597,14 @@ pub(in crate::bridge) fn events(
     journal: Result<&std::sync::Arc<super::super::outbox::Journal>>,
 ) -> Result<Vec<crate::EngineEvent>> {
     let journal = journal?;
+    let custodian = journal.custodian()?;
     let mut state = journal.snapshot()?;
     for id in state.turns.keys().cloned().collect::<Vec<_>>() {
         if journal.files.busy(&id)? {
             state.turns.remove(&id);
         }
     }
-    Ok(state.events())
+    Ok(state.events_with_custodian(custodian.as_ref()))
 }
 
 pub(in crate::bridge) fn dispatch(

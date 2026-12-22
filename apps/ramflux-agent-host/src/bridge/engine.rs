@@ -29,6 +29,7 @@ pub struct BridgeEngine {
     sender: Option<Value>,
     facts: Option<InboundFacts>,
     context_attachments: Vec<Value>,
+    custodian: Option<crate::CustodianApprovalScope>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 struct InboundFacts {
@@ -66,6 +67,7 @@ impl BridgeEngine {
             sender: None,
             facts: None,
             context_attachments: Vec::new(),
+            custodian: None,
             task: None,
         })
     }
@@ -258,6 +260,9 @@ impl EngineProvider for BridgeEngine {
         let objects = Arc::new(Objects::create(store.state_path(), &self.account)?);
         let mut journal = Journal::new(self.restored.clone(), store)?;
         journal.rfd_socket = Some(socket.to_path_buf());
+        if let Some(custodian) = &self.custodian {
+            journal.set_custodian(custodian.clone())?;
+        }
         let journal = Arc::new(journal);
         self.objects = Some(objects);
         self.journal = Some(journal);
@@ -304,6 +309,19 @@ impl EngineProvider for BridgeEngine {
             Arc::clone(self.journal()?),
             Arc::clone(self.objects.as_ref().ok_or(Error::State)?),
         )));
+        Ok(())
+    }
+    fn configure_custodian_scope(&mut self, scope: crate::CustodianApprovalScope) -> Result<()> {
+        if scope.owner_principal_id.is_empty()
+            || scope.owner_anchor.is_empty()
+            || scope.dm_conversation_id.is_empty()
+        {
+            return Err(Error::Config);
+        }
+        if let Some(journal) = &self.journal {
+            journal.set_custodian(scope.clone())?;
+        }
+        self.custodian = Some(scope);
         Ok(())
     }
     fn approval_result(&self, scope: (&str, &str, &str)) -> Result<Option<bool>> {

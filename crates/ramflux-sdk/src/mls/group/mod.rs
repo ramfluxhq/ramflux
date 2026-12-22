@@ -15,6 +15,7 @@ mod authority;
 mod ban;
 mod ban_evidence;
 mod ban_policy;
+mod card_surface;
 mod closure;
 mod commit;
 mod commit_blob;
@@ -330,7 +331,8 @@ impl<'a> GroupEngine<'a> {
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         let result = match apply::apply(&parts, group_id, now_ms).await {
-            Ok(events) => {
+            Ok(mut events) => {
+                card_surface::project_replayed_cards(self.client, &store, group_id, &mut events)?;
                 if let Some(group) = store.group(group_id)?
                     && (group.dissolved_seq.is_some() || group.removed)
                 {

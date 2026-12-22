@@ -316,15 +316,17 @@ methods! {
         "node.add",
         "node.probe",
     ];
-    LocalRead(Always) => Actor: [
-        "group.avatar.get",
+    LocalRead(Always) => Reader: [
         "group.bans.list",
-        "group.history",
         "group.info",
         "group.invite.list",
         "group.join.pending",
         "group.list",
         "group.members",
+    ];
+    LocalRead(Always) => Actor: [
+        "group.avatar.get",
+        "group.history",
     ];
     LocalMutation(Always) => Actor: [
         "group.mark_read",

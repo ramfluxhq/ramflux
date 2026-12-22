@@ -433,6 +433,8 @@ crates/ramflux-sdk/src/bus/dispatch/conversation_flight.rs | seal_queued | 1 | D
 crates/ramflux-sdk/src/mls/group/apply.rs | apply_state | 2 | E | excluded=MLS-authenticated State plaintext; borrowed kind precheck bounds admission bytes before allocating the full Value
 crates/ramflux-sdk/src/mls/group/admission.rs | covering | 1 | D | admitted-before-persist: exact keyed admission evidence was independently verified by install before encrypted account storage
 crates/ramflux-sdk/src/mls/group/admit.rs | resume | 1 | D | admitted-before-persist: self-generated bounded roster State is encoded by admission::encode before this local decode
+crates/ramflux-sdk/src/mls/group/card_surface.rs | parse_card_snapshot | 1 | E | excluded=strict parse_i_json admission of bounded MLS group rf-card:1.0 snapshot; outside Envelope/Ack/Nack containment closure
+crates/ramflux-sdk/src/mls/group/card_surface.rs | parse_card_snapshot | 2 | E | excluded=typed SurfaceSnapshot normalization immediately after strict parse_i_json admission in ordinal 1; outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/mls/group/settings.rs | parse | 1 | E | excluded=bounded decrypted MLS settings document, checked against the accepted admin envelope and host receipt before projection; Value outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/node/discovery.rs | fetch_client_record_once | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-sdk/src/bus/media/video.rs | submit | 1 | C | admission=crates/ramflux-sdk/src/bus/io.rs#read_local_bus_frame#1,crates/ramflux-sdk/src/bus/io.rs#read_json_after_discriminator#1

@@ -139,7 +139,7 @@ pub(crate) async fn conversation(
 }
 
 /// A group id is 32 bytes as base64url (43 chars) or hex (64 chars).
-fn is_group_id(id: &str) -> bool {
+pub(crate) fn is_group_id(id: &str) -> bool {
     (id.len() == 43
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
         || (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))

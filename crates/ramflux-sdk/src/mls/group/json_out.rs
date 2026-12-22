@@ -608,7 +608,8 @@ impl GroupEngine<'_> {
         if self.store_handle()?.pending()?.iter().any(|row| &row.group_id == group_id) {
             return Err(fail("rejoin_needed", "rejoining"));
         }
-        let outbound = one_outbound(body)?;
+        let outbound = one_outbound(group_id, body)?;
+        let is_card = matches!(&outbound, Outbound::Card(_));
         let mentions = mention_list(body)?;
         let reply_to = body.get("reply_to").and_then(Value::as_str).map(str::to_owned);
         open_parts!(self, store, parts);
@@ -623,6 +624,14 @@ impl GroupEngine<'_> {
             now_ms,
         )
         .await?;
+        if is_card && self.client.device_branch.is_some() {
+            super::card_surface::project_post_by_id(
+                self.client,
+                &store,
+                group_id,
+                &tracked.post_id,
+            )?;
+        }
         self.push_events(tracked.events);
         let group = super::commit::load_group(&store, group_id)?;
         let wallet = store.wallet(group_id)?;
@@ -658,10 +667,32 @@ impl GroupEngine<'_> {
         }
         let mine = display::our_p(&group.owner_seed);
         let roster = store.roster(group_id)?;
+        let allow_write = self.client.device_branch.is_some();
         let posts: Vec<Value> = rows
             .iter()
             .map(|row| match row {
-                members::TimelineRow::Post(row) => Ok(history_value(self, &roster, row, mine)),
+                members::TimelineRow::Post(row) => {
+                    let mut value = history_value(self, &roster, row, mine);
+                    if row.kind == "card" {
+                        let projected = super::card_surface::project_group_card_row(
+                            self.client,
+                            group_id,
+                            &roster,
+                            row,
+                            allow_write,
+                        )?;
+                        if let Some(obj) = value.as_object_mut() {
+                            if let Some((surface_ref, surface_id)) = projected {
+                                obj.insert("surface_ref".to_owned(), json!(surface_ref));
+                                obj.insert("surface_id".to_owned(), json!(surface_id));
+                            } else {
+                                obj.insert("surface_ref".to_owned(), Value::Null);
+                                obj.insert("surface_id".to_owned(), Value::Null);
+                            }
+                        }
+                    }
+                    Ok(value)
+                }
                 members::TimelineRow::Service(row) => enrich_service(self, row.json()?, &row.kind),
             })
             .collect::<Result<_, SdkError>>()?;
@@ -1237,7 +1268,7 @@ fn request_start(cursor: Option<&str>, rows: &[Value]) -> usize {
         .map_or(0, |index| index.saturating_add(1))
 }
 
-fn one_outbound(body: &Value) -> Result<Outbound, SdkError> {
+fn one_outbound(group_id: &[u8; 32], body: &Value) -> Result<Outbound, SdkError> {
     let text = body.get("text").and_then(Value::as_str);
     let card = body.get("card_json").and_then(Value::as_str);
     let media = body.get("media").filter(|value| !value.is_null());
@@ -1258,7 +1289,8 @@ fn one_outbound(body: &Value) -> Result<Outbound, SdkError> {
         return Ok(Outbound::Text(text.to_owned()));
     }
     if let Some(card) = card {
-        return Ok(Outbound::Card(card.to_owned()));
+        let canonical = super::card_surface::validate_outbound_card_json(group_id, card)?;
+        return Ok(Outbound::Card(canonical));
     }
     Err(invalid("text|card_json"))
 }
@@ -1474,10 +1506,14 @@ pub(super) fn unread_counts(
 ) -> Result<(u64, u64), SdkError> {
     let mine = display::our_p(&group.owner_seed);
     let material = join::local_material(engine.client).ok();
-    let anchor = material.as_ref().map_or("", |item| item.anchor.as_str());
     let history = parts.store.visible_history(&group.group_id)?;
     let roster = parts.store.roster(&group.group_id)?;
     let mine_anchor = own_anchor(&roster, mine);
+    let anchor = material
+        .as_ref()
+        .map(|item| item.anchor.as_str())
+        .filter(|item| !item.is_empty())
+        .unwrap_or(mine_anchor);
     let mine_posts: Vec<&str> = history
         .iter()
         .filter(|row| own_post(row, mine_anchor))
@@ -1494,7 +1530,10 @@ pub(super) fn unread_counts(
             continue;
         }
         unread = unread.saturating_add(1);
-        let named = row.mentions.iter().any(|item| item == anchor || item == &b64(&mine));
+        let named = row
+            .mentions
+            .iter()
+            .any(|item| (!anchor.is_empty() && item == anchor) || item == &b64(&mine));
         let replied = row.reply_to.as_deref().is_some_and(|id| mine_posts.contains(&id));
         if named || replied {
             mentions = mentions.saturating_add(1);

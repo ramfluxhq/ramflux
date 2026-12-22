@@ -16,6 +16,8 @@ pub struct AgentHost<E> {
     pub(crate) config: Config,
     /// Human account that owns this agent, when `account.status` names a different custodian.
     pub(crate) owner_account: Option<String>,
+    /// Verified custodian principal, anchor and 1:1 DM scope for group tool approvals.
+    pub(crate) custodian_scope: Option<crate::CustodianApprovalScope>,
     pub(crate) engine: E,
     pub(crate) store: std::sync::Arc<CheckpointStore>,
     pub(crate) state: Checkpoint,
@@ -81,6 +83,7 @@ impl<E: EngineProvider> AgentHost<E> {
         Ok(Self {
             config,
             owner_account: None,
+            custodian_scope: None,
             engine,
             store,
             state,

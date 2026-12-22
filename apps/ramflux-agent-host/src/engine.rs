@@ -231,6 +231,14 @@ pub enum EngineApprovalOutcome {
     Cancelled,
 }
 
+/// Verified human custodian identity and direct conversation scope for group tool approvals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustodianApprovalScope {
+    pub owner_principal_id: String,
+    pub owner_anchor: String,
+    pub dm_conversation_id: String,
+}
+
 /// Identity copied from an SDK-admitted human decision, never from a peer outcome.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -485,6 +493,12 @@ pub trait EngineProvider {
         &mut self,
         _record: &ramflux_protocol::message::AgentRecord,
     ) -> Result<()> {
+        Ok(())
+    }
+    /// Bind the verified human custodian and 1:1 owner-agent DM scope for group tool approvals.
+    /// # Errors
+    /// Rejects empty or malformed custodian identifiers.
+    fn configure_custodian_scope(&mut self, _scope: CustodianApprovalScope) -> Result<()> {
         Ok(())
     }
     /// Cancel detached work after conversation access is removed.

@@ -51,10 +51,10 @@ impl Request {
 
     /// Bind the complete remote operation identity into the fresh RF grant.
     /// Redacted arguments are a preview; the remote full-argument hash is authoritative.
-    fn grant_arguments(&self, account: &str, message: &str) -> Value {
+    fn grant_arguments(&self, account: &str, message: &str, task_conversation: &str) -> Value {
         json!({
             "account_id":account,
-            "conversation_id":self.conversation_id,
+            "conversation_id":task_conversation,
             "message_id":message,
             "turn_id":self.turn_id,
             "approval_id":self.approval_id,
@@ -607,7 +607,12 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn events(&self, account: &str) -> Vec<crate::EngineEvent> {
+    pub(super) fn events_with_turns(
+        &self,
+        account: &str,
+        turns: &BTreeMap<String, super::outbox::Turn>,
+        custodian: Option<&crate::CustodianApprovalScope>,
+    ) -> Vec<crate::EngineEvent> {
         let mut cards: Vec<_> = self
             .cards
             .iter()
@@ -636,7 +641,7 @@ impl State {
                 });
             }
         }
-        events.extend(self.request_events(account));
+        events.extend(self.request_events(account, turns, custodian));
         events
     }
 
@@ -730,7 +735,12 @@ impl State {
         Ok(known)
     }
 
-    fn request_events(&self, account: &str) -> Vec<crate::EngineEvent> {
+    fn request_events(
+        &self,
+        account: &str,
+        turns: &BTreeMap<String, super::outbox::Turn>,
+        custodian: Option<&crate::CustodianApprovalScope>,
+    ) -> Vec<crate::EngineEvent> {
         let mut blocked: BTreeSet<_> = self
             .pending
             .values()
@@ -748,6 +758,15 @@ impl State {
         pending
             .into_iter()
             .filter_map(|pending| {
+                let turn = turns.get(&super::outbox::State::key(
+                    &pending.request.conversation_id,
+                    &pending.request.turn_id,
+                ))?;
+                let task_conversation = if turn.group() {
+                    custodian?.dm_conversation_id.as_str()
+                } else {
+                    pending.request.conversation_id.as_str()
+                };
                 if !blocked.insert(pending.request.conversation_id.clone()) {
                     return None;
                 }
@@ -755,7 +774,11 @@ impl State {
                     conversation_id: pending.request.conversation_id.clone(),
                     message_id: pending.message_id.clone(),
                     decision_id: pending.request.approval_id.clone(),
-                    approval: pending.request.engine_approval(account, &pending.message_id),
+                    approval: pending.request.engine_approval(
+                        account,
+                        &pending.message_id,
+                        task_conversation,
+                    ),
                 })
             })
             .collect()
@@ -880,10 +903,15 @@ fn identifier(value: &str) -> bool {
 }
 
 impl Request {
-    fn engine_approval(&self, account: &str, message: &str) -> crate::EngineApproval {
+    fn engine_approval(
+        &self,
+        account: &str,
+        message: &str,
+        task_conversation: &str,
+    ) -> crate::EngineApproval {
         crate::EngineApproval {
             tool: self.tool_name.clone(),
-            arguments_summary: self.grant_arguments(account, message),
+            arguments_summary: self.grant_arguments(account, message, task_conversation),
             effect: self.risk.clone(),
             call_digest: self.args_hash.clone(),
             deadline_ms: self.expires_at_ms,
@@ -995,6 +1023,7 @@ impl super::outbox::Journal {
         grants: &Value,
         now_ms: u64,
     ) -> Result<()> {
+        let custodian = self.custodian()?;
         let matched = self.update(|state| {
             let pending = state.approvals.get_mut(scope.2)?;
             if pending.request.conversation_id != scope.0 || pending.message_id != scope.1 {
@@ -1021,12 +1050,28 @@ impl super::outbox::Journal {
             if turn.is_terminal() {
                 return Err(Error::EngineRejected);
             }
-            let context =
-                TaskChoice { account: &state.account, scope, task, grants, now_ms, approved };
+            let (task_conversation, expected_principal) = if turn.group() {
+                let custodian = custodian.as_ref().ok_or(Error::Unauthorized)?;
+                (custodian.dm_conversation_id.as_str(), custodian.owner_principal_id.as_str())
+            } else {
+                let sender = turn
+                    .request
+                    .pointer("/sender/principal_id")
+                    .and_then(Value::as_str)
+                    .ok_or(Error::Unauthorized)?;
+                (scope.0, sender)
+            };
+            let context = TaskChoice {
+                account: &state.account,
+                scope,
+                task_conversation,
+                task,
+                grants,
+                now_ms,
+                approved,
+            };
             let (binding, actor) = context.authority(&pending.request)?;
-            if turn.request.pointer("/sender/principal_id").and_then(Value::as_str)
-                != Some(actor.principal_id.as_str())
-            {
+            if actor.principal_id != expected_principal {
                 return Err(Error::Unauthorized);
             }
             pending.bind(binding.clone())?;
@@ -1042,6 +1087,7 @@ impl super::outbox::Journal {
 struct TaskChoice<'a> {
     account: &'a str,
     scope: (&'a str, &'a str, &'a str),
+    task_conversation: &'a str,
     task: &'a Value,
     grants: &'a Value,
     now_ms: u64,
@@ -1053,7 +1099,7 @@ impl TaskChoice<'_> {
             "prx-{}",
             ramflux_protocol::hash_base64url(
                 "ramflux.agent.prx.task.v1",
-                &ramflux_protocol::canonical_json_bytes(&(self.scope.0, self.scope.2))
+                &ramflux_protocol::canonical_json_bytes(&(self.task_conversation, self.scope.2))
                     .map_err(|_| Error::State)?
             )
         );
@@ -1080,7 +1126,7 @@ impl TaskChoice<'_> {
             step: "approval".into(),
             grant: wire::field(row, "grant_id")?.into(),
         };
-        let approval = request.engine_approval(self.account, self.scope.1);
+        let approval = request.engine_approval(self.account, self.scope.1, self.task_conversation);
         let arguments = crate::runner_approval::grant_arguments(self.scope.2, &approval);
         let hash = ramflux_protocol::hash_base64url(
             ramflux_protocol::domain::MCP_GRANT,
@@ -1089,7 +1135,14 @@ impl TaskChoice<'_> {
         let actor = if self.approved {
             self.approved_actor(&binding, &hash)?
         } else {
-            Sender::from_receipt(row, &binding, self.task, self.scope.0, self.now_ms, &hash)?
+            Sender::from_receipt(
+                row,
+                &binding,
+                self.task,
+                self.task_conversation,
+                self.now_ms,
+                &hash,
+            )?
         };
         Ok((binding, actor))
     }
@@ -1107,6 +1160,6 @@ impl TaskChoice<'_> {
             .ok_or(Error::Unauthorized)?;
         let record: ramflux_sdk::LocalMcpGrantRecord =
             serde_json::from_value(record.clone()).map_err(|_| Error::Unauthorized)?;
-        Sender::from_grant(&record, binding, self.task, self.scope.0, self.now_ms, hash)
+        Sender::from_grant(&record, binding, self.task, self.task_conversation, self.now_ms, hash)
     }
 }

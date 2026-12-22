@@ -320,6 +320,12 @@ pub(super) fn waits_for_startup_restore(method: &str) -> bool {
                 | "task.get"
                 | "task.list"
                 | "call.list"
+                | "group.list"
+                | "group.info"
+                | "group.members"
+                | "group.invite.list"
+                | "group.join.pending"
+                | "group.bans.list"
         )
 }
 
@@ -344,6 +350,17 @@ pub(super) fn read(
     }
     if matches!(request.method.as_str(), "surface.get" | "surface.list") {
         return super::dispatch::surface::read_surface(client, request);
+    }
+    if matches!(
+        request.method.as_str(),
+        "group.list"
+            | "group.info"
+            | "group.members"
+            | "group.invite.list"
+            | "group.join.pending"
+            | "group.bans.list"
+    ) {
+        return super::dispatch::group::read_group(client, request);
     }
     match request.method.as_str() {
         "conversation.list" => {
@@ -645,6 +662,113 @@ mod read_model_selector_tests {
         let bare = generated_page(client, &json!({"conversation_id":"c"}))?;
         assert!(bare.get("schema").is_none(), "bare generated page keeps its existing shape");
         drop(fixture);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readonly_group_methods_route_to_account_readers_while_history_and_mutations_stay_on_actor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for name in [
+            "group.list",
+            "group.info",
+            "group.members",
+            "group.invite.list",
+            "group.join.pending",
+            "group.bans.list",
+        ] {
+            assert!(is_reader_request(name), "{name} must route to AccountReaders");
+            assert!(waits_for_startup_restore(name), "{name} must wait for startup restore");
+        }
+        // Negative controls: media-queuing and mutating group methods stay off AccountReaders.
+        for non_reader in ["group.history", "group.avatar.get", "group.send", "group.mark_read"] {
+            assert!(!is_reader_request(non_reader), "{non_reader} must stay on Actor");
+        }
+
+        let own = Box::pin(crate::client::native_test_support::Fixture::new("group-reader-route"))
+            .await?;
+        let own_root = own.manifest.principal_commitment.clone();
+        let reference = own.client.owned_device_identity()?;
+        let root_dir = own.root.0.clone();
+        let account = LocalBusAccountState::disconnected(own.client, own.config, own_root.clone());
+        let state = LocalBusDaemonState {
+            account_index: None,
+            nodes: crate::node::NodeStore::default(),
+            config: LocalBusConfig::new(root_dir.join("bus.sock"), &root_dir),
+            accounts: BTreeMap::from([("group-reader-route".into(), account)]),
+            active_account_id: None,
+            attended_accounts: BTreeSet::new(),
+            subscribers: BTreeMap::new(),
+        };
+        let account_ref = state.accounts.get("group-reader-route").ok_or("missing account")?;
+        let db = account_ref.client.account_db()?;
+        let readers = AccountReaders::start(db, Some(reference.clone()))?;
+        readers.set_account_view(&state, "group-reader-route")?;
+
+        let list = readers
+            .request(LocalBusFrame::request(
+                "g-list",
+                Some("group-reader-route".into()),
+                "group",
+                "group.list",
+                json!({}),
+            ))
+            .await?;
+        assert_eq!(list["groups"], json!([]));
+        let pending = readers
+            .request(LocalBusFrame::request(
+                "g-pending",
+                Some("group-reader-route".into()),
+                "group",
+                "group.join.pending",
+                json!({}),
+            ))
+            .await?;
+        assert_eq!(pending["requests"], json!([]));
+
+        // Negative control 1: unknown group.info returns normalized "not_member" refusal on Reader.
+        let unknown_gid = ramflux_protocol::encode_base64url([5_u8; 32]);
+        let refused = readers
+            .request(LocalBusFrame::request(
+                "g-info-missing",
+                Some("group-reader-route".into()),
+                "group",
+                "group.info",
+                json!({ "group_id": unknown_gid }),
+            ))
+            .await;
+        assert!(
+            matches!(&refused, Err(SdkError::LocalBusRefused { code, .. }) if code == "not_member"),
+            "missing group.info on Reader must normalize to not_member, got {refused:?}"
+        );
+
+        // Negative control 2: revoked host branch marker fences AccountReaders group.list with credential_rejected.
+        crate::custody::agent_creation::note_host_branch_revoked(
+            &root_dir,
+            "group-reader-route",
+            reference.device_id(),
+            1,
+            &own_root,
+            1,
+        )?;
+        let revoked_res = readers
+            .request(LocalBusFrame::request(
+                "g-list-revoked",
+                Some("group-reader-route".into()),
+                "group",
+                "group.list",
+                json!({}),
+            ))
+            .await;
+        assert!(
+            matches!(
+                &revoked_res,
+                Err(SdkError::LocalBusRefused { code, .. }) if code == "credential_rejected"
+            ),
+            "revoked branch must fence AccountReaders group.list, got {revoked_res:?}"
+        );
+
+        readers.stop().await;
+        drop(state);
         Ok(())
     }
 }

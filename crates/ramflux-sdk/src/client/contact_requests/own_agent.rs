@@ -46,7 +46,19 @@ impl RamfluxClient {
             && owner.records_own_agent(anchor))
     }
 
-    /// Accepts one still-open inbound request when [`Self::verified_own_agent`] holds.
+    pub(crate) fn local_device_is_owner_primary(&self) -> bool {
+        let Some(owner) = self.born_v3_account.as_ref() else {
+            return false;
+        };
+        let Some(primary) = owner_primary(owner) else {
+            return false;
+        };
+        owner.local_device_id().ok() == Some(primary.device_id.as_str())
+    }
+
+    /// Accepts one still-open inbound request when [`Self::verified_own_agent`] holds on the
+    /// owner's primary device (the only human device possessing `MasterKey` to sign
+    /// `ContactConsentV2`). Secondary human devices learn the accepted contact via own-device sync.
     ///
     /// The record and the publication are read again immediately before the decision. This client
     /// is confined to the account thread, so retirement and this decision do not interleave here.
@@ -58,6 +70,9 @@ impl RamfluxClient {
         &self,
         request: &ContactRequestRecord,
     ) -> Result<(), SdkError> {
+        if !self.local_device_is_owner_primary() {
+            return Ok(());
+        }
         let Some(row) =
             self.open_own_agent_request(&request.contact_identity_commitment, &request.request_id)?
         else {

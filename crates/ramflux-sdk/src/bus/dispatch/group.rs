@@ -41,6 +41,42 @@ pub(crate) async fn dispatch(
     Ok(local_bus_ok(body))
 }
 
+pub(in crate::bus) fn read_group(
+    client: &RamfluxClient,
+    request: &LocalBusFrame,
+) -> Result<Value, SdkError> {
+    let now_ms = unix_millis_now().ok_or_else(|| invalid("clock"))?;
+    let started = std::time::Instant::now();
+    read_group_inner(client, request, now_ms).map_err(|error| {
+        crate::mls::group::transport_cause::before_normalization(&request.method, started, &error);
+        bus_error(error)
+    })
+}
+
+fn read_group_inner(
+    client: &RamfluxClient,
+    request: &LocalBusFrame,
+    now_ms: u64,
+) -> Result<Value, SdkError> {
+    let mut runtime_slot = None;
+    let runtime = client.mls_runtime(&mut runtime_slot)?;
+    let engine = GroupEngine::new(client, runtime);
+    let body = &request.body;
+    match request.method.as_str() {
+        "group.list" => engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms),
+        "group.info" => engine.info_json(&gid(body)?, now_ms),
+        "group.members" => {
+            engine.members_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))
+        }
+        "group.invite.list" => engine.invites_json(&gid(body)?),
+        "group.join.pending" => engine.pending_json(),
+        "group.bans.list" => {
+            engine.bans_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))
+        }
+        method => Err(SdkError::LocalBus(format!("unsupported group reader request: {method}"))),
+    }
+}
+
 async fn drive(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
