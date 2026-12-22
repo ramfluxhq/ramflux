@@ -786,6 +786,7 @@ fn failure_error(failure: &Failure) -> SdkError {
         "VaultUnavailable" => SdkError::PairingCode("VaultUnavailable"),
         "NotFound" => SdkError::PairingCode("NotFound"),
         "NodeMismatch" => SdkError::PairingCode("NodeMismatch"),
+        "DeviceLimitReached" => SdkError::PairingCode("DeviceLimitReached"),
         _ => SdkError::PairingCode("InvalidInput"),
     }
 }

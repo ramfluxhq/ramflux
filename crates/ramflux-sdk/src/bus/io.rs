@@ -254,9 +254,10 @@ fn bus_error_details(error: &SdkError) -> Option<Box<serde_json::Value>> {
     }
 }
 
-/// Static pairing transport/input tokens. Other pairing codes keep empty details.
+/// Static pairing refusal/transport/input tokens. Other pairing codes keep empty details.
 fn pairing_https_token(code: &str) -> Option<&'static str> {
     Some(match code {
+        "DeviceLimitReached" => "DeviceLimitReached",
         "UntrustedPeer" => "UntrustedPeer",
         "ResumeRequired" => "ResumeRequired",
         "credential_input_refused" => "credential_input_refused",

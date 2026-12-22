@@ -434,6 +434,9 @@ impl PairingActor {
         if self.ceremony.as_ref().is_some_and(|c| !terminal(&c.phase)) {
             return Err(SdkError::PairingCode("Busy"));
         }
+        if begin.recipient_mode == "new" {
+            self.require_local_enrollment_capacity().await?;
+        }
         self.refresh_generation().await?;
         let source = self.prepare_refreshed_full_source().await?;
         let spec = begin

@@ -1040,6 +1040,7 @@ fn sdk_error_code(error: &SdkError) -> RamfluxErrorCode {
         | SdkError::CallControlReceiptCapacity { .. }
         | SdkError::TaskManifestWorkerCapacity
         | SdkError::TaskForwardWorkerCapacity => RamfluxErrorCode::RateLimited,
+        SdkError::PairingCode("DeviceLimitReached") => RamfluxErrorCode::PairingRefused,
         sdk_invalid_argument!() => RamfluxErrorCode::InvalidArgument,
     }
 }

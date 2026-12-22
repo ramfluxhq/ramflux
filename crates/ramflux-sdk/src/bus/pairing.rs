@@ -115,19 +115,21 @@ pub(super) async fn ensure_actor(
             return Ok(());
         }
     }
-    match request.method.as_str() {
+    let requires_enrollment_capacity = match request.method.as_str() {
         "device.pair.begin" => {
             let begin: Begin = serde_json::from_value(request.body.clone())?;
             begin.validate().map_err(|_| SdkError::PairingCode("InvalidInput"))?;
+            true
         }
         "device.transfer.begin" => {
             let begin: FullTransferBegin = serde_json::from_value(request.body.clone())?;
             begin.validate().map_err(|_| SdkError::PairingCode("InvalidInput"))?;
+            begin.recipient_mode == "new"
         }
         "device.pair.join" | "device.transfer.join" => {
             let join = validated_join(request)?;
             return if join.token.invitation.body.recipient_mode == "existing" {
-                install_source(state, account_id, Some(&join), None).await
+                install_source(state, account_id, Some(&join), None, false).await
             } else {
                 install_new_recipient(state, account_id, join, None).await
             };
@@ -146,7 +148,7 @@ pub(super) async fn ensure_actor(
             let status: StatusRequest = serde_json::from_value(request.body.clone())?;
             status.validate().map_err(|_| SdkError::PairingCode("InvalidInput"))?;
             return if state.accounts.contains_key(account_id) {
-                install_source(state, account_id, None, Some(&status)).await
+                install_source(state, account_id, None, Some(&status), false).await
             } else {
                 let captured = StagedResume::new(state, account_id, status)?;
                 let result = captured.install().await;
@@ -155,8 +157,8 @@ pub(super) async fn ensure_actor(
             };
         }
         _ => return Ok(()),
-    }
-    install_source(state, account_id, None, None).await
+    };
+    install_source(state, account_id, None, None, requires_enrollment_capacity).await
 }
 
 async fn install_source(
@@ -164,6 +166,7 @@ async fn install_source(
     account_id: &str,
     recipient: Option<&Join>,
     resume: Option<&StatusRequest>,
+    requires_enrollment_capacity: bool,
 ) -> Result<(), SdkError> {
     let config = state
         .config
@@ -196,6 +199,9 @@ async fn install_source(
     } else {
         source_or_linked_role(recipient, &reference, record)?
     };
+    if requires_enrollment_capacity {
+        crate::custody::pairing::require_enrollment_capacity(record)?;
+    }
     let saved = account.client.account_db()?.load_actor_state::<String>("account/node-id")?;
     let profile =
         state.nodes.selected(saved.as_deref(), saved.is_some())?.ok_or(SdkError::NoNodeSelected)?;

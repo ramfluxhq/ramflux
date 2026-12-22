@@ -320,15 +320,35 @@ impl PairingActor {
         self.queue_channel(Payload::Installed { operation_id, record_hash, recipient_ref })
     }
 
-    pub(super) async fn publish_workflow(&mut self) -> Result<(), SdkError> {
-        let participant = self.participant.clone().ok_or(SdkError::PairingCode("WrongContext"))?;
-        let context = self.participant_context()?;
-        let proposal = self
-            .with_ceremony(|c| c.enrollment.clone().ok_or(SdkError::PairingCode("WrongContext")))?;
+    pub(super) async fn require_local_enrollment_capacity(&self) -> Result<(), SdkError> {
+        let Some(participant) = self.participant.clone() else {
+            return Ok(());
+        };
+        if let Some(writer) = &self.local_writer {
+            return writer.request(move |_db| participant.check_enrollment_capacity()).await;
+        }
+        let runtime = self.full_runtime.clone();
+        block(self.full_runtime.clone(), move || {
+            let _local = runtime.local_work()?;
+            participant.check_enrollment_capacity()?;
+            runtime.require_live()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn queue_and_flush_approval(
+        &mut self,
+        context: &ParticipantContext,
+        proposal: &ramflux_protocol::custody::Envelope<
+            ramflux_protocol::custody::pairing::channel::EnrollmentBody,
+        >,
+    ) -> Result<(), SdkError> {
+        // Prepare locally before queueing Approval so a failed check never strands the joiner.
         // A retry after a failed publication resumes the journal; the peer sees one Approval.
         if self.with_ceremony(|c| Ok(c.approval))? == ApprovalState::NotQueued {
             self.queue_channel(Payload::Approval {
-                proposal_hash: object_hash(&proposal)?,
+                proposal_hash: object_hash(proposal)?,
                 base_record_hash: context.invitation.body.base_record_hash.clone(),
                 base_epoch: context.invitation.body.base_epoch,
                 approved: true,
@@ -338,20 +358,43 @@ impl PairingActor {
                 Ok(())
             })?;
         }
-        self.flush_send().await?;
+        self.flush_send().await
+    }
+
+    pub(super) async fn publish_workflow(&mut self) -> Result<(), SdkError> {
+        let participant = self.participant.clone().ok_or(SdkError::PairingCode("WrongContext"))?;
+        let context = self.participant_context()?;
+        let proposal = self
+            .with_ceremony(|c| c.enrollment.clone().ok_or(SdkError::PairingCode("WrongContext")))?;
         let recipient_ref = context.transcript.responder.device_ref.clone();
-        let published = if let Some(writer) = &self.local_writer {
+        let published = if self.local_writer.is_some() {
             let local = participant.clone();
-            let work = writer
-                .request(move |db| local.prepare_enrollment_in(db, &context, &proposal))
-                .await?;
+            let ctx = context.clone();
+            let prop = proposal.clone();
+            let work = match &self.local_writer {
+                Some(writer) => {
+                    writer.request(move |db| local.prepare_enrollment_in(db, &ctx, &prop)).await?
+                }
+                None => return Err(SdkError::PairingCode("WrongContext")),
+            };
+            self.queue_and_flush_approval(&context, &proposal).await?;
             let observed = block(self.full_runtime.clone(), move || work.submit()).await?;
-            writer.request(move |db| observed.acknowledge(&participant, db)).await?
+            match &self.local_writer {
+                Some(writer) => {
+                    writer.request(move |db| observed.acknowledge(&participant, db)).await?
+                }
+                None => return Err(SdkError::PairingCode("WrongContext")),
+            }
         } else {
-            block(self.full_runtime.clone(), move || {
-                participant.publish_enrollment(&context, &proposal)
-            })
-            .await?
+            let local = participant.clone();
+            let ctx = context.clone();
+            let prop = proposal.clone();
+            let write =
+                block(self.full_runtime.clone(), move || local.prepare_enrollment(&ctx, &prop))
+                    .await?;
+            self.queue_and_flush_approval(&context, &proposal).await?;
+            block(self.full_runtime.clone(), move || participant.submit_prepared_enrollment(&write))
+                .await?
         };
         self.identity.base_record_hash.clone_from(&published.record_hash);
         self.identity.base_epoch = published.epoch;

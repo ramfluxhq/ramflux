@@ -354,6 +354,7 @@ impl PairingActor {
         if self.ceremony.as_ref().is_some_and(|c| !terminal(&c.phase)) {
             return Err(SdkError::PairingCode("Busy"));
         }
+        self.require_local_enrollment_capacity().await?;
         let parsed_qr = qr_rendezvous::parse_qr_for_begin(
             begin.rendezvous_qr.as_deref(),
             self.home_node.as_ref(),

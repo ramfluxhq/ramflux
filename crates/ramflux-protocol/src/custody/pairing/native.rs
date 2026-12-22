@@ -425,6 +425,7 @@ impl PairingWire for Failure {
                     | "VaultUnavailable"
                     | "NotFound"
                     | "NodeMismatch"
+                    | "DeviceLimitReached"
             ),
             "code",
         )?;

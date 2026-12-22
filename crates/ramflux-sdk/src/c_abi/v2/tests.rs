@@ -1142,6 +1142,32 @@ fn network_changed_local_bus_advances_generation_and_rejects_malformed_bodies() 
     assert_eq!(monitor.snapshot().generation, 3, "rejected bus requests leave generation intact");
 }
 
+#[test]
+fn device_limit_reached_projects_to_pairing_refused_across_bus_and_c_abi() {
+    let error = crate::SdkError::PairingCode("DeviceLimitReached");
+    assert_eq!(
+        super::super::sdk_error_code(&error),
+        crate::c_abi::RamfluxErrorCode::PairingRefused
+    );
+    let body = crate::bus::io::local_bus_error_body(&error);
+    assert_eq!(body.code, "DeviceLimitReached");
+    assert_eq!(body.reason_code.as_deref(), Some("DeviceLimitReached"));
+    assert_eq!(body.details.as_deref(), Some(&json!({"pairing": "DeviceLimitReached"})));
+
+    let mut completion = json!({
+        "code": error_code(&body.code),
+        "response": {"kind": "error", "error": body},
+    });
+    super::native_error::completion(&mut completion);
+    assert_eq!(completion["code"], crate::c_abi::RamfluxErrorCode::PairingRefused as i32);
+    assert_eq!(completion["name"], "DeviceLimitReached");
+    assert_eq!(completion["reason"], "DeviceLimitReached");
+    assert_eq!(completion["reason_code"], "DeviceLimitReached");
+    assert_eq!(completion["response"]["error"]["code"], "DeviceLimitReached");
+    assert_eq!(completion["response"]["error"]["reason_code"], "DeviceLimitReached");
+    assert_eq!(completion["response"]["error"]["details"]["pairing"], "DeviceLimitReached");
+}
+
 /// Test data roots must be private (0700) whatever the runner's umask; the
 /// C ABI refuses group/other-accessible roots (`data_root.rs`).
 pub(super) fn private_tempdir() -> tempfile::TempDir {

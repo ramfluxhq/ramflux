@@ -819,7 +819,7 @@ fn account_delete_status(name: &str) -> Option<i32> {
         | "account_delete_mobile_primary_required"
         | "primary_device_cannot_unlink_self" => Some(E::PermissionDenied as i32),
         "unlock_retry_later" => Some(E::RateLimited as i32),
-        "PairingRefused" | "primary_mobile_or_recovery_phrase_required" => {
+        "PairingRefused" | "DeviceLimitReached" | "primary_mobile_or_recovery_phrase_required" => {
             Some(E::PairingRefused as i32)
         }
         "PairingStale" => Some(E::PairingStale as i32),

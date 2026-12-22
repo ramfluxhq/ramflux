@@ -537,27 +537,42 @@ impl LocalPairingParticipant {
         Ok(())
     }
 
-    pub(crate) fn publish_enrollment(
+    pub(crate) fn check_enrollment_capacity(&self) -> Result<(), SdkError> {
+        let account = custody::load_account(&self.root, &self.account_id, custody::network_now()?)?;
+        super::require_enrollment_capacity(account.record())
+    }
+
+    pub(crate) fn prepare_enrollment(
         &self,
         context: &ParticipantContext,
         proposal: &Envelope<EnrollmentBody>,
+    ) -> Result<HeadWrite, SdkError> {
+        let slot = self.db.lock().map_err(|_| SdkError::PairingCode("Busy"))?;
+        let db = slot.as_ref().ok_or(SdkError::AccountDbNotUnlocked)?;
+        let write = self.enrollment_write(db, context, proposal)?;
+        let _ = super::publication::prepare_head_submission_in(
+            db,
+            &self.root,
+            self.vault.as_ref(),
+            &write,
+        )?;
+        Ok(write)
+    }
+
+    pub(crate) fn submit_prepared_enrollment(
+        &self,
+        write: &HeadWrite,
     ) -> Result<PublishedHead, SdkError> {
         let mut slot = self.db.lock().map_err(|_| SdkError::PairingCode("Busy"))?;
         let db = slot.take().ok_or(SdkError::AccountDbNotUnlocked)?;
         let db = Mutex::new(db);
-        let result = (|| {
-            let write = {
-                let held = db.lock().map_err(|_| SdkError::PairingCode("Busy"))?;
-                self.enrollment_write(&held, context, proposal)?
-            };
-            super::publication::publish_ceremony_head(
-                &db,
-                &self.root,
-                self.vault.as_ref(),
-                &write,
-                self.persist.as_ref(),
-            )
-        })();
+        let result = super::publication::publish_ceremony_head(
+            &db,
+            &self.root,
+            self.vault.as_ref(),
+            write,
+            self.persist.as_ref(),
+        );
         *slot = Some(db.into_inner().map_err(|_| SdkError::PairingCode("Busy"))?);
         result
     }

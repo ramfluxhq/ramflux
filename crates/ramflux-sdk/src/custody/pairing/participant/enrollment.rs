@@ -119,6 +119,7 @@ impl LocalPairingParticipant {
         if object_hash(account.record())? != common.record_hash {
             return Err(super::super::publication::head_changed("prepare_transcript_record"));
         }
+        super::super::require_enrollment_capacity(account.record())?;
         let primary = account.group_primary(self.vault.as_ref())?;
         let certificate = primary.certify_branch(BranchCertificate {
             schema: ramflux_protocol::domain::CUSTODY_BRANCH_CERTIFICATE.into(),

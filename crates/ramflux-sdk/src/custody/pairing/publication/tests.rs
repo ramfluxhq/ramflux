@@ -713,3 +713,49 @@ fn pairing_head_fence_blocks_foreign_operation() {
     assert!(!crate::custody::pending_head_fence_blocks(Some("op-a"), "op-a"));
     assert!(!crate::custody::pending_head_fence_blocks(None, "op-a"));
 }
+
+#[tokio::test]
+async fn pairing_prepare_head_submission_refuses_ninth_active_device() -> TestResult {
+    let harness = Harness::open("p09cap8").await?;
+    let mut now = Harness::now()?;
+    persist_current(&harness, now)?;
+    while harness
+        .account(now)?
+        .record()
+        .body
+        .devices
+        .iter()
+        .filter(|d| d.status == ramflux_protocol::DeviceSetStatus::Active)
+        .count()
+        < ramflux_protocol::custody::MAX_ACTIVE_DEVICES
+    {
+        now = now.saturating_add(1);
+        let name = format!("sibling-{now}");
+        let account = harness.account(now)?;
+        let primary = harness.primary(now)?;
+        let (_ref, certificate, message_layer) = certify(&harness, &name, now)?;
+        let record = primary.enroll_device(account.verified(), certificate, message_layer, now)?;
+        let authority = ramflux_protocol::custody::CustodyAuthority {
+            publication: Publication { record, compacted_ids: None },
+            custodian_publication: None,
+        };
+        crate::custody::accept_publication(harness.root(), &harness.id, &authority, now)?;
+        persist_current(&harness, now)?;
+    }
+    let (write, _) = enroll_write(&harness, "ninth-device", now.saturating_add(1))?;
+    let refused = super::prepare_head_submission(
+        &harness.db,
+        harness.root(),
+        harness.fixture.vault.as_ref(),
+        &write,
+    );
+    assert!(
+        matches!(refused, Err(SdkError::PairingCode("DeviceLimitReached"))),
+        "expected DeviceLimitReached at 8 active devices, got {refused:?}"
+    );
+    assert!(
+        harness.db.lock().map_err(|_| "db")?.pairing_head()?.is_none(),
+        "refused ninth-device enrollment must not commit a durable pairing head"
+    );
+    Ok(())
+}

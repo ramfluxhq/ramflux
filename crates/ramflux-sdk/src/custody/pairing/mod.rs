@@ -81,3 +81,20 @@ pub(crate) mod branch_renewal;
 pub(crate) mod refresh_owner;
 
 pub(crate) mod lease_wake;
+
+pub(crate) fn require_enrollment_capacity(
+    record: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
+) -> Result<(), crate::SdkError> {
+    let active = record
+        .body
+        .devices
+        .iter()
+        .filter(|device| device.status == ramflux_protocol::DeviceSetStatus::Active)
+        .count();
+    if active >= ramflux_protocol::custody::MAX_ACTIVE_DEVICES
+        || record.body.devices.len() >= ramflux_protocol::custody::MAX_ENROLLMENT_ROSTER
+    {
+        return Err(crate::SdkError::PairingCode("DeviceLimitReached"));
+    }
+    Ok(())
+}

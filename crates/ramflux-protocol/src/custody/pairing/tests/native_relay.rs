@@ -660,6 +660,8 @@ fn failure_cases() -> TestResult {
         "UpdateRequired",
         "VaultUnavailable",
         "NotFound",
+        "NodeMismatch",
+        "DeviceLimitReached",
     ] {
         let f = object(
             "Failure",

@@ -331,6 +331,9 @@ fn prepare_candidate_leased(
             head
         } else {
             let account = load_account(root, &write.account_id, write.now)?;
+            if write.kind == HeadKind::Enroll {
+                super::require_enrollment_capacity(account.record())?;
+            }
             if write.kind == HeadKind::Revoke
                 && write.revoked_id.as_deref() == Some(write.local_ref.device_id.as_str())
             {
