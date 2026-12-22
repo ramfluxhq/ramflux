@@ -20,7 +20,7 @@ fn renew_online_siblings_leaving_one_expired(
     now: u64,
 ) -> TestResult<u64> {
     let material = phone.client.native_bus_fixture.as_ref().ok_or("phone fixture material")?;
-    let mut native = (*material.manifest.custody.as_ref().ok_or("phone native custody")?).clone();
+    let mut native = (**material.manifest.custody.as_ref().ok_or("phone native custody")?).clone();
     let primary = material.vault.primary_for_public_key(
         &native.publication.record.body.master_certificate.body.self_signing_public_key,
     )?;
@@ -45,7 +45,12 @@ fn renew_online_siblings_leaving_one_expired(
     )?;
 
     let mut body = current.envelope().body.clone();
-    body.revision = body.revision.checked_add(1).ok_or("revision overflow")?;
+    let (range, revision) = ramflux_protocol::custody::decode_epoch(body.device_set_epoch)?;
+    body.device_set_epoch = ramflux_protocol::custody::encode_epoch(
+        range,
+        revision.checked_add(1).ok_or("revision overflow")?,
+    )?;
+    body.previous_record_hash = Some(ramflux_protocol::custody::object_hash(current.envelope())?);
     body.issued_at = now;
     for device in &mut body.devices {
         if device.device_id == expired_device_id {

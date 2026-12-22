@@ -292,22 +292,7 @@ impl RamfluxClient {
             .find(|device| device.device_id == source)
             .map(|device| device.device_epoch)
             .ok_or_else(|| invalid("own-device source is not active"))?;
-        manifest.devices.retain(|device| {
-            if device.device_id == source {
-                return true;
-            }
-            if let Some(target) = audience {
-                return target.account_anchor == root
-                    && device.device_id == target.device_id
-                    && device.device_epoch == target.device_epoch;
-            }
-            self.device_identity_for_root(&root, &device.device_id)
-                .and_then(|identity| {
-                    self.require_native_operation(&identity, NativeOperation::Sync)
-                })
-                .is_ok()
-        });
-        if !manifest.devices.iter().any(|device| device.device_id != source) {
+        if !self.retain_live_own_copy_siblings(&root, &source, &mut manifest, audience) {
             return Ok(None);
         }
         let _ = Self::candidate_target_plan(|| {
@@ -385,6 +370,31 @@ impl RamfluxClient {
             created_at: input.created_at,
             expires_at,
         }))
+    }
+
+    fn retain_live_own_copy_siblings(
+        &self,
+        root: &str,
+        source: &str,
+        manifest: &mut SdkDeviceManifestResponse,
+        audience: Option<&ramflux_protocol::message::QualifiedDevice>,
+    ) -> bool {
+        manifest.devices.retain(|device| {
+            if device.device_id == source {
+                return true;
+            }
+            if let Some(target) = audience {
+                return target.account_anchor == root
+                    && device.device_id == target.device_id
+                    && device.device_epoch == target.device_epoch;
+            }
+            self.device_identity_for_root(root, &device.device_id)
+                .and_then(|identity| {
+                    self.require_native_operation(&identity, NativeOperation::Sync)
+                })
+                .is_ok()
+        });
+        manifest.devices.iter().any(|device| device.device_id != source)
     }
 
     fn own_copy_target_messages(

@@ -172,64 +172,7 @@ async fn deliver_plan(
     let plan = match prepared {
         Prepared::Send(plan) => *plan,
         Prepared::Draft(mut draft) => {
-            let mut materials = Vec::new();
-            let mut kept_indices = Vec::new();
-            let mut failure = None;
-            let broadcast = draft.plan.work.audience.is_none();
-            for (index, request) in std::mem::take(&mut draft.requests).into_iter().enumerate() {
-                let shared_dm = request.dm.is_some();
-                match tokio::time::timeout(
-                    context.network_wait(),
-                    crate::bus::couriers::pair_material::fetch(
-                        context,
-                        &draft.plan.config,
-                        request,
-                        crate::bus::connection_manager::CallClass::Bulk,
-                    ),
-                )
-                .await
-                .unwrap_or_else(|_| Err(stopped()))
-                {
-                    Ok(material) => {
-                        kept_indices.push(index);
-                        materials.push(material);
-                    }
-                    Err(error)
-                        if broadcast
-                            && !shared_dm
-                            && !matches!(
-                                error,
-                                SdkError::Transport(
-                                    ramflux_transport::TransportError::ShutdownDraining
-                                )
-                            ) =>
-                    {
-                        tracing::debug!(
-                            target_index = index,
-                            %error,
-                            "skipping unreachable own-device sibling during broadcast material fetch"
-                        );
-                        if failure.is_none() {
-                            failure = Some(error);
-                        }
-                    }
-                    Err(error) => {
-                        failure = Some(error);
-                        materials.clear();
-                        break;
-                    }
-                }
-            }
-            if !materials.is_empty()
-                && crate::RamfluxClient::retain_own_copy_targets(&mut draft.draft, &kept_indices)
-            {
-                failure = None;
-            }
-            let materials = if materials.is_empty() {
-                Err(failure.unwrap_or(SdkError::NetworkingPending))
-            } else {
-                failure.map_or(Ok(materials), Err)
-            };
+            let materials = fetch_draft_materials(context, &mut draft).await;
             let (reply, response) = oneshot::channel();
             send(writer, OwnCopyWork::Seal { generation, draft, materials, reply }).await?;
             let Some(plan) = response.await.map_err(|_| stopped())?? else { return Ok(true) };
@@ -247,6 +190,68 @@ async fn deliver_plan(
         .await?;
     response.await.map_err(|_| stopped())??;
     Ok(true)
+}
+
+async fn fetch_draft_materials(
+    context: &SessionContext,
+    draft: &mut DraftPlan,
+) -> Result<Vec<SendMaterial>, SdkError> {
+    let mut materials = Vec::new();
+    let mut kept_indices = Vec::new();
+    let mut failure = None;
+    let broadcast = draft.plan.work.audience.is_none();
+    for (index, request) in std::mem::take(&mut draft.requests).into_iter().enumerate() {
+        let shared_dm = request.dm.is_some();
+        match tokio::time::timeout(
+            context.network_wait(),
+            crate::bus::couriers::pair_material::fetch(
+                context,
+                &draft.plan.config,
+                request,
+                crate::bus::connection_manager::CallClass::Bulk,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err(stopped()))
+        {
+            Ok(material) => {
+                kept_indices.push(index);
+                materials.push(material);
+            }
+            Err(error)
+                if broadcast
+                    && !shared_dm
+                    && !matches!(
+                        error,
+                        SdkError::Transport(ramflux_transport::TransportError::ShutdownDraining)
+                    ) =>
+            {
+                tracing::debug!(
+                    target_index = index,
+                    %error,
+                    "skipping unreachable own-device sibling during broadcast material fetch"
+                );
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+            Err(error) => {
+                failure = Some(error);
+                materials.clear();
+                break;
+            }
+        }
+    }
+    if !materials.is_empty()
+        && crate::RamfluxClient::retain_own_copy_targets(&mut draft.draft, &kept_indices)
+    {
+        failure = None;
+    }
+    if materials.is_empty() {
+        Err(failure.unwrap_or(SdkError::NetworkingPending))
+    } else {
+        failure.map_or(Ok(materials), Err)
+    }
 }
 async fn send(
     writer: &crate::bus::connection_manager::WorkSender,
