@@ -183,6 +183,22 @@ fn canonical<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, SdkErro
     Ok(value)
 }
 
+/// Compact protobuf projection for unsigned-wrapper snapshots (`TaskOwnPacket`): when
+/// `native.custody` is present, `custody.canonical` already carries every active device's
+/// prekey entry and `generated_manifest_fields` reconstructs `devices` losslessly on both
+/// current and older (`eaf465900351`) decoders. Signed `TaskAck` transcripts continue using
+/// [`g::NativeDeviceManifest::try_from`] so wire `TaskAck` bytes stay bit-identical across
+/// rolling upgrades.
+pub(crate) fn compact_generated_manifest(
+    native: &SdkDeviceManifestResponse,
+) -> Result<g::NativeDeviceManifest, SdkError> {
+    let mut generated = g::NativeDeviceManifest::try_from(native)?;
+    if native.custody.is_some() {
+        generated.devices.clear();
+    }
+    Ok(generated)
+}
+
 impl TryFrom<&SdkDeviceManifestResponse> for g::NativeDeviceManifest {
     type Error = SdkError;
     fn try_from(native: &SdkDeviceManifestResponse) -> Result<Self, Self::Error> {

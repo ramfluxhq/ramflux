@@ -19,9 +19,9 @@ pub(crate) enum TaskAction {
     Get(TaskGet),
     /// `task.propose`: a proposal; the body file is the typed `TaskProposal`.
     Propose(TaskBodyFile),
-    /// `task.accept`: accept a proposal or start at a given task version.
+    /// `task.accept`: accept a proposal or start at the next task version (current version + 1).
     Accept(TaskVersioned),
-    /// `task.decline`: decline a proposal or start at a given task version.
+    /// `task.decline`: decline a proposal or start at the next task version (current version + 1).
     Decline(TaskVersioned),
     /// `task.start`: a request; the body file is the typed `TaskStart`.
     Start(TaskBodyFile),
@@ -74,6 +74,7 @@ pub(crate) struct TaskVersioned {
     pub(crate) task_id: String,
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) conversation: Option<String>,
+    /// Next task version to commit (current `task.get` version + 1).
     #[arg(long)]
     pub(crate) version: u64,
 }
@@ -86,6 +87,7 @@ pub(crate) struct TaskCancel {
     pub(crate) task_id: String,
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) conversation: Option<String>,
+    /// Current task version being cancelled (`task.get` version).
     #[arg(long)]
     pub(crate) base_revision: u64,
 }
@@ -164,5 +166,20 @@ mod tests {
         let result =
             Cli::try_parse_from(["rf", "task", "cancel", "--account", "bob", "--task-id", "t1"]);
         assert!(result.is_err(), "test: cancel without base-revision is refused at parse time");
+    }
+
+    #[test]
+    fn task_accept_and_decline_help_documents_next_version_increment() {
+        use clap::CommandFactory as _;
+        for subcommand in ["accept", "decline"] {
+            let mut root = Cli::command();
+            let task = root.find_subcommand_mut("task").expect("test: task subcommand");
+            let sub = task.find_subcommand_mut(subcommand).expect("test: versioned subcommand");
+            let rendered = sub.render_long_help().to_string();
+            assert!(
+                rendered.contains("current `task.get` version + 1"),
+                "test: {subcommand} --help must document next version semantics: {rendered}"
+            );
+        }
     }
 }

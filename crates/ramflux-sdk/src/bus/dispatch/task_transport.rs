@@ -234,17 +234,24 @@ pub(super) async fn prepare(
     }
     Ok(deliveries)
 }
-fn check_preparation_budget(
+pub(crate) fn check_preparation_budget(
     own: Option<&[Vec<u8>]>,
     own_targets: usize,
     peers: usize,
     body: usize,
 ) -> Result<(), SdkError> {
-    let own_bytes = own.map_or(0, |pages| pages.iter().map(Vec::len).sum::<usize>());
-    let budget = own_bytes
+    const OUTER_FRAME_OVERHEAD: usize = ramflux_protocol::message::outer::MAX_OUTER_METADATA_BYTES;
+    let own_per_target = own.map_or(0, |pages| {
+        pages.iter().fold(0usize, |acc, page| {
+            acc.saturating_add(page.len().saturating_mul(2).saturating_add(OUTER_FRAME_OVERHEAD))
+        })
+    });
+    let peer_per_target = body.saturating_mul(2).saturating_add(OUTER_FRAME_OVERHEAD);
+    // Sealed CompactCryptobox + base64url inner ciphertext (< 2x plaintext) plus unencoded
+    // outer envelope metadata (MAX_OUTER_METADATA_BYTES = 256 KiB) per prepared frame.
+    let budget = own_per_target
         .saturating_mul(own_targets)
-        .saturating_add(body.saturating_add(4096).saturating_mul(peers))
-        .saturating_mul(32);
+        .saturating_add(peer_per_target.saturating_mul(peers));
     if budget > 32 * 1024 * 1024 {
         return Err(invalid("task fanout preparation byte budget exceeded"));
     }
