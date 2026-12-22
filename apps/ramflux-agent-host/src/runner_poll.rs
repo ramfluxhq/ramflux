@@ -61,8 +61,14 @@ impl<E: EngineProvider> AgentHost<E> {
             }
         }
         for note in self.engine.pending_progress()? {
-            bus.request("agent.progress", note.clone(), None).await?;
-            self.engine.acknowledge_progress(&note)?;
+            match bus.request("agent.progress", note.clone(), None).await {
+                Ok(_) => self.engine.acknowledge_progress(&note)?,
+                Err(Error::SurfaceRefused(refusal)) => {
+                    eprintln!("agent-host retiring refused progress event ({refusal:?})");
+                    self.engine.acknowledge_progress(&note)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let approval_events = self.drive_approvals(bus, now_ms).await?;
         self.handle_engine_events(bus, approval_events, seq, now_ms).await?;

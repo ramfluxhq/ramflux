@@ -520,7 +520,7 @@ impl RouterCore {
     ) -> Result<bool, NodeCoreError> {
         let control = lock_unpoisoned(&self.control);
         let registry = &control.mvp1_identities;
-        let Some(device) = registry.resolve_device_selector(target_delivery_id) else {
+        let Some(device) = registry.resolve_device_selector_at(target_delivery_id, now) else {
             return Ok(false);
         };
         Ok(registry.custody_authority(device.root_commitment(), now)?.is_some())
@@ -539,10 +539,11 @@ impl RouterCore {
         send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
         now: u64,
     ) -> Result<Option<&'static str>, NodeCoreError> {
-        let (recipient, custodian) = {
+        let (recipient, recipient_custodian, source_is_recipient_hosted_agent) = {
             let control = lock_unpoisoned(&self.control);
             let registry = &control.mvp1_identities;
-            let Some(device) = registry.resolve_device_selector(&envelope.target_delivery_id)
+            let Some(device) =
+                registry.resolve_device_selector_at(&envelope.target_delivery_id, now)
             else {
                 return Ok(self
                     .open_account_enforcement_enabled()
@@ -576,18 +577,29 @@ impl RouterCore {
             if authority.authorize(&reference, "message", now).is_err() {
                 return Ok(Some("recipient_policy_unavailable"));
             }
-            // A hosted agent cannot publish its own accepted set; its verified current
-            // custodian (the human primary's account) is admitted, after blocks.
+            let recipient = device.root_commitment().to_owned();
+            // A hosted agent cannot publish its own accepted set, and a secondary desktop
+            // adding an own hosted agent cannot publish the human's server-side accepted set.
+            // Both directions of a verified live human-custodian <-> hosted-agent pair are
+            // admitted after blocks and operability/retirement fencing.
             let body = &authority.envelope().body;
             let master = &body.master_certificate.body;
-            let custodian = (body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+            let recipient_custodian = (body.principal_kind
+                == ramflux_protocol::PrincipalKind::HeadlessAi
                 && master.custody_kind == ramflux_protocol::custody::CustodyKind::ExternalHuman)
                 .then(|| master.primary_device_ref.account_anchor.clone());
-            (device.root_commitment().to_owned(), custodian)
+            let source_is_recipient_hosted_agent =
+                verified_hosted_agent_of_recipient(registry, source, envelope, &recipient, now)?;
+            (recipient, recipient_custodian, source_is_recipient_hosted_agent)
         };
         if source.root_commitment() == recipient {
             return Ok(None);
         }
+        let custodian_to_agent = recipient_custodian.as_deref() == Some(source.root_commitment())
+            && !self.agent_anchor_fenced(store, &recipient, now)?;
+        let agent_to_custodian = source_is_recipient_hosted_agent
+            && !self.agent_anchor_fenced(store, source.root_commitment(), now)?;
+        let custodian_agent_admitted = custodian_to_agent || agent_to_custodian;
         let Some(policy) = store.open_account_policy(&recipient)? else {
             return Ok(Some("recipient_policy_unavailable"));
         };
@@ -599,7 +611,7 @@ impl RouterCore {
                 &policy,
                 &ids,
                 &recipient,
-                custodian.as_deref() == Some(source.root_commitment()),
+                custodian_agent_admitted,
                 work_ok,
                 ramflux_crypto::send_cost::sealed_envelope_preimage(envelope)
                     .map_err(|error| NodeCoreError::InvalidConfiguration(error.to_string()))?
@@ -2290,6 +2302,47 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn elapsed_us(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+fn verified_hosted_agent_of_recipient(
+    registry: &crate::IdentityRegistry,
+    source: &ramflux_crypto::RootQualifiedDeviceRef,
+    envelope: &ramflux_protocol::Envelope,
+    recipient: &str,
+    now: u64,
+) -> Result<bool, NodeCoreError> {
+    if source.root_commitment() == recipient {
+        return Ok(false);
+    }
+    let authority = match registry.custody_authority(source.root_commitment(), now) {
+        Ok(Some((_, authority))) => authority,
+        Err(NodeCoreError::Redb(message)) => return Err(NodeCoreError::Redb(message)),
+        Ok(None) | Err(_) => return Ok(false),
+    };
+    let body = &authority.envelope().body;
+    let master = &body.master_certificate.body;
+    if body.principal_kind != ramflux_protocol::PrincipalKind::HeadlessAi
+        || master.custody_kind != ramflux_protocol::custody::CustodyKind::ExternalHuman
+        || master.primary_device_ref.account_anchor != recipient
+        || body
+            .profile
+            .custodian
+            .as_ref()
+            .is_some_and(|custodian| custodian.account_anchor != recipient)
+        || envelope.source_principal_id != body.principal_id
+    {
+        return Ok(false);
+    }
+    let Some(certificate) = body.devices.iter().find(|entry| entry.device_id == source.device_id())
+    else {
+        return Ok(false);
+    };
+    let reference = ramflux_protocol::custody::DeviceRef {
+        account_anchor: source.root_commitment().to_owned(),
+        device_id: source.device_id().to_owned(),
+        device_epoch: certificate.device_epoch,
+    };
+    Ok(authority.authorize(&reference, "message", now).is_ok())
 }
 
 mod sender_fanout;

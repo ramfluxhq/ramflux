@@ -129,6 +129,49 @@ pub(crate) fn stage_coalesced(
     }
     stage(client, input, owner_record)
 }
+
+/// Queues a control packet, replacing any older unsealed broadcast control packet in the same
+/// conversation whose `intent.id` shares `id_prefix`. Message, surface, and non-matching
+/// control copies stay untouched.
+/// # Errors
+/// Same as [`stage`].
+pub(crate) fn stage_coalesced_control_prefix(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+    id_prefix: &str,
+) -> Result<(), SdkError> {
+    let encoded = ramflux_protocol::encode_base64url(input.body);
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    let mut current = false;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            if work.intent.conversation != input.conversation
+                || !matches!(
+                    work.intent.payload_kind,
+                    crate::client::own_device_copy::OwnPayloadKind::Control
+                )
+                || !work.intent.id.starts_with(id_prefix)
+                || work.audience.is_some()
+                || sealed(&work)
+            {
+                continue;
+            }
+            if work.intent.body == encoded {
+                current = true;
+                continue;
+            }
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })?;
+    if current {
+        return Ok(());
+    }
+    stage(client, input, None)
+}
 pub(crate) fn stage_to(
     client: &RamfluxClient,
     input: OwnMessageInput<'_>,

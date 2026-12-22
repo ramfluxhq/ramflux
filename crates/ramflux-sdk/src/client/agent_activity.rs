@@ -95,9 +95,10 @@ pub(crate) fn commit(
 }
 
 /// Stores one owner copy with the same journal fence as `commit`, then stages siblings.
+/// Sibling queue backpressure never fails an already committed local owner row.
 ///
 /// # Errors
-/// Returns a record, journal, or sibling-stage refusal. A duplicate stage is success.
+/// Returns a record or journal refusal when the local owner row cannot be committed.
 pub(crate) fn store_owner_copy(
     client: &RamfluxClient,
     state_kind: &str,
@@ -106,14 +107,14 @@ pub(crate) fn store_owner_copy(
     let Some(stored) = commit(client, state_kind, record)? else {
         return Ok(());
     };
-    fan_out(client, state_kind, &stored).map_err(|error| {
+    if let Err(error) = fan_out(client, state_kind, &stored) {
         tracing::warn!(
             %error,
             reason_code = "owner_fanout_failed",
             "agent activity owner copy is stored; sibling delivery was not staged"
         );
-        error
-    })
+    }
+    Ok(())
 }
 
 /// Sends the stored record to the other devices of this root.
@@ -123,6 +124,7 @@ pub(crate) fn fan_out(
     state_kind: &str,
     record: &Value,
 ) -> Result<(), SdkError> {
+    const PROGRESS_ID_PREFIX: &str = "agent-progress:";
     let Some(conversation) = text(record, "conversation_id") else {
         return Ok(());
     };
@@ -162,12 +164,26 @@ pub(crate) fn fan_out(
         g::control::Payload::AgentSync(packet),
     )?
     .encode_to_vec();
-    let id = ramflux_protocol::hash_base64url(DOMAIN, &body);
+    let digest = ramflux_protocol::hash_base64url(DOMAIN, &body);
+    if state_kind.starts_with("agent-progress/") {
+        let id = format!("{PROGRESS_ID_PREFIX}{digest}");
+        return crate::bus::own_device_copy::stage_coalesced_control_prefix(
+            client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: &id,
+                created_at: crate::time::now_unix_timestamp(),
+                conversation: &conversation,
+                body: &body,
+            },
+            PROGRESS_ID_PREFIX,
+        );
+    }
     crate::bus::own_device_copy::stage(
         client,
         OwnMessageInput {
             payload_kind: OwnPayloadKind::Control,
-            id: &id,
+            id: &digest,
             created_at: crate::time::now_unix_timestamp(),
             conversation: &conversation,
             body: &body,
@@ -366,5 +382,103 @@ fn invalid(reason: &str) -> SdkError {
         code: "field_invalid".into(),
         message: "field_invalid".into(),
         body: Box::new(json!({"reason_code":"field_invalid","details":{"cause":reason}})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::native_test_support::people::{
+        install_native_directories, native_person, native_sibling,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn owner_copy_coalesces_progress_without_touching_approvals_or_failing_on_full_queue()
+    -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut phone = native_person("owner-human", "primary")?;
+        let desktop = native_sibling(&mut phone, "owner-desktop", "desktop")?;
+        install_native_directories(&[&phone, &desktop])?;
+
+        crate::bus::own_device_copy::stage(
+            &phone.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::RawInner,
+                id: "chat-copy-1",
+                created_at: 1_760_000_000,
+                conversation: DM,
+                body: b"raw-chat-copy",
+            },
+            None,
+        )?;
+        store_owner_copy(
+            &phone.client,
+            "agent-approval/app-1",
+            json!({
+                "approval_id": "app-1",
+                "conversation_id": DM,
+                "status": "pending",
+                "source": "prx"
+            }),
+        )?;
+        for idx in 0_u64..5 {
+            store_owner_copy(
+                &phone.client,
+                &format!("agent-progress/run-1/delta/{idx}"),
+                json!({
+                    "conversation_id": DM,
+                    "run_id": "run-1",
+                    "idx": idx,
+                    "kind": "delta",
+                    "text": format!("chunk-{idx}"),
+                    "source": "prx"
+                }),
+            )?;
+        }
+
+        let db = phone.client.account_db()?;
+        let queued = db.actor_state_keys("own-device/send/")?;
+        assert_eq!(
+            queued.len(),
+            3,
+            "5 progress deltas must coalesce to 1 send slot while preserving chat + approval copies"
+        );
+
+        for slot in queued.len()..256 {
+            crate::bus::own_device_copy::stage(
+                &phone.client,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: &format!("fill-{slot}"),
+                    created_at: 1_760_000_000,
+                    conversation: DM,
+                    body: b"fill",
+                },
+                None,
+            )?;
+        }
+        assert_eq!(db.actor_state_keys("own-device/send/")?.len(), 256);
+
+        // Positive control: queue saturation logs owner_fanout_failed without failing owner commit.
+        store_owner_copy(
+            &phone.client,
+            "agent-approval/app-2",
+            json!({
+                "approval_id": "app-2",
+                "conversation_id": DM,
+                "status": "pending",
+                "source": "prx"
+            }),
+        )?;
+        assert!(
+            db.load_actor_state::<Value>("agent-approval/app-2")?.is_some(),
+            "owner approval row must stay committed even when sibling queue is saturated"
+        );
+
+        // Negative control: invalid state_kind must still fail closed.
+        assert!(store_owner_copy(&phone.client, "invalid/key", json!({"x": 1})).is_err());
+        Ok(())
     }
 }

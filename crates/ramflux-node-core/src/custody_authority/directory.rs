@@ -106,7 +106,16 @@ impl IdentityRegistry {
         anchor: &str,
         name: &str,
     ) -> Option<RootQualifiedDeviceRef> {
-        let (_, verified) = self.custody_authority(anchor, crate::now_unix_seconds()).ok()??;
+        self.custody_device_identity_at(anchor, name, crate::now_unix_seconds())
+    }
+
+    pub(crate) fn custody_device_identity_at(
+        &self,
+        anchor: &str,
+        name: &str,
+        now: u64,
+    ) -> Option<RootQualifiedDeviceRef> {
+        let (_, verified) = self.custody_authority(anchor, now).ok()??;
         RootQualifiedDeviceRef::from_custody_record(&verified, name).ok()
     }
 }
