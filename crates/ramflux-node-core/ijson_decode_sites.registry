@@ -168,3 +168,5 @@ crates/ramflux-node-core/src/username_directory/home/open_account_projection.rs 
 crates/ramflux-node-core/src/username_directory/home/reach_grants.rs | decode | 1 | D | storage=bounded owner-authenticated reach permission and projection records in home redb; no network admission
 crates/ramflux-node-core/src/username_directory/home/relationship.rs | decode | 1 | D | storage=bounded home relationship row with retained original BLOCK-PERSIST ordering
 crates/ramflux-node-core/src/username_directory/home/relationship.rs | reply_peers | 1 | D | storage=committed conversation-scoped owner permission in home redb
+crates/ramflux-node-core/src/router_store/account_delete.rs | decode_stored_json_row | 1 | B | strict=parse_i_json; admission=bounded internal router redb account-delete outbox/tombstone row before exact wire-subtree verification
+crates/ramflux-node-core/src/router_store/account_delete.rs | decode_stored_json_row | 2 | C | admission=crates/ramflux-node-core/src/router_store/account_delete.rs#decode_stored_json_row#1

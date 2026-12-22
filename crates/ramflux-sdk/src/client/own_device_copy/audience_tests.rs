@@ -215,6 +215,7 @@ fn newly_paired_source_without_prekey_and_lagged_manifest_return_inbound_pending
     let h4 = native_sibling(&mut phone, "seven-dev-h4", "h4")?;
     let latest = manifest_of(&phone)?;
     assert_eq!(latest.devices.len(), 7);
+    phone.client.persist_observed_identity_directory_now(&latest)?;
     h4.client.persist_observed_identity_directory_now(&latest)?;
 
     // Positive 1: right after unlock, before h4 uploads its first prekey bundle, `/mvp1/device-manifest`

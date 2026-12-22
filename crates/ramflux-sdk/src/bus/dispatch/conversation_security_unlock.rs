@@ -17,7 +17,7 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
     let daily = daily_due(&account.client, now_unix_timestamp()).unwrap_or(false);
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
-        Err(error) if order::is_not_yet_available(&error) => return Ok(()),
+        Err(error) if is_transient_unlock_wait(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
     let tick = async {
@@ -25,7 +25,7 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
         let topped_up = key_packages::top_up_client(&account.client, &mut engine, now).await;
         match topped_up {
             Ok(_) => {}
-            Err(error) if order::is_not_yet_available(&error) => {}
+            Err(error) if is_transient_unlock_wait(&error) => {}
             Err(error) => tracing::warn!(%error, "mls key package top-up"),
         }
         Box::pin(recovery::recover_marked(account, &mut engine)).await?;
@@ -58,14 +58,14 @@ pub(crate) async fn plan_top_up_step(
 ) -> Result<Option<key_packages::TopUpPlan>, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
-        Err(error) if order::is_not_yet_available(&error) => return Ok(None),
+        Err(error) if is_transient_unlock_wait(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     let result = key_packages::plan_client_top_up(&account.client, &mut engine, now_u64()).await;
     account.apply_session_metadata(engine);
     match result {
         Ok(plan) => Ok(plan),
-        Err(error) if order::is_not_yet_available(&error) => Ok(None),
+        Err(error) if is_transient_unlock_wait(&error) => Ok(None),
         Err(error) => {
             tracing::warn!(%error, "mls key package top-up");
             Ok(Some(key_packages::TopUpPlan { one_time: 0, last_resort: false }))
@@ -82,7 +82,7 @@ pub(crate) async fn publish_top_up_chunk_step(
     }
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
-        Err(error) if order::is_not_yet_available(&error) => return Ok(None),
+        Err(error) if is_transient_unlock_wait(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     let result =
@@ -90,7 +90,7 @@ pub(crate) async fn publish_top_up_chunk_step(
     account.apply_session_metadata(engine);
     match result {
         Ok(more) => Ok(Some(more)),
-        Err(error) if order::is_not_yet_available(&error) => Ok(Some(false)),
+        Err(error) if is_transient_unlock_wait(&error) => Ok(Some(false)),
         Err(error) => {
             tracing::warn!(%error, "mls key package top-up");
             Ok(Some(false))
@@ -103,7 +103,7 @@ pub(crate) async fn recover_marked_step(
 ) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
-        Err(error) if order::is_not_yet_available(&error) => return Ok(false),
+        Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     let result = Box::pin(recovery::recover_marked(account, &mut engine)).await;
@@ -114,7 +114,7 @@ pub(crate) async fn recover_marked_step(
 pub(crate) async fn self_group_step(account: &mut LocalBusAccountState) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
-        Err(error) if order::is_not_yet_available(&error) => return Ok(false),
+        Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     run_self_group(account, &mut engine).await;
@@ -127,7 +127,7 @@ pub(crate) async fn resume_and_drain_welcomes_step(
 ) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
-        Err(error) if order::is_not_yet_available(&error) => return Ok(false),
+        Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     let result = resume_inflight_and_welcomes(&account.client, &mut engine).await;
@@ -141,7 +141,7 @@ pub(crate) async fn tick_scopes_step(
 ) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
-        Err(error) if order::is_not_yet_available(&error) => return Ok(false),
+        Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     let result = tick_scopes(account, &mut engine, daily).await;
@@ -181,9 +181,14 @@ async fn resume_inflight_and_welcomes(
     drain_welcomes(client, engine).await
 }
 
+fn is_transient_unlock_wait(error: &SdkError) -> bool {
+    order::is_not_yet_available(error)
+        || matches!(error, SdkError::NetworkingPending | SdkError::NetworkingPendingContext { .. })
+}
+
 fn ignore_not_yet_available(result: Result<(), SdkError>) -> Result<(), SdkError> {
     match result {
-        Err(error) if order::is_not_yet_available(&error) => Ok(()),
+        Err(error) if is_transient_unlock_wait(&error) => Ok(()),
         other => other,
     }
 }
@@ -191,7 +196,7 @@ fn ignore_not_yet_available(result: Result<(), SdkError>) -> Result<(), SdkError
 fn map_step(result: Result<(), SdkError>) -> Result<bool, SdkError> {
     match result {
         Ok(()) => Ok(true),
-        Err(error) if order::is_not_yet_available(&error) => Ok(false),
+        Err(error) if is_transient_unlock_wait(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }
