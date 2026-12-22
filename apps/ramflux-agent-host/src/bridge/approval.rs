@@ -652,9 +652,12 @@ impl State {
     }
 
     pub(super) fn release_outcomes(&mut self) {
-        for card in self.cards.values_mut() {
+        for (id, card) in &mut self.cards {
             if let Some(resolution) = &mut card.resolution {
                 resolution.ready = true;
+                if self.pending.get(id).is_some_and(|pending| !pending.announced) {
+                    card.announced = true;
+                }
             }
         }
     }
@@ -928,8 +931,21 @@ impl super::outbox::Journal {
             if pending.request.conversation_id != scope.0 || pending.message_id != scope.1 {
                 return Err(Error::Unauthorized);
             }
+            let unannounced = !pending.announced;
             let turn = pending.request.turn_id.clone();
-            state.cancel_one(&super::outbox::State::key(scope.0, &turn))
+            state.cancel_one(&super::outbox::State::key(scope.0, &turn))?;
+            if unannounced && let Some(card) = state.approvals.cards.get_mut(scope.2) {
+                let resolution = card.resolution.get_or_insert_with(|| Resolution {
+                    outcome: EngineApprovalOutcome::Cancelled,
+                    reason: "cancelled".into(),
+                    error_code: Some("cancelled".into()),
+                    decided_at: crate::bus::now_ms().max(1),
+                    ready: true,
+                });
+                resolution.ready = true;
+                card.announced = true;
+            }
+            Ok(())
         })
     }
 

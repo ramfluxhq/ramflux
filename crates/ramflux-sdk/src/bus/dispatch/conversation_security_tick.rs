@@ -126,6 +126,7 @@ pub(super) async fn tick_scopes(
     let rows = scopes(&account.client)?;
     let mut skipped = false;
     if account.mls_tick.status_allowed(now) {
+        note_error(super::drain_welcomes(&account.client, engine).await, "mls welcome fan-out");
         let kv = open_kv(&account.client)?;
         let store = ConvStore::new(&kv);
         let any_lost = rows.iter().any(|row| {
@@ -212,11 +213,19 @@ async fn tick_scope(
         let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
         let runtime = crate::mls::MlsRuntime::open_for(&account.client, &peers)?;
         let store = ConvStore::new(runtime.mls().kv());
-        if !matches!(
-            order::reconcile(engine, runtime.mls(), &store, scope, now).await?,
-            ReconcileOutcome::InSync { .. } | ReconcileOutcome::Switched { .. }
-        ) {
-            return Ok(());
+        let outcome = order::reconcile(engine, runtime.mls(), &store, scope, now).await?;
+        match outcome {
+            ReconcileOutcome::InSync { .. } | ReconcileOutcome::Switched { .. } => {}
+            ReconcileOutcome::WaitingForWelcome { group_id } => {
+                drop(runtime);
+                if !quiet {
+                    tick_waiting_for_welcome(&account.client, engine, scope, &group_id).await?;
+                }
+                return Ok(());
+            }
+            ReconcileOutcome::UnknownScope | ReconcileOutcome::NotYetAvailable => {
+                return Ok(());
+            }
         }
         match order::catch_up(engine, runtime.mls(), &store, scope).await? {
             order::CatchUpOutcome::Pruned => {
@@ -289,6 +298,48 @@ async fn tick_scope(
         }
     }
     evict_forgotten(&account.client, &doomed)
+}
+
+async fn tick_waiting_for_welcome(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    scope: &Scope,
+    group_id: &[u8],
+) -> Result<(), SdkError> {
+    let own = client.own_account_anchor()?;
+    let peer = scope
+        .anchors
+        .iter()
+        .map(String::as_str)
+        .find(|anchor| *anchor != own.as_str())
+        .unwrap_or(own.as_str());
+    let replaceable = super::welcome_wait::self_group_replaceable(client, scope, group_id)?
+        || super::welcome_wait::custodian_agent_dm_replaceable(client, scope, peer, group_id)?;
+    if !replaceable {
+        return super::welcome_wait::hold(client, scope, Some(group_id), None);
+    }
+    let conversation = if scope.kind == order::DmGroupKind::SelfGroup {
+        format!("self:{}", ramflux_protocol::encode_base64url(&scope.conversation_id))
+    } else {
+        String::from_utf8(scope.conversation_id.clone())
+            .map_err(|_| SdkError::InboundRejected("invalid MLS tick scope".into()))?
+    };
+    super::recovery::replace_forgotten(
+        client,
+        engine,
+        super::EstablishSend {
+            scope,
+            anchor: peer,
+            conversation: &conversation,
+            operation: "scope-tick-recovery",
+            kind: order::EstablishKind::ReEstablish,
+        },
+    )
+    .await?;
+    if scope.kind == order::DmGroupKind::Dm {
+        super::release_awaiting_welcome(client, &conversation)?;
+    }
+    Ok(())
 }
 
 fn add_role(add: &DeviceAdd) -> Result<DeviceAdder, SdkError> {

@@ -331,6 +331,9 @@ impl RamfluxClient {
             }
             Ok(())
         })?;
+        if body.kind == Decision::Accept {
+            let _ = crate::bus::dispatch::conversation_security::replay_admitted_strangers(self);
+        }
         Ok(())
     }
     pub(crate) fn decide_inbound_contact(
@@ -431,6 +434,9 @@ impl RamfluxClient {
             }
             Ok(())
         })?;
+        if state == "accepted" {
+            let _ = crate::bus::dispatch::conversation_security::replay_admitted_strangers(self);
+        }
         if state == "declined" || state == "blocked" {
             // Outside the decision transaction: a failed cleanup never undoes the decision.
             if let Err(error) = crate::bus::dispatch::conversation_security::on_contact_closed(

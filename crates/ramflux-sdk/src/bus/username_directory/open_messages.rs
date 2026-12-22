@@ -15,6 +15,7 @@ mod controls;
 mod delivery;
 mod prepared;
 pub(crate) use controls::ControlSend;
+pub(crate) use controls::clear_refused_control;
 pub(crate) use controls::enqueue_control;
 use delivery::DeviceCopy;
 pub(in crate::bus) use delivery::{Flight, complete, prepare_next};

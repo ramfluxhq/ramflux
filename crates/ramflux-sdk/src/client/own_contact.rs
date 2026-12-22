@@ -454,6 +454,7 @@ impl RamfluxClient {
         }
         self.hydrate_contact_from_stored_source(peer, &contact.manifest.principal_id)?;
         if link_by_id.as_ref().is_some_and(|link| link.state == "accepted") {
+            self.settle_replicated_outbound_acceptance(peer, &contact.manifest.principal_id, link)?;
             return Ok(OwnContactReceiveOutcome::AlreadyPresent);
         }
         // Exact old ids and peer-wide blocks still win over delayed sibling copies.
@@ -466,9 +467,42 @@ impl RamfluxClient {
             if let Some(request) = pending {
                 self.decide_inbound_contact(&request, "accepted")?;
             }
+            self.settle_replicated_outbound_acceptance(peer, &contact.manifest.principal_id, link)?;
             return Ok(OwnContactReceiveOutcome::Restored);
         }
         Ok(OwnContactReceiveOutcome::AlreadyPresent)
+    }
+
+    fn settle_replicated_outbound_acceptance(
+        &self,
+        peer: &str,
+        principal_id: &str,
+        link: &ramflux_storage::FriendLinkRecord,
+    ) -> Result<(), SdkError> {
+        if link.state != "accepted" || link.blocked || link.capability_revoked_at.is_some() {
+            return Ok(());
+        }
+        if !self.friend_link_peer_is_accepted(peer)? {
+            return Ok(());
+        }
+        let own_root = self.own_account_anchor()?;
+        let net_now = crate::custody::network_now()?;
+        let db = self.account_db()?;
+        let primary_consented = self.verified_custodian_or_own_agent(peer, net_now)?
+            || (link.requester_id == *peer && link.target_id == own_root)
+            || db.contact_request(peer, "inbound")?.is_some_and(|row| row.state == "accepted");
+        if !primary_consented {
+            return Ok(());
+        }
+        let now = crate::prelude::now_unix_timestamp();
+        if let Some(row) = db.contact_request(peer, "outbound")?
+            && row.state == "pending"
+        {
+            db.decide_contact_request(peer, "outbound", &row.request_id, "accepted", now)?;
+            self.record_outbound_contact_state(peer, "accepted", now)?;
+        }
+        self.ensure_direct_conversation(peer, principal_id)?;
+        Ok(())
     }
 }
 

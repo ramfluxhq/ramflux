@@ -754,6 +754,21 @@ impl BornAccount {
     pub(crate) fn custodian_account_id(&self) -> Option<&str> {
         self.stored.custodian_account_id.as_deref()
     }
+    /// Fail-closed check when a co-hosted owner account exists on the same data root: requires
+    /// that co-hosted owner's active `AgentRecordStore` to still record this agent as active.
+    pub(crate) fn cohosted_owner_allows_self(&self, now: u64) -> bool {
+        let Some(owner_id) = self.custodian_account_id() else {
+            return true;
+        };
+        let Some(root) = self.networking_path.parent().and_then(Path::parent) else {
+            return false;
+        };
+        if !root.join("custody_accounts").join(owner_id).exists() {
+            return true;
+        }
+        load_account(root, owner_id, now)
+            .is_ok_and(|owner| owner.records_own_agent(&self.record().body.account_anchor))
+    }
     /// The agent creation store of this human account, opened on its data root.
     /// # Errors
     /// `CustodySetupInvalid` when the networking path is not under a data root;

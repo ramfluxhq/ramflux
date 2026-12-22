@@ -22,6 +22,9 @@ impl AccountRuntime {
             Ok(false) => {}
             Ok(true) => {
                 self.ensure_owner_home_pinned(&principal_id);
+                if let Some(account) = self.state.accounts.get(&self.id) {
+                    let _ = account.client.reconcile_accepted_custodian_agent_peer(&anchor);
+                }
                 return;
             }
             Err(error) => {
@@ -124,93 +127,98 @@ mod tests {
     #[tokio::test]
     async fn ensure_owner_home_pinned_backfills_missing_home_node_and_preserves_existing_pin()
     -> Result<(), Box<dyn std::error::Error>> {
-        let agent =
-            Box::pin(crate::client::native_test_support::Fixture::new("agent-pin-home")).await?;
-        let root_dir = agent.root.0.clone();
-        let agent_root = agent.manifest.principal_commitment.clone();
-        let owner_principal = "owner-principal-1";
+        crate::client::native_test_support::watchdog::within(async {
+            let agent =
+                Box::pin(crate::client::native_test_support::Fixture::new("agent-pin-home"))
+                    .await?;
+            let root_dir = agent.root.0.clone();
+            let agent_root = agent.manifest.principal_commitment.clone();
+            let owner_principal = "owner-principal-1";
 
-        agent.client.account_db()?.persist_client_record(
-            "identity",
-            owner_principal,
-            &json!({
-                "principal_id": owner_principal,
-                "contact_identity_commitment": "owner-anchor-1",
-                "display_name": "Owner",
-                "kind": "human"
-            }),
-        )?;
-        agent
-            .client
-            .account_db()?
-            .persist_actor_state("account/node-id", &"node.example".to_owned())?;
+            agent.client.account_db()?.persist_client_record(
+                "identity",
+                owner_principal,
+                &json!({
+                    "principal_id": owner_principal,
+                    "contact_identity_commitment": "owner-anchor-1",
+                    "display_name": "Owner",
+                    "kind": "human"
+                }),
+            )?;
+            agent
+                .client
+                .account_db()?
+                .persist_actor_state("account/node-id", &"node.example".to_owned())?;
 
-        let mut nodes = crate::node::NodeStore::default();
-        let node_pk = ramflux_protocol::encode_base64url([0x42_u8; 32]);
-        let expected_fp = crate::contact_node_fingerprint(&node_pk)?;
-        let profile = NodeProfile {
-            discovery_url: "https://node.example:8443".into(),
-            node_id: "node.example".into(),
-            node_public_key: node_pk,
-            pin_source: NodePinSource::Tofu,
-            ca_cert_pem: String::new(),
-            gateway: NodeGateway {
-                quic_addr: "127.0.0.1:8443".into(),
-                tcp_addr: "127.0.0.1:8443".into(),
-                server_name: "node.example".into(),
-            },
-            relay: NodeRelay {
-                quic_addr: "127.0.0.1:8444".into(),
-                server_name: "node.example".into(),
-            },
-            key_package_http_url: "https://node.example:8443".into(),
-            signaling_turn_addr: String::new(),
-            protocol_versions: vec!["1.0".into()],
-            client_capabilities: Vec::new(),
-            discovered_at: 1,
-            expires_at: u64::MAX,
-            enabled: true,
-            builtin: false,
-            safety_warnings: BTreeSet::new(),
-        };
-        nodes.profiles.insert("node.example".into(), profile);
+            let mut nodes = crate::node::NodeStore::default();
+            let node_pk = ramflux_protocol::encode_base64url([0x42_u8; 32]);
+            let expected_fp = crate::contact_node_fingerprint(&node_pk)?;
+            let profile = NodeProfile {
+                discovery_url: "https://node.example:8443".into(),
+                node_id: "node.example".into(),
+                node_public_key: node_pk,
+                pin_source: NodePinSource::Tofu,
+                ca_cert_pem: String::new(),
+                gateway: NodeGateway {
+                    quic_addr: "127.0.0.1:8443".into(),
+                    tcp_addr: "127.0.0.1:8443".into(),
+                    server_name: "node.example".into(),
+                },
+                relay: NodeRelay {
+                    quic_addr: "127.0.0.1:8444".into(),
+                    server_name: "node.example".into(),
+                },
+                key_package_http_url: "https://node.example:8443".into(),
+                signaling_turn_addr: String::new(),
+                protocol_versions: vec!["1.0".into()],
+                client_capabilities: Vec::new(),
+                discovered_at: 1,
+                expires_at: u64::MAX,
+                enabled: true,
+                builtin: false,
+                safety_warnings: BTreeSet::new(),
+            };
+            nodes.profiles.insert("node.example".into(), profile);
 
-        let account = LocalBusAccountState::disconnected(agent.client, agent.config, agent_root);
-        let state = LocalBusDaemonState {
-            account_index: None,
-            nodes,
-            config: LocalBusConfig::new(root_dir.join("bus.sock"), &root_dir),
-            accounts: BTreeMap::from([("agent-pin-home".into(), account)]),
-            active_account_id: None,
-            attended_accounts: BTreeSet::new(),
-            subscribers: BTreeMap::new(),
-        };
+            let account =
+                LocalBusAccountState::disconnected(agent.client, agent.config, agent_root);
+            let state = LocalBusDaemonState {
+                account_index: None,
+                nodes,
+                config: LocalBusConfig::new(root_dir.join("bus.sock"), &root_dir),
+                accounts: BTreeMap::from([("agent-pin-home".into(), account)]),
+                active_account_id: None,
+                attended_accounts: BTreeSet::new(),
+                subscribers: BTreeMap::new(),
+            };
 
-        // Positive control: backfills missing home_node_id and node.key_fingerprint.
-        ensure_owner_home_pinned_in_state(&state, "agent-pin-home", owner_principal);
-        let updated = state
-            .accounts
-            .get("agent-pin-home")
-            .ok_or("missing account")?
-            .client
-            .account_db()?
-            .client_record("identity", owner_principal)?
-            .ok_or("missing owner identity record")?;
-        assert_eq!(updated["home_node_id"], json!("node.example"));
-        assert_eq!(updated["node"]["key_fingerprint"], json!(expected_fp));
+            // Positive control: backfills missing home_node_id and node.key_fingerprint.
+            ensure_owner_home_pinned_in_state(&state, "agent-pin-home", owner_principal);
+            let updated = state
+                .accounts
+                .get("agent-pin-home")
+                .ok_or("missing account")?
+                .client
+                .account_db()?
+                .client_record("identity", owner_principal)?
+                .ok_or("missing owner identity record")?;
+            assert_eq!(updated["home_node_id"], json!("node.example"));
+            assert_eq!(updated["node"]["key_fingerprint"], json!(expected_fp));
 
-        // Negative control: unknown principal_id does not create a spurious identity record.
-        ensure_owner_home_pinned_in_state(&state, "agent-pin-home", "nonexistent-principal");
-        let missing = state
-            .accounts
-            .get("agent-pin-home")
-            .ok_or("missing account")?
-            .client
-            .account_db()?
-            .client_record("identity", "nonexistent-principal")?;
-        assert!(missing.is_none(), "unknown principal must not be synthesized");
+            // Negative control: unknown principal_id does not create a spurious identity record.
+            ensure_owner_home_pinned_in_state(&state, "agent-pin-home", "nonexistent-principal");
+            let missing = state
+                .accounts
+                .get("agent-pin-home")
+                .ok_or("missing account")?
+                .client
+                .account_db()?
+                .client_record("identity", "nonexistent-principal")?;
+            assert!(missing.is_none(), "unknown principal must not be synthesized");
 
-        drop(state);
-        Ok(())
+            drop(state);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
     }
 }

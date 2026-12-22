@@ -44,3 +44,18 @@ pub(crate) fn enqueue_control(
     enqueue_client(client, intent)?;
     Ok(())
 }
+
+pub(crate) fn clear_refused_control(
+    client: &crate::RamfluxClient,
+    source_key: &str,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let key = format!("reach/outbox/{}", message_id(&client.own_account_anchor()?, source_key)?);
+    if let Some(existing) = db.load_actor_state::<Intent>(&key)?
+        && existing.control.is_some()
+        && existing.state == "refused"
+    {
+        db.remove_actor_state(&key)?;
+    }
+    Ok(())
+}

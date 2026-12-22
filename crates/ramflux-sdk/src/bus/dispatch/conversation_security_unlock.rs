@@ -45,6 +45,7 @@ pub(crate) fn prepare_step(account: &LocalBusAccountState) -> Result<bool, SdkEr
     if account.native_setup.is_some() && account.connection_work.is_none() {
         return Ok(false);
     }
+    let _ = account.client.reconcile_accepted_custodian_agent_contacts();
     replay_admitted_strangers(&account.client)?;
     Ok(true)
 }
@@ -166,6 +167,25 @@ async fn run_self_group(
             %error,
             "mls self group"
         );
+    }
+    let peers = account.client.reconcile_accepted_custodian_agent_contacts().unwrap_or_default();
+    let Ok(own) = account.client.own_account_anchor() else { return };
+    for peer in peers {
+        if let Ok(scope) = super::Scope::dm_homed(&account.client, &own, &peer) {
+            let _ = super::remember_scope_activity(
+                &account.client,
+                &scope,
+                super::ScopeActivity::Maintenance,
+            );
+            let _ = super::ensure_dm_scope(
+                &account.client,
+                engine,
+                &peer,
+                "custodian-agent-dm",
+                super::ScopeActivity::Maintenance,
+            )
+            .await;
+        }
     }
 }
 

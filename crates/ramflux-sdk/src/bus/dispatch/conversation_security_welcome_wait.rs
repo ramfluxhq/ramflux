@@ -21,6 +21,12 @@ const WELCOME_WAIT_SECS: u64 = 2;
 const SELF_GROUP_PRIMARY_RECOVER_SECS: u64 = 6;
 /// Seconds a secondary sibling waits on an unjoined `SelfGroup` when the primary has not replaced it.
 const SELF_GROUP_SIBLING_RECOVER_SECS: u64 = 20;
+/// Seconds a hosted `HeadlessAi` agent waits on an unjoined custodian DM before ordered `ReEstablish`.
+const AGENT_CUSTODIAN_RECOVER_SECS: u64 = 4;
+/// Seconds the human primary device waits on an unjoined own-Agent DM before ordered `ReEstablish`.
+const OWNER_PRIMARY_AGENT_RECOVER_SECS: u64 = 6;
+/// Seconds a paired human secondary device waits on an unjoined own-Agent DM before ordered `ReEstablish`.
+const OWNER_SIBLING_AGENT_RECOVER_SECS: u64 = 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WelcomeWait {
@@ -98,6 +104,11 @@ pub(super) fn hold(
     };
     let ttl = if scope.kind == order::DmGroupKind::SelfGroup && next_group.is_some() {
         SELF_GROUP_SIBLING_RECOVER_SECS.saturating_add(60)
+    } else if scope.kind == order::DmGroupKind::Dm
+        && next_group.is_some()
+        && is_accepted_custodian_agent_scope(client, scope)
+    {
+        OWNER_SIBLING_AGENT_RECOVER_SECS.saturating_add(120)
     } else {
         0
     };
@@ -175,6 +186,143 @@ pub(super) fn self_group_replaceable(
     }
     db.remove_actor_state(&row_key)?;
     Ok(true)
+}
+
+fn scope_peer<'a>(client: &RamfluxClient, scope: &'a Scope) -> Option<&'a str> {
+    let own = client.own_account_anchor().ok()?;
+    scope.anchors.iter().map(String::as_str).find(|anchor| *anchor != own)
+}
+
+fn is_accepted_custodian_agent_scope(client: &RamfluxClient, scope: &Scope) -> bool {
+    let Some(peer) = scope_peer(client, scope) else {
+        return false;
+    };
+    if !client.friend_link_peer_is_accepted(peer).unwrap_or(false) {
+        return false;
+    }
+    let Ok(now) = crate::custody::network_now() else {
+        return false;
+    };
+    client.verified_custodian_or_own_agent(peer, now).unwrap_or(false)
+}
+
+/// Whether an unjoined custodian <-> own-Agent `Dm` group named by the orderer has exceeded its
+/// bounded Welcome wait and may be replaced via ordered `ReEstablish` (staggered across agent,
+/// human primary, and human secondary sibling devices).
+pub(super) fn custodian_agent_dm_replaceable(
+    client: &RamfluxClient,
+    scope: &Scope,
+    peer_anchor: &str,
+    group_id: &[u8],
+) -> Result<bool, SdkError> {
+    if scope.kind != order::DmGroupKind::Dm
+        || scope_peer(client, scope) != Some(peer_anchor)
+        || !client.friend_link_peer_is_accepted(peer_anchor)?
+    {
+        return Ok(false);
+    }
+    let net_now = crate::custody::network_now()?;
+    if !client.verified_custodian_or_own_agent(peer_anchor, net_now)? {
+        return Ok(false);
+    }
+    let db = client.account_db()?;
+    let row_key = key(scope);
+    let Some(row) = db.load_actor_state::<WelcomeWait>(&row_key)? else {
+        return Ok(false);
+    };
+    let now = now_u64();
+    if now < row.reestablish_not_before {
+        return Ok(false);
+    }
+    let encoded = ramflux_protocol::encode_base64url(group_id);
+    if row.group_id.as_deref() != Some(encoded.as_str()) || row.first_seen_at == 0 {
+        return Ok(false);
+    }
+    let is_agent = client.born_v3_account.as_ref().is_some_and(|born| {
+        born.record().body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+    });
+    let threshold = if is_agent {
+        AGENT_CUSTODIAN_RECOVER_SECS
+    } else if client.local_device_is_owner_primary() {
+        OWNER_PRIMARY_AGENT_RECOVER_SECS
+    } else {
+        OWNER_SIBLING_AGENT_RECOVER_SECS
+    };
+    if now.saturating_sub(row.first_seen_at) < threshold {
+        return Ok(false);
+    }
+    db.remove_actor_state(&row_key)?;
+    Ok(true)
+}
+
+/// Reconciles an uninitialized DM scope before `prepare_dm` falls back to `EstablishKind::Create`.
+/// Returns `Some(PreparedSend)` when the scope is now ready, replaced, or held; `None` on `UnknownScope`.
+pub(super) async fn reconcile_before_prepare(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    scope: &Scope,
+    anchor: &str,
+    conversation: &str,
+    operation: &str,
+) -> Result<Option<super::PreparedSend>, SdkError> {
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[anchor])?;
+    if let Some(error) = held(client, runtime.mls(), scope)? {
+        if matches!(error, SdkError::NetworkingPending) {
+            super::enqueue(client, conversation, operation, "awaiting_welcome")?;
+            return Ok(Some(super::PreparedSend::Held { reason: "awaiting_welcome" }));
+        }
+        return Err(error);
+    }
+    let kv = super::open_kv(client)?;
+    let reconciled =
+        order::reconcile(engine, runtime.mls(), &super::ConvStore::new(&kv), scope, now_u64())
+            .await;
+    if let Err(error) = &reconciled
+        && let Some(secs) = order::status_retry_after(error)
+    {
+        hold(client, scope, None, Some(secs))?;
+    }
+    match reconciled? {
+        order::ReconcileOutcome::InSync { .. } | order::ReconcileOutcome::Switched { .. } => {
+            super::remember_scope(client, scope, now_u64())?;
+            super::release_awaiting_welcome(client, conversation)?;
+            client.rotate_revoked_contact_channel(engine, scope).await?;
+            Ok(Some(super::PreparedSend::Ready))
+        }
+        order::ReconcileOutcome::WaitingForWelcome { group_id }
+            if super::quiet::replaceable(client, scope, anchor, &group_id)?
+                || custodian_agent_dm_replaceable(client, scope, anchor, &group_id)? =>
+        {
+            let send = super::EstablishSend {
+                scope,
+                anchor,
+                conversation,
+                operation,
+                kind: order::EstablishKind::ReEstablish,
+            };
+            match super::recovery::replace_forgotten(client, engine, send).await {
+                Ok(()) => {
+                    super::release_awaiting_welcome(client, conversation)?;
+                    Ok(Some(super::PreparedSend::Ready))
+                }
+                Err(SdkError::NetworkingPending) => {
+                    super::enqueue(client, conversation, operation, "awaiting_welcome")?;
+                    Ok(Some(super::PreparedSend::Held { reason: "awaiting_welcome" }))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        order::ReconcileOutcome::WaitingForWelcome { group_id } => {
+            hold(client, scope, Some(&group_id), None)?;
+            super::enqueue(client, conversation, operation, "awaiting_welcome")?;
+            Ok(Some(super::PreparedSend::Held { reason: "awaiting_welcome" }))
+        }
+        order::ReconcileOutcome::NotYetAvailable => {
+            super::enqueue(client, conversation, operation, "orderer_unreachable")?;
+            Ok(Some(super::PreparedSend::Held { reason: "orderer_unreachable" }))
+        }
+        order::ReconcileOutcome::UnknownScope => Ok(None),
+    }
 }
 
 fn is_own_primary(client: &RamfluxClient) -> Result<bool, SdkError> {
@@ -528,5 +676,166 @@ mod tests {
             detail: "bad leaf".into(),
         }));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn custodian_agent_dm_reconciles_refused_request_and_settles_after_queue_drains()
+    -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+            const START: i64 = 1_797_920_000;
+            let _clock = crate::time::FixedClock::set(START);
+            let root = ramflux_test_support::TestPath::new()?
+                .child(format!("rf-bug29-req-{}", std::process::id()));
+            let (mut human, mut agent) =
+                crate::client::surface::test_support::owned_pair(&root, "owner-h1", "bot-r4")
+                    .await?;
+            let human_anchor = human.own_account_anchor()?;
+            let agent_anchor = agent.own_account_anchor()?;
+            human.establish_friend_link("link:owner-bot", &human_anchor, &agent_anchor)?;
+            agent.establish_friend_link("link:owner-bot", &agent_anchor, &human_anchor)?;
+
+            let req_record = ramflux_storage::ContactRequestRecord {
+                contact_identity_commitment: human_anchor.clone(),
+                direction: "outbound".into(),
+                request_id: "req-r4-stale".into(),
+                principal_id: "owner-h1".into(),
+                link_id: "link:owner-bot".into(),
+                state: "pending".into(),
+                request_json: serde_json::to_vec(&serde_json::json!({
+                    "nonce": "nonce-r4",
+                    "issued_at": START - 120
+                }))?,
+                expires_at: START + 86_400,
+                updated_at: START - 120,
+            };
+            agent.account_db()?.persist_contact_request(&req_record)?;
+            agent.account_db()?.persist_actor_state(
+                &format!("contact-control-refused/request/{human_anchor}"),
+                &(START + 86_400),
+            )?;
+            assert!(!agent.has_queued_outbound_request_intent(&human_anchor)?);
+            assert!(agent.reconcile_accepted_custodian_agent_peer(&human_anchor)?);
+            assert!(agent.has_queued_outbound_request_intent(&human_anchor)?);
+            let dm_conv =
+                ramflux_protocol::message::dm_scope::derive(&human_anchor, &agent_anchor)?;
+            assert!(agent.account_db()?.client_record("conversation", &dm_conv)?.is_some());
+
+            // Negative control: while request intent is still queued, traffic does not cancel it.
+            agent.settle_custodian_outbound_on_authenticated_traffic(&human_anchor)?;
+            assert_eq!(
+                agent.account_db()?.contact_request(&human_anchor, "outbound")?.map(|r| r.state),
+                Some("pending".into())
+            );
+            for key in agent.account_db()?.actor_state_keys("contact-request/send/")? {
+                agent.account_db()?.remove_actor_state(&key)?;
+            }
+            agent.settle_custodian_outbound_on_authenticated_traffic(&human_anchor)?;
+            assert_eq!(
+                agent.account_db()?.contact_request(&human_anchor, "outbound")?.map(|r| r.state),
+                Some("accepted".into())
+            );
+            human = RamfluxClient::new();
+            agent = RamfluxClient::new();
+            let _ = (human, agent);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn custodian_agent_dm_staggers_orphaned_welcome_replace_and_refuses_outsider_or_retired_agent()
+    -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+            const START: i64 = 1_797_930_000;
+            let _clock = crate::time::FixedClock::set(START);
+            let root = ramflux_test_support::TestPath::new()?
+                .child(format!("rf-bug29-mls-{}", std::process::id()));
+            let (mut human, mut agent) =
+                crate::client::surface::test_support::owned_pair(&root, "owner-h1", "bot-r4")
+                    .await?;
+            let outsider = Box::pin(crate::client::native_test_support::Fixture::with_principal(
+                "outsider-h2",
+                "outsider-dev",
+                "outsider-h2",
+            ))
+            .await?;
+            human.persist_observed_identity_directory_now(&outsider.manifest)?;
+            agent.persist_observed_identity_directory_now(&outsider.manifest)?;
+
+            let human_anchor = human.own_account_anchor()?;
+            let agent_anchor = agent.own_account_anchor()?;
+            let outsider_anchor = outsider.manifest.principal_commitment.clone();
+            let net_now = crate::custody::network_now()?;
+            let dm_scope = Scope::dm(&human_anchor, &agent_anchor)?;
+            let outsider_scope = Scope::dm(&human_anchor, &outsider_anchor)?;
+            let orphaned = [0x5a_u8; 32];
+
+            // Negative control 1: unaccepted friend_link fails verified_custodian_or_own_agent and replace.
+            assert!(!human.verified_custodian_or_own_agent(&agent_anchor, net_now)?);
+            assert!(!agent.verified_custodian_or_own_agent(&human_anchor, net_now)?);
+            hold(&agent, &dm_scope, Some(&orphaned), None)?;
+            crate::time::FixedClock::advance_to(START + 30);
+            assert!(!custodian_agent_dm_replaceable(&agent, &dm_scope, &human_anchor, &orphaned)?);
+
+            crate::time::FixedClock::advance_to(START);
+            human.establish_friend_link("link:owner-bot", &human_anchor, &agent_anchor)?;
+            agent.establish_friend_link("link:owner-bot", &agent_anchor, &human_anchor)?;
+            human.establish_friend_link("link:owner-out", &human_anchor, &outsider_anchor)?;
+            assert!(human.verified_custodian_or_own_agent(&agent_anchor, net_now)?);
+            assert!(agent.verified_custodian_or_own_agent(&human_anchor, net_now)?);
+            assert!(!human.verified_custodian_or_own_agent(&outsider_anchor, net_now)?);
+
+            hold(&agent, &dm_scope, Some(&orphaned), None)?;
+            hold(&human, &dm_scope, Some(&orphaned), None)?;
+            hold(&human, &outsider_scope, Some(&orphaned), None)?;
+
+            crate::time::FixedClock::advance_to(START + 3);
+            agent.account_db()?.expire_actor_states(WAIT_PREFIX, START + 3)?;
+            human.account_db()?.expire_actor_states(WAIT_PREFIX, START + 3)?;
+            assert!(!custodian_agent_dm_replaceable(&agent, &dm_scope, &human_anchor, &orphaned)?);
+            assert!(!custodian_agent_dm_replaceable(&human, &dm_scope, &agent_anchor, &orphaned)?);
+
+            crate::time::FixedClock::advance_to(START + 4);
+            assert!(custodian_agent_dm_replaceable(&agent, &dm_scope, &human_anchor, &orphaned)?);
+            assert!(!custodian_agent_dm_replaceable(&human, &dm_scope, &agent_anchor, &orphaned)?);
+
+            crate::time::FixedClock::advance_to(START + 6);
+            assert!(custodian_agent_dm_replaceable(&human, &dm_scope, &agent_anchor, &orphaned)?);
+
+            // Negative control 2: outsider human peer never auto-replaces.
+            crate::time::FixedClock::advance_to(START + 600);
+            assert!(!custodian_agent_dm_replaceable(
+                &human,
+                &outsider_scope,
+                &outsider_anchor,
+                &orphaned
+            )?);
+
+            // Negative control 3 (BLOCKING-3): retiring the own-agent fails closed on both sides.
+            let record_dir = human
+                .born_v3_account
+                .as_ref()
+                .ok_or("born owner")?
+                .agent_creation_store()?
+                .agent_record_dir();
+            let record_store = crate::agent_record::AgentRecordStore::at(record_dir);
+            let mut record = record_store.load(&agent_anchor)?.ok_or("agent record")?;
+            record.lifecycle = crate::agent_record::LIFECYCLE_RETIRED.into();
+            record_store.save(&mut record)?;
+            hold(&human, &dm_scope, Some(&orphaned), None)?;
+            hold(&agent, &dm_scope, Some(&orphaned), None)?;
+            crate::time::FixedClock::advance_to(START + 700);
+            let retired_now = crate::custody::network_now()?;
+            assert!(!human.verified_custodian_or_own_agent(&agent_anchor, retired_now)?);
+            assert!(!agent.verified_custodian_or_own_agent(&human_anchor, retired_now)?);
+            assert!(!custodian_agent_dm_replaceable(&human, &dm_scope, &agent_anchor, &orphaned)?);
+            assert!(!custodian_agent_dm_replaceable(&agent, &dm_scope, &human_anchor, &orphaned)?);
+
+            human = RamfluxClient::new();
+            agent = RamfluxClient::new();
+            let _ = (human, agent);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
     }
 }

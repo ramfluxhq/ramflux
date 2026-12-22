@@ -670,14 +670,38 @@ impl<E: EngineProvider> AgentHost<E> {
             })
             .unwrap_or_else(|| conversation_id.clone());
         // Update the admitted pending record; the peer observation never mints a grant.
-        bus.request("agent.approval.publish", json!({
-            "approval_id":decision_id,"conversation_id":task_conversation,"session":conversation_id,
-            "source":"prx","status":"decided","outcome":outcome,
-            "decision":human_decision.then_some(outcome),
-            "reason":error_code.is_none().then_some(reason),"error_code":error_code,
-            "decided_at":decided_at,"decider":decider,
-            "tool":safe_tool_label(tool),"preview":summary
-        }), Some(&operation)).await?;
+        if let Err(error) = bus
+            .request(
+                "agent.approval.publish",
+                json!({
+                    "approval_id":decision_id,"conversation_id":task_conversation,"session":conversation_id,
+                    "source":"prx","status":"decided","outcome":outcome,
+                    "decision":human_decision.then_some(outcome),
+                    "reason":error_code.is_none().then_some(reason),"error_code":error_code,
+                    "decided_at":decided_at,"decider":decider,
+                    "tool":safe_tool_label(tool),"preview":summary
+                }),
+                Some(&operation),
+            )
+            .await
+        {
+            match error {
+                Error::SurfaceRefused(refusal) => {
+                    // An approval that failed admission before its pending card was stored has no
+                    // admitted binding in rfd. Retire locally so permanent validation refusals do
+                    // not block subsequent turns in a reconnect loop.
+                    eprintln!(
+                        "agent host retired unadmitted or refused approval outcome ({decision_id}): {refusal:?}"
+                    );
+                    self.state.last_refusal = Some(crate::OutputRefusal {
+                        conversation_id: conversation_id.clone(),
+                        surface_id: None,
+                        reason: refusal,
+                    });
+                }
+                error => return Err(error),
+            }
+        }
         self.retire_approval_outcome(bus, event).await
     }
 

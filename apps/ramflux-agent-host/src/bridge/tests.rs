@@ -1562,3 +1562,294 @@ fn group_turn_approval_accepts_custodian_dm_decision_and_rejects_non_custodian_o
     );
     Ok(())
 }
+
+struct StaleCardTestBus {
+    publish_mode: crate::Result<Value>,
+    publish_calls: Vec<Value>,
+    submitted_replies: Vec<Value>,
+}
+
+impl crate::AgentBus for StaleCardTestBus {
+    fn request(
+        &mut self,
+        method: &str,
+        body: Value,
+        _operation: Option<&str>,
+    ) -> impl std::future::Future<Output = crate::Result<Value>> {
+        let out = match method {
+            "agent.approval.publish" => {
+                self.publish_calls.push(body);
+                match &self.publish_mode {
+                    Ok(v) => Ok(v.clone()),
+                    Err(Error::Bus) => Err(Error::Bus),
+                    Err(Error::SurfaceRefused(code)) => Err(Error::SurfaceRefused(*code)),
+                    Err(_) => Err(Error::State),
+                }
+            }
+            "message.receive" => Ok(json!({})),
+            "account.status" => Ok(json!({
+                "principal_id": "agent-principal",
+                "client_mode": "headless_ai",
+                "local_device_authorized": true
+            })),
+            "device.list" => Ok(json!({
+                "principal_id": "agent-principal",
+                "local_device_id": "agent-device",
+                "devices": [{"device_id": "agent-device"}]
+            })),
+            "identity.directory" => Ok(json!({
+                "identities": [
+                    {
+                        "principal_id": "agent-principal",
+                        "contact_identity_commitment": "agent-anchor",
+                        "is_self": true,
+                        "kind": "headless_ai"
+                    },
+                    {
+                        "principal_id": "human-principal",
+                        "contact_identity_commitment": "human-anchor",
+                        "kind": "human",
+                        "safety_state": "verified",
+                        "devices": [{"device_id": "human-device", "target_delivery_id": "human-target"}]
+                    }
+                ],
+                "next_cursor": null
+            })),
+            "conversation.directory" => Ok(json!({
+                "conversations": [{
+                    "id": "dm:agent-anchor:human-anchor",
+                    "kind": "direct",
+                    "group_id": null,
+                    "participants": ["agent-principal", "human-principal"]
+                }],
+                "next_cursor": null
+            })),
+            "message.read" => Ok(json!({
+                "schema": ramflux_sdk::typed_read_model::READ_MODEL_SCHEMA,
+                "snapshot_sequence": 42,
+                "message": {
+                    "id": body["message_id"],
+                    "conversation_id": body["conversation_id"],
+                    "hlc_ms": 1_500_u64,
+                    "revision": 1_u64,
+                    "is_own": false,
+                    "state": "content",
+                    "kind": "message",
+                    "text": "hello after self-heal",
+                    "author": {
+                        "account_anchor": "human-anchor",
+                        "device_id": "human-device",
+                        "device_epoch": 1
+                    },
+                    "content": {"message": {"text": "hello after self-heal"}}
+                }
+            })),
+            "attachment.limits" => Ok(json!({
+                "max_file_bytes": 1_048_576_u64,
+                "max_files": 4_u64
+            })),
+            "message.submit" => {
+                self.submitted_replies.push(body);
+                Ok(json!({"accepted": true}))
+            }
+            _ => Err(Error::Unauthorized),
+        };
+        std::future::ready(out)
+    }
+
+    async fn next_event(&mut self) -> crate::Result<ramflux_sdk::LocalBusFrame> {
+        std::future::pending().await
+    }
+}
+
+fn seed_dirty_cancelled_bridge_state(
+    state_path: &std::path::Path,
+    group_id: &str,
+    stale_id: &str,
+) -> TestResult {
+    let engine_json = json!({
+        "schema": "ramflux.agent.bridge.v1",
+        "account": "agent",
+        "turns": {},
+        "files": {},
+        "next_input": 1,
+        "approvals": {
+            "pending": {},
+            "next": 1,
+            "cancellations": {},
+            "cards": {
+                stale_id: {
+                    "conversation": group_id,
+                    "turn": "m.old_post",
+                    "message": "old_post",
+                    "tool": "shell.exec",
+                    "ordinal": 1,
+                    "chosen": null,
+                    "resolution": {
+                        "outcome": "cancelled",
+                        "reason": "cancelled",
+                        "error_code": "cancelled",
+                        "decided_at": 1_700_000_000_000_u64,
+                        "ready": true
+                    },
+                    "announced": false
+                }
+            }
+        },
+        "lifecycle": [],
+        "next_lifecycle": 0,
+        "receipts": [],
+        "terminal_requests": [],
+        "progress": [],
+        "outbound": [],
+        "next_progress": 0,
+        "task_version": {},
+        "open_tools": {},
+        "stop_notices": [],
+        "retired": {}
+    });
+    let seed_store = CheckpointStore::new(state_path.to_path_buf())?;
+    seed_store.save_combined(
+        &Checkpoint {
+            account_id: "agent".into(),
+            principal_id: "agent-principal".into(),
+            device_id: "agent-device".into(),
+            cursor: Some(10),
+            ..Checkpoint::default()
+        },
+        engine_json,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn cancelling_unannounced_approval_suppresses_spurious_resolved_event() -> TestResult {
+    let (_dir, initial_store) = store()?;
+    let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let journal = setup_group_approval_journal(initial_store, group_id, "dec_prevent_1")?;
+    journal.cancel_approval((group_id, "post1", "dec_prevent_1"))?;
+    journal.update(|state| {
+        state.approvals.terminal(group_id, "m.post1", "cancelled")?;
+        state.approvals.release_outcomes();
+        Ok(())
+    })?;
+    assert!(
+        journal.snapshot()?.events().is_empty(),
+        "unannounced approval cancelled before pending publish must not emit ApprovalResolved"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_unadmitted_cancelled_card_self_heals_on_startup_without_starving_turns()
+-> TestResult {
+    let (dir, initial_store) = store()?;
+    drop(initial_store);
+    let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let stale_id = "21fd4c88-c161-4636-96b3-dc9aaafa14b2";
+
+    // Persisted dirty bridge-state.json reproduction (announced: false + outcome: cancelled, ready: true).
+    let state_path = dir.path().join("dirty-bridge-state.json");
+    std::fs::create_dir(dir.path().join("prx-ws-2"))?;
+    seed_dirty_cancelled_bridge_state(&state_path, group_id, stale_id)?;
+
+    let bridge_sock = dir.path().join("bridge-heal.sock");
+    let listener = UnixListener::bind(&bridge_sock)?;
+    std::fs::set_permissions(&bridge_sock, std::fs::Permissions::from_mode(0o600))?;
+    let bridge_cfg = BridgeConfig {
+        sync: None,
+        socket: bridge_sock.clone(),
+        workspace_dir: dir.path().join("prx-ws-2"),
+        authorization: BridgeAuthorization::Supervised,
+    };
+    let host_cfg = crate::Config {
+        socket: dir.path().join("rfd.sock"),
+        state_file: state_path.clone(),
+        account_id: "agent".into(),
+        rules: Vec::new(),
+        engine: Some(crate::EngineConfig::Bridge { bridge: bridge_cfg.clone() }),
+        poll_interval_ms: 250,
+        max_pending_turns: 8,
+    };
+    let engine = BridgeEngine::new(&bridge_cfg, "agent")?;
+    let mut host = crate::AgentHost::new(host_cfg, engine)?;
+    host.engine.configure_authorization(&ramflux_protocol::message::AgentRecord {
+        lifecycle: "U".into(),
+        config: Some(ramflux_protocol::message::AgentConfigData {
+            autonomy: "supervised".into(),
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+
+    // Negative control: transient transport failure (Error::Bus) MUST propagate so real outcomes
+    // are not silently dropped during a temporary local-bus socket disconnect.
+    let mut transient_bus = StaleCardTestBus {
+        publish_mode: Err(Error::Bus),
+        publish_calls: Vec::new(),
+        submitted_replies: Vec::new(),
+    };
+    let transient_err = host
+        .poll(&mut transient_bus, 1_000)
+        .await
+        .err()
+        .ok_or("transient bus error must not be swallowed")?;
+    assert!(matches!(transient_err, Error::Bus));
+    assert_eq!(transient_bus.publish_calls.len(), 1);
+
+    // Positive control: rfd ValidationFailed ("bridge outcome has no admitted binding") surfaces
+    // as Error::SurfaceRefused(NotPermitted); poll retires the stale card in one pass.
+    let mut refusal_bus = StaleCardTestBus {
+        publish_mode: Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotPermitted)),
+        publish_calls: Vec::new(),
+        submitted_replies: Vec::new(),
+    };
+    host.poll(&mut refusal_bus, 1_001).await?;
+    assert_eq!(refusal_bus.publish_calls.len(), 1);
+    assert_eq!(
+        host.checkpoint().last_refusal.as_ref().map(|r| r.reason),
+        Some(ramflux_sdk::SurfaceRefusalCode::NotPermitted)
+    );
+
+    // Second poll makes zero publish retries: the stale card is permanently retired.
+    host.poll(&mut refusal_bus, 1_002).await?;
+    assert_eq!(
+        refusal_bus.publish_calls.len(),
+        1,
+        "retired unadmitted card must never retry agent.approval.publish"
+    );
+
+    // Subsequent @Agent message enters a PRX turn normally and is pruned from persisted cards.
+    let mut event = ramflux_sdk::LocalBusFrame::request(
+        "evt-11",
+        Some("agent".into()),
+        "stream",
+        "message.received",
+        json!({
+            "message": {
+                "conversation_id": "dm:agent-anchor:human-anchor",
+                "message_id": "msg-after-heal",
+                "sender_id": "human-principal"
+            }
+        }),
+    );
+    event.kind = ramflux_sdk::LocalBusFrameKind::Event;
+    event.seq = Some(11);
+    host.apply(&mut refusal_bus, event, 2_000).await?;
+    let persisted = host.checkpoint().engine.as_ref().ok_or("missing persisted engine state")?;
+    assert_eq!(
+        persisted["approvals"]["cards"],
+        json!({}),
+        "stale retired card must be pruned from persisted bridge-state.json once a new turn updates journal"
+    );
+    assert_eq!(
+        persisted["turns"].as_object().map(serde_json::Map::len),
+        Some(1),
+        "new turn must stage normally after stale card self-heal"
+    );
+
+    host.engine.shutdown().await;
+    drop(listener);
+    Ok(())
+}

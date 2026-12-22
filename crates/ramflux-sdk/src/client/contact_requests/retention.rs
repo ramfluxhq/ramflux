@@ -205,7 +205,7 @@ impl RamfluxClient {
         }
         Ok(())
     }
-    pub(super) fn record_outbound_contact_state(
+    pub(in crate::client) fn record_outbound_contact_state(
         &self,
         root: &str,
         state: &str,
