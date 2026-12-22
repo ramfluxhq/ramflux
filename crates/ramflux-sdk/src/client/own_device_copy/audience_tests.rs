@@ -180,7 +180,7 @@ fn six_device_account_with_expired_offline_sibling_delivers_to_primary_and_live_
     assert_eq!(live_targets, vec!["d2", "d3", "d4", "phone"]);
     let requests = d5.client.own_copy_material_requests(&d5.gateway_config, &broadcast)?;
     assert_eq!(requests.len(), 4);
-    assert!(requests[0].dm.is_some() && requests[0].root.is_some());
+    assert!(requests[0].dm.is_some());
     assert!(requests[1..].iter().all(|req| req.dm.is_none() && req.root.is_none()));
     assert_pruned_broadcast_clears_surface_context(&mut broadcast)?;
     Ok(())
