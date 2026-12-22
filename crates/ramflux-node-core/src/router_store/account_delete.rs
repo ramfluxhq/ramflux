@@ -188,6 +188,59 @@ fn error(source: impl std::fmt::Display) -> NodeCoreError {
     NodeCoreError::Redb(source.to_string())
 }
 
+/// Decode an internal `redb` JSON row that carries `#[serde(default)]` rolling-upgrade fields
+/// while still enforcing byte cap, nesting depth `<= 16`, strict I-JSON, and `deny_unknown_fields`,
+/// returning both the typed value and the original parsed JSON value for exact wire-subtree checks.
+fn decode_stored_json_row<T: for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(T, serde_json::Value), NodeCoreError> {
+    if bytes.len() > limit {
+        return Err(error("stored custody row byte budget exceeded"));
+    }
+    let mut depth = 0_u32;
+    let mut quoted = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > 16 {
+                        return Err(error("stored custody row nesting exceeds 16"));
+                    }
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    let raw: serde_json::Value = ramflux_protocol::parse_i_json(bytes).map_err(error)?;
+    let typed: T = serde_json::from_value(raw.clone()).map_err(error)?;
+    Ok((typed, raw))
+}
+
+fn require_exact_wire_subtree<T: Serialize>(
+    raw: &serde_json::Value,
+    field: &str,
+    typed: &T,
+) -> Result<(), NodeCoreError> {
+    let expected = serde_json::to_value(typed).map_err(error)?;
+    if raw.get(field) != Some(&expected) {
+        return Err(error("custody wire fields must be explicit and exact"));
+    }
+    Ok(())
+}
+
 pub(crate) fn decode_stored_custody_account(
     bytes: &[u8],
 ) -> Result<StoredCustodyAccount, NodeCoreError> {
@@ -195,13 +248,14 @@ pub(crate) fn decode_stored_custody_account(
         return Err(NodeCoreError::Capacity { resource: "custody account authority bytes" });
     }
     if bytes.len() <= MAX_TOMBSTONE_BYTES
-        && let Ok(tombstone) = ramflux_protocol::custody::decode::<DeletedAccountTombstoneV1>(
-            bytes,
-            MAX_TOMBSTONE_BYTES,
-        )
+        && let Ok((tombstone, raw)) =
+            decode_stored_json_row::<DeletedAccountTombstoneV1>(bytes, MAX_TOMBSTONE_BYTES)
         && tombstone.schema == DELETED_ACCOUNT_TOMBSTONE_SCHEMA
         && tombstone.version == 1
     {
+        if let Some(receipt) = &tombstone.receipt {
+            require_exact_wire_subtree(&raw, "receipt", receipt)?;
+        }
         return Ok(StoredCustodyAccount::Deleted(Box::new(tombstone)));
     }
     let state: CustodyAccountState =
@@ -642,9 +696,12 @@ impl RouterRedbStore {
         let mut due = Vec::new();
         for item in table.iter().map_err(error)? {
             let (_, value) = item.map_err(error)?;
-            let entry: AccountDeleteOutboxEntryV1 =
-                ramflux_protocol::custody::decode(value.value(), MAX_OUTBOX_ROW_BYTES)
-                    .map_err(error)?;
+            let (entry, raw): (AccountDeleteOutboxEntryV1, _) =
+                decode_stored_json_row(value.value(), MAX_OUTBOX_ROW_BYTES)?;
+            require_exact_wire_subtree(&raw, "authorization", &entry.authorization)?;
+            if let Some(central) = &entry.central_username_receipt {
+                require_exact_wire_subtree(&raw, "central_username_receipt", central)?;
+            }
             if entry.next_retry_at <= now {
                 due.push(entry);
                 if due.len() >= limit {
@@ -712,5 +769,147 @@ impl RouterRedbStore {
         write_txn.commit().map_err(error)?;
 
         Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ramflux_crypto::custody::{
+        GenesisInput, MasterKey, RecoveryPhrase, SelfSigningKey, create_genesis,
+        sign_account_delete_with_self_signing,
+    };
+    use ramflux_protocol::custody::{AccountDeleteAuthorityKind, AccountDeleteAuthorizationBodyV1};
+    use zeroize::Zeroizing;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn sample_outbox_entry(now: u64) -> TestResult<AccountDeleteOutboxEntryV1> {
+        let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[0x41; 32])?)?;
+        let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([0x42; 32]));
+        let branch =
+            ramflux_crypto::create_custody_device_branch("del-alice", "phone", 1, [0x43; 32]);
+        let agreement = ramflux_crypto::X25519KeyPair::from_seed([0x44; 32]);
+        let record = create_genesis(
+            &master,
+            &primary,
+            &branch,
+            &agreement,
+            GenesisInput {
+                principal_kind: ramflux_protocol::PrincipalKind::Human,
+                display_name: "Alice".into(),
+                issued_at: now,
+                master_cert_id: ramflux_protocol::encode_base64url([0x45; 32]),
+                branch_cert_id: ramflux_protocol::encode_base64url([0x46; 32]),
+                external_human_primary: None,
+            },
+        )?;
+        let anchor = record.body.account_anchor.clone();
+        let body = AccountDeleteAuthorizationBodyV1 {
+            operation_id: ramflux_protocol::encode_base64url([0x47; 32]),
+            account_anchor: anchor.clone(),
+            anchor_version: 2,
+            home_node_id: "vd2".into(),
+            home_node_public_key: ramflux_protocol::encode_base64url([0x48; 32]),
+            issuer_device_ref: DeviceRef {
+                account_anchor: anchor.clone(),
+                device_id: "phone".into(),
+                device_epoch: 1,
+            },
+            device_set_epoch: record.body.device_set_epoch,
+            custody_record_hash: ramflux_protocol::custody::object_hash(&record)?,
+            authority_kind: AccountDeleteAuthorityKind::SelfSigning,
+            release_username: true,
+            retire_owned_agents: true,
+            issued_at: now,
+            expires_at: now + 300,
+        };
+        let authorization = sign_account_delete_with_self_signing(
+            &primary,
+            &branch,
+            body,
+            ramflux_protocol::custody::Publication { record, compacted_ids: None },
+        )?;
+        Ok(AccountDeleteOutboxEntryV1 {
+            account_anchor: anchor,
+            operation_id: authorization.body.operation_id.clone(),
+            authorization,
+            tombstone_committed_at: now,
+            revoked_device_count: 1,
+            retired_agent_anchors: Vec::new(),
+            purged_push_route_count: 0,
+            history: None,
+            reach: None,
+            routes: Vec::new(),
+            need_username: true,
+            need_push: false,
+            need_notify_purge: false,
+            central_username_receipt: None,
+            attempts: 0,
+            next_retry_at: now,
+        })
+    }
+
+    #[test]
+    fn due_account_delete_outbox_decodes_rolling_upgrade_default_omitted_rows_and_rejects_unknown()
+    -> TestResult {
+        let now = 1_797_900_000;
+        let path = ramflux_test_support::TestPath::new()
+            .expect("test: fixture dir")
+            .child("outbox-default-roundtrip.redb");
+        let store = RouterRedbStore::open_without_wal(&path)?;
+        let entry = sample_outbox_entry(now)?;
+        let mut raw = serde_json::to_value(&entry)?;
+        let obj = raw.as_object_mut().ok_or("outbox object")?;
+        // Simulate a row persisted by an earlier release before `need_notify_purge`,
+        // `retired_agent_anchors`, and `routes` existed on `AccountDeleteOutboxEntryV1`.
+        obj.remove("need_notify_purge");
+        obj.remove("retired_agent_anchors");
+        obj.remove("routes");
+        {
+            let tx = store.begin_write()?;
+            tx.open_table(ACCOUNT_DELETE_OUTBOX_TABLE)?
+                .insert(entry.account_anchor.as_str(), serde_json::to_vec(&raw)?.as_slice())?;
+            tx.commit()?;
+        }
+        let due = store.due_account_delete_outbox(now, 8)?;
+        assert_eq!(due.len(), 1);
+        assert!(!due[0].need_notify_purge);
+        assert!(due[0].retired_agent_anchors.is_empty());
+        assert!(due[0].routes.is_empty());
+
+        // Negative control 1: unknown top-level field must fail closed (`deny_unknown_fields`).
+        let mut with_unknown = raw.clone();
+        with_unknown
+            .as_object_mut()
+            .ok_or("object")?
+            .insert("unexpected_field".into(), serde_json::json!(true));
+        {
+            let tx = store.begin_write()?;
+            tx.open_table(ACCOUNT_DELETE_OUTBOX_TABLE)?.insert(
+                entry.account_anchor.as_str(),
+                serde_json::to_vec(&with_unknown)?.as_slice(),
+            )?;
+            tx.commit()?;
+        }
+        assert!(store.due_account_delete_outbox(now, 8).is_err());
+
+        // Negative control 2: omitting `compacted_ids: null` inside embedded `authorization`
+        // must fail closed under strict `custody::decode` verification.
+        let mut partial_auth = raw;
+        partial_auth["authorization"]["custody_publication"]
+            .as_object_mut()
+            .ok_or("publication object")?
+            .remove("compacted_ids");
+        {
+            let tx = store.begin_write()?;
+            tx.open_table(ACCOUNT_DELETE_OUTBOX_TABLE)?.insert(
+                entry.account_anchor.as_str(),
+                serde_json::to_vec(&partial_auth)?.as_slice(),
+            )?;
+            tx.commit()?;
+        }
+        assert!(store.due_account_delete_outbox(now, 8).is_err());
+        Ok(())
     }
 }

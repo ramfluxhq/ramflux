@@ -200,3 +200,99 @@ fn assert_pruned_broadcast_clears_surface_context(draft: &mut OwnCopyDraft) -> T
     assert!(draft.packet.context_delivery.is_none());
     Ok(())
 }
+
+#[test]
+fn newly_paired_source_without_prekey_and_lagged_manifest_return_inbound_pending() -> TestResult {
+    const START: i64 = 1_797_910_000;
+    let _clock = crate::time::FixedClock::set(START);
+    let mut phone = native_person("seven-dev-owner", "phone")?;
+    let pre_h4_manifest = manifest_of(&phone)?;
+    let _d1 = native_sibling(&mut phone, "seven-dev-d1", "d1")?;
+    let _d2 = native_sibling(&mut phone, "seven-dev-d2", "d2")?;
+    let _d3 = native_sibling(&mut phone, "seven-dev-d3", "d3")?;
+    let _d4 = native_sibling(&mut phone, "seven-dev-d4", "d4")?;
+    let _d5 = native_sibling(&mut phone, "seven-dev-d5", "d5")?;
+    let h4 = native_sibling(&mut phone, "seven-dev-h4", "h4")?;
+    let latest = manifest_of(&phone)?;
+    assert_eq!(latest.devices.len(), 7);
+    h4.client.persist_observed_identity_directory_now(&latest)?;
+
+    // Positive 1: right after unlock, before h4 uploads its first prekey bundle, `/mvp1/device-manifest`
+    // omits h4 from `manifest.devices`. `prepare_own_copy_draft_for` returns `InboundPending` (DEBUG),
+    // not `InboundRejected` (WARN ValidationFailed).
+    let mut prekey_lagged = latest.clone();
+    prekey_lagged.devices.retain(|entry| entry.device_id != "h4");
+    let input = OwnMessageInput {
+        payload_kind: OwnPayloadKind::Control,
+        id: "label-h4",
+        created_at: START,
+        conversation: "own-device-labels",
+        body: b"label",
+    };
+    let outcome = h4.client.prepare_own_copy_draft_for(
+        &h4.gateway_config,
+        input,
+        prekey_lagged.clone(),
+        START + 3600,
+        None,
+    );
+    assert!(
+        matches!(outcome, Err(SdkError::InboundPending(_))),
+        "active own source missing only from prekey directory must defer as InboundPending"
+    );
+
+    // Positive 2: an in-flight `/mvp1/device-manifest` GET returning an older epoch right after
+    // `phone` enrolled siblings maps `custody epoch rollback` to `InboundPending`.
+    let root = phone.client.own_account_anchor()?;
+    let lagged = crate::bus::own_device_copy::background::accept_own_copy_manifest(
+        &phone,
+        pre_h4_manifest,
+        &root,
+    );
+    assert!(
+        matches!(lagged, Err(SdkError::InboundPending(_))),
+        "stale own manifest rollback against higher local authority must defer as InboundPending"
+    );
+
+    // Negative control: a genuinely revoked source device must still fail closed (`require_native_operation`),
+    // never returning `InboundPending`.
+    let material = phone.client.native_bus_fixture.as_ref().ok_or("phone fixture")?;
+    let native = (**material.manifest.custody.as_ref().ok_or("phone custody")?).clone();
+    let primary = material.vault.primary_for_public_key(
+        &native.publication.record.body.master_certificate.body.self_signing_public_key,
+    )?;
+    let verified = ramflux_crypto::custody::verify_record(
+        &native.publication.record,
+        u64::try_from(START)?,
+        None,
+        None,
+    )?;
+    let revoked_record = primary.revoke_device(&verified, "h4", u64::try_from(START + 1)?)?;
+    crate::time::FixedClock::advance_to(START + 1);
+    let h4_fix = h4.client.native_bus_fixture.as_ref().ok_or("h4 fixture")?;
+    let account_id = h4.client.account_db()?.local_account_id.clone();
+    crate::custody::accept_publication(
+        &h4_fix.root.0,
+        &account_id,
+        &ramflux_protocol::custody::CustodyAuthority {
+            publication: ramflux_protocol::custody::Publication {
+                record: revoked_record,
+                compacted_ids: None,
+            },
+            custodian_publication: None,
+        },
+        u64::try_from(START + 1)?,
+    )?;
+    let revoked_outcome = h4.client.prepare_own_copy_draft_for(
+        &h4.gateway_config,
+        input,
+        prekey_lagged,
+        START + 3600,
+        None,
+    );
+    assert!(
+        revoked_outcome.is_err() && !matches!(revoked_outcome, Err(SdkError::InboundPending(_))),
+        "revoked source device must fail closed, never InboundPending"
+    );
+    Ok(())
+}

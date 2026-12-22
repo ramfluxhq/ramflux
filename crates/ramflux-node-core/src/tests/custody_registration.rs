@@ -656,3 +656,132 @@ fn forwarded_evidence_with_newer_revocation_or_fork_floor_persists_floor_and_ref
     std::fs::remove_file(b_path)?;
     Ok(())
 }
+
+fn eight_device_born_pq_publication(
+    principal: &str,
+    seed: u8,
+    now: u64,
+) -> TestResult<(crate::CustodyPublication, ramflux_crypto::DeviceBranch)> {
+    let (mut publication, _) = native_with_message_layer(principal, seed, now)?;
+    let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
+    let primary_branch =
+        ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
+    let template = publication
+        .record
+        .body
+        .devices
+        .first()
+        .and_then(|d| d.branch_certificate.as_ref())
+        .ok_or("primary branch cert")?
+        .body
+        .clone();
+    for idx in 1..ramflux_protocol::custody::MAX_ACTIVE_DEVICES {
+        let dev_seed = seed.wrapping_add(10).wrapping_add(u8::try_from(idx)?);
+        let device_id = format!("sibling-{idx}");
+        let branch =
+            ramflux_crypto::create_custody_device_branch(principal, &device_id, 1, [dev_seed; 32]);
+        let agreement = ramflux_crypto::X25519KeyPair::from_seed([dev_seed.wrapping_add(40); 32]);
+        let mut cert_body = template.clone();
+        cert_body.device_id = device_id;
+        cert_body.device_epoch = 1;
+        cert_body.branch_signing_public_key = branch.public_key_base64url();
+        cert_body.agreement_identity_public_key =
+            ramflux_protocol::encode_base64url(agreement.public_key().to_bytes());
+        cert_body.capabilities =
+            vec!["group".into(), "message".into(), "register".into(), "sync".into()];
+        cert_body.cert_id = ramflux_protocol::encode_base64url([dev_seed.wrapping_add(80); 32]);
+        let certified = primary.certify_branch(cert_body)?;
+        let layer = ramflux_crypto::custody::sign_enrollment_layer(&branch, &certified.body)?;
+        let verified =
+            ramflux_crypto::custody::verify_record(&publication.record, now, None, None)?;
+        publication.record = primary.enroll_device(&verified, certified, layer, now)?;
+    }
+    Ok((publication, primary_branch))
+}
+
+#[test]
+fn eight_device_born_pq_registered_envelope_passes_entry_bound_and_resume_page() -> TestResult {
+    let now = crate::now_unix_seconds();
+    let (publication, branch) = eight_device_born_pq_publication("eight-dev-alice", 70, now)?;
+    assert_eq!(publication.record.body.devices.len(), 8);
+    let path = temp_store_path("eight-device-born-pq-entry-bound")?;
+    let store = RouterRedbStore::open_without_wal(&path)?;
+    let router = RouterCore::new();
+    store.bootstrap_router(&router)?;
+    router.publish_custody_record(&publication, now, &store)?;
+
+    let anchor = publication.record.body.account_anchor.clone();
+    let target = ramflux_protocol::qualified_device_id(&anchor, "sibling-7")?;
+    let sidecar = serde_json::to_vec(&serde_json::json!({
+        "schema": "ramflux.sdk.dm_x3dh_envelope.v2",
+        "version": 2,
+        "x3dh": null,
+        "ciphertext": { "ciphertext": [], "canonical_header_bytes": [] }
+    }))?;
+    // 192 KiB compact payload matches a 7/8-device Born-PQ SelfGroup MLS Welcome frame.
+    let compact = ramflux_protocol::message::outer::encode_compact_cryptobox(
+        &vec![0x5a_u8; 192 * 1024],
+        &sidecar,
+    )?;
+    let encrypted_payload = ramflux_protocol::encode_base64url(&compact);
+    let payload_hash = ramflux_crypto::blake3_256_base64url(
+        ramflux_protocol::domain::ENVELOPE,
+        encrypted_payload.as_bytes(),
+    );
+    let mut welcome_env =
+        envelope("eight-dev-welcome", &target, ramflux_protocol::DeliveryClass::Message);
+    welcome_env.schema = ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.to_owned();
+    welcome_env.version = 2;
+    welcome_env.domain = ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.to_owned();
+    welcome_env.source_principal_id = branch.principal_id.clone();
+    welcome_env.source_device_id = branch.device_id.clone();
+    welcome_env.created_at = i64::try_from(now)?;
+    welcome_env.encrypted_payload = encrypted_payload;
+    welcome_env.payload_hash = payload_hash;
+    welcome_env.delivery_mode = Some("durable".into());
+    welcome_env.collapse_tag = Some(ramflux_protocol::encode_base64url([0x11_u8; 32]));
+    welcome_env.report_commitment = Some(ramflux_protocol::encode_base64url([0x22_u8; 32]));
+    welcome_env.ext.ext.insert("source_root_commitment".into(), serde_json::json!(anchor));
+    welcome_env.signed.signature =
+        ramflux_crypto::sign_protocol_object_with_device_branch(&branch, &welcome_env)?;
+
+    let source = router.authenticated_envelope_source_durable(&welcome_env, &store)?;
+    router.refresh_registered_envelope_authority(&mut welcome_env)?;
+    let sizes =
+        ramflux_protocol::message::outer::IngressSizes::measure_wire(&welcome_env, 0, &[], &[])?;
+    assert!(
+        sizes.outer_metadata_bytes > 64 * 1024,
+        "8-device Born-PQ source_device_authority must exceed the retired 64 KiB cap: {}",
+        sizes.outer_metadata_bytes
+    );
+    assert!(
+        sizes.outer_metadata_bytes <= ramflux_protocol::message::outer::MAX_OUTER_METADATA_BYTES
+    );
+    crate::check_entry_bound(&welcome_env)?;
+
+    let outcome = router.submit_envelope_at(&source, welcome_env.clone(), i64::try_from(now)?);
+    assert!(
+        matches!(outcome, crate::RouterSubmitOutcome::OfflineQueued(_)),
+        "8-device Born-PQ Welcome envelope must be admitted, got {outcome:?}"
+    );
+    let page = router.resume_page(&target, 0, 16, i64::try_from(now)?)?;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.oversize_next, None);
+
+    // Negative control: exceeding MAX_OUTER_METADATA_BYTES by 1+ bytes must still fail closed.
+    let mut over = welcome_env;
+    let pad_len = ramflux_protocol::message::outer::MAX_OUTER_METADATA_BYTES
+        .saturating_sub(sizes.outer_metadata_bytes)
+        .saturating_add(16);
+    over.ext.ext.insert("pad".into(), serde_json::Value::String("p".repeat(pad_len)));
+    assert!(matches!(crate::check_entry_bound(&over), Err(NodeCoreError::PayloadTooLarge)));
+    assert!(matches!(
+        router.submit_envelope_at(&source, over, i64::try_from(now)?),
+        crate::RouterSubmitOutcome::RejectedSecurity { ref reason, .. }
+            if reason == "payload_too_large"
+    ));
+
+    drop((router, store));
+    std::fs::remove_file(path)?;
+    Ok(())
+}

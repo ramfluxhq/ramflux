@@ -399,14 +399,18 @@ impl AccountRuntime {
     }
 
     async fn apply_connection_work_inner(&mut self, work: AccountWork) -> Result<bool, SdkError> {
-        // A directory attempt awaits one queued command between commits. That
-        // retry cannot hold the account borrow the other arms use.
+        // A directory or post-unlock MLS attempt awaits queued commands between steps. That
+        // yield cannot hold the account borrow the other arms use.
         let work = match work {
             AccountWork::GroupPoll { generation, notices, foreground, reply } => {
                 return Ok(self.apply_group_poll(generation, notices, foreground, reply).await);
             }
             AccountWork::Directory(work) => {
                 self.apply_directory_pausing(*work).await?;
+                return Ok(false);
+            }
+            AccountWork::EnsureDm { generation, anchor: None, reply, .. } => {
+                self.apply_mls_unlock_pausing(generation, reply).await?;
                 return Ok(false);
             }
             AccountWork::RemoteDeleted => return self.finish_remote_deleted().await,
@@ -474,14 +478,7 @@ impl AccountRuntime {
             }
             AccountWork::Metadata { metadata } => apply_metadata(account, &handle, *metadata),
             AccountWork::Prepare { generation, deadline, reply } => {
-                if reply.is_closed()
-                    || generation != handle.generation()
-                    || Instant::now() >= deadline
-                {
-                    return Ok(false);
-                }
-                let result = prepare_account_connection(account, deadline).await;
-                let _ = reply.send(result);
+                Self::apply_prepare_work(account, &handle, generation, deadline, reply).await;
             }
             AccountWork::Connected { metadata, reply } => {
                 account.branch_lease.wake();
@@ -543,6 +540,134 @@ impl AccountRuntime {
         }
         let _ = reply.send(());
         current
+    }
+
+    async fn apply_prepare_work(
+        account: &mut LocalBusAccountState,
+        handle: &crate::bus::connection_manager::ConnectionHandle,
+        generation: u64,
+        deadline: Instant,
+        reply: tokio::sync::oneshot::Sender<Result<SessionMetadata, SdkError>>,
+    ) {
+        if reply.is_closed() || generation != handle.generation() || Instant::now() >= deadline {
+            return;
+        }
+        let result = prepare_account_connection(account, deadline).await;
+        let _ = reply.send(result);
+    }
+
+    fn live_unlock_account(
+        &mut self,
+        generation: u64,
+        closed: bool,
+    ) -> Option<&mut LocalBusAccountState> {
+        if closed {
+            return None;
+        }
+        self.state.accounts.get_mut(&self.id).filter(|account| {
+            account.connection.as_ref().is_some_and(|handle| handle.generation() == generation)
+        })
+    }
+
+    async fn yield_unlock_commands(&mut self) -> Result<(), SdkError> {
+        tokio::task::yield_now().await;
+        self.service_waiting_commands().await
+    }
+
+    async fn apply_mls_unlock_pausing(
+        &mut self,
+        generation: u64,
+        reply: tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    ) -> Result<(), SdkError> {
+        use crate::bus::dispatch::conversation_security::unlock;
+        let Some(daily) = ({
+            let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
+                return Ok(());
+            };
+            match unlock::prepare_step(account) {
+                Ok(true) => Some(unlock::is_daily_due(account)),
+                Ok(false) => {
+                    let _ = reply.send(Ok(()));
+                    return Ok(());
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return Ok(());
+                }
+            }
+        }) else {
+            return Ok(());
+        };
+        self.yield_unlock_commands().await?;
+        let outcome = self.run_mls_unlock_steps(generation, daily, &reply).await?;
+        if let Some(result) = outcome {
+            let _ = reply.send(result);
+        }
+        Ok(())
+    }
+
+    async fn run_mls_unlock_steps(
+        &mut self,
+        generation: u64,
+        daily: bool,
+        reply: &tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    ) -> Result<Option<Result<(), SdkError>>, SdkError> {
+        use crate::bus::dispatch::conversation_security::unlock;
+        let plan_step = {
+            let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
+                return Ok(None);
+            };
+            unlock::plan_top_up_step(account).await
+        };
+        let mut plan = match plan_step {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(Some(Ok(()))),
+            Err(error) => return Ok(Some(Err(error))),
+        };
+        self.yield_unlock_commands().await?;
+        for _ in 0..=crate::mls::key_packages::TOP_UP_MAX_FRAMES {
+            if plan.is_empty() {
+                break;
+            }
+            let step = {
+                let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
+                    return Ok(None);
+                };
+                unlock::publish_top_up_chunk_step(account, &mut plan).await
+            };
+            let more = match step {
+                Ok(Some(more)) => more,
+                Ok(None) => return Ok(Some(Ok(()))),
+                Err(error) => return Ok(Some(Err(error))),
+            };
+            self.yield_unlock_commands().await?;
+            if !more {
+                break;
+            }
+        }
+        for stage in 0..4_u8 {
+            let step = {
+                let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
+                    return Ok(None);
+                };
+                match stage {
+                    0 => unlock::recover_marked_step(account).await,
+                    1 => unlock::self_group_step(account).await,
+                    2 => unlock::resume_and_drain_welcomes_step(account).await,
+                    _ => unlock::tick_scopes_step(account, daily).await,
+                }
+            };
+            match step {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => return Ok(Some(Err(error))),
+            }
+            self.yield_unlock_commands().await?;
+        }
+        let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
+            return Ok(None);
+        };
+        Ok(Some(unlock::drain_pending_step(account).await))
     }
 
     async fn apply_mls_prepare(

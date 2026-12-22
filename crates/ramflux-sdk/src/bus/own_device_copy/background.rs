@@ -410,7 +410,7 @@ fn draft(
         }
         current
     } else {
-        account.client.accept_fetched_device_manifest(manifest, &plan.root, "own_device_message")?
+        accept_own_copy_manifest(account, manifest, &plan.root)?
     };
     let body = zeroize::Zeroizing::new(
         ramflux_protocol::decode_base64url(&plan.work.intent.body)
@@ -469,6 +469,24 @@ fn refresh_planned_block_broadcast(
         return Ok(None);
     }
     Ok(Some(plan))
+}
+
+pub(crate) fn accept_own_copy_manifest(
+    account: &LocalBusAccountState,
+    manifest: SdkDeviceManifestResponse,
+    root: &str,
+) -> Result<SdkDeviceManifestResponse, SdkError> {
+    match account.client.accept_fetched_device_manifest(manifest, root, "own_device_message") {
+        Ok(accepted) => Ok(accepted),
+        Err(SdkError::Crypto(ramflux_crypto::CryptoError::IdentityAuthority(ref detail)))
+            if detail.contains("epoch rollback")
+                && account.client.own_account_anchor().as_deref() == Ok(root)
+                && account.client.local_own_copy_manifest().is_ok() =>
+        {
+            Err(SdkError::InboundPending("own-device manifest lagged local authority".into()))
+        }
+        Err(error) => Err(error),
+    }
 }
 fn seal(
     account: &LocalBusAccountState,

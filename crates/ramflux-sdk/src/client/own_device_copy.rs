@@ -291,7 +291,9 @@ impl RamfluxClient {
             .iter()
             .find(|device| device.device_id == source)
             .map(|device| device.device_epoch)
-            .ok_or_else(|| invalid("own-device source is not active"))?;
+            .ok_or_else(|| {
+                SdkError::InboundPending("own-device source prekey publication pending".into())
+            })?;
         if !self.retain_live_own_copy_siblings(&root, &source, &mut manifest, audience) {
             return Ok(None);
         }

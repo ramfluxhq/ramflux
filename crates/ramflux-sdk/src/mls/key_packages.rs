@@ -190,6 +190,17 @@ impl TopUpPlan {
     pub(crate) const fn is_empty(self) -> bool {
         self.one_time == 0 && !self.last_resort
     }
+
+    /// Take at most one [`PUBLISH_FRAME_ONE_TIME_MAX`] frame chunk from an initial top-up plan
+    /// without re-evaluating [`TOP_UP_BELOW`] mid-refill, so staged unlocks still reach
+    /// [`REFILL_TARGET`].
+    pub(crate) fn take_frame_chunk(&mut self) -> Self {
+        let total = self.one_time.min(PUBLISH_ONE_TIME_MAX);
+        let chunk = total.min(PUBLISH_FRAME_ONE_TIME_MAX);
+        self.one_time = total.saturating_sub(chunk);
+        let last_resort = std::mem::replace(&mut self.last_resort, false);
+        Self { one_time: chunk, last_resort }
+    }
 }
 
 /// The publish plan for the node's answer to `KeyPackageStatus`. A device that never published
@@ -271,6 +282,10 @@ pub(crate) async fn top_up<K: MlsKv>(
     top_up_batched(access, mls, now, None).await
 }
 
+/// Most top-up publish frames needed to satisfy [`PUBLISH_ONE_TIME_MAX`] plus one last-resort.
+pub(crate) const TOP_UP_MAX_FRAMES: usize =
+    PUBLISH_ONE_TIME_MAX.div_ceil(PUBLISH_FRAME_ONE_TIME_MAX);
+
 /// Ask the node what it holds and publish what the plan asks for on the active account's MLS
 /// runtime, coalescing each frame's `KeyPackage` mint savepoints into one `AccountDb` transaction.
 ///
@@ -285,6 +300,56 @@ pub(crate) async fn top_up_client(
     let mut slot = None;
     let runtime = client.mls_runtime(&mut slot)?;
     top_up_batched(access, runtime.mls(), now, Some(client.account_db()?)).await
+}
+
+/// Query [`MlsFrameAccess::key_package_status`] once and build the full [`TopUpPlan`] up to
+/// [`REFILL_TARGET`]. Returns `Ok(None)` when the node does not yet serve MLS frames.
+///
+/// # Errors
+/// As [`top_up_client`].
+pub(crate) async fn plan_client_top_up(
+    client: &crate::RamfluxClient,
+    access: &mut impl MlsFrameAccess,
+    now: u64,
+) -> Result<Option<TopUpPlan>, SdkError> {
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    let rotate = runtime.mls().last_resort_due(now)?;
+    let status = match access.key_package_status().await {
+        Ok(status) => Some(status),
+        Err(error) if is_not_yet_available(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut plan = plan_top_up(status.as_ref(), rotate);
+    plan.one_time = plan.one_time.min(PUBLISH_ONE_TIME_MAX);
+    Ok(Some(plan))
+}
+
+/// Mint and publish one [`PUBLISH_FRAME_ONE_TIME_MAX`] chunk taken from `plan`, returning
+/// `Ok(true)` while further chunks remain in `plan`.
+///
+/// # Errors
+/// As [`top_up_client`].
+pub(crate) async fn publish_client_top_up_chunk(
+    client: &crate::RamfluxClient,
+    access: &mut impl MlsFrameAccess,
+    plan: &mut TopUpPlan,
+) -> Result<bool, SdkError> {
+    if plan.is_empty() {
+        return Ok(false);
+    }
+    let chunk = plan.take_frame_chunk();
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    let request = client.account_db()?.join_write(|| mint(runtime.mls(), chunk))?;
+    match access.publish_key_packages(request).await {
+        Ok(KeyPackagePublishOutcome::Stored { .. }) => Ok(!plan.is_empty()),
+        Ok(KeyPackagePublishOutcome::Refused { code }) => {
+            Err(SdkError::Mls { code: code.code(), detail: format!("publish refused: {code:?}") })
+        }
+        Err(error) if is_not_yet_available(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 async fn top_up_batched<K: MlsKv>(
@@ -443,5 +508,22 @@ mod tests {
         });
         let devices: Vec<&str> = kept.iter().map(|entry| entry.device_id.as_str()).collect();
         assert_eq!(devices, ["a", "d"], "duplicates, empty and oversized entries are dropped");
+    }
+
+    #[test]
+    fn frame_chunking_drains_full_refill_target_without_early_hysteresis_abort() {
+        let mut plan = plan_top_up(None, false);
+        let mut chunks = Vec::new();
+        for _ in 0..=TOP_UP_MAX_FRAMES {
+            if plan.is_empty() {
+                break;
+            }
+            let chunk = plan.take_frame_chunk();
+            chunks.push((chunk.one_time, chunk.last_resort));
+        }
+        assert!(plan.is_empty());
+        assert_eq!(chunks, vec![(16, true), (16, false), (16, false), (2, false)]);
+        let total_one_time: usize = chunks.iter().map(|(n, _)| *n).sum();
+        assert_eq!(total_one_time, REFILL_TARGET);
     }
 }

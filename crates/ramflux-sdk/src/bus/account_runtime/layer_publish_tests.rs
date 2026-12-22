@@ -24,6 +24,7 @@ async fn within<T>(future: impl std::future::Future<Output = TestResult<T>>) -> 
 /// gateway: whatever the account seals and submits for real is inspectable.
 struct Rig {
     runtime: AccountRuntime,
+    commands: tokio::sync::mpsc::Sender<crate::bus::actor::AccountCommand>,
     handle: crate::bus::connection_manager::ConnectionHandle,
     _io: crate::bus::connection_manager::tests::SessionIo,
     sealed: Arc<std::sync::Mutex<Vec<crate::bus::test_gateway::Sealed>>>,
@@ -75,8 +76,18 @@ async fn harness(id: &str) -> TestResult<Rig> {
     let mut account = LocalBusAccountState::new(client, engine, anchor);
     let (handle, io) = fixture_connection().await?;
     account.connection = Some(handle.clone());
-    let (runtime, _commands, _stop, _observed) = super::tests::runtime(account, &root.0);
-    Ok(Rig { runtime, handle, _io: io, sealed, peer, sender, _root: root, _directory: directory })
+    let (runtime, commands, _stop, _observed) = super::tests::runtime(account, &root.0);
+    Ok(Rig {
+        runtime,
+        commands,
+        handle,
+        _io: io,
+        sealed,
+        peer,
+        sender,
+        _root: root,
+        _directory: directory,
+    })
 }
 
 /// A real `message.submit` body to the peer's primary device.
@@ -287,6 +298,55 @@ async fn lock_or_stop_cancels_the_real_courier_leaving_no_lock_and_a_resumable_r
         )?);
         let resumed = prepare(account)?.ok_or("test: resume plan")?;
         assert!(!resumed.expected().is_empty(), "the same candidate must resume");
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn post_unlock_mls_maintenance_yields_to_waiting_actor_read_commands() -> TestResult {
+    within(Box::pin(async {
+        let mut rig = Box::pin(harness("mls-unlock-yield")).await?;
+        let (outbound_tx, _outbound_rx) = tokio::sync::mpsc::channel(4);
+        let (cmd_tx, cmd_rx) = tokio::sync::oneshot::channel();
+        let read_cmd = crate::bus::actor::AccountCommand {
+            admission: None,
+            private: None,
+            request: crate::LocalBusFrame::request(
+                "post-unlock-read",
+                Some("sender".into()),
+                "account",
+                "account.config.get",
+                serde_json::json!({}),
+            ),
+            connection_id: 1,
+            topics: std::collections::BTreeSet::new(),
+            attended: false,
+            nodes: None,
+            outbound: outbound_tx.into(),
+            reply: Some(cmd_tx),
+        };
+        rig.runtime.command_waiting.fetch_add(1, std::sync::atomic::Ordering::Release);
+        rig.commands.send(read_cmd).await?;
+
+        let (unlock_tx, unlock_rx) = tokio::sync::oneshot::channel();
+        let work = crate::bus::connection_manager::AccountWork::EnsureDm {
+            generation: rig.handle.generation(),
+            anchor: None,
+            manifest: None,
+            class: crate::bus::connection_manager::CallClass::Foreground,
+            reply: unlock_tx,
+        };
+        let mut checkpoints = 0_u8;
+        let stopped = rig.runtime.drive_connection_work(work, &mut checkpoints).await?;
+        assert!(!stopped);
+
+        let read_reply = cmd_rx.await??;
+        assert!(
+            read_reply.body.is_object(),
+            "waiting Actor read command must be serviced during EnsureDm unlock pass"
+        );
+        unlock_rx.await??;
         Ok(())
     }))
     .await

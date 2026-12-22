@@ -18,6 +18,9 @@ mod quiet;
 pub(crate) use quiet::on_contact_closed;
 #[path = "conversation_security_tick.rs"]
 mod tick;
+#[path = "conversation_security_unlock.rs"]
+pub(crate) mod unlock;
+pub(crate) use unlock::on_unlock;
 #[path = "conversation_security_welcome_wait.rs"]
 mod welcome_wait;
 pub(crate) use parked::parked_summary;
@@ -1153,26 +1156,46 @@ async fn drain_welcomes(
         if let Some(row) = db.load_actor_state::<WelcomeSend>(&key)? {
             match submit_welcome(client, engine, &row).await {
                 Ok(()) => db.remove_actor_state(&key)?,
-                Err(error)
-                    if matches!(
-                        &error,
-                        SdkError::GatewaySessionRejected(code)
-                            if matches!(code.as_str(), "recipient_blocked" | "reach_closed")
-                    ) || matches!(
-                        error.custody_refusal(),
-                        Some(
-                            ramflux_protocol::custody::CustodyRefusal::RecipientBlocked
-                                | ramflux_protocol::custody::CustodyRefusal::ReachClosed
-                        )
-                    ) =>
-                {
+                Err(error) if is_terminal_welcome_drop(&error) => {
                     db.remove_actor_state(&key)?;
+                }
+                Err(error) if is_unsendable_oversize_welcome(&row, &error) => {
+                    db.remove_actor_state(&key)?;
+                    if let Ok(own) = client.own_account_anchor()
+                        && row.anchor == own
+                        && let Ok(Some(authority)) =
+                            client.current_custody_authority(&own, now_u64())
+                    {
+                        schedule_observed_devices(client, &authority, true)?;
+                    }
                 }
                 Err(error) => return Err(error),
             }
         }
     }
     Ok(())
+}
+
+fn is_terminal_welcome_drop(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::GatewaySessionRejected(code)
+            if matches!(code.as_str(), "recipient_blocked" | "reach_closed")
+    ) || matches!(
+        error.custody_refusal(),
+        Some(
+            ramflux_protocol::custody::CustodyRefusal::RecipientBlocked
+                | ramflux_protocol::custody::CustodyRefusal::ReachClosed
+        )
+    )
+}
+
+pub(super) fn is_unsendable_oversize_welcome(row: &WelcomeSend, error: &SdkError) -> bool {
+    row.frame.len() > ramflux_protocol::message::outer::MAX_CIPHERTEXT_BYTES
+        && (matches!(error, SdkError::PayloadTooLarge)
+            || matches!(error, SdkError::GatewaySessionRejected(code) if code == "payload_too_large")
+            || error.custody_refusal()
+                == Some(ramflux_protocol::custody::CustodyRefusal::PayloadTooLarge))
 }
 
 /// Graceful-stop flush over the session that is still live: first commits whose answer was
@@ -1909,56 +1932,6 @@ pub(crate) fn replay_admitted_strangers(client: &RamfluxClient) -> Result<(), Sd
         db.remove_actor_state(WELCOME_DROPPED_KEY)?;
     }
     Ok(())
-}
-
-/// Unlock tick. `NotYetAvailable` does not fail the unlock. The caller logs anything else.
-pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
-    // Unlock can install a native account before its writer attaches the connection channel.
-    // The writer's MLS tick resumes this work after it can prepare native networking.
-    if account.native_setup.is_some() && account.connection_work.is_none() {
-        return Ok(());
-    }
-    replay_admitted_strangers(&account.client)?;
-    let mut engine = match account.session_client().await {
-        Ok(engine) => engine,
-        Err(error) if order::is_not_yet_available(&error) => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let daily = daily_due(&account.client, now_unix_timestamp()).unwrap_or(false);
-    let tick = async {
-        let now = now_u64();
-        let topped_up = key_packages::top_up_client(&account.client, &mut engine, now).await;
-        match topped_up {
-            Ok(_) => {}
-            Err(error) if order::is_not_yet_available(&error) => {}
-            Err(error) => tracing::warn!(%error, "mls key package top-up"),
-        }
-        Box::pin(recovery::recover_marked(account, &mut engine)).await?;
-        if let Err(error) = ensure_self_group(account, &mut engine).await
-            && !welcome_wait::is_transient_self_group_wait(&error)
-        {
-            tracing::warn!(
-                error_code = crate::bus::io::local_bus_error_code(&error),
-                reason = error.diag_reason(),
-                %error,
-                "mls self group"
-            );
-        }
-        if let Err(error) = inflight::resume(&account.client, &mut engine).await
-            && !order::is_not_yet_available(&error)
-        {
-            tracing::warn!(%error, "mls first commit resume");
-        }
-        drain_welcomes(&account.client, &mut engine).await?;
-        tick_scopes(account, &mut engine, daily).await
-    }
-    .await;
-    account.apply_session_metadata(engine);
-    match tick {
-        Err(error) if order::is_not_yet_available(&error) => Ok(()),
-        other => other,
-    }?;
-    Box::pin(super::conversation_pending::drain(account)).await
 }
 
 #[cfg(test)]
