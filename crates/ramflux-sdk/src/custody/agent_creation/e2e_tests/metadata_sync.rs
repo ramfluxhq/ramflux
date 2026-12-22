@@ -184,3 +184,117 @@ fn agent_record_metadata_sync_retirement_is_final_on_both_roots() -> TestResult 
         Ok(())
     })
 }
+
+#[test]
+fn broadcast_own_agent_records_delivers_existing_record_to_newly_paired_sibling_and_marks_received_state()
+-> TestResult {
+    use crate::client::native_test_support::{
+        bus::seed_pair,
+        mls::ensure_own_cohort,
+        people::{manifest_of, native_sibling},
+    };
+
+    let mut pair: Pair = pair("metadata-late-sibling")?;
+    let router = OwnRouter::new()?;
+    let agent = encode_base64url([11_u8; 32]);
+    let at = now()?;
+    let author = pair.laptop.client.own_device_ref()?;
+    let dir = pair.laptop.client.agent_creation_store()?.agent_record_dir();
+    let seeded = seed_for_test(&pair.laptop.client.agent_record_store()?, &agent, &author, at)?;
+
+    // 1. Initial broadcast delivers the desktop-authored record to the existing primary phone.
+    on_runtime(async {
+        pair.laptop.client.broadcast_own_agent_records(dir.clone(), at)?;
+        router.route(&mut pair.laptop, &mut pair.phone, 1).await?;
+        assert_eq!(stored(&pair.phone.client, &agent)?.identity, seeded.identity);
+        let received_marker: Option<serde_json::Value> = pair
+            .phone
+            .client
+            .account_db()?
+            .load_actor_state(&format!("agent-record/received/{agent}"))?;
+        assert!(
+            received_marker.is_some(),
+            "receive_agent_metadata must write actor-state wake marker for subscribers"
+        );
+
+        // Negative control: repeating broadcast with unchanged sibling set stages zero new packets.
+        pair.laptop.client.broadcast_own_agent_records(dir.clone(), at)?;
+        assert_eq!(crate::bus::own_device_copy::flush(&mut pair.laptop).await?, 0);
+        Ok(())
+    })?;
+
+    // 2. Pair a third sibling device AFTER the initial broadcast already completed, and also verify
+    // upgrade from a legacy bare-u64 broadcast stamp to per-sibling `BroadcastStamp::Audience`.
+    let mut redmi = native_sibling(&mut pair.phone, "redmi-late-sibling", "redmi")?;
+    let latest = manifest_of(&pair.phone)?;
+    let pub_record = latest.custody.as_ref().ok_or("latest custody publication")?;
+    let laptop_root = pair
+        .laptop
+        .client
+        .native_bus_fixture
+        .as_ref()
+        .ok_or("laptop native fixture")?
+        .root
+        .0
+        .clone();
+    let laptop_account_id = pair.laptop.client.account_db()?.local_account_id.clone();
+    crate::custody::accept_publication(
+        &laptop_root,
+        &laptop_account_id,
+        &ramflux_protocol::custody::CustodyAuthority {
+            publication: pub_record.publication.clone(),
+            custodian_publication: pub_record.custodian_publication.clone(),
+        },
+        at,
+    )?;
+    for holder in [&pair.phone, &pair.laptop, &redmi] {
+        holder.client.persist_observed_identity_directory_now(&latest)?;
+    }
+    ensure_own_cohort(&pair.laptop.client, &[&pair.phone.client, &redmi.client])?;
+    seed_pair(&pair.laptop.client, &redmi.client)?;
+
+    // First verify incremental delivery from the `BroadcastStamp::Audience` written in step 1
+    // sends ONLY to `redmi` (1 packet, not 2).
+    on_runtime(async {
+        pair.laptop.client.broadcast_own_agent_records(dir.clone(), at)?;
+        router.route(&mut pair.laptop, &mut redmi, 2).await?;
+        assert_eq!(
+            stored(&redmi.client, &agent)?.persona.name,
+            seeded.persona.name,
+            "newly paired sibling must receive existing StoredAgentRecord"
+        );
+        assert_eq!(stored(&redmi.client, &agent)?.identity, seeded.identity);
+        assert_eq!(crate::bus::own_device_copy::flush(&mut pair.laptop).await?, 0);
+
+        // Also verify upgrade from a legacy numeric u64 stamp when `change_seq` advances.
+        let edited = pair.laptop.client.agent_persona_edit(
+            &agent,
+            &seeded.identity,
+            persona("v2"),
+            Some(true),
+            at,
+        )?;
+        let _ = crate::bus::own_device_copy::flush(&mut pair.laptop).await?;
+        pair.laptop
+            .client
+            .account_db()?
+            .persist_actor_state(&format!("agent-record/broadcast/{agent}"), &edited.change_seq)?;
+        pair.laptop.client.broadcast_own_agent_records(dir, at)?;
+        let stamp: serde_json::Value = pair
+            .laptop
+            .client
+            .account_db()?
+            .load_actor_state(&format!("agent-record/broadcast/{agent}"))?
+            .ok_or("upgraded BroadcastStamp")?;
+        assert_eq!(
+            stamp.get("change_seq").and_then(serde_json::Value::as_u64),
+            Some(edited.change_seq)
+        );
+        assert_eq!(
+            stamp.get("siblings").and_then(serde_json::Value::as_array).map(Vec::len),
+            Some(2),
+            "legacy u64 stamp must upgrade to Audience covering both active siblings"
+        );
+        Ok(())
+    })
+}

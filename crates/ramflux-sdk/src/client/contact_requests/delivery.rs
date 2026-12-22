@@ -535,7 +535,11 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
                     } else {
                         "contact_delivery_deferred"
                     };
-                tracing::warn!(reason_code, %error, "contact control delivery deferred; retry later");
+                if matches!(error, SdkError::NetworkingPending | SdkError::InboundPending(_)) {
+                    tracing::debug!(reason_code, %error, "contact control delivery awaiting MLS readiness");
+                } else {
+                    tracing::warn!(reason_code, %error, "contact control delivery deferred; retry later");
+                }
             }
         }
     }
@@ -607,11 +611,7 @@ pub(in crate::client) async fn deliver(
             } else if is_terminal_control_refusal(&error) {
                 return Err(error);
             }
-            tracing::warn!(
-                principal_id = %intent.peer_root,
-                %error,
-                "contact control recipient deferred; retry later"
-            );
+            log_recipient_delivery_deferral(&intent.peer_root, &error);
         } else {
             if intent.kind == Decision::Request {
                 let identity =
@@ -644,6 +644,22 @@ pub(in crate::client) async fn deliver(
         )?;
     }
     Ok((sent, complete))
+}
+
+fn log_recipient_delivery_deferral(peer_root: &str, error: &SdkError) {
+    if matches!(error, SdkError::NetworkingPending | SdkError::InboundPending(_)) {
+        tracing::debug!(
+            principal_id = %peer_root,
+            %error,
+            "contact control recipient awaiting MLS channel readiness"
+        );
+    } else {
+        tracing::warn!(
+            principal_id = %peer_root,
+            %error,
+            "contact control recipient deferred; retry later"
+        );
+    }
 }
 
 fn is_terminal_control_refusal(error: &SdkError) -> bool {

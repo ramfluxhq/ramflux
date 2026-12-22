@@ -598,34 +598,45 @@ async fn direct_targets(
     conversation: &str,
 ) -> Result<DirectTargets, SdkError> {
     let (peer, root) = peer_root(account, thread, principal)?;
-    let engine = account.session_client().await?;
+    let mut engine = account.session_client().await?;
     let mut fetched =
         account.client.device_manifest_for_send(engine.config(), &root, "conversation_peer").await;
-    // A kept manifest that disagrees with the DM group roster is checked once more against a
-    // fresh fetch: it names a device the group does not hold (a revoked device the group already
-    // removed, or one added since), or the group holds a peer device it does not list (a sibling
-    // paired and added after the manifest was kept, which would otherwise get no copy).
+    let orderer_ahead = if fetched.is_ok() {
+        dm_order_has_pending_commits(&account.client, &mut engine, &root).await
+    } else {
+        false
+    };
+    // A kept manifest that disagrees with the DM group roster (or when the DM orderer already
+    // holds commits ahead of local state, such as a newly paired peer sibling) is checked once
+    // more against a fresh fetch before catching up MLS so the new device credential verifies.
     let stale = match &fetched {
-        Ok((manifest, true)) => match dm_group_members(&account.client, conversation, &root) {
-            Ok(members) => {
-                let members = members.unwrap_or_default();
-                !missing_devices(manifest, &members, &root).is_empty()
-                    || holds_unlisted_device(manifest, &members, &root)
-            }
-            Err(_) => true,
-        },
+        Ok((manifest, true)) => {
+            orderer_ahead
+                || match dm_group_members(&account.client, conversation, &root) {
+                    Ok(members) => {
+                        let members = members.unwrap_or_default();
+                        !missing_devices(manifest, &members, &root).is_empty()
+                            || holds_unlisted_device(manifest, &members, &root)
+                    }
+                    Err(_) => true,
+                }
+        }
         _ => false,
     };
     if stale {
         tracing::debug!(
             step = "manifest_reuse",
-            "kept manifest disagrees with the DM group; refetched"
+            orderer_ahead,
+            "kept manifest disagrees with the DM group or orderer head; refetched"
         );
         fetched = account
             .client
             .cache_verified_device_manifest(engine.config(), &root, "conversation_peer")
             .await
             .map(|manifest| (manifest, false));
+    }
+    if orderer_ahead && fetched.is_ok() {
+        catch_up_dm_after_manifest(&account.client, &mut engine, &root).await?;
     }
     account.apply_session_metadata(engine);
     let (manifest, _) = fetched?;
@@ -638,6 +649,67 @@ async fn direct_targets(
     let members = dm_group_members(&account.client, conversation, &root)?.unwrap_or_default();
     let missing = missing_devices(&manifest, &members, &root);
     Ok(DirectTargets { root, devices: manifest.devices, missing })
+}
+
+async fn dm_order_has_pending_commits(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::MlsFrameAccess,
+    peer_root: &str,
+) -> bool {
+    let Ok(own) = client.own_account_anchor() else { return false };
+    let Ok(scope) = crate::mls::order::Scope::dm_homed(client, &own, peer_root) else {
+        return false;
+    };
+    let Ok(db) = client.account_db() else { return false };
+    let kv = crate::mls::SqlMlsKv::new(db.mls_kv());
+    let Ok(Some(state)) = crate::mls::order::ConvStore::new(&kv).get(&scope.conversation_id) else {
+        return false;
+    };
+    if state.removed {
+        return false;
+    }
+    let op = crate::mls::order::DmOrderOp::Since(crate::mls::order::DmSince {
+        group_id: state.group_id,
+        log_seq: state.log_seq,
+    });
+    match engine.dm_order(op, scope.orderer_node).await {
+        Ok(crate::mls::order::DmOrderReply::Commits { entries, .. }) => !entries.is_empty(),
+        Ok(
+            crate::mls::order::DmOrderReply::Replaced { .. }
+            | crate::mls::order::DmOrderReply::Pruned,
+        ) => true,
+        _ => false,
+    }
+}
+
+async fn catch_up_dm_after_manifest(
+    client: &RamfluxClient,
+    engine: &mut SessionClient,
+    peer_root: &str,
+) -> Result<(), SdkError> {
+    let own = client.own_account_anchor()?;
+    let scope = crate::mls::order::Scope::dm_homed(client, &own, peer_root)?;
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[peer_root])?;
+    let store = crate::mls::order::ConvStore::new(runtime.mls().kv());
+    if store.get(&scope.conversation_id)?.is_none_or(|state| state.removed) {
+        return Ok(());
+    }
+    match crate::mls::order::catch_up(engine, runtime.mls(), &store, &scope).await {
+        Ok(crate::mls::order::CatchUpOutcome::Replaced { .. }) => {
+            let now = u64::try_from(crate::time::now_unix_timestamp()).unwrap_or(0);
+            let _ = crate::mls::order::reconcile(engine, runtime.mls(), &store, &scope, now).await;
+            let _ = crate::mls::order::catch_up(engine, runtime.mls(), &store, &scope).await;
+            Ok(())
+        }
+        Ok(
+            crate::mls::order::CatchUpOutcome::Pruned | crate::mls::order::CatchUpOutcome::Forked,
+        ) => super::conversation_security::reestablish_known_scope(client, engine, &scope).await,
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::debug!(%error, "DM orderer catch-up before target selection deferred");
+            Ok(())
+        }
+    }
 }
 
 /// Manifest devices that are not active members of the DM group.

@@ -26,13 +26,56 @@ pub(crate) struct Settings {
     pub(crate) bridge_sockets: BTreeMap<String, PathBuf>,
 }
 
+const AGENT_HOST_BINARY_NAME: &str = "ramflux-agent-host";
+
+fn is_trusted_executable_file(path: &Path) -> bool {
+    let uid = rustix::process::getuid().as_raw();
+    let trusted_owner = |meta: &std::fs::Metadata| meta.uid() == uid || meta.uid() == 0;
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !trusted_owner(&link_meta) {
+        return false;
+    }
+    std::fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && trusted_owner(&meta)
+            && (meta.mode() & 0o111) != 0
+            && (meta.mode() & 0o002) == 0
+    })
+}
+
+fn sibling_candidate(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+    let sibling = dir.join(AGENT_HOST_BINARY_NAME);
+    is_trusted_executable_file(&sibling).then(|| std::path::absolute(&sibling).unwrap_or(sibling))
+}
+
+fn resolve_agent_host_from(current_exe: Option<&Path>) -> PathBuf {
+    if let Some(exe) = current_exe {
+        if let Some(sibling) = sibling_candidate(exe) {
+            return sibling;
+        }
+        if let Ok(canonical) = std::fs::canonicalize(exe)
+            && let Some(sibling) = sibling_candidate(&canonical)
+        {
+            return sibling;
+        }
+    }
+    PathBuf::from(AGENT_HOST_BINARY_NAME)
+}
+
+pub(crate) fn resolve_agent_host_binary() -> PathBuf {
+    resolve_agent_host_from(std::env::current_exe().ok().as_deref())
+}
+
 impl Settings {
     pub(crate) fn bridge(
         workspace: &Path,
         client: std::sync::Arc<ramflux_prx_client::PrxClient>,
     ) -> Result<Self, SdkError> {
         Ok(Self {
-            binary: PathBuf::from("ramflux-agent-host"),
+            binary: resolve_agent_host_binary(),
             client,
             probes: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             workspace: Self::checked_workspace(workspace)?,
@@ -298,7 +341,12 @@ impl Host {
         let directory = files::directory(root, &self.launch.account)?;
         let config = settings.config(&self.launch, socket, &directory.join("bridge-state.json"))?;
         let path = files::write_config(&directory, &config)?;
-        let mut command = Command::new(&settings.binary);
+        let resolved_binary = if settings.binary == Path::new(AGENT_HOST_BINARY_NAME) {
+            resolve_agent_host_binary()
+        } else {
+            settings.binary.clone()
+        };
+        let mut command = Command::new(&resolved_binary);
         command
             .arg("--config")
             .arg(path)
@@ -339,4 +387,84 @@ pub(crate) async fn stop(children: Vec<Child>) -> Result<(), SdkError> {
         result.map_err(|_| SdkError::LocalBus("agent host stop interrupted".into()))??;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn resolves_executable_agent_host_adjacent_to_current_exe_or_symlink_target() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let bin_dir = dir.path().join("bin");
+        let link_dir = dir.path().join("links");
+        std::fs::create_dir_all(&bin_dir)?;
+        std::fs::create_dir_all(&link_dir)?;
+
+        let rf_exe = bin_dir.join("rf");
+        std::fs::write(&rf_exe, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&rf_exe, std::fs::Permissions::from_mode(0o755))?;
+
+        // Negative control 1: missing sibling falls back to PATH lookup name.
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "missing sibling binary must fall back to PATH"
+        );
+
+        // Negative control 2: directory with the binary name must not be selected.
+        let sibling = bin_dir.join(AGENT_HOST_BINARY_NAME);
+        std::fs::create_dir(&sibling)?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "directory named ramflux-agent-host must be ignored"
+        );
+        std::fs::remove_dir(&sibling)?;
+
+        // Negative control 3: non-executable regular file must not be selected.
+        std::fs::write(&sibling, b"not executable")?;
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o644))?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "non-executable sibling file must fall back to PATH"
+        );
+
+        // Negative control 4: bare executable name without parent directory must never probe CWD.
+        assert_eq!(
+            resolve_agent_host_from(Some(Path::new("rf"))),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "bare executable name without parent directory must fall back to PATH"
+        );
+
+        // Negative control 5: world-writable executable must be rejected.
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o777))?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "world-writable sibling file must fall back to PATH"
+        );
+
+        // Positive control 1: trusted executable sibling regular file next to exe is selected.
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755))?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            std::path::absolute(&sibling)?,
+            "executable sibling binary next to current_exe must win over PATH"
+        );
+
+        // Positive control 2: symlinked executable resolves sibling next to canonical target.
+        let symlink_rf = link_dir.join("rf");
+        std::os::unix::fs::symlink(&rf_exe, &symlink_rf)?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&symlink_rf)),
+            std::fs::canonicalize(&sibling)?,
+            "symlinked current_exe must resolve executable sibling next to canonical target"
+        );
+        Ok(())
+    }
 }

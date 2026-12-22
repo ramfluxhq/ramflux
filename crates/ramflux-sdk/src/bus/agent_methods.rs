@@ -121,7 +121,11 @@ async fn apply(
         AgentCall::Get(id) => Some(id.clone()),
         _ => None,
     };
-    let reads_record = matches!(call, AgentCall::Record(_));
+    let record_anchor = match &call {
+        AgentCall::Record(anchor) => Some(anchor.clone()),
+        _ => None,
+    };
+    let reads_record = record_anchor.is_some();
     let prx = supervisor.config.prx_client();
     check_parent(prx.as_deref(), &call).await?;
     if let Some(anchor) = mutation_anchor(&call) {
@@ -145,7 +149,7 @@ async fn apply(
     if mutation_confirmed(&call) {
         prove_node_retirement(supervisor, &actor, &account_id, &call).await?;
     }
-    let result = actor.agent_call(call).await?;
+    let result = call_actor_with_hosted_fallback(&actor, call, record_anchor.as_deref()).await?;
     // A completed local retirement/disable/delete must stop its participant even when PRX fails.
     supervisor.maintain_agent_hosts().await;
     if let Err(error) = crate::prx_owner::after_agent(
@@ -176,6 +180,24 @@ async fn apply(
             actor.agent_call(AgentCall::Get(id)).await
         }
         _ => Ok(result),
+    }
+}
+
+async fn call_actor_with_hosted_fallback(
+    actor: &AccountActor,
+    call: AgentCall,
+    record_anchor: Option<&str>,
+) -> Result<g::AgentConfigResult, SdkError> {
+    match actor.agent_call(call).await {
+        Ok(result) => Ok(result),
+        Err(SdkError::AgentCreationRefused("agent_not_found")) => match record_anchor {
+            Some(anchor) => match super::agent_directory::hosted_record(actor, anchor).await {
+                Ok(Some(hosted)) => Ok(hosted),
+                Ok(None) | Err(_) => Err(SdkError::AgentCreationRefused("agent_not_found")),
+            },
+            None => Err(SdkError::AgentCreationRefused("agent_not_found")),
+        },
+        Err(error) => Err(error),
     }
 }
 

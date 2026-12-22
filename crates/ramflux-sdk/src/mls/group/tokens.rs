@@ -64,7 +64,8 @@ fn add_spent(wallet: &mut Wallet, bucket: TokenBucket, n: u32) {
 
 fn limit_of(bucket: TokenBucket, group: &GroupRow, now_ms: u64) -> u32 {
     let quota = bucket.quota(OPEN_PER_DAY_PLACEHOLDER);
-    if first_day(group.joined_at_ms, now_ms) { quota.first_day } else { quota.per_day }
+    let is_owner = super::display::our_p(&group.owner_seed) == group.owner_p;
+    if !is_owner && first_day(group.joined_at_ms, now_ms) { quota.first_day } else { quota.per_day }
 }
 
 fn roll_day(wallet: &mut Wallet, now_ms: u64) {
@@ -343,5 +344,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn group_owner_uses_full_daily_quota_on_day_one_while_joiners_stay_on_first_day_cap() {
+        let owner_seed = [9_u8; 32];
+        let owner_p = super::super::display::our_p(&owner_seed);
+        let mut group = GroupRow {
+            group_id: [1_u8; 32],
+            name: "QA-Group-01".into(),
+            host_node_id: "vd2.example.org".into(),
+            approval: true,
+            created_at_ms: 10_000,
+            joined_at_ms: 10_000,
+            owner_seed,
+            owner_p,
+            authority_hash: [1_u8; 32],
+            ban_set_hash: [2_u8; 32],
+            dissolved_seq: None,
+            join_pk: vec![3_u8; 32],
+            join_sk: [4_u8; 32],
+            mention_key: [5_u8; 32],
+            epoch: 1,
+            log_seq: 1,
+            applied_seq: 1,
+            te: 1,
+            floor_seq: 0,
+            leaf_count: 1,
+            own_leaf: 0,
+            admin: true,
+            read_log_seq: 1,
+            genesis: Vec::new(),
+            token_root_pk: [6_u8; 32],
+            warnings: Vec::new(),
+            open_per_day: OPEN_PER_DAY_PLACEHOLDER,
+            open_spent: 0,
+            member: true,
+            removed: false,
+            last_commit_ms: 10_000,
+        };
+        assert_eq!(limit_of(TokenBucket::Commit, &group, 20_000), 96);
+
+        // Negative control: a non-owner leaf within 24h keeps the 16-token first-day probation cap.
+        group.owner_p = [0xAA; 32];
+        assert_eq!(limit_of(TokenBucket::Commit, &group, 20_000), 16);
     }
 }

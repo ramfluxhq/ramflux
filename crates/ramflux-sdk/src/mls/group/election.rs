@@ -398,8 +398,15 @@ pub(super) async fn run(
         }
         let (limit, remaining) = tokens::commit_balance(parts.store, group, now)?;
         let delay = if has_explicit_approval { 0 } else { fill::delay(limit, remaining) };
+        // Verified sibling-device joins (`JoinKind::OwnDevice`) of admitted members and explicit
+        // admin approvals remain gated by `fill::delay` and `commit::election_ready` slot order,
+        // and must not stall behind the 4-token passive-invite `MANAGEMENT_RESERVE`.
+        let all_own_devices = selected
+            .iter()
+            .all(|request| request.entry.admission.kind == JoinKind::OwnDevice.code());
+        let reserve_exempt = has_explicit_approval || all_own_devices;
         if (selected.len() == admission::MAX_ENTRIES || now.saturating_sub(oldest) >= delay)
-            && fill::funded(parts.store, group, &selected, now)?
+            && fill::funded(parts.store, group, &selected, reserve_exempt, now)?
         {
             let mut eligible = Vec::new();
             for request in selected.drain(..) {
@@ -776,6 +783,74 @@ mod tests {
                 true
             )?,
             "explicit approval must never bypass cross-anchor OwnSibling committer eligibility"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_approval_and_own_device_bypass_management_reserve_while_passive_invites_keep_it()
+    -> TestResult {
+        crate::mls::init_process_crypto()?;
+        let dir = tempfile::tempdir()?;
+        let index = ramflux_storage::AccountIndex::open(dir.path())?;
+        index.create_account("acct", "principal")?;
+        let db = ramflux_storage::AccountDb::open(
+            &index,
+            "acct",
+            &ramflux_storage::AccountDbKey::from_bytes([7_u8; 32]),
+        )?;
+        let store = Store::open(db.mls_kv());
+        let mut group = sample_group(true);
+        group.join_pk = super::super::join_key::public_of(&group.join_sk)?;
+        group.ban_set_hash =
+            ramflux_crypto::large_group::active_ban_set_hash(&group.group_id, &[])?;
+        super::super::ban_policy::initialize(&store, &group.group_id)?;
+        // Make this leaf a promoted non-owner admin on day 1 (limit = 16) with 13 tokens spent
+        // (remaining = 3 == exact single-entry admin admission cost).
+        group.owner_p = [0xEE; 32];
+        let mut wallet = store.wallet(&group.group_id)?;
+        wallet.day_start_ms = 1_000;
+        wallet.spent_commit = 13;
+        store.put_wallet(&group.group_id, &wallet)?;
+
+        let joiner = crate::client::native_test_support::people::native_person(
+            "lg-reserve-joiner",
+            "phone",
+        )?;
+        let mut joiner_group = group.clone();
+        joiner_group.owner_seed = [0x33; 32];
+        let mut opened = join::local_roster(&joiner.client, &joiner_group)?;
+        opened.role = super::super::host::ROLE_MEMBER;
+        let ready = Ready {
+            entry: admission::Entry {
+                admission: roster::Admission {
+                    kind: JoinKind::Invite.code(),
+                    join_pk_id: *blake3::hash(&group.join_pk).as_bytes(),
+                    raw: roster::raw(&opened),
+                },
+                nonce: [1_u8; 16],
+                package_ref: vec![10_u8; 16],
+            },
+            package: Vec::new(),
+            request_hash: [2_u8; 32],
+            expires: 90_000,
+        };
+        let batch = vec![ready];
+        let cost = fill::cost(&store, &group, &batch)?;
+        assert_eq!(cost, 3);
+        wallet.spent_commit = 16_u32.saturating_sub(cost);
+        store.put_wallet(&group.group_id, &wallet)?;
+
+        // Negative control: unapproved passive invite requires cost (3) + MANAGEMENT_RESERVE (4) = 7.
+        assert!(
+            !fill::funded(&store, &group, &batch, false, 2_000)?,
+            "passive unapproved admission must preserve MANAGEMENT_RESERVE"
+        );
+
+        // Positive control: explicit admin approval or OwnDevice admission spends the remaining 3 tokens.
+        assert!(
+            fill::funded(&store, &group, &batch, true, 2_000)?,
+            "explicit approval / own-device admission must not stall on MANAGEMENT_RESERVE"
         );
         Ok(())
     }

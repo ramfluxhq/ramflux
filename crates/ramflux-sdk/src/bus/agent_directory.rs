@@ -106,6 +106,30 @@ pub(super) async fn anchor_is_hosted(actor: &AccountActor, agent: &str) -> Resul
     Ok(rows.iter().any(|row| row.agent_anchor == agent))
 }
 
+/// Placeholder record for an agent hosted on this account before local metadata sync lands.
+/// Returns `Ok(None)` when the account has no gateway yet or the node does not list `agent`.
+/// # Errors
+/// The directory fetch when a gateway is configured.
+pub(super) async fn hosted_record(
+    actor: &AccountActor,
+    agent: &str,
+) -> Result<Option<g::AgentConfigResult>, SdkError> {
+    let Some((custodian, rows)) = hosted_agents(actor).await? else {
+        return Ok(None);
+    };
+    Ok(find_hosted_record(&custodian, &rows, agent).map(|record| g::AgentConfigResult {
+        value: Some(g::agent_config_result::Value::Record(record)),
+    }))
+}
+
+fn find_hosted_record(
+    custodian: &str,
+    rows: &[HostedAgent],
+    agent: &str,
+) -> Option<g::AgentRecord> {
+    rows.iter().find(|row| row.agent_anchor == agent).map(|row| wire_hosted(custodian, row))
+}
+
 fn push_missing(page: &mut g::AgentPage, custodian: &str, rows: Vec<HostedAgent>, room: usize) {
     let mut added = 0_usize;
     for row in rows {
@@ -148,4 +172,35 @@ fn anchor_path_ok(anchor: &str) -> bool {
     !anchor.is_empty()
         && anchor.len() <= 128
         && anchor.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_hosted_record_returns_placeholder_only_for_listed_anchor() {
+        let rows = vec![
+            HostedAgent { agent_anchor: "agent-active".into(), retired: false },
+            HostedAgent { agent_anchor: "agent-retired".into(), retired: true },
+        ];
+        let active = find_hosted_record("owner-root", &rows, "agent-active");
+        assert!(matches!(
+            active,
+            Some(ref record)
+                if record.agent_anchor == "agent-active"
+                    && record.custodian_anchor == "owner-root"
+                    && record.lifecycle == crate::agent_record::LIFECYCLE_ACTIVE
+                    && record.persona.is_none()
+        ));
+
+        let retired = find_hosted_record("owner-root", &rows, "agent-retired");
+        assert!(matches!(
+            retired,
+            Some(ref record) if record.lifecycle == crate::agent_record::LIFECYCLE_RETIRED
+        ));
+
+        // Negative control: unlisted anchor returns None so agent.get still refuses with agent_not_found.
+        assert!(find_hosted_record("owner-root", &rows, "agent-unknown").is_none());
+    }
 }

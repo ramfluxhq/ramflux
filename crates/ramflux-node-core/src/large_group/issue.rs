@@ -31,6 +31,13 @@ const REPLY_CACHE: u8 = 2;
 /// root is fixed in the beta; rotation is the post-beta card `TOKEN-ROOT-ROTATE`.
 pub const ROOT_EVALUATIONS_MAX: u64 = 1 << 30;
 
+/// Only non-owner joiners sit under the first-day probation cap; the group owner holds the full
+/// daily budget from creation so multi-device onboarding and initial approvals are not starved.
+#[must_use]
+const fn uses_first_day_probation(role: u8, joined_ms: u64, now_ms: u64) -> bool {
+    role != super::rows::ROLE_OWNER && now_ms.saturating_sub(joined_ms) < DAY_MS
+}
+
 /// A paid batch of `count` tokens fits when the last 24 h plus `count` stay within `day_quota`.
 #[must_use]
 pub(super) const fn paid_batch_fits(day_quota: u32, issued_24h: u32, count: u32) -> bool {
@@ -229,8 +236,9 @@ impl LargeGroupHost {
             row.batches.retain(|(at, _)| cx.now.saturating_sub(*at) < DAY_MS);
             row.free.retain(|at| cx.now.saturating_sub(*at) < DAY_MS);
             let quota = bucket.quota(cx.host.config.open_per_day);
-            let first_day =
-                leaf.as_ref().is_some_and(|l| cx.now.saturating_sub(l.joined_ms) < DAY_MS);
+            let first_day = leaf
+                .as_ref()
+                .is_some_and(|l| uses_first_day_probation(l.role, l.joined_ms, cx.now));
             let day = if first_day { quota.first_day } else { quota.per_day };
             if let Some(tomb) = tomb {
                 if !paid_batch_fits(day, row.paid_tokens(), count) {
@@ -279,6 +287,40 @@ mod tests {
         assert!(paid_batch_fits(quota.per_day, 80, 16), "96 a day: 80 + 16 fits");
         assert!(!paid_batch_fits(quota.per_day, 80, 17), "80 + 17 does not");
         assert_eq!(quota.first_day / 4, 4, "four tokens per commit: four commits");
+    }
+
+    #[test]
+    fn group_owner_skips_first_day_probation_while_joiners_remain_capped() {
+        let quota = TokenBucket::Commit.quota(0);
+        let joined = 1_000_000_u64;
+        let within_day = joined + 60_000;
+        let after_day = joined + DAY_MS;
+
+        assert!(
+            !uses_first_day_probation(super::super::rows::ROLE_OWNER, joined, within_day),
+            "group creator (ROLE_OWNER) must not be throttled by joiner first-day probation"
+        );
+        let owner_day =
+            if uses_first_day_probation(super::super::rows::ROLE_OWNER, joined, within_day) {
+                quota.first_day
+            } else {
+                quota.per_day
+            };
+        assert_eq!(owner_day, 96);
+        assert!(paid_batch_fits(owner_day, 16, 20), "owner can issue beyond 16 tokens on day 1");
+
+        // Negative controls: non-owner members and promoted admins within 24h stay capped at 16.
+        for role in [super::super::rows::ROLE_MEMBER, super::super::rows::ROLE_ADMIN] {
+            assert!(uses_first_day_probation(role, joined, within_day));
+            let joiner_day = if uses_first_day_probation(role, joined, within_day) {
+                quota.first_day
+            } else {
+                quota.per_day
+            };
+            assert_eq!(joiner_day, 16);
+            assert!(!paid_batch_fits(joiner_day, 16, 1));
+            assert!(!uses_first_day_probation(role, joined, after_day));
+        }
     }
 
     #[test]

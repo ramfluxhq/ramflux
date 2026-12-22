@@ -129,7 +129,9 @@ pub(super) fn funded(
     store: &Store,
     group: &GroupRow,
     ready: &[Ready],
+    reserve_exempt: bool,
     now: u64,
 ) -> Result<bool, SdkError> {
-    tokens::can_spend(store, group, cost(store, group, ready)? + MANAGEMENT_RESERVE, now)
+    let reserve = if reserve_exempt { 0 } else { MANAGEMENT_RESERVE };
+    tokens::can_spend(store, group, cost(store, group, ready)?.saturating_add(reserve), now)
 }
