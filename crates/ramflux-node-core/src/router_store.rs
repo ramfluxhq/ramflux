@@ -76,6 +76,7 @@ const ROUTER_WAL_ENABLED_ENV: &str = "RAMFLUX_ROUTER_WAL";
 const ROUTER_WAL_DIR_ENV: &str = "RAMFLUX_ROUTER_WAL_DIR";
 const CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV: &str = "RAMFLUX_CUSTODY_NEW_PRINCIPALS_PER_DAY";
 const CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV: &str = "RAMFLUX_CUSTODY_NEW_PRINCIPALS_PER_MINUTE";
+const DEFAULT_CUSTODY_NEW_PRINCIPALS_PER_MINUTE: u64 = 4_096;
 
 mod notify_owner;
 
@@ -636,12 +637,8 @@ impl RouterRedbStore {
             custody_budget_env(CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV, 65_536, 32, 65_536)?;
         let custody_new_principals_per_prefix_per_day =
             custody_budget_policy::prefix_budget_env(custody_new_principals_per_day)?;
-        let custody_new_principals_per_minute = custody_budget_env(
-            CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV,
-            4_096,
-            1,
-            custody_new_principals_per_day,
-        )?;
+        let custody_new_principals_per_minute =
+            custody_minute_budget_env(custody_new_principals_per_day)?;
         migration_barrier::initialize_wal_view(&db, submission_wal.as_ref())?;
         Ok(Self {
             db: Arc::clone(&db),
@@ -2085,6 +2082,29 @@ fn router_usize_env(name: &str, default: usize) -> usize {
 
 fn router_u64_env(name: &str, default: u64) -> u64 {
     crate::environment::parsed::<u64>(name).filter(|value| *value > 0).unwrap_or(default)
+}
+
+fn custody_minute_budget_env(daily: u64) -> Result<u64, NodeCoreError> {
+    custody_budget_env(
+        CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV,
+        DEFAULT_CUSTODY_NEW_PRINCIPALS_PER_MINUTE.min(daily),
+        1,
+        daily,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn custody_minute_budget_value(
+    value: Option<&str>,
+    daily: u64,
+) -> Result<u64, NodeCoreError> {
+    custody_budget_value(
+        CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV,
+        value,
+        DEFAULT_CUSTODY_NEW_PRINCIPALS_PER_MINUTE.min(daily),
+        1,
+        daily,
+    )
 }
 
 fn custody_budget_env(

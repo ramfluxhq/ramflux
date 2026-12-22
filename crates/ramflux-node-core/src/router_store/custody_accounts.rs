@@ -574,4 +574,45 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn unset_minute_budget_clamps_default_to_explicit_daily_budget_and_rejects_excess_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "RAMFLUX_MINUTE_CONFIG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let path = ramflux_test_support::TestPath::new()
+                .expect("test: allocate fixture directory")
+                .child(format!("rf-minute-clamp-{}.redb", std::process::id()));
+            let store = crate::RouterRedbStore::open_without_wal(&path)?;
+            drop(store);
+            std::fs::remove_file(path)?;
+            return Ok(());
+        }
+        assert_eq!(super::super::custody_minute_budget_value(None, 65_536)?, 4_096);
+        assert_eq!(super::super::custody_minute_budget_value(None, 1_024)?, 1_024);
+        assert_eq!(super::super::custody_minute_budget_value(None, 256)?, 256);
+        assert_eq!(super::super::custody_minute_budget_value(None, 32)?, 32);
+        assert_eq!(super::super::custody_minute_budget_value(Some("512"), 1_024)?, 512);
+        assert!(
+            super::super::custody_minute_budget_value(Some("1025"), 1_024).is_err(),
+            "explicit minute budget above daily budget must still fail closed"
+        );
+
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "router_store::custody_accounts::tests::unset_minute_budget_clamps_default_to_explicit_daily_budget_and_rejects_excess_override",
+            ])
+            .env(CHILD, "1")
+            .env(super::super::CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV, "1024")
+            .env_remove(super::super::CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "RouterRedbStore failed startup with PER_DAY=1024 and unset PER_MINUTE: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
 }
