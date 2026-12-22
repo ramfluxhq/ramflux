@@ -28,6 +28,8 @@ struct WelcomeWait {
     group_id: Option<String>,
     #[serde(default)]
     first_seen_at: u64,
+    #[serde(default)]
+    reestablish_not_before: u64,
     not_before: u64,
     expires_at: i64,
 }
@@ -79,7 +81,13 @@ pub(super) fn hold(
     let db = client.account_db()?;
     db.expire_actor_states(WAIT_PREFIX, now_unix_timestamp())?;
     let row_key = key(scope);
-    let first_seen_at = match (&next_group, db.load_actor_state::<WelcomeWait>(&row_key)?) {
+    let previous = db.load_actor_state::<WelcomeWait>(&row_key)?;
+    let reestablish_not_before = previous
+        .as_ref()
+        .map(|row| row.reestablish_not_before)
+        .filter(|until| *until > now)
+        .unwrap_or(0);
+    let first_seen_at = match (&next_group, previous) {
         (Some(id), Some(existing))
             if existing.group_id.as_deref() == Some(id.as_str()) && existing.first_seen_at > 0 =>
         {
@@ -93,13 +101,44 @@ pub(super) fn hold(
     } else {
         0
     };
+    let hold_until = not_before.max(reestablish_not_before);
     db.persist_actor_state(
         &row_key,
         &WelcomeWait {
             group_id: next_group,
             first_seen_at,
+            reestablish_not_before,
             not_before,
-            expires_at: later(not_before, ttl),
+            expires_at: later(hold_until, ttl),
+        },
+    )?;
+    Ok(())
+}
+
+/// Record a `ReEstablish` orderer rate-limit cooldown without freezing `status` reconciliation if
+/// a sibling adds this device and delivers a `Welcome` meanwhile.
+pub(super) fn hold_reestablish_rate_limited(
+    client: &RamfluxClient,
+    scope: &Scope,
+    retry_after: u64,
+) -> Result<(), SdkError> {
+    let now = now_u64();
+    let reestablish_not_before = now.saturating_add(retry_after.max(WELCOME_WAIT_SECS));
+    let not_before = now.saturating_add(WELCOME_WAIT_SECS);
+    let db = client.account_db()?;
+    db.expire_actor_states(WAIT_PREFIX, now_unix_timestamp())?;
+    let row_key = key(scope);
+    let existing = db.load_actor_state::<WelcomeWait>(&row_key)?;
+    let group_id = existing.as_ref().and_then(|row| row.group_id.clone());
+    let first_seen_at = existing.as_ref().map_or(0, |row| row.first_seen_at);
+    db.persist_actor_state(
+        &row_key,
+        &WelcomeWait {
+            group_id,
+            first_seen_at,
+            reestablish_not_before,
+            not_before,
+            expires_at: later(reestablish_not_before, SELF_GROUP_SIBLING_RECOVER_SECS),
         },
     )?;
     Ok(())
@@ -120,6 +159,10 @@ pub(super) fn self_group_replaceable(
     let Some(row) = db.load_actor_state::<WelcomeWait>(&row_key)? else {
         return Ok(false);
     };
+    let now = now_u64();
+    if now < row.reestablish_not_before {
+        return Ok(false);
+    }
     let encoded = ramflux_protocol::encode_base64url(group_id);
     if row.group_id.as_deref() != Some(encoded.as_str()) || row.first_seen_at == 0 {
         return Ok(false);
@@ -127,7 +170,7 @@ pub(super) fn self_group_replaceable(
     let is_primary = is_own_primary(client).unwrap_or(false);
     let threshold =
         if is_primary { SELF_GROUP_PRIMARY_RECOVER_SECS } else { SELF_GROUP_SIBLING_RECOVER_SECS };
-    if now_u64().saturating_sub(row.first_seen_at) < threshold {
+    if now.saturating_sub(row.first_seen_at) < threshold {
         return Ok(false);
     }
     db.remove_actor_state(&row_key)?;
@@ -164,6 +207,82 @@ pub(super) fn message_device_live(
             now,
         )
         .is_ok()
+}
+
+/// Filter fetched `KeyPackages` to distinct, live `"message"` devices whose embedded MLS
+/// credential passes current directory authority so a stale or superseded sibling package left on
+/// the home node never aborts `SelfGroup` or multi-device DM establishment.
+pub(super) fn filter_live_packages(
+    client: &RamfluxClient,
+    anchor: &str,
+    kind: order::DmGroupKind,
+    authority: &ramflux_crypto::custody::VerifiedRecord,
+    roster: &crate::client::identity_authority::MessageRoster,
+    packages: Vec<crate::mls::key_packages::FetchedKeyPackage>,
+    now: u64,
+) -> Result<Vec<crate::mls::key_packages::FetchedKeyPackage>, SdkError> {
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[anchor])?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut live = Vec::with_capacity(packages.len());
+    for package in packages {
+        if !roster.devices.contains(&package.device_id) {
+            continue;
+        }
+        let lease_live = authority.envelope().body.devices.iter().any(|device| {
+            device.device_id == package.device_id
+                && message_device_live(
+                    authority,
+                    anchor,
+                    &device.device_id,
+                    device.device_epoch,
+                    now,
+                )
+        });
+        if !lease_live {
+            continue;
+        }
+        let Ok(qualified) = client.device_identity_for_root(anchor, &package.device_id) else {
+            continue;
+        };
+        if seen.contains(&qualified) {
+            continue;
+        }
+        if let Err(error) = runtime.mls().check_device_key_package(
+            kind.mls_kind(),
+            anchor,
+            &package.device_id,
+            &package.key_package,
+        ) {
+            tracing::debug!(
+                device_id = %package.device_id,
+                %error,
+                "skipping stale or superseded device KeyPackage during MLS fetch"
+            );
+            continue;
+        }
+        seen.insert(qualified);
+        live.push(package);
+    }
+    Ok(live)
+}
+
+/// True for expected background `SelfGroup` waits that have already scheduled their retry hold.
+pub(super) fn is_transient_self_group_wait(error: &SdkError) -> bool {
+    order::is_not_yet_available(error)
+        || matches!(
+            error,
+            SdkError::NetworkingPending
+                | SdkError::InboundPending(_)
+                | SdkError::GatewayWriterBusy
+                | SdkError::FreshHeadRequired { .. }
+                | SdkError::SenderManifestRequired { .. }
+        )
+        || matches!(
+            error,
+            SdkError::GeneratedApi(adapter)
+                if adapter.code == crate::bindings::GeneratedErrorCode::RateLimited
+        )
+        || order::status_retry_after(error).is_some()
 }
 
 #[cfg(test)]
@@ -274,6 +393,139 @@ mod tests {
             ),
             "expired sibling lease must be skipped so Welcome delivery to live siblings proceeds"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_live_packages_drops_stale_or_mismatched_packages_and_keeps_valid_siblings()
+    -> TestResult {
+        let mut phone = native_person("kp-filter-owner", "phone")?;
+        let d1 = native_sibling(&mut phone, "kp-filter-d1", "d1")?;
+        let d2 = native_sibling(&mut phone, "kp-filter-d2", "d2")?;
+        install_native_directories(&[&phone, &d1, &d2])?;
+
+        let now = crate::custody::network_now()?;
+        let own = phone.client.own_account_anchor()?;
+        let authority =
+            phone.client.current_custody_authority(&own, now)?.ok_or("verified authority")?;
+        let roster = phone
+            .client
+            .custody_message_roster(&own, &authority.envelope().body.principal_id)?
+            .ok_or("message roster")?;
+
+        let phone_mls = crate::mls::MlsRuntime::open_for(&phone.client, &[&own])?;
+        let d1_mls = crate::mls::MlsRuntime::open_for(&d1.client, &[&own])?;
+        let phone_kp =
+            phone_mls.mls().key_package(ramflux_mls::GroupKind::Own, false)?.commit_plain()?.bytes;
+        let d1_kp =
+            d1_mls.mls().key_package(ramflux_mls::GroupKind::Own, false)?.commit_plain()?.bytes;
+
+        // Negative control 1: slot-swapping phone's KeyPackage under d2's device_id must fail closed.
+        assert!(
+            matches!(
+                phone_mls.mls().check_device_key_package(
+                    ramflux_mls::GroupKind::Own,
+                    &own,
+                    "d2",
+                    &phone_kp,
+                ),
+                Err(ramflux_mls::MlsError::CredentialRejected(_))
+            ),
+            "mismatched device_id slot must be rejected by check_device_key_package"
+        );
+        // Negative control 2: malformed KeyPackage bytes must fail closed.
+        assert!(
+            phone_mls
+                .mls()
+                .check_device_key_package(ramflux_mls::GroupKind::Own, &own, "d2", b"corrupt-kp")
+                .is_err()
+        );
+
+        // Positive control: a stale/mismatched d1 package before a valid d1 package + duplicate d1
+        // + mismatched d2 + unlisted ghost yields [d1] cleanly without poisoning d1's valid slot.
+        let packages = vec![
+            crate::mls::key_packages::FetchedKeyPackage {
+                device_id: "ghost".into(),
+                key_package: d1_kp.clone(),
+                last_resort: false,
+            },
+            crate::mls::key_packages::FetchedKeyPackage {
+                device_id: "d1".into(),
+                key_package: phone_kp.clone(),
+                last_resort: false,
+            },
+            crate::mls::key_packages::FetchedKeyPackage {
+                device_id: "d2".into(),
+                key_package: phone_kp,
+                last_resort: false,
+            },
+            crate::mls::key_packages::FetchedKeyPackage {
+                device_id: "d1".into(),
+                key_package: d1_kp.clone(),
+                last_resort: false,
+            },
+            crate::mls::key_packages::FetchedKeyPackage {
+                device_id: "d1".into(),
+                key_package: d1_kp,
+                last_resort: true,
+            },
+        ];
+        let filtered = filter_live_packages(
+            &phone.client,
+            &own,
+            order::DmGroupKind::SelfGroup,
+            &authority,
+            &roster,
+            packages,
+            now,
+        )?;
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].device_id, "d1");
+        Ok(())
+    }
+
+    #[test]
+    fn reestablish_rate_limit_hold_suppresses_replace_without_blocking_welcome_reconcile()
+    -> TestResult {
+        const START: i64 = 1_797_910_000;
+        let _clock = crate::time::FixedClock::set(START);
+        let phone = native_person("reestablish-hold-owner", "phone")?;
+        let own = phone.client.own_account_anchor()?;
+        let self_scope = Scope::own(&own);
+        let orphaned = [0xcc_u8; 32];
+
+        hold(&phone.client, &self_scope, Some(&orphaned), None)?;
+        hold_reestablish_rate_limited(&phone.client, &self_scope, 300)?;
+        hold(&phone.client, &self_scope, Some(&orphaned), None)?;
+
+        let runtime = crate::mls::MlsRuntime::open_for(&phone.client, &[&own])?;
+        crate::time::FixedClock::advance_to(START + 10);
+        assert!(
+            held(&phone.client, runtime.mls(), &self_scope)?.is_none(),
+            "status reconcile must remain unblocked after 2s so an incoming sibling Welcome switches at once"
+        );
+        assert!(
+            !self_group_replaceable(&phone.client, &self_scope, &orphaned)?,
+            "doomed ReEstablish must stay suppressed during the orderer rate-limit cooldown"
+        );
+
+        crate::time::FixedClock::advance_to(START + 301);
+        assert!(
+            self_group_replaceable(&phone.client, &self_scope, &orphaned)?,
+            "primary must recover once the ReEstablish cooldown elapses"
+        );
+
+        let rate_err: SdkError = crate::bindings::AdapterError::new(
+            crate::bindings::GeneratedErrorCode::RateLimited,
+            "scope recovery is rate limited; retry after 300s",
+        )
+        .into();
+        assert!(is_transient_self_group_wait(&rate_err));
+        assert!(is_transient_self_group_wait(&order::status_rate_limited(15)));
+        assert!(!is_transient_self_group_wait(&SdkError::Mls {
+            code: "credential_rejected",
+            detail: "bad leaf".into(),
+        }));
         Ok(())
     }
 }

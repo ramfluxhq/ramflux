@@ -165,6 +165,13 @@ pub(crate) async fn approve(
         super::election::approve(store, &group, &row, now_ms)?;
         super::fill::approved_at(store, &group, &ready, now_ms)
     })?;
+    match Box::pin(super::apply::apply(parts, group_id, now_ms)).await {
+        Ok(replayed) => events.extend(replayed),
+        Err(error) => {
+            tracing::debug!(%error, "approved group log catch-up deferred to background poll");
+            return Ok(0);
+        }
+    }
     if let Err(error) =
         Box::pin(super::apply::maintain(client, parts, group_id, now_ms, events)).await
     {

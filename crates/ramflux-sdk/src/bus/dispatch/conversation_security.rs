@@ -1301,22 +1301,18 @@ async fn fetch_packages(
     } else {
         key_packages::fetch(engine, anchor).await?
     };
-    let FetchOutcome::Fetched(mut packages) = outcome else { return Ok(outcome) };
-    // A home can retain packages published before a device was revoked or after its branch lease
-    // lapsed. Selecting only live message devices avoids poisoning Add or Welcome delivery.
-    packages.retain(|package| {
-        roster.devices.contains(&package.device_id)
-            && authority.envelope().body.devices.iter().any(|device| {
-                device.device_id == package.device_id
-                    && welcome_wait::message_device_live(
-                        &authority,
-                        anchor,
-                        &device.device_id,
-                        device.device_epoch,
-                        now,
-                    )
-            })
-    });
+    let FetchOutcome::Fetched(packages) = outcome else { return Ok(outcome) };
+    // A home can retain packages published before a device was revoked, after its branch lease
+    // lapsed, or from a superseded device epoch. Selecting only validated live packages avoids
+    // poisoning Add or SelfGroup establishment.
+    let kind = if client.own_account_anchor()? == anchor {
+        order::DmGroupKind::SelfGroup
+    } else {
+        order::DmGroupKind::Dm
+    };
+    let packages = welcome_wait::filter_live_packages(
+        client, anchor, kind, &authority, &roster, packages, now,
+    )?;
     Ok(FetchOutcome::Fetched(packages))
 }
 
@@ -1492,7 +1488,8 @@ fn establish_result(
             remember_scope(client, scope, now)?;
             HeldOrReady { prepared: PreparedSend::Ready, welcome: None, forgotten: Vec::new() }
         }
-        EstablishOutcome::LostRace(ReconcileOutcome::WaitingForWelcome { .. }) => {
+        EstablishOutcome::LostRace(ReconcileOutcome::WaitingForWelcome { group_id }) => {
+            welcome_wait::hold(client, scope, Some(&group_id), None)?;
             enqueue(client, conversation, operation, "awaiting_welcome")?;
             HeldOrReady {
                 prepared: PreparedSend::Held { reason: "awaiting_welcome" },
@@ -1510,6 +1507,7 @@ fn establish_result(
             }
         }
         EstablishOutcome::RateLimited { retry_after } if kind == EstablishKind::ReEstablish => {
+            welcome_wait::hold_reestablish_rate_limited(client, scope, retry_after)?;
             return Err(crate::bindings::AdapterError::new(
                 crate::bindings::GeneratedErrorCode::RateLimited,
                 format!("scope recovery is rate limited; retry after {retry_after}s"),
@@ -1937,10 +1935,14 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
         }
         Box::pin(recovery::recover_marked(account, &mut engine)).await?;
         if let Err(error) = ensure_self_group(account, &mut engine).await
-            && !order::is_not_yet_available(&error)
-            && !matches!(error, SdkError::NetworkingPending)
+            && !welcome_wait::is_transient_self_group_wait(&error)
         {
-            tracing::warn!(%error, "mls self group");
+            tracing::warn!(
+                error_code = crate::bus::io::local_bus_error_code(&error),
+                reason = error.diag_reason(),
+                %error,
+                "mls self group"
+            );
         }
         if let Err(error) = inflight::resume(&account.client, &mut engine).await
             && !order::is_not_yet_available(&error)

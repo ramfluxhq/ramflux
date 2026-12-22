@@ -718,6 +718,31 @@ impl<K: MlsKv> Mls<K> {
             .map_err(MlsError::mls)
     }
 
+    /// Validate one fetched device `KeyPackage` against `kind` and current directory authority
+    /// before a group exists, checking that its embedded credential names `(expected_anchor,
+    /// expected_device_id)`.
+    ///
+    /// # Errors
+    /// Invalid package signatures, lifetimes, credentials, mismatched `(anchor, device_id)` or
+    /// current directory authority rejection.
+    pub fn check_device_key_package(
+        &self,
+        kind: crate::credential::GroupKind,
+        expected_anchor: &str,
+        expected_device_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), MlsError> {
+        let package = parse_key_package(bytes, &self.crypto)?;
+        let op = self.begin()?;
+        let identity = op.gate(kind).check_key_package(&package, true)?;
+        if identity.device_key() != Some((expected_anchor, expected_device_id)) {
+            return Err(MlsError::CredentialRejected(
+                "KeyPackage credential does not match its directory slot".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Add already parsed `KeyPackages` (also used by the debug bulk path).
     pub(crate) fn add_parsed<'a>(
         op: Op<'a, K>,

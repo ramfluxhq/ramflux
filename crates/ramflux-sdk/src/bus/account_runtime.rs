@@ -59,9 +59,9 @@ const CONNECTION_WORK_QUEUE: usize = 2;
 const HEAD_COMPLETION_QUEUE: usize = 1;
 
 /// Welcome outbox flush on a graceful stop, including the wait for an exchange that was in flight
-/// at the stop. The daemon stop gives all actors 1.5 s together; this leaves 0.5 s of it for the
-/// rest of the actor teardown.
-const STOP_WELCOME_FLUSH: std::time::Duration = std::time::Duration::from_millis(1000);
+/// at the stop. The daemon stop gives all actors 1.5 s together; capping this flush at 0.5 s leaves
+/// a full 1.0 s for parallel connection teardown and database checkpointing.
+const STOP_WELCOME_FLUSH: std::time::Duration = std::time::Duration::from_millis(500);
 
 // Two five-second directory attempts plus local backfill staging.
 
@@ -244,6 +244,11 @@ impl AccountRuntime {
                 .stop_in_process_media(crate::client::call::media_gate::GateReason::Terminal);
         }
         self.flush_welcomes_before_stop().await;
+        if let Some(handle) =
+            self.state.accounts.get(&self.id).and_then(|account| account.connection.as_ref())
+        {
+            handle.signal_stop();
+        }
         self.username.stop().await;
         self.open_cost.stop().await;
         self.pairing.stop().await;

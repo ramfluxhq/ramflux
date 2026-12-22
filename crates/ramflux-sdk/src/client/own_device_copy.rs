@@ -240,6 +240,17 @@ impl RamfluxClient {
         manifest: SdkDeviceManifestResponse,
         expires_at: i64,
     ) -> Result<Option<OwnCopyDraft>, SdkError> {
+        self.prepare_own_copy_draft_for(config, input, manifest, expires_at, None)
+    }
+
+    pub(crate) fn prepare_own_copy_draft_for(
+        &self,
+        config: &GatewaySessionConfig,
+        input: OwnMessageInput<'_>,
+        mut manifest: SdkDeviceManifestResponse,
+        expires_at: i64,
+        audience: Option<&ramflux_protocol::message::QualifiedDevice>,
+    ) -> Result<Option<OwnCopyDraft>, SdkError> {
         if input.body.len() > MAX_PACKET_BYTES {
             return Err(invalid(TOO_LARGE));
         }
@@ -255,6 +266,24 @@ impl RamfluxClient {
             .find(|device| device.device_id == source)
             .map(|device| device.device_epoch)
             .ok_or_else(|| invalid("own-device source is not active"))?;
+        manifest.devices.retain(|device| {
+            if device.device_id == source {
+                return true;
+            }
+            if let Some(target) = audience {
+                return target.account_anchor == root
+                    && device.device_id == target.device_id
+                    && device.device_epoch == target.device_epoch;
+            }
+            self.device_identity_for_root(&root, &device.device_id)
+                .and_then(|identity| {
+                    self.require_native_operation(&identity, NativeOperation::Sync)
+                })
+                .is_ok()
+        });
+        if !manifest.devices.iter().any(|device| device.device_id != source) {
+            return Ok(None);
+        }
         let _ = Self::candidate_target_plan(|| {
             Self::own_copy_selection_request(
                 input.id,
@@ -368,11 +397,18 @@ impl RamfluxClient {
         config: &GatewaySessionConfig,
         draft: &OwnCopyDraft,
     ) -> Result<Vec<crate::client::routed::SendMaterialRequest>, SdkError> {
-        draft
-            .messages
-            .iter()
-            .map(|message| self.routed_send_material_request(config, message))
-            .collect()
+        let mut requests = Vec::with_capacity(draft.messages.len());
+        for (index, message) in draft.messages.iter().enumerate() {
+            let mut request = self.routed_send_material_request(config, message)?;
+            if index > 0 {
+                // Every sibling target in an own-copy draft shares the same own-account anchor;
+                // preparing the own MLS scope once avoids N redundant EnsureDm passes per packet.
+                request.root = None;
+                request.dm = None;
+            }
+            requests.push(request);
+        }
+        Ok(requests)
     }
 }
 pub(crate) fn copy_id(root: &str, source: &str, message: &str) -> Result<String, SdkError> {
@@ -434,3 +470,6 @@ mod receipt_compatibility {
 
 #[cfg(test)]
 mod rekey_tests;
+
+#[cfg(test)]
+mod audience_tests;

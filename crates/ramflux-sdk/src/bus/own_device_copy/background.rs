@@ -90,8 +90,21 @@ pub(crate) async fn run(
         let failed = result.is_err();
         let active = match result {
             Ok(active) => active,
+            Err(
+                SdkError::NetworkingPending
+                | SdkError::InboundPending(_)
+                | SdkError::Transport(ramflux_transport::TransportError::ShutdownDraining),
+            ) => {
+                tracing::debug!("own-device message copy awaiting live self channel");
+                false
+            }
             Err(error) => {
-                tracing::warn!(%error,"own-device message copy deferred");
+                tracing::warn!(
+                    error_code = crate::bus::io::local_bus_error_code(&error),
+                    reason = error.diag_reason(),
+                    %error,
+                    "own-device message copy deferred"
+                );
                 false
             }
         };
@@ -160,8 +173,11 @@ async fn deliver_plan(
         Prepared::Send(plan) => *plan,
         Prepared::Draft(mut draft) => {
             let mut materials = Vec::new();
+            let mut kept_indices = Vec::new();
             let mut failure = None;
-            for request in std::mem::take(&mut draft.requests) {
+            let broadcast = draft.plan.work.audience.is_none();
+            for (index, request) in std::mem::take(&mut draft.requests).into_iter().enumerate() {
+                let shared_dm = request.dm.is_some();
                 match tokio::time::timeout(
                     context.network_wait(),
                     crate::bus::couriers::pair_material::fetch(
@@ -174,14 +190,58 @@ async fn deliver_plan(
                 .await
                 .unwrap_or_else(|_| Err(stopped()))
                 {
-                    Ok(material) => materials.push(material),
+                    Ok(material) => {
+                        kept_indices.push(index);
+                        materials.push(material);
+                    }
+                    Err(error)
+                        if broadcast
+                            && !shared_dm
+                            && !matches!(
+                                error,
+                                SdkError::Transport(
+                                    ramflux_transport::TransportError::ShutdownDraining
+                                )
+                            ) =>
+                    {
+                        tracing::debug!(
+                            target_index = index,
+                            %error,
+                            "skipping unreachable own-device sibling during broadcast material fetch"
+                        );
+                        if failure.is_none() {
+                            failure = Some(error);
+                        }
+                    }
                     Err(error) => {
                         failure = Some(error);
+                        materials.clear();
                         break;
                     }
                 }
             }
-            let materials = failure.map_or(Ok(materials), Err);
+            if !materials.is_empty() && materials.len() < draft.draft.messages.len() {
+                let mut idx = 0usize;
+                draft.draft.messages.retain(|_| {
+                    let keep = kept_indices.contains(&idx);
+                    idx = idx.saturating_add(1);
+                    keep
+                });
+                let mut sib_idx = 0usize;
+                draft.draft.siblings.retain(|_| {
+                    let keep = kept_indices.contains(&sib_idx);
+                    sib_idx = sib_idx.saturating_add(1);
+                    keep
+                });
+                // Partial-audience delivery must not confirm a full-audience Surface context hash.
+                draft.draft.packet.context_delivery = None;
+                failure = None;
+            }
+            let materials = if materials.is_empty() {
+                Err(failure.unwrap_or(SdkError::NetworkingPending))
+            } else {
+                failure.map_or(Ok(materials), Err)
+            };
             let (reply, response) = oneshot::channel();
             send(writer, OwnCopyWork::Seal { generation, draft, materials, reply }).await?;
             let Some(plan) = response.await.map_err(|_| stopped())?? else { return Ok(true) };
@@ -364,7 +424,7 @@ fn draft(
             .map_err(|_| SdkError::LocalBus("own-device intent encoding".into()))?,
     );
     let intent = &plan.work.intent;
-    let prepared = account.client.prepare_own_copy_draft_until(
+    let prepared = account.client.prepare_own_copy_draft_for(
         &plan.config,
         OwnMessageInput {
             payload_kind: intent.payload_kind,
@@ -375,6 +435,7 @@ fn draft(
         },
         manifest,
         intent.expiry(),
+        plan.work.audience.as_ref(),
     );
     let prepared = match prepared {
         Err(SdkError::InboundRejected(reason))
