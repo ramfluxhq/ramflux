@@ -100,8 +100,12 @@ fn six_device_account_with_expired_offline_sibling_delivers_to_primary_and_live_
 
     let renew_at = START + 550_000;
     crate::time::FixedClock::advance_to(renew_at);
-    let d1_deadline =
-        renew_online_siblings_leaving_one_expired(&mut phone, &mut d5, "d1", renew_at as u64)?;
+    let d1_deadline = renew_online_siblings_leaving_one_expired(
+        &mut phone,
+        &mut d5,
+        "d1",
+        u64::try_from(renew_at)?,
+    )?;
 
     let after_expiry = i64::try_from(d1_deadline.saturating_add(1))?;
     crate::time::FixedClock::advance_to(after_expiry);
@@ -153,7 +157,7 @@ fn six_device_account_with_expired_offline_sibling_delivers_to_primary_and_live_
 
     // Positive control B: broadcast (device_label / device_exchange) targets the 4 live siblings,
     // skips expired d1, and requests own SelfGroup DM preparation only once (index 0).
-    let broadcast = d5
+    let mut broadcast = d5
         .client
         .prepare_own_copy_draft_for(&d5.gateway_config, input, manifest, expires_at, None)?
         .ok_or("broadcast draft")?;
@@ -165,5 +169,20 @@ fn six_device_account_with_expired_offline_sibling_delivers_to_primary_and_live_
     assert_eq!(requests.len(), 4);
     assert!(requests[0].dm.is_some() && requests[0].root.is_some());
     assert!(requests[1..].iter().all(|req| req.dm.is_none() && req.root.is_none()));
+
+    // Positive control C: pruning an unreachable broadcast slot preserves alignment and clears
+    // any full-audience Surface context confirmation hash.
+    broadcast.packet.context_delivery = Some(serde_json::from_value(json!({
+        "conversation": "surface-thread",
+        "epoch": null,
+        "targets": "full-audience",
+        "included": true
+    }))?);
+    assert!(RamfluxClient::retain_own_copy_targets(&mut broadcast, &[0, 2, 3]));
+    assert_eq!(broadcast.messages.len(), 3);
+    assert_eq!(broadcast.siblings.len(), 3);
+    let kept_ids: Vec<_> = broadcast.siblings.iter().map(|s| s.device_id.as_str()).collect();
+    assert_eq!(kept_ids.len(), 3);
+    assert!(broadcast.packet.context_delivery.is_none());
     Ok(())
 }

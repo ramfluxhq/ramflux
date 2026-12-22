@@ -219,6 +219,31 @@ impl RamfluxClient {
         }
         Ok(())
     }
+
+    /// Prunes unreachable broadcast sibling slots while preserving `(messages, siblings)` index
+    /// alignment and clearing any full-audience `Surface` context confirmation hash.
+    pub(crate) fn retain_own_copy_targets(
+        draft: &mut OwnCopyDraft,
+        kept_indices: &[usize],
+    ) -> bool {
+        if kept_indices.is_empty() || kept_indices.len() >= draft.messages.len() {
+            return false;
+        }
+        let mut msg_idx = 0usize;
+        draft.messages.retain(|_| {
+            let keep = kept_indices.contains(&msg_idx);
+            msg_idx = msg_idx.saturating_add(1);
+            keep
+        });
+        let mut sib_idx = 0usize;
+        draft.siblings.retain(|_| {
+            let keep = kept_indices.contains(&sib_idx);
+            sib_idx = sib_idx.saturating_add(1);
+            keep
+        });
+        draft.packet.context_delivery = None;
+        true
+    }
     #[cfg(test)]
     pub(crate) fn prepare_own_copy_draft(
         &self,

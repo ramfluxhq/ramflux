@@ -1305,13 +1305,13 @@ async fn fetch_packages(
     // A home can retain packages published before a device was revoked, after its branch lease
     // lapsed, or from a superseded device epoch. Selecting only validated live packages avoids
     // poisoning Add or SelfGroup establishment.
-    let kind = if client.own_account_anchor()? == anchor {
-        order::DmGroupKind::SelfGroup
-    } else {
-        order::DmGroupKind::Dm
-    };
     let packages = welcome_wait::filter_live_packages(
-        client, anchor, kind, &authority, &roster, packages, now,
+        client,
+        anchor,
+        &authority,
+        &roster.devices,
+        packages,
+        now,
     )?;
     Ok(FetchOutcome::Fetched(packages))
 }

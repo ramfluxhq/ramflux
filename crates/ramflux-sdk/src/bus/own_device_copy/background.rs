@@ -220,21 +220,9 @@ async fn deliver_plan(
                     }
                 }
             }
-            if !materials.is_empty() && materials.len() < draft.draft.messages.len() {
-                let mut idx = 0usize;
-                draft.draft.messages.retain(|_| {
-                    let keep = kept_indices.contains(&idx);
-                    idx = idx.saturating_add(1);
-                    keep
-                });
-                let mut sib_idx = 0usize;
-                draft.draft.siblings.retain(|_| {
-                    let keep = kept_indices.contains(&sib_idx);
-                    sib_idx = sib_idx.saturating_add(1);
-                    keep
-                });
-                // Partial-audience delivery must not confirm a full-audience Surface context hash.
-                draft.draft.packet.context_delivery = None;
+            if !materials.is_empty()
+                && crate::RamfluxClient::retain_own_copy_targets(&mut draft.draft, &kept_indices)
+            {
                 failure = None;
             }
             let materials = if materials.is_empty() {

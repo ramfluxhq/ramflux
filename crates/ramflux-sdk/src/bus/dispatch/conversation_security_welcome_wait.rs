@@ -215,17 +215,21 @@ pub(super) fn message_device_live(
 pub(super) fn filter_live_packages(
     client: &RamfluxClient,
     anchor: &str,
-    kind: order::DmGroupKind,
     authority: &ramflux_crypto::custody::VerifiedRecord,
-    roster: &crate::client::identity_authority::MessageRoster,
+    roster_devices: &std::collections::BTreeSet<String>,
     packages: Vec<crate::mls::key_packages::FetchedKeyPackage>,
     now: u64,
 ) -> Result<Vec<crate::mls::key_packages::FetchedKeyPackage>, SdkError> {
     let runtime = crate::mls::MlsRuntime::open_for(client, &[anchor])?;
+    let mls_kind = if client.own_account_anchor()? == anchor {
+        ramflux_mls::GroupKind::Own
+    } else {
+        ramflux_mls::GroupKind::Dm
+    };
     let mut seen = std::collections::BTreeSet::new();
     let mut live = Vec::with_capacity(packages.len());
     for package in packages {
-        if !roster.devices.contains(&package.device_id) {
+        if !roster_devices.contains(&package.device_id) {
             continue;
         }
         let lease_live = authority.envelope().body.devices.iter().any(|device| {
@@ -248,7 +252,7 @@ pub(super) fn filter_live_packages(
             continue;
         }
         if let Err(error) = runtime.mls().check_device_key_package(
-            kind.mls_kind(),
+            mls_kind,
             anchor,
             &package.device_id,
             &package.key_package,
@@ -280,7 +284,8 @@ pub(super) fn is_transient_self_group_wait(error: &SdkError) -> bool {
         || matches!(
             error,
             SdkError::GeneratedApi(adapter)
-                if adapter.code == crate::bindings::GeneratedErrorCode::RateLimited
+                if crate::bindings::GeneratedErrorCode::try_from(adapter.code)
+                    == Ok(crate::bindings::GeneratedErrorCode::RateLimited)
         )
         || order::status_retry_after(error).is_some()
 }
@@ -470,15 +475,8 @@ mod tests {
                 last_resort: true,
             },
         ];
-        let filtered = filter_live_packages(
-            &phone.client,
-            &own,
-            order::DmGroupKind::SelfGroup,
-            &authority,
-            &roster,
-            packages,
-            now,
-        )?;
+        let filtered =
+            filter_live_packages(&phone.client, &own, &authority, &roster.devices, packages, now)?;
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].device_id, "d1");
         Ok(())
