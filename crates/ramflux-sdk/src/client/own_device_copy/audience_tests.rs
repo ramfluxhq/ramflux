@@ -65,7 +65,14 @@ fn renew_online_siblings_leaving_one_expired(
     }
     native.publication.record = primary.sign_record(body)?;
     for device in &mut native.devices {
-        device.message_layer = None;
+        device.message_layer = native
+            .publication
+            .record
+            .body
+            .devices
+            .iter()
+            .find(|row| row.device_id == device.device_ref.device_id)
+            .and_then(|row| row.message_layer.clone());
     }
     let authority = ramflux_protocol::custody::CustodyAuthority {
         publication: native.publication.clone(),
