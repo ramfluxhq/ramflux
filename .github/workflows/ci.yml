@@ -1591,7 +1591,7 @@ jobs:
       - name: Checkout PRX at the pinned commit (public repository, no credential)
         uses: actions/checkout@b9e0990d219a03df7633c93f6f005a8fecbcab22
         with:
-          repository: openprx/prx
+          repository: sylvode/prx
           ref: ed39efe37861f717d28e5e1b5abb286c331a7219
           path: prx
           persist-credentials: false
