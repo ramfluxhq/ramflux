@@ -169,20 +169,21 @@ fn six_device_account_with_expired_offline_sibling_delivers_to_primary_and_live_
     assert_eq!(requests.len(), 4);
     assert!(requests[0].dm.is_some() && requests[0].root.is_some());
     assert!(requests[1..].iter().all(|req| req.dm.is_none() && req.root.is_none()));
+    assert_pruned_broadcast_clears_surface_context(&mut broadcast)?;
+    Ok(())
+}
 
-    // Positive control C: pruning an unreachable broadcast slot preserves alignment and clears
-    // any full-audience Surface context confirmation hash.
-    broadcast.packet.context_delivery = Some(serde_json::from_value(json!({
+fn assert_pruned_broadcast_clears_surface_context(draft: &mut OwnCopyDraft) -> TestResult {
+    draft.packet.context_delivery = Some(serde_json::from_value(json!({
         "conversation": "surface-thread",
         "epoch": null,
         "targets": "full-audience",
         "included": true
     }))?);
-    assert!(RamfluxClient::retain_own_copy_targets(&mut broadcast, &[0, 2, 3]));
-    assert_eq!(broadcast.messages.len(), 3);
-    assert_eq!(broadcast.siblings.len(), 3);
-    let kept_ids: Vec<_> = broadcast.siblings.iter().map(|s| s.device_id.as_str()).collect();
-    assert_eq!(kept_ids.len(), 3);
-    assert!(broadcast.packet.context_delivery.is_none());
+    assert!(!RamfluxClient::retain_own_copy_targets(draft, &[]));
+    assert!(RamfluxClient::retain_own_copy_targets(draft, &[0, 2, 3]));
+    assert_eq!(draft.messages.len(), 3);
+    assert_eq!(draft.siblings.len(), 3);
+    assert!(draft.packet.context_delivery.is_none());
     Ok(())
 }

@@ -258,6 +258,7 @@ impl RamfluxClient {
             input.created_at.saturating_add(i64::from(self.content_ttl()?)),
         )
     }
+    #[cfg(test)]
     pub(crate) fn prepare_own_copy_draft_until(
         &self,
         config: &GatewaySessionConfig,
