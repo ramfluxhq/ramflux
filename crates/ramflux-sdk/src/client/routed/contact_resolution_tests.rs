@@ -111,6 +111,26 @@ impl Directory {
         c.ca_cert = self.ca.clone();
         Ok(c)
     }
+    fn reinstall_session(
+        &self,
+        state: &mut LocalBusDaemonState,
+        who: &str,
+    ) -> Result<(), SdkError> {
+        let account = state.accounts.get_mut(who).ok_or_else(|| invalid("account"))?;
+        let engine = GatewaySessionEngine::with_test_transport(
+            account.gateway_config.clone(),
+            Box::new(DirectorySession {
+                captured: self.captured.clone(),
+                incoming: self.incoming.clone(),
+                acknowledged: self.acknowledged.clone(),
+                records: self.records.clone(),
+                unavailable: self.unavailable.clone(),
+                responses: VecDeque::new(),
+            }),
+        );
+        account.install_test_session(engine);
+        Ok(())
+    }
 }
 // The bus account already owns an authenticated session. Raw TLS requests below
 // remain available only for hash-addressed manifests, never for name lookup.

@@ -15,7 +15,9 @@ mod membership;
 mod parked;
 #[path = "conversation_security_quiet.rs"]
 mod quiet;
-pub(crate) use quiet::on_contact_closed;
+#[cfg(test)]
+pub(crate) use quiet::{mark_unconsented_for_test, replaceable as forgotten_scope_replaceable};
+pub(crate) use quiet::{on_contact_closed, on_outbound_contact_closed};
 #[path = "conversation_security_tick.rs"]
 mod tick;
 #[path = "conversation_security_unlock.rs"]
@@ -454,7 +456,8 @@ fn remember_scope_joined(
     let db = client.account_db()?;
     let mut unconsented = db.load_actor_state::<ScopeRow>(&key)?.and_then(|row| row.unconsented);
     if let Some(group_id) = before_consent {
-        unconsented = Some(quiet::Unconsented::joined(unconsented, now, group_id));
+        unconsented =
+            Some(quiet::Unconsented::joined_for_scope(client, scope, unconsented, now, group_id)?);
     }
     db.persist_actor_state(
         &key,

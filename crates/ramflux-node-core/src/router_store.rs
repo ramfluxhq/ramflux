@@ -633,12 +633,12 @@ impl RouterRedbStore {
             .map(|root| RouterWalStore::open_associated(root, Arc::clone(&db), path))
             .transpose()?;
         let custody_new_principals_per_day =
-            custody_budget_env(CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV, 256, 32, 65_536)?;
+            custody_budget_env(CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV, 65_536, 32, 65_536)?;
         let custody_new_principals_per_prefix_per_day =
             custody_budget_policy::prefix_budget_env(custody_new_principals_per_day)?;
         let custody_new_principals_per_minute = custody_budget_env(
             CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV,
-            16,
+            4_096,
             1,
             custody_new_principals_per_day,
         )?;

@@ -60,6 +60,7 @@ pub(crate) struct GroupRow {
     pub genesis: Vec<u8>,
     pub token_root_pk: [u8; 32],
     pub warnings: Vec<super::presentation::WarningRow>,
+    #[serde(default)]
     pub open_per_day: u32,
     pub open_spent: u32,
     pub member: bool,

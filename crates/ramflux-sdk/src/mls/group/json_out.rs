@@ -19,7 +19,6 @@ use super::members;
 use super::post::{self, Outbound};
 use super::routes;
 use super::store::{GroupFileRef, GroupRow, HistoryRow, RosterEntry, Store};
-use super::tokens::QuotaView;
 use super::{GroupEngine, Parts, SendState};
 use crate::SdkError;
 use crate::gateway::GatewaySessionConfig;
@@ -377,13 +376,9 @@ impl GroupEngine<'_> {
         group_id: &[u8; 32],
         post: &str,
         state: &SendState,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<Value, SdkError> {
-        let store = self.store_handle()?;
-        let group = super::commit::load_group(&store, group_id)?;
-        let wallet = store.wallet(group_id)?;
-        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
-        let (name, params) = state_value(state, &quota);
+        let (name, params) = state_value(state);
         super::journal_events(
             self.client,
             &[events::post_state_event(
@@ -633,10 +628,7 @@ impl GroupEngine<'_> {
             )?;
         }
         self.push_events(tracked.events);
-        let group = super::commit::load_group(&store, group_id)?;
-        let wallet = store.wallet(group_id)?;
-        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
-        let (state, params) = state_value(&tracked.state, &quota);
+        let (state, params) = state_value(&tracked.state);
         Ok(json!({ "post_id": tracked.post_id, "state": state, "params": params }))
     }
 
@@ -780,10 +772,7 @@ impl GroupEngine<'_> {
             Some(_) => {}
         }
         let state = self.delete_post(group_id, post_id, now_ms).await?;
-        let group = super::commit::load_group(&store, group_id)?;
-        let wallet = store.wallet(group_id)?;
-        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
-        let (name, params) = state_value(&state, &quota);
+        let (name, params) = state_value(&state);
         if name == "sent" {
             let log_seq = params.get("log_seq").and_then(Value::as_u64).unwrap_or(0);
             return Ok(json!({ "post_id": post_id, "state": "deleted", "log_seq": log_seq }));
@@ -1065,8 +1054,6 @@ fn info_value(
     lenient: bool,
 ) -> Result<Value, SdkError> {
     let roster = parts.store.roster(&group.group_id)?;
-    let wallet = parts.store.wallet(&group.group_id)?;
-    let quota = super::tokens::quota_view(group, &wallet, now_ms);
     let (unread, mentions) = unread_counts(engine, parts, group)?;
     let agents = roster.iter().filter(|row| row.ai_flag != 0).count();
     let view = parts.store.view(&group.group_id)?;
@@ -1100,7 +1087,7 @@ fn info_value(
         "push": routes::mode_name(parts.store.push_mode(&group.group_id)?),
         "catch_up": catch_up_view(parts, group)?,
         "privacy_delay": privacy_view(parts, group, now_ms)?,
-        "quota": quota_json(&quota),
+        "quota": Value::Null,
         "last_log_seq": group.log_seq,
         "pending_requests": pending_requests,
         "head_commit_log_seq": head_commit_log_seq,
@@ -1130,21 +1117,6 @@ fn info_value(
     object
         .insert("readiness".to_owned(), readiness_value(parts.store, group, &roster, owner_known)?);
     Ok(value)
-}
-
-fn quota_json(quota: &QuotaView) -> Value {
-    json!({
-        "post": bucket_json(quota.post_limit, quota.post_spent, quota.post_first_day),
-        "commit": bucket_json(quota.commit_limit, quota.commit_spent, quota.commit_first_day),
-    })
-}
-
-fn bucket_json(limit: u32, spent: u32, first_day: u32) -> Value {
-    json!({
-        "limit": limit,
-        "remaining": limit.saturating_sub(spent),
-        "first_day": first_day,
-    })
 }
 
 fn catch_up_view(parts: &Parts<'_>, group: &GroupRow) -> Result<Value, SdkError> {
@@ -1321,7 +1293,7 @@ fn mention_keys(
     Ok(keys)
 }
 
-pub(super) fn state_value(state: &SendState, quota: &QuotaView) -> (String, Value) {
+pub(super) fn state_value(state: &SendState) -> (String, Value) {
     match state {
         SendState::Sent { log_seq } => ("sent".to_owned(), json!({ "log_seq": log_seq })),
         SendState::Queued { reason } => {
@@ -1330,16 +1302,8 @@ pub(super) fn state_value(state: &SendState, quota: &QuotaView) -> (String, Valu
         SendState::DelayedPrivacy { send_after, delay_s } => {
             ("delayed_privacy".to_owned(), json!({ "send_after": send_after, "delay_s": delay_s }))
         }
-        SendState::RateLimited { bucket, .. } => {
-            let (limit, first_day) = match *bucket {
-                "commit" => (quota.commit_limit, quota.commit_first_day),
-                "open" => (quota.open_per_day, quota.open_first_day),
-                _ => (quota.post_limit, quota.post_first_day),
-            };
-            (
-                "rate_limited".to_owned(),
-                json!({ "bucket": bucket, "limit": limit, "remaining": 0, "first_day": first_day }),
-            )
+        SendState::RateLimited { bucket } => {
+            ("rate_limited".to_owned(), json!({ "bucket": bucket }))
         }
         SendState::Failed { reason } => ("failed".to_owned(), json!({ "reason": reason })),
     }
@@ -1584,35 +1548,11 @@ mod tests {
     }
 
     #[test]
-    fn quota_display_and_refusal_details_use_each_buckets_first_day() {
-        let quota = QuotaView {
-            post_limit: 500,
-            post_spent: 0,
-            post_first_day: 20,
-            commit_limit: 96,
-            commit_spent: 0,
-            commit_first_day: 16,
-            open_per_day: 96,
-            open_first_day: 32,
-        };
-        let display = quota_json(&quota);
-        assert_eq!(
-            display.get("post").and_then(|row| row.get("first_day")),
-            Some(&json!(20)),
-            "Post display must not borrow Open's allowance"
-        );
-        assert_eq!(
-            display.get("commit").and_then(|row| row.get("first_day")),
-            Some(&json!(16)),
-            "Commit display must not borrow Open's allowance"
-        );
-        for (bucket, first_day) in [("post", 20), ("commit", 16), ("open", 32)] {
-            let (_, detail) = state_value(&SendState::RateLimited { bucket }, &quota);
-            assert_eq!(
-                detail.get("first_day"),
-                Some(&json!(first_day)),
-                "refusal detail must report the requested bucket's first-day quota"
-            );
+    fn state_value_omits_removed_daily_quota_fields() {
+        for bucket in ["post", "commit", "open"] {
+            let (name, detail) = state_value(&SendState::RateLimited { bucket });
+            assert_eq!(name, "rate_limited");
+            assert_eq!(detail, json!({ "bucket": bucket }));
         }
     }
 }

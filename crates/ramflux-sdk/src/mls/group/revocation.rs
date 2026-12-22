@@ -328,20 +328,12 @@ pub(super) async fn remove(
     if parts.store.read::<bool>(DUE, &group.group_id)? != Some(true) {
         return Ok(gate("not-due"));
     }
-    let gap = if group.admin {
-        ramflux_crypto::large_group::ADMIN_COMMIT_GAP_MS
-    } else {
-        ramflux_crypto::large_group::MEMBER_COMMIT_GAP_MS
-    };
     let retrying: Option<Retrying> = parts.store.read(RETRY, &group.group_id)?;
     if group.applied_seq != group.log_seq {
         return Ok(gate("replay-behind"));
     }
     if parts.store.outbox(&group.group_id)?.is_some() {
         return Ok(gate("outbox-pending"));
-    }
-    if now_ms.saturating_sub(group.last_commit_ms) < gap {
-        return Ok(gate("commit-gap"));
     }
     if retrying.as_ref().is_some_and(|r| r.next_ms > now_ms) {
         return Ok(gate("backoff"));

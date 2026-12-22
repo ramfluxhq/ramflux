@@ -129,10 +129,18 @@ fn configured() -> Result<Limiter, String> {
     }
     Ok(Limiter {
         limits: Limits {
-            principal: value("RAMFLUX_GATEWAY_DEVICE_SET_PER_PRINCIPAL_PER_MINUTE", 60, 10000)?,
-            source: value("RAMFLUX_GATEWAY_DEVICE_SET_PER_SOURCE_PER_MINUTE", 120, 20000)?,
-            buckets: usize::try_from(value("RAMFLUX_GATEWAY_DEVICE_SET_MAX_BUCKETS", 4096, 65536)?)
-                .map_err(|_| "bucket size".to_owned())?,
+            principal: value(
+                "RAMFLUX_GATEWAY_DEVICE_SET_PER_PRINCIPAL_PER_MINUTE",
+                60_000,
+                1_000_000,
+            )?,
+            source: value("RAMFLUX_GATEWAY_DEVICE_SET_PER_SOURCE_PER_MINUTE", 120_000, 1_000_000)?,
+            buckets: usize::try_from(value(
+                "RAMFLUX_GATEWAY_DEVICE_SET_MAX_BUCKETS",
+                16_384,
+                65_536,
+            )?)
+            .map_err(|_| "bucket size".to_owned())?,
         },
         sources: Mutex::new(Buckets::default()),
         roots: Mutex::new(Buckets::default()),

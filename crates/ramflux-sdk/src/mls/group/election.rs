@@ -12,7 +12,6 @@ use super::{
     commit::{self, QueuedJoin},
     fill, host, join, roster,
     store::{GroupRow, Store},
-    tokens,
 };
 use crate::SdkError;
 
@@ -353,14 +352,6 @@ pub(super) async fn run(
     if super::leave::pending(parts.store, &group.group_id)? {
         return Ok(());
     }
-    let gap = if group.admin {
-        ramflux_crypto::large_group::ADMIN_COMMIT_GAP_MS
-    } else {
-        ramflux_crypto::large_group::MEMBER_COMMIT_GAP_MS
-    };
-    if group.last_commit_ms != 0 && now.saturating_sub(group.last_commit_ms) < gap {
-        return Ok(());
-    }
     let last: u64 = parts.store.read("rf/lg/election-polled-at", &group.group_id)?.unwrap_or(0);
     if now >= last && now - last < super::lifecycle::PENDING_POLL_MS {
         return Ok(());
@@ -384,29 +375,9 @@ pub(super) async fn run(
     let oldest = fill::observe(parts.store, group, &selected, now)?;
     if !selected.is_empty() {
         let roster = parts.store.roster(&group.group_id)?;
-        let mut has_explicit_approval = false;
-        for request in &selected {
-            if ready_explicitly_approved(parts.store, group, request)? {
-                let opened = join::parse_opened(&request.entry.admission.raw)?;
-                let kind = JoinKind::from_code(request.entry.admission.kind)
-                    .map_err(|error| host::fail("internal", error.to_string()))?;
-                if commit::election_ready(group, &roster, &opened, kind, now, true)? {
-                    has_explicit_approval = true;
-                    break;
-                }
-            }
-        }
-        let (limit, remaining) = tokens::commit_balance(parts.store, group, now)?;
-        let delay = if has_explicit_approval { 0 } else { fill::delay(limit, remaining) };
-        // Verified sibling-device joins (`JoinKind::OwnDevice`) of admitted members and explicit
-        // admin approvals remain gated by `fill::delay` and `commit::election_ready` slot order,
-        // and must not stall behind the 4-token passive-invite `MANAGEMENT_RESERVE`.
-        let all_own_devices = selected
-            .iter()
-            .all(|request| request.entry.admission.kind == JoinKind::OwnDevice.code());
-        let reserve_exempt = has_explicit_approval || all_own_devices;
+        let delay = 0_u64;
         if (selected.len() == admission::MAX_ENTRIES || now.saturating_sub(oldest) >= delay)
-            && fill::funded(parts.store, group, &selected, reserve_exempt, now)?
+            && fill::funded(parts.store, group, &selected, now)?
         {
             let mut eligible = Vec::new();
             for request in selected.drain(..) {
@@ -423,7 +394,7 @@ pub(super) async fn run(
                 tracing::debug!(
                     group_id = %host::b64(&group.group_id),
                     ready_at_ms = oldest, fill_delay_ms = delay,
-                    ready_age_ms = now.saturating_sub(oldest), remaining_commit = remaining,
+                    ready_age_ms = now.saturating_sub(oldest),
                     "group admission fill window released"
                 );
                 admit::begin(parts.store, group, eligible)?;
@@ -838,19 +809,9 @@ mod tests {
         let batch = vec![ready];
         let cost = fill::cost(&store, &group, &batch)?;
         assert_eq!(cost, 3);
-        wallet.spent_commit = 16_u32.saturating_sub(cost);
-        store.put_wallet(&group.group_id, &wallet)?;
-
-        // Negative control: unapproved passive invite requires cost (3) + MANAGEMENT_RESERVE (4) = 7.
         assert!(
-            !fill::funded(&store, &group, &batch, false, 2_000)?,
-            "passive unapproved admission must preserve MANAGEMENT_RESERVE"
-        );
-
-        // Positive control: explicit admin approval or OwnDevice admission spends the remaining 3 tokens.
-        assert!(
-            fill::funded(&store, &group, &batch, true, 2_000)?,
-            "explicit approval / own-device admission must not stall on MANAGEMENT_RESERVE"
+            fill::funded(&store, &group, &batch, 2_000)?,
+            "admissions are never stalled by daily commit quotas or reserves"
         );
         Ok(())
     }

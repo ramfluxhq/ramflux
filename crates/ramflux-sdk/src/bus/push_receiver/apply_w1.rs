@@ -1129,14 +1129,7 @@ fn closed_sender(
         }
         Err(error) => return Err(error),
     };
-    if client.friend_rejection_reason(&root)?.is_some() {
-        return Ok(true);
-    }
-    match client.contact_request_admission(entry) {
-        Ok(()) | Err(SdkError::InboundPending(_)) => Ok(false),
-        Err(SdkError::InboundRejected(_)) => Ok(true),
-        Err(error) => Err(error),
-    }
+    client.stranger_sender_permanently_closed(&root)
 }
 
 /// The device itself is not ready (session, store, lock, writer, network registration,

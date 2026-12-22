@@ -12,10 +12,10 @@ use ramflux_protocol::ephemeral::{
 
 /// Whole G→C `ephemeral` frame cap, inclusive (32,768 accepted, 32,769 refused).
 pub(crate) const EPHEMERAL_FRAME_CAP: usize = 32_768;
-/// Per-sender-session burst; any window `t` seconds allows `40 + 20t` admits.
-pub(crate) const EPHEMERAL_RATE_BURST: u32 = 40;
-/// Token refill interval matching 20 admits per second.
-pub(crate) const EPHEMERAL_RATE_REFILL_MS: u64 = 50;
+/// Per-sender-session burst; any window `t` seconds allows `1000 + 1000t` admits.
+pub(crate) const EPHEMERAL_RATE_BURST: u32 = 1_000;
+/// Token refill interval matching 1,000 admits per second.
+pub(crate) const EPHEMERAL_RATE_REFILL_MS: u64 = 1;
 
 /// Whether source/signature authorization already passed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -15,8 +15,6 @@ use super::{
 use crate::SdkError;
 
 const CLOCKS: &str = "rf/lg/admission-fill";
-pub(super) const MANAGEMENT_RESERVE: u32 = 4;
-pub(super) const MAX_WAIT_MS: u64 = 300_000;
 // A conservative bound for the MLS application framing and growth of snapshot metadata.
 const FRAMING_BYTES: usize = 4096;
 
@@ -94,16 +92,6 @@ pub(super) fn observe(
     Ok(oldest)
 }
 
-pub(super) fn delay(limit: u32, remaining: u32) -> u64 {
-    if remaining.saturating_mul(4) >= limit.saturating_mul(3) {
-        0
-    } else if remaining.saturating_mul(2) >= limit {
-        60_000
-    } else {
-        MAX_WAIT_MS
-    }
-}
-
 /// Bound the complete State + Welcome + snapshot cost, including possible blob uploads.
 pub(super) fn cost(store: &Store, group: &GroupRow, ready: &[Ready]) -> Result<u32, SdkError> {
     let entries: Vec<_> = ready.iter().map(|request| request.entry.clone()).collect();
@@ -118,7 +106,6 @@ pub(super) fn cost(store: &Store, group: &GroupRow, ready: &[Ready]) -> Result<u
     let mut replacement = 0;
     for request in ready {
         if roster::replacement(store, group, &request.entry.admission)?.is_some() {
-            // Preserve the previous conservative allowance for join-key rotation follow-ups.
             replacement = 2;
         }
     }
@@ -129,9 +116,7 @@ pub(super) fn funded(
     store: &Store,
     group: &GroupRow,
     ready: &[Ready],
-    reserve_exempt: bool,
     now: u64,
 ) -> Result<bool, SdkError> {
-    let reserve = if reserve_exempt { 0 } else { MANAGEMENT_RESERVE };
-    tokens::can_spend(store, group, cost(store, group, ready)?.saturating_add(reserve), now)
+    Ok(tokens::can_spend(store, group, cost(store, group, ready)?, now))
 }

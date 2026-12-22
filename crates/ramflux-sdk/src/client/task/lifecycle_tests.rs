@@ -31,6 +31,7 @@ fn self_assigned_peer_starts_cannot_consume_the_local_accounts_task_capacity() -
 #[test]
 fn exhausting_one_peers_active_quota_records_rejections_without_blocking_another_source()
 -> TestResult {
+    let _active = super::super::quota::small_active_task_budget(32, 16);
     let f = Fixture::new()?;
     for index in 0..17 {
         let c = sign(

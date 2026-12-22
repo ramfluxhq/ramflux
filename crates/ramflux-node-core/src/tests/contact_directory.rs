@@ -430,7 +430,7 @@ fn legacy_devices_are_owned_by_their_signed_root_even_when_a_principal_name_is_a
 fn reopening_legacy_registration_policies_restores_finite_admission_and_keeps_operator_limits()
 -> Result<(), Box<dyn std::error::Error>> {
     for (limit, window, expected_limit, expected_window) in
-        [(u32::MAX, 60, 120, 60), (0, 60, 120, 60), (3, 0, 3, 60), (3, 90, 3, 90)]
+        [(u32::MAX, 60, 4_096, 60), (0, 60, 4_096, 60), (3, 0, 3, 60), (3, 90, 3, 90)]
     {
         let store_directory_0 = temp_store_path(&format!("registration-upgrade-{limit}-{window}"))?;
         let path = store_directory_0.to_path_buf();
@@ -495,7 +495,7 @@ fn registration_policy_setters_and_snapshot_loads_share_finite_normalization()
         snapshot["registration_policy"] = serde_json::to_value(policy)?;
         let loaded: IdentityRegistry = serde_json::from_value(snapshot)?;
         assert_eq!(registry.registration_policy(), loaded.registration_policy());
-        let expected_limit = if matches!(limit, 0 | u32::MAX) { 120 } else { limit };
+        let expected_limit = if matches!(limit, 0 | u32::MAX) { 4_096 } else { limit };
         let expected_window = if window == 0 { 60 } else { window };
         assert_eq!(registry.registration_policy().per_source_ip_registration_limit, expected_limit);
         assert_eq!(registry.registration_policy().registration_window_seconds, expected_window);

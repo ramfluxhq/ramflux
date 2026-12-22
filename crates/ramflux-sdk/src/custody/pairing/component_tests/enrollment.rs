@@ -147,7 +147,7 @@ mod tests {
     }
 
     fn seed_active_devices(rig: &mut Rig, target_active: usize) -> TestResult {
-        for idx in 1..target_active {
+        for _ in 1..target_active {
             let account =
                 crate::custody::load_account(&rig.source.root.0, "component-source", rig.now)?;
             let active = account

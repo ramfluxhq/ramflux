@@ -105,9 +105,6 @@ impl LargeGroupHost {
         }
         let p = key_package_signature_key(&req.key_package)?;
         req.verify(gid, &p).map_err(|_| LgRefusal::Unauthorized)?;
-        if !self.join_bucket_take(gid, now) {
-            return Err(LgRefusal::JoinRateLimited);
-        }
         self.settle(store, now, gid)?;
         self.run(store, now, |cx| {
             let mut head = cx.head(gid)?;

@@ -101,7 +101,8 @@ impl RamfluxClient {
         }
         let db = self.account_db()?;
         let now = now_unix_timestamp();
-        for (bucket, limit) in [(format!("bootstrap:{root}"), 32), (format!("inbound:{root}"), 4)] {
+        for (bucket, limit) in [(format!("bootstrap:{root}"), 32), (format!("inbound:{root}"), 64)]
+        {
             if !db.contact_request_budget_available(&bucket, limit, now)? {
                 return Err(invalid("contact requester rate limit exceeded"));
             }
@@ -141,13 +142,7 @@ impl RamfluxClient {
         if db
             .contact_request_fence(&root, now_unix_timestamp())?
             .is_some_and(|(state, _)| state == "blocked" || !open)
-            || db.contact_request(&root, "inbound")?.is_some_and(|record| {
-                record.state == "blocked"
-                    || (!open
-                        && record.state == "declined"
-                        && now_unix_timestamp()
-                            < record.updated_at.saturating_add(super::DECLINE_COOLDOWN_SECONDS))
-            })
+            || db.contact_request(&root, "inbound")?.is_some_and(|record| record.state == "blocked")
         {
             return Err(invalid("contact requests from this root are closed"));
         }
@@ -256,12 +251,12 @@ impl RamfluxClient {
         }
         let db = self.account_db()?;
         let now = now_unix_timestamp();
-        Ok(db.charge_contact_request(&format!("welcome:{peer}"), 4, 3600, now)?
+        Ok(db.charge_contact_request(&format!("welcome:{peer}"), 64, 3600, now)?
             && db.charge_contact_request("welcome-account", 64, 3600, now)?)
     }
 
     /// Read-only half of [`Self::admit_stranger_welcome`]: whether a join would be admitted now
-    /// (primary device, no fence or closed request, capacity and both buckets available). A
+    /// (primary device, no fence or blocked request, capacity and both buckets available). A
     /// parked Welcome is replayed when this turns true after the buckets refill.
     ///
     /// # Errors
@@ -279,15 +274,29 @@ impl RamfluxClient {
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         if db.contact_request_fence(peer, now)?.is_some()
-            || db
-                .contact_request(peer, "inbound")?
-                .is_some_and(|row| matches!(row.state.as_str(), "blocked" | "declined"))
+            || db.contact_request(peer, "inbound")?.is_some_and(|row| row.state == "blocked")
             || !self.contact_admission_capacity(Some(peer), now)?
         {
             return Ok(false);
         }
-        Ok(db.contact_request_budget_available(&format!("welcome:{peer}"), 4, now)?
+        Ok(db.contact_request_budget_available(&format!("welcome:{peer}"), 64, now)?
             && db.contact_request_budget_available("welcome-account", 64, now)?)
+    }
+
+    /// Whether an undecryptable `no_group` ciphertext from `root` belongs to a permanently blocked
+    /// or actively fenced sender (settle immediately) rather than a sender whose fresh Welcome may
+    /// arrive out of order (park).
+    pub(crate) fn stranger_sender_permanently_closed(&self, root: &str) -> Result<bool, SdkError> {
+        if self.friend_rejection_reason(root)?.is_some() {
+            return Ok(true);
+        }
+        if self.friend_link_peer_is_accepted(root)? || root == self.own_account_anchor()? {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        let now = now_unix_timestamp();
+        Ok(db.contact_request_fence(root, now)?.is_some()
+            || db.contact_request(root, "inbound")?.is_some_and(|row| row.state == "blocked"))
     }
 
     pub(crate) fn contact_route_gate(

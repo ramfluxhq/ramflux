@@ -219,13 +219,14 @@ async fn ephemeral_ingress_persists_nothing() -> TestResult {
     Ok(())
 }
 
-/// M1: the bucket belongs to the session; 40 consecutive submits at one instant, then the 41st.
+/// M1: the bucket belongs to the session; burst consecutive submits at one instant, then one past.
 #[tokio::test(flavor = "current_thread")]
 async fn ephemeral_session_rate_state() -> TestResult {
     let runtime = test_runtime()?;
     let instant = now_ms();
-    let mut frames = Vec::new();
-    for n in 0..41 {
+    let burst = super::EPHEMERAL_RATE_BURST as usize;
+    let mut frames = Vec::with_capacity(burst + 1);
+    for n in 0..=burst {
         frames.push(submit(&runtime, &format!("rate-{n}"), 5, |_| {})?);
     }
     let (send, written) = sink();
@@ -246,13 +247,17 @@ async fn ephemeral_session_rate_state() -> TestResult {
         .await?;
     }
     let written = written.lock().map_err(|_| anyhow::anyhow!("frames"))?.clone();
-    anyhow::ensure!(written.len() == 41, "one result per submit, got {}", written.len());
-    for (n, frame) in written.iter().take(40).enumerate() {
+    anyhow::ensure!(written.len() == burst + 1, "one result per submit, got {}", written.len());
+    for (n, frame) in written.iter().take(burst).enumerate() {
         anyhow::ensure!(*frame == accepted(&format!("rate-{n}")), "submit {n}: {frame}");
     }
-    anyhow::ensure!(written[40] == dropped("rate-40", "rate_limited"), "{}", written[40]);
-    anyhow::ensure!(route.calls.len() == 40, "41st submit routed: {}", route.calls.len());
-    anyhow::ensure!(enqueue.calls == 40);
+    anyhow::ensure!(
+        written[burst] == dropped(&format!("rate-{burst}"), "rate_limited"),
+        "{}",
+        written[burst]
+    );
+    anyhow::ensure!(route.calls.len() == burst, "overflow submit routed: {}", route.calls.len());
+    anyhow::ensure!(enqueue.calls == burst);
     Ok(())
 }
 

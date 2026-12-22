@@ -18,7 +18,6 @@ use ramflux_crypto::large_group::{
     TokenBucket, host_head_sign, next_head, op_bind, random_array,
 };
 
-use super::check::{COMMIT_CAP_24H_DEFAULT, JoinBucket};
 use super::key_file::{self, HostKeys};
 use super::refusal::{LgRefusal, LgResult};
 use super::rows::{HeadRow, InviteRow, LogRow, PsetRow, ROLE_OWNER, key};
@@ -43,25 +42,13 @@ const MAX_GENESIS_BYTES: usize = 4096;
 pub struct HostConfig {
     /// This node's id; a genesis naming another host is refused.
     pub host_node_id: String,
-    /// `open` bucket quota per pseudonym per 24 h. Placeholder until MEAS-8 (`2 × p95` phone
-    /// reconnects); no real-run row asserts it before then.
-    pub open_per_day: u32,
-    /// Commit cap `C` per rolling 24 h (admin included); `min(1 440, ...)` once MEAS-1 exists.
-    pub commit_cap_24h: u32,
 }
 
 impl HostConfig {
-    /// Placeholder `open` quota until MEAS-8 (spec 2.6).
-    pub const OPEN_PER_DAY_PLACEHOLDER: u32 = 96;
-
-    /// Defaults for `host_node_id`: the `open` placeholder and the 1 440 commit cap bound.
+    /// Defaults for `host_node_id`.
     #[must_use]
     pub fn new(host_node_id: impl Into<String>) -> Self {
-        Self {
-            host_node_id: host_node_id.into(),
-            open_per_day: Self::OPEN_PER_DAY_PLACEHOLDER,
-            commit_cap_24h: COMMIT_CAP_24H_DEFAULT,
-        }
+        Self { host_node_id: host_node_id.into() }
     }
 }
 
@@ -114,7 +101,6 @@ pub struct LargeGroupHost {
     pub(super) key_dir: PathBuf,
     pub(super) config: HostConfig,
     keys: Mutex<HashMap<[u8; 32], Arc<HostKeySet>>>,
-    buckets: Mutex<HashMap<[u8; 32], JoinBucket>>,
     pub(super) wakes: Mutex<super::wakes::WakeQueue>,
 }
 
@@ -135,7 +121,6 @@ impl LargeGroupHost {
             key_dir: key_file::open_dir(key_dir)?,
             config,
             keys: Mutex::new(HashMap::new()),
-            buckets: Mutex::new(HashMap::new()),
             wakes: Mutex::new(super::wakes::WakeQueue::default()),
         })
     }
@@ -154,12 +139,6 @@ impl LargeGroupHost {
                 Err(refusal) => LgWrite::Abort(Err(refusal)),
             })
         })?
-    }
-
-    /// Take one request from the group's join bucket (1 per second, burst 10; in memory only).
-    pub(super) fn join_bucket_take(&self, gid: &[u8; 32], now: u64) -> bool {
-        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        buckets.entry(*gid).or_insert_with(|| JoinBucket::new(now)).take(now)
     }
 
     pub(super) fn group_keys(&self, gid: &[u8; 32]) -> LgResult<Arc<HostKeySet>> {
@@ -659,19 +638,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_open_quota_is_96_and_first_day_is_32() {
-        let config = HostConfig::new("node");
-        let open = TokenBucket::Open.quota(config.open_per_day);
-        assert_eq!(
-            (open.per_day, open.first_day),
-            (96, 32),
-            "host Open allowance must use the shared-source capacity decision"
-        );
-        let post = TokenBucket::Post.quota(config.open_per_day);
-        assert_eq!(
-            (post.per_day, post.first_day),
-            (500, 20),
-            "Open changes must not change Post quota"
-        );
+    fn host_config_stores_host_node_id_without_daily_quotas() {
+        let config = HostConfig::new("node.example");
+        assert_eq!(config.host_node_id, "node.example");
     }
 }

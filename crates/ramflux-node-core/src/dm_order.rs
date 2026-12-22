@@ -23,28 +23,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-/// `submit` per anchor per minute at the orderer.
-pub const SUBMIT_PER_MINUTE: usize = 30;
+/// `submit` per anchor per minute at the orderer (anti-DoS ceiling only).
+pub const SUBMIT_PER_MINUTE: usize = 60_000;
 /// Aggregate submissions per authenticated foreign node, regardless of claimed anchor.
-const PEER_SUBMIT_PER_MINUTE: usize = 60;
+const PEER_SUBMIT_PER_MINUTE: usize = 60_000;
 /// Node-wide admission work bound, including local owner sessions.
-const GLOBAL_SUBMIT_PER_MINUTE: usize = 240;
-/// `since` per anchor per minute.
-pub const SINCE_PER_MINUTE: usize = 120;
-/// `status` per anchor per minute.
-pub const STATUS_PER_MINUTE: usize = 60;
+const GLOBAL_SUBMIT_PER_MINUTE: usize = 60_000;
+/// `since` per anchor per minute (anti-DoS ceiling only).
+pub const SINCE_PER_MINUTE: usize = 60_000;
+/// `status` per anchor per minute (anti-DoS ceiling only).
+pub const STATUS_PER_MINUTE: usize = 60_000;
 /// Most commits in one `since` answer.
 pub const SINCE_MAX_ENTRIES: usize = 64;
 /// Soft byte cap of one `since` answer (at least one entry is always returned). 3 MiB of commits
 /// is 4 MiB in base64url, which with framing stays inside the 5 MiB frame bound of the raw mesh
 /// exchange a cross-node `since` travels through.
 pub const SINCE_MAX_BYTES: usize = 3 << 20;
-/// Window of the re-establish limit.
-pub const RE_ESTABLISH_WINDOW_SECS: u64 = 3_600;
-/// Re-establishes per scope per window for a DM, counted across both anchors.
-pub const DM_RE_ESTABLISH_PER_WINDOW: usize = 1;
-/// Re-establishes per scope per window for a self group.
-pub const SELF_RE_ESTABLISH_PER_WINDOW: usize = 6;
 /// Nonce length of a derived group id.
 pub const GROUP_NONCE_BYTES: usize = 16;
 /// Anchors and node ids longer than this are refused.
@@ -640,10 +634,6 @@ fn establish(
         return Ok(refused(code));
     }
     let kind = request.kind.byte();
-    let limit = match request.kind {
-        DmGroupKind::Dm => DM_RE_ESTABLISH_PER_WINDOW,
-        DmGroupKind::SelfGroup => SELF_RE_ESTABLISH_PER_WINDOW,
-    };
     store.dm_order_write(|tx| {
         if tx.id_used(&group)? {
             return Ok(DmWrite::Abort(DmOrderReply::GroupTaken));
@@ -672,19 +662,7 @@ fn establish(
                 if !same_anchors(&old.anchors, &request.anchors) {
                     return Ok(DmWrite::Abort(refused(DmRefusal::ScopeMismatch)));
                 }
-                let recent: Vec<u64> = current
-                    .re_established
-                    .iter()
-                    .copied()
-                    .filter(|at| at.saturating_add(RE_ESTABLISH_WINDOW_SECS) > now)
-                    .collect();
-                if recent.len() >= limit {
-                    let first = recent.first().copied().unwrap_or(now);
-                    let retry_after =
-                        first.saturating_add(RE_ESTABLISH_WINDOW_SECS).saturating_sub(now).max(1);
-                    return Ok(DmWrite::Abort(DmOrderReply::RateLimited { retry_after }));
-                }
-                row.re_established = recent;
+                row.re_established = current.re_established;
                 row.re_established.push(now);
                 let keep_from = row.re_established.len().saturating_sub(RE_ESTABLISH_KEEP);
                 row.re_established.drain(..keep_from);

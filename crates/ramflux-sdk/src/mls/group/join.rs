@@ -870,7 +870,7 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
         genesis: Vec::new(),
         token_root_pk: [0; 32],
         warnings: Vec::new(),
-        open_per_day: super::host::OPEN_PER_DAY_PLACEHOLDER,
+        open_per_day: 0,
         open_spent: 0,
         member: false,
         removed: false,

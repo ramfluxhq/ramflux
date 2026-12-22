@@ -14,9 +14,8 @@ use ramflux_crypto::large_group::{
 use ramflux_mls::Tier;
 
 use super::host::{
-    CHUNK_BYTES, GENESIS_SIG_DOMAIN, OPEN_PER_DAY_PLACEHOLDER, b64, blob_put_chunk, chunk_count,
-    fail, finish_dec, invite_expiry_ok, kv_err, put_var, random_bytes, read_fixed, read_var,
-    storage_err,
+    CHUNK_BYTES, GENESIS_SIG_DOMAIN, b64, blob_put_chunk, chunk_count, fail, finish_dec,
+    invite_expiry_ok, kv_err, put_var, random_bytes, read_fixed, read_var, storage_err,
 };
 use super::join::open_sealed;
 use super::session::{ident_call, member_op, reply_bytes, status_code};
@@ -241,7 +240,7 @@ pub(crate) async fn create(
         genesis: genesis_bytes,
         token_root_pk,
         warnings: Vec::new(),
-        open_per_day: OPEN_PER_DAY_PLACEHOLDER,
+        open_per_day: 0,
         open_spent: 0,
         member: true,
         removed: false,

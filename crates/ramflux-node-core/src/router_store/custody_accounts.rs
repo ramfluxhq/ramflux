@@ -404,11 +404,12 @@ mod tests {
                 ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)
             ));
         {
-            let store = RouterRedbStore::open_without_wal(&path)?;
+            let mut store = RouterRedbStore::open_without_wal(&path)?;
+            store.custody_new_principals_per_prefix_per_day = Some(8);
             for (key, daily, burst, total, expected) in [
                 ("192.0.2.0/24", 8, 0, 8, Some(CapacityScope::PrefixDaily)),
-                ("global", 256, 0, 256, Some(CapacityScope::GlobalDaily)),
-                ("global", 0, 16, 16, None),
+                ("global", 65_536, 0, 65_536, Some(CapacityScope::GlobalDaily)),
+                ("global", 0, 4_096, 4_096, None),
                 ("global", 0, 0, MAX_ACCOUNTS, None),
             ] {
                 let encoded =
@@ -467,9 +468,9 @@ mod tests {
             let mut store = RouterRedbStore::open_without_wal(&path)?;
             for source in ["192.0.2.9", "2001:db8:1:2::9"] {
                 let keys = store.custody_budget_keys(source.parse()?);
-                assert_eq!(keys[1].1, 8);
+                assert_eq!(keys[1].1, 65_536);
                 if keys.len() == 3 {
-                    assert_eq!(keys[2].1, 8);
+                    assert_eq!(keys[2].1, 65_536);
                 }
             }
             store.custody_new_principals_per_day = 1024;
@@ -506,7 +507,8 @@ mod tests {
             tx.commit()?;
         }
         {
-            let store = RouterRedbStore::open_without_wal(&path)?;
+            let mut store = RouterRedbStore::open_without_wal(&path)?;
+            store.custody_new_principals_per_prefix_per_day = Some(8);
             let rows = store.custody_publication_budgets()?;
             assert_eq!(rows.len(), 5);
             let daily = rows

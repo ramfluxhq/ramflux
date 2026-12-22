@@ -6,8 +6,7 @@ use super::AccountDb;
 use crate::{ContactMessageRequestWrite, ContactRequestRecord, StorageError};
 use rusqlite::{OptionalExtension, params};
 const MAX_PENDING: u64 = 128;
-const MAX_MESSAGES_PER_ROOT: u64 = 20;
-const MAX_MESSAGES: u64 = 256;
+const MAX_MESSAGES: u64 = 4_096;
 const MAX_BYTES_PER_ROOT: u64 = 1_048_576;
 const MAX_BYTES: u64 = 8_388_608;
 
@@ -241,7 +240,7 @@ impl AccountDb {
             if self.connection.query_row("SELECT EXISTS(SELECT 1 FROM contact_message_request_fence WHERE sender_identity=?1 AND message_id=?2)",params![message.sender.storage_key(),message.message_id],|r|r.get::<_,bool>(0))? {return Ok(false);}
             let counts:(u64,u64,u64,u64)=self.connection.query_row("SELECT count(*),COALESCE(sum(byte_count),0),COALESCE(sum(CASE WHEN contact_identity_commitment=?1 THEN 1 ELSE 0 END),0),COALESCE(sum(CASE WHEN contact_identity_commitment=?1 THEN byte_count ELSE 0 END),0) FROM contact_message_request",params![message.sender.root_commitment()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             let bytes=u64::try_from(message.message_json.len()).map_err(|_|StorageError::AuthorizationRejected)?;
-            if counts.0>=MAX_MESSAGES || counts.2>=MAX_MESSAGES_PER_ROOT || counts.1.saturating_add(bytes)>MAX_BYTES || counts.3.saturating_add(bytes)>MAX_BYTES_PER_ROOT { return Ok(false); }
+            if counts.0>=MAX_MESSAGES || counts.1.saturating_add(bytes)>MAX_BYTES || counts.3.saturating_add(bytes)>MAX_BYTES_PER_ROOT { return Ok(false); }
             Ok(self.connection.execute("INSERT OR IGNORE INTO contact_message_request VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![message.sender.root_commitment(),message.sender.storage_key(),message.message_id,message.conversation_id,message.message_json,bytes,message.expires_at,message.created_at])?>0)
         })
     }
@@ -258,7 +257,7 @@ impl AccountDb {
     /// # Errors
     /// Returns SQL errors; private held contents remain capped to eight MiB account-wide.
     pub fn held_contact_messages(&self, root: &str) -> Result<Vec<Vec<u8>>, StorageError> {
-        let mut query=self.connection.prepare("SELECT message_json FROM contact_message_request WHERE contact_identity_commitment=?1 ORDER BY created_at,message_id LIMIT 20")?;
+        let mut query=self.connection.prepare("SELECT message_json FROM contact_message_request WHERE contact_identity_commitment=?1 ORDER BY created_at,message_id LIMIT 4096")?;
         Ok(query
             .query_map(params![root], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)

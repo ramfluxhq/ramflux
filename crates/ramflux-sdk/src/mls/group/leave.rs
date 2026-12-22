@@ -125,7 +125,6 @@ async fn complete(
     }
     // Resolve attribution before sibling removals, route deletion or the signed Leave.
     let subject = super::presentation::subject(parts.store, &group, &our_p(&group.owner_seed))?;
-    require_pacing(&group, &before, local.root_commitment(), now_ms)?;
     // A member may remove its own sibling leaves using the existing OwnSibling
     // policy. The final signed Leave then removes the calling leaf as usual.
     let ours = our_p(&group.owner_seed);
@@ -179,29 +178,6 @@ async fn complete(
         super::departure::stage(client, &group, &intent.before, now_ms)?;
         pending.commit_staged(parts.mls, group_id, retired)
     })?;
-    Ok(())
-}
-
-fn require_pacing(
-    group: &super::store::GroupRow,
-    before: &[RosterEntry],
-    anchor: &str,
-    now_ms: u64,
-) -> Result<(), SdkError> {
-    if before.iter().any(|row| row.anchor == anchor && row.p != our_p(&group.owner_seed)) {
-        let gap = if group.admin {
-            ramflux_crypto::large_group::ADMIN_COMMIT_GAP_MS
-        } else {
-            ramflux_crypto::large_group::MEMBER_COMMIT_GAP_MS
-        };
-        let retry_at = group.last_commit_ms.saturating_add(gap);
-        if now_ms < retry_at {
-            return Err(fail(
-                "rate_limited",
-                format!("commit:{}", (retry_at - now_ms).div_ceil(1000)),
-            ));
-        }
-    }
     Ok(())
 }
 

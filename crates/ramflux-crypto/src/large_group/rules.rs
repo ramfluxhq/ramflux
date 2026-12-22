@@ -12,30 +12,23 @@ use super::LgError;
 use super::codec::Enc;
 use super::ids::LEAF_CAP;
 
-/// `A + 180 s`: the common opening of an epoch.
-pub const SETTLE_ROLL_DELAY_MS: u64 = 180_000;
-/// `r + 30 s`: a batch's own settling after its reply.
-pub const SETTLE_REPLY_DELAY_MS: u64 = 30_000;
+/// `A + 0 s`: artificial epoch-opening privacy delay disabled per owner directive.
+pub const SETTLE_ROLL_DELAY_MS: u64 = 0;
+/// `r + 0 s`: artificial post-reply settling delay disabled per owner directive.
+pub const SETTLE_REPLY_DELAY_MS: u64 = 0;
 /// Clock-skew allowance [assumption; P3 records skew].
 pub const SKEW_MS: u64 = 30_000;
-/// Upper bound of the per-client per-epoch uniform draw `U(0, 60 s)`.
-pub const ROLL_U_MAX_MS: u64 = 60_000;
-/// Revoke rolls (admin removals and leaves) are at least this far apart: at most 48 a day.
-pub const REVOKE_ROLL_GAP_MS: u64 = 30 * 60_000;
-const HOUR_MS: u64 = 60 * 60_000;
-const DAY_MS: u64 = 24 * HOUR_MS;
-const DAILY_MIN_GAP_MS: u64 = 23 * HOUR_MS;
-const MAX_SPENT_FULL_PER_DAY: usize = 2;
+/// Upper bound of the per-client per-epoch uniform draw (disabled: `0 ms`).
+pub const ROLL_U_MAX_MS: u64 = 0;
+const LATE_REPLY_WINDOW_MS: u64 = 180_000;
 const MAX_LEDGER_RECORDS: usize = 64;
 
-/// A token of epoch `te` is spent at `max(r + 30 s, A + 180 s + U(0, 60 s))`.
+/// Instant at which a token of epoch `te` may be spent (no artificial hold when delays are `0`).
 #[must_use]
-pub fn settle_at_ms(reply_received_ms: u64, roll_appended_at_ms: u64, u_ms: u64) -> u64 {
+pub const fn settle_at_ms(reply_received_ms: u64, roll_appended_at_ms: u64, _u_ms: u64) -> u64 {
     let own = reply_received_ms.saturating_add(SETTLE_REPLY_DELAY_MS);
-    let common = roll_appended_at_ms
-        .saturating_add(SETTLE_ROLL_DELAY_MS)
-        .saturating_add(u_ms.min(ROLL_U_MAX_MS));
-    own.max(common)
+    let common = roll_appended_at_ms.saturating_add(SETTLE_ROLL_DELAY_MS);
+    if own >= common { own } else { common }
 }
 
 /// The roll entry arrived later than `A + 30 s`: "group host is behaving unusually".
@@ -47,7 +40,7 @@ pub const fn late_roll(roll_appended_at_ms: u64, received_ms: u64) -> bool {
 /// A batch reply arrived later than `A + 180 s`: same warning.
 #[must_use]
 pub const fn late_reply(roll_appended_at_ms: u64, received_ms: u64) -> bool {
-    received_ms > roll_appended_at_ms.saturating_add(SETTLE_ROLL_DELAY_MS)
+    received_ms > roll_appended_at_ms.saturating_add(LATE_REPLY_WINDOW_MS)
 }
 
 /// `appended_at` must be non-decreasing in `log_seq` and at most local receipt + 30 s.
@@ -108,10 +101,6 @@ pub struct RollRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollRefusal {
     BadReferences,
-    /// A revoke roll less than 30 minutes after the previous one.
-    RevokeTooSoon,
-    DailyTooSoon,
-    SpentFullCapPerDay,
 }
 
 /// Client-side history of accepted rolls for the roll table.
@@ -138,51 +127,13 @@ impl RollWindow {
         Self { accepted }
     }
 
-    /// Checks `candidate` against the roll table and records it when it passes.
+    /// Checks `candidate` against the roll reference rule and records it when it passes.
     ///
     /// # Errors
-    /// Returns the refusal; the caller shows the host warning and does not refill for that epoch.
+    /// Returns [`RollRefusal::BadReferences`] when a revoke roll carries invalid log references.
     pub fn accept(&mut self, candidate: RollRecord) -> Result<(), RollRefusal> {
-        let now = candidate.started_at_ms;
         if candidate.kind.is_revoke() && !candidate.refs_valid {
             return Err(RollRefusal::BadReferences);
-        }
-        match candidate.kind {
-            RollKind::RevokeAdmin | RollKind::RevokeLeave => {
-                let last_revoke = self
-                    .accepted
-                    .iter()
-                    .filter(|r| r.kind.is_revoke())
-                    .map(|r| r.started_at_ms)
-                    .max();
-                if last_revoke.is_some_and(|t| now.saturating_sub(t) < REVOKE_ROLL_GAP_MS) {
-                    return Err(RollRefusal::RevokeTooSoon);
-                }
-            }
-            RollKind::Daily => {
-                let last = self
-                    .accepted
-                    .iter()
-                    .filter(|r| matches!(r.kind, RollKind::Daily | RollKind::SpentFull))
-                    .map(|r| r.started_at_ms)
-                    .max();
-                if last.is_some_and(|t| now.saturating_sub(t) < DAILY_MIN_GAP_MS) {
-                    return Err(RollRefusal::DailyTooSoon);
-                }
-            }
-            RollKind::SpentFull => {
-                let in_day = self
-                    .accepted
-                    .iter()
-                    .filter(|r| {
-                        r.kind == RollKind::SpentFull
-                            && now.saturating_sub(r.started_at_ms) < DAY_MS
-                    })
-                    .count();
-                if in_day >= MAX_SPENT_FULL_PER_DAY {
-                    return Err(RollRefusal::SpentFullCapPerDay);
-                }
-            }
         }
         self.accepted.push(candidate);
         if self.accepted.len() > 4 * MAX_LEDGER_RECORDS {
@@ -195,21 +146,18 @@ impl RollWindow {
 
 /// Groups with fewer leaves than this skip the token privacy delay (O7).
 pub const PRIVACY_DELAY_MIN_LEAVES: u32 = 50;
-/// Member commits are at least this far apart (spec 2.3 check 5).
-pub const MEMBER_COMMIT_GAP_MS: u64 = 60_000;
-/// Admin commits are at least this far apart.
-pub const ADMIN_COMMIT_GAP_MS: u64 = 5_000;
 /// Adds in one commit (spec 2.7).
 pub const MAX_ADDS_PER_COMMIT: usize = 100;
 /// Election candidates tried per window (spec 2.4).
 pub const ELECT_WINDOW_SIZE: usize = 3;
-/// Election window length; not shorter than the member pacing (L5).
+/// Election window length (L5).
 pub const ELECT_WINDOW_MS: u64 = 60_000;
 
-/// Whether the token privacy delay applies to a group whose tree has `leaf_count` leaves.
+/// Whether the token privacy delay applies to a group whose tree has `leaf_count` leaves
+/// (disabled: posts and mutations send immediately without `delayed_privacy` hold).
 #[must_use]
-pub const fn privacy_delay_applies(leaf_count: u32) -> bool {
-    leaf_count >= PRIVACY_DELAY_MIN_LEAVES
+pub const fn privacy_delay_applies(_leaf_count: u32) -> bool {
+    false
 }
 
 /// A member device that may commit pending joins.
@@ -275,52 +223,25 @@ mod tests {
     }
 
     #[test]
-    fn revoke_rolls_are_thirty_minutes_apart() {
+    fn roll_window_accepts_back_to_back_rolls_and_refuses_bad_references() {
         let mut window = RollWindow::new();
-        assert_eq!(window.accept(revoke(RollKind::RevokeAdmin, 1_000)), Ok(()), "the first");
-        assert_eq!(
-            window.accept(revoke(RollKind::RevokeLeave, 1_000 + REVOKE_ROLL_GAP_MS - 1)),
-            Err(RollRefusal::RevokeTooSoon),
-            "a leave roll 30 min minus 1 ms later is refused"
-        );
-        assert_eq!(
-            window.accept(revoke(RollKind::RevokeAdmin, 1_000 + REVOKE_ROLL_GAP_MS)),
-            Ok(()),
-            "exactly 30 min later passes"
-        );
-        let mut now = 1_000 + REVOKE_ROLL_GAP_MS;
-        let mut accepted = 2_u32;
-        for _ in 0..100 {
-            now += REVOKE_ROLL_GAP_MS;
-            if now >= 1_000 + DAY_MS {
-                break;
-            }
-            window.accept(revoke(RollKind::RevokeAdmin, now)).expect("test: spaced roll passes");
-            accepted += 1;
+        for at in 0..10 {
+            assert_eq!(window.accept(revoke(RollKind::RevokeAdmin, at)), Ok(()));
+            assert_eq!(window.accept(revoke(RollKind::RevokeLeave, at)), Ok(()));
+            assert_eq!(window.accept(revoke(RollKind::Daily, at)), Ok(()));
+            assert_eq!(window.accept(revoke(RollKind::SpentFull, at)), Ok(()));
         }
-        assert!(accepted <= 48, "at most 48 revoke rolls in a day, got {accepted}");
-    }
-
-    #[test]
-    fn revoke_gap_does_not_touch_daily_and_spent_full() {
-        let mut window = RollWindow::new();
-        window.accept(revoke(RollKind::RevokeAdmin, 0)).expect("test: revoke");
-        assert_eq!(window.accept(revoke(RollKind::Daily, 1)), Ok(()), "daily ignores revokes");
-        assert_eq!(
-            window.accept(revoke(RollKind::Daily, 2)),
-            Err(RollRefusal::DailyTooSoon),
-            "daily still needs 23 h"
-        );
-        assert_eq!(window.accept(revoke(RollKind::SpentFull, 3)), Ok(()), "spent_full one");
-        assert_eq!(window.accept(revoke(RollKind::SpentFull, 4)), Ok(()), "spent_full two");
-        assert_eq!(
-            window.accept(revoke(RollKind::SpentFull, 5)),
-            Err(RollRefusal::SpentFullCapPerDay),
-            "spent_full is capped at 2 a day"
-        );
-        let mut bad = revoke(RollKind::RevokeLeave, 10 * DAY_MS);
+        let mut bad = revoke(RollKind::RevokeLeave, 100);
         bad.refs_valid = false;
         assert_eq!(window.accept(bad), Err(RollRefusal::BadReferences), "bad references");
+
+        for at in 0..300 {
+            assert_eq!(window.accept(revoke(RollKind::SpentFull, at)), Ok(()));
+        }
+        assert!(
+            window.records().len() <= 4 * MAX_LEDGER_RECORDS,
+            "roll window stays bounded in memory"
+        );
     }
 
     #[test]

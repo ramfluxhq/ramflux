@@ -32,7 +32,6 @@ pub(crate) use delivery::flush;
 pub(crate) use delivery::status as delivery_status;
 pub(crate) use wire::{Control, Decision, conversation};
 use wire::{TTL, invalid};
-pub(super) const DECLINE_COOLDOWN_SECONDS: i64 = 24 * 3600;
 
 enum ContactApplyError {
     Unchanged,
@@ -85,19 +84,14 @@ impl RamfluxClient {
             .and_then(|row| row["contact_identity_commitment"].as_str().map(str::to_owned))
             .unwrap_or_else(|| selector.into());
         let db = self.account_db()?;
-        let (state, at) = if let Some(row) = db.contact_request(&root, "outbound")? {
-            (row.state, row.updated_at)
+        let state = if let Some(row) = db.contact_request(&root, "outbound")? {
+            row.state
         } else if let Some(status) = db.client_record("contact_request_status", &root)? {
-            (
-                status["state"].as_str().unwrap_or_default().to_owned(),
-                status["updated_at"].as_i64().unwrap_or(0),
-            )
+            status["state"].as_str().unwrap_or_default().to_owned()
         } else {
             return Ok(false);
         };
-        Ok(matches!(state.as_str(), "pending" | "expired")
-            || (state == "declined"
-                && now_unix_timestamp() >= at.saturating_add(DECLINE_COOLDOWN_SECONDS)))
+        Ok(matches!(state.as_str(), "pending" | "expired" | "declined"))
     }
     pub(crate) fn accepted_contact_source(
         &self,
@@ -194,9 +188,7 @@ impl RamfluxClient {
         db.expire_contact_requests(now)?;
         let root = &body.requester_root;
         if let Some((state, until)) = db.retained_contact_request_fence(root)?
-            && (state == "blocked"
-                || now < until
-                || body.issued_at <= until.saturating_sub(DECLINE_COOLDOWN_SECONDS))
+            && (state == "blocked" || now < until || body.issued_at <= until)
         {
             return Err(invalid("contact request is fenced or predates the last decline"));
         }
@@ -205,9 +197,7 @@ impl RamfluxClient {
         }
         if let Some(old) = db.contact_request(root, "inbound")? {
             if old.state == "blocked"
-                || (old.state == "declined"
-                    && (now < old.updated_at.saturating_add(DECLINE_COOLDOWN_SECONDS)
-                        || body.issued_at <= old.updated_at))
+                || (old.state == "declined" && body.issued_at <= old.updated_at)
             {
                 return Ok(false);
             }
@@ -232,8 +222,8 @@ impl RamfluxClient {
                 return Err(invalid("another contact request is already pending"));
             }
         }
-        if !db.charge_contact_request(&format!("inbound:{root}"), 4, 3600, now)? {
-            if db.contact_request_budget_available(&format!("inbound:{root}"), 4, now)? {
+        if !db.charge_contact_request(&format!("inbound:{root}"), 64, 3600, now)? {
+            if db.contact_request_budget_available(&format!("inbound:{root}"), 64, now)? {
                 return Err(SdkError::ContactRequestCapacity(
                     "contact rate bucket capacity exhausted".into(),
                 ));
@@ -340,7 +330,8 @@ impl RamfluxClient {
                 )?;
             }
             Ok(())
-        })
+        })?;
+        Ok(())
     }
     pub(crate) fn decide_inbound_contact(
         &self,
@@ -388,11 +379,7 @@ impl RamfluxClient {
                 db.fence_contact_request(
                     &request.contact_identity_commitment,
                     state,
-                    if state == "blocked" {
-                        0
-                    } else {
-                        now_unix_timestamp().saturating_add(DECLINE_COOLDOWN_SECONDS)
-                    },
+                    if state == "blocked" { 0 } else { now_unix_timestamp() },
                 )?;
                 if state == "blocked" {
                     self.stage_block_decisions(now_unix_timestamp())?;

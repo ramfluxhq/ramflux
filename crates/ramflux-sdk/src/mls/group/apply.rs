@@ -277,14 +277,6 @@ async fn remove_departed(
     group: &mut GroupRow,
     now_ms: u64,
 ) -> Result<(), SdkError> {
-    let gap = if group.admin {
-        ramflux_crypto::large_group::ADMIN_COMMIT_GAP_MS
-    } else {
-        ramflux_crypto::large_group::MEMBER_COMMIT_GAP_MS
-    };
-    if now_ms.saturating_sub(group.last_commit_ms) < gap {
-        return Ok(());
-    }
     let leaves: Vec<[u8; 32]> =
         parts.store.read("rf/lg/leaves", &group.group_id)?.unwrap_or_default();
     let roster = parts.store.roster(&group.group_id)?;

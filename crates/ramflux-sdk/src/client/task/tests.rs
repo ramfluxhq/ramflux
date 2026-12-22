@@ -359,6 +359,7 @@ fn task_holdback_is_bounded_and_one_expired_task_does_not_block_another_conversa
 }
 #[test]
 fn an_envelope_clock_or_random_task_ids_cannot_bypass_principal_admission_limits() -> TestResult {
+    let _rate = super::quota::small_task_rate_budget(512, 128, 64);
     let f = Fixture::new()?;
     for index in 0..128 {
         // Invalid assignee still consumes the principal budget, without creating task histories.

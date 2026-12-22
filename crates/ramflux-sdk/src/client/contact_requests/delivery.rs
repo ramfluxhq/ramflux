@@ -255,30 +255,16 @@ impl RamfluxClient {
         let db = self.account_db()?;
         db.expire_contact_request(&peer.principal_commitment, "outbound", now_unix_timestamp())?;
         let old = db.contact_request(&peer.principal_commitment, "outbound")?;
-        if old.is_none() {
-            self.check_retained_outbound_contact_cooldown(&peer.principal_commitment)?;
-        }
         if let Some(old) = &old {
             if old.state == "accepted" {
                 return Ok(());
             }
-            if !(matches!(old.state.as_str(), "expired" | "pending")
-                || (old.state == "declined"
-                    && now_unix_timestamp()
-                        >= old.updated_at.saturating_add(super::DECLINE_COOLDOWN_SECONDS)))
-            {
-                return Err(invalid("contact request is closed or cooling down"));
+            if !matches!(old.state.as_str(), "expired" | "pending" | "declined") {
+                return Err(invalid("contact request is closed"));
             }
         }
         let now = now_unix_timestamp();
-        if !db.charge_contact_request("outbound-account", 64, 3600, now)?
-            || !db.charge_contact_request(
-                &format!("outbound:{}", peer.principal_commitment),
-                4,
-                3600,
-                now,
-            )?
-        {
+        if !db.charge_contact_request("outbound-account", 4096, 3600, now)? {
             return Err(crate::ContactReason::LookupRateLimited.into());
         }
         let own = self.owned_device_identity()?;
@@ -287,12 +273,16 @@ impl RamfluxClient {
             .filter(|row| row.state == "pending")
             .map(super::Metadata::read)
             .transpose()?;
+        let issued_at = old
+            .as_ref()
+            .filter(|row| row.state == "declined")
+            .map_or(now, |row| now.max(row.updated_at.saturating_add(1)));
         let metadata = if let Some(previous) = previous.filter(|m| !m.nonce.is_empty()) {
             previous
         } else {
             super::Metadata {
                 nonce: ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
-                issued_at: now,
+                issued_at,
                 note: note.map(str::to_owned),
                 needs_reply: None,
             }
@@ -364,6 +354,10 @@ impl RamfluxClient {
                     self.device_identity_for_root(&peer.principal_commitment, &device.device_id)?;
                 self.remove_device_pair(&identity, "contact_request_restarted")?;
             }
+            crate::bus::dispatch::conversation_security::on_outbound_contact_closed(
+                self,
+                &peer.principal_commitment,
+            )?;
         }
         Ok(())
     }

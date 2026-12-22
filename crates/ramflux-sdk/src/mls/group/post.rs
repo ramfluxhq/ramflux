@@ -6,8 +6,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use ramflux_crypto::large_group::{
-    CARD_JSON_MAX, EnvKind, LgWriter, ROLL_U_MAX_MS, TokenBucket, privacy_delay_applies,
-    random_array, settle_at_ms,
+    CARD_JSON_MAX, EnvKind, LgWriter, TokenBucket, privacy_delay_applies, settle_at_ms,
 };
 use serde_json::{Value, json};
 
@@ -261,8 +260,7 @@ async fn flush_rows(
                 continue;
             }
         };
-        let quota = super::tokens::quota_view(group, &parts.store.wallet(&group.group_id)?, now_ms);
-        let (name, params) = super::json_out::state_value(&state, &quota);
+        let (name, params) = super::json_out::state_value(&state);
         events.push(super::events::post_state_event(
             &group.group_id,
             &row.post_id,
@@ -660,9 +658,9 @@ pub(super) fn privacy_hold(
     Ok(None)
 }
 
+#[allow(clippy::unnecessary_wraps)]
 pub(crate) fn draw_u(row: &mut PrivacyU, roll_at: u64, te: u32) -> Result<(), SdkError> {
-    let raw = random_array::<8>().map_err(|error| fail("internal", error.to_string()))?;
-    row.u_ms = u64::from_be_bytes(raw) % (ROLL_U_MAX_MS + 1);
+    row.u_ms = 0;
     row.roll_appended_at_ms = roll_at.max(1);
     row.te = te;
     Ok(())
@@ -1032,10 +1030,10 @@ mod tests {
     use super::privacy_skips;
 
     #[test]
-    fn privacy_delay_skips_under_50() {
+    fn privacy_delay_is_disabled_across_all_group_sizes() {
         assert!(privacy_skips(0), "test: an empty roster skips the privacy delay");
         assert!(privacy_skips(49), "test: 49 leaves skip the privacy delay");
-        assert!(!privacy_skips(50), "test: 50 leaves apply the privacy delay");
-        assert!(!privacy_skips(3_000), "test: a full roster applies the privacy delay");
+        assert!(privacy_skips(50), "test: 50 leaves skip the privacy delay");
+        assert!(privacy_skips(3_000), "test: a full roster skips the privacy delay");
     }
 }

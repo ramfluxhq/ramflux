@@ -14,10 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ATTEMPTS_PER_HOUR: usize = 64;
-const ATTEMPTS_PER_IP: usize = 4;
-const NEGATIVE_SECONDS: u64 = 60;
-const MAX_NODES: usize = 128;
+const ATTEMPTS_PER_HOUR: usize = 65_536;
+const ATTEMPTS_PER_IP: usize = 4_096;
+const NEGATIVE_SECONDS: u64 = 5;
+const MAX_NODES: usize = 4_096;
 
 #[derive(Default)]
 struct DiscoveryBudget {

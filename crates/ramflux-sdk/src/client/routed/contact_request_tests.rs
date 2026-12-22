@@ -592,8 +592,8 @@ async fn contact02_note_character_limit_and_persistent_outbound_rate_refusal_bod
         assert!(matches!(error, SdkError::ContactInput(crate::ContactReason::InvalidRequestNote)));
     }
     let db = account(&state, "alice")?.account_db()?;
-    for _ in 0..64 {
-        assert!(db.charge_contact_request("outbound-account", 64, 3600, now_unix_timestamp())?);
+    for _ in 0..4096 {
+        assert!(db.charge_contact_request("outbound-account", 4096, 3600, now_unix_timestamp())?);
     }
     let error = contact(
         &mut state,
