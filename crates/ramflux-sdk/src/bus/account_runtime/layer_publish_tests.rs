@@ -334,7 +334,7 @@ async fn post_unlock_mls_maintenance_yields_to_waiting_actor_read_commands() -> 
             generation: rig.handle.generation(),
             anchor: None,
             manifest: None,
-            class: crate::bus::connection_manager::CallClass::Foreground,
+            class: crate::bus::connection_manager::CallClass::Priority,
             reply: unlock_tx,
         };
         let mut checkpoints = 0_u8;

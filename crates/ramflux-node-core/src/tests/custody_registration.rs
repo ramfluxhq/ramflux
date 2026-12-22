@@ -686,7 +686,7 @@ fn eight_device_born_pq_publication(
         cert_body.device_epoch = 1;
         cert_body.branch_signing_public_key = branch.public_key_base64url();
         cert_body.agreement_identity_public_key =
-            ramflux_protocol::encode_base64url(agreement.public_key().to_bytes());
+            ramflux_protocol::encode_base64url(agreement.public);
         cert_body.capabilities =
             vec!["group".into(), "message".into(), "register".into(), "sync".into()];
         cert_body.cert_id = ramflux_protocol::encode_base64url([dev_seed.wrapping_add(80); 32]);

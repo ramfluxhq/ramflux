@@ -1190,7 +1190,7 @@ fn is_terminal_welcome_drop(error: &SdkError) -> bool {
     )
 }
 
-pub(super) fn is_unsendable_oversize_welcome(row: &WelcomeSend, error: &SdkError) -> bool {
+fn is_unsendable_oversize_welcome(row: &WelcomeSend, error: &SdkError) -> bool {
     row.frame.len() > ramflux_protocol::message::outer::MAX_CIPHERTEXT_BYTES
         && (matches!(error, SdkError::PayloadTooLarge)
             || matches!(error, SdkError::GatewaySessionRejected(code) if code == "payload_too_large")

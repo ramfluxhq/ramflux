@@ -478,9 +478,9 @@ pub(crate) fn accept_own_copy_manifest(
 ) -> Result<SdkDeviceManifestResponse, SdkError> {
     match account.client.accept_fetched_device_manifest(manifest, root, "own_device_message") {
         Ok(accepted) => Ok(accepted),
-        Err(SdkError::Crypto(ramflux_crypto::CryptoError::IdentityAuthority(ref detail)))
+        Err(SdkError::Crypto(ramflux_crypto::CryptoError::IdentityAuthority(detail)))
             if detail.contains("epoch rollback")
-                && account.client.own_account_anchor().as_deref() == Ok(root)
+                && matches!(account.client.own_account_anchor(), Ok(ref own) if own == root)
                 && account.client.local_own_copy_manifest().is_ok() =>
         {
             Err(SdkError::InboundPending("own-device manifest lagged local authority".into()))

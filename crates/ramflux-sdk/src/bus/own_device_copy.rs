@@ -406,6 +406,8 @@ pub(crate) fn finish_held(
 }
 
 mod background;
+#[cfg(test)]
+pub(crate) use background::accept_own_copy_manifest;
 pub(crate) use background::{OwnCopyWork, apply as apply_background, run as run_background};
 
 #[cfg(test)]

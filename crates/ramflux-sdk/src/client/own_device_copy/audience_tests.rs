@@ -244,11 +244,8 @@ fn newly_paired_source_without_prekey_and_lagged_manifest_return_inbound_pending
     // Positive 2: an in-flight `/mvp1/device-manifest` GET returning an older epoch right after
     // `phone` enrolled siblings maps `custody epoch rollback` to `InboundPending`.
     let root = phone.client.own_account_anchor()?;
-    let lagged = crate::bus::own_device_copy::background::accept_own_copy_manifest(
-        &phone,
-        pre_h4_manifest,
-        &root,
-    );
+    let lagged =
+        crate::bus::own_device_copy::accept_own_copy_manifest(&phone, pre_h4_manifest, &root);
     assert!(
         matches!(lagged, Err(SdkError::InboundPending(_))),
         "stale own manifest rollback against higher local authority must defer as InboundPending"

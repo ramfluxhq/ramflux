@@ -547,7 +547,9 @@ impl AccountRuntime {
         handle: &crate::bus::connection_manager::ConnectionHandle,
         generation: u64,
         deadline: Instant,
-        reply: tokio::sync::oneshot::Sender<Result<SessionMetadata, SdkError>>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::gateway::protocol::GatewaySessionConfig, SdkError>,
+        >,
     ) {
         if reply.is_closed() || generation != handle.generation() || Instant::now() >= deadline {
             return;

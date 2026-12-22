@@ -776,8 +776,8 @@ impl RouterRedbStore {
 mod tests {
     use super::*;
     use ramflux_crypto::custody::{
-        GenesisInput, MasterKey, RecoveryPhrase, SelfSigningKey, create_genesis,
-        sign_account_delete_with_self_signing,
+        AccountDeleteAuthoritySigner, GenesisInput, MasterKey, RecoveryPhrase, SelfSigningKey,
+        create_mobile_primary_genesis, sign_account_delete_authorization,
     };
     use ramflux_protocol::custody::{AccountDeleteAuthorityKind, AccountDeleteAuthorizationBodyV1};
     use zeroize::Zeroizing;
@@ -790,7 +790,7 @@ mod tests {
         let branch =
             ramflux_crypto::create_custody_device_branch("del-alice", "phone", 1, [0x43; 32]);
         let agreement = ramflux_crypto::X25519KeyPair::from_seed([0x44; 32]);
-        let record = create_genesis(
+        let record = create_mobile_primary_genesis(
             &master,
             &primary,
             &branch,
@@ -824,11 +824,12 @@ mod tests {
             issued_at: now,
             expires_at: now + 300,
         };
-        let authorization = sign_account_delete_with_self_signing(
-            &primary,
+        let authorization = sign_account_delete_authorization(
+            AccountDeleteAuthoritySigner::SelfSigning(&primary),
             &branch,
             body,
             ramflux_protocol::custody::Publication { record, compacted_ids: None },
+            now,
         )?;
         Ok(AccountDeleteOutboxEntryV1 {
             account_anchor: anchor,
@@ -875,8 +876,8 @@ mod tests {
         let due = store.due_account_delete_outbox(now, 8)?;
         assert_eq!(due.len(), 1);
         assert!(!due[0].need_notify_purge);
-        assert!(due[0].retired_agent_anchors.is_empty());
-        assert!(due[0].routes.is_empty());
+        assert_eq!(due[0].retired_agent_anchors, [] as [String; 0]);
+        assert_eq!(due[0].routes.len(), 0);
 
         // Negative control 1: unknown top-level field must fail closed (`deny_unknown_fields`).
         let mut with_unknown = raw.clone();
