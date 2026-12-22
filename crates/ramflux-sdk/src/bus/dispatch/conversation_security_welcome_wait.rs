@@ -294,7 +294,7 @@ pub(super) fn is_transient_self_group_wait(error: &SdkError) -> bool {
 mod tests {
     use super::*;
     use crate::client::native_test_support::people::{
-        install_native_directories, native_person, native_sibling,
+        install_native_directories, manifest_of, native_person, native_sibling,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -407,7 +407,10 @@ mod tests {
         let mut phone = native_person("kp-filter-owner", "phone")?;
         let d1 = native_sibling(&mut phone, "kp-filter-d1", "d1")?;
         let d2 = native_sibling(&mut phone, "kp-filter-d2", "d2")?;
-        install_native_directories(&[&phone, &d1, &d2])?;
+        let latest = manifest_of(&phone)?;
+        for holder in [&phone, &d1, &d2] {
+            holder.client.persist_observed_identity_directory_now(&latest)?;
+        }
 
         let now = crate::custody::network_now()?;
         let own = phone.client.own_account_anchor()?;

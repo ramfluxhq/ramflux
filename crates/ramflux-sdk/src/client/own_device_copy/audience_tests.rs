@@ -4,9 +4,7 @@
 //! Six-device `own_device_copy` regression tests with an expired-sync-lease offline sibling.
 use super::*;
 use crate::bus::state::LocalBusAccountState;
-use crate::client::native_test_support::people::{
-    install_native_directories, manifest_of, native_person, native_sibling,
-};
+use crate::client::native_test_support::people::{manifest_of, native_person, native_sibling};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -101,7 +99,10 @@ fn six_device_account_with_expired_offline_sibling_delivers_to_primary_and_live_
     let d3 = native_sibling(&mut phone, "six-dev-d3", "d3")?;
     let d4 = native_sibling(&mut phone, "six-dev-d4", "d4")?;
     let mut d5 = native_sibling(&mut phone, "six-dev-d5", "d5")?;
-    install_native_directories(&[&phone, &d1, &d2, &d3, &d4, &d5])?;
+    let latest = manifest_of(&phone)?;
+    for holder in [&phone, &d1, &d2, &d3, &d4, &d5] {
+        holder.client.persist_observed_identity_directory_now(&latest)?;
+    }
 
     let renew_at = START + 550_000;
     crate::time::FixedClock::advance_to(renew_at);
