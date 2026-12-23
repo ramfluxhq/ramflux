@@ -1071,6 +1071,7 @@ fn info_value(
         None
     };
     let head_commit_log_seq = view.head_commit_log_seq.filter(|seq| *seq == group.log_seq);
+    let last_log_seq = parts.store.observed_log_seq(group)?;
     let mut value = json!({
         "group_id": b64(&group.group_id),
         "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
@@ -1088,7 +1089,7 @@ fn info_value(
         "catch_up": catch_up_view(parts, group)?,
         "privacy_delay": privacy_view(parts, group, now_ms)?,
         "quota": Value::Null,
-        "last_log_seq": group.log_seq,
+        "last_log_seq": last_log_seq,
         "pending_requests": pending_requests,
         "head_commit_log_seq": head_commit_log_seq,
         "last_activity_at": activity,
@@ -1554,5 +1555,179 @@ mod tests {
             assert_eq!(name, "rate_limited");
             assert_eq!(detail, json!({ "bucket": bucket }));
         }
+    }
+
+    fn seeded_group_row(group_id: [u8; 32], log_seq: u64, read_log_seq: u64) -> GroupRow {
+        GroupRow {
+            group_id,
+            name: "Confirmed Read Group".to_owned(),
+            host_node_id: "node.test".to_owned(),
+            approval: false,
+            created_at_ms: 1_700_000_000_000,
+            joined_at_ms: 1_700_000_000_000,
+            owner_seed: [3_u8; 32],
+            owner_p: [4_u8; 32],
+            authority_hash: group_id,
+            ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+            dissolved_seq: None,
+            join_pk: vec![5_u8; 32],
+            join_sk: [6_u8; 32],
+            mention_key: [7_u8; 32],
+            epoch: 1,
+            log_seq,
+            applied_seq: log_seq,
+            te: 1,
+            floor_seq: 1,
+            leaf_count: 2,
+            own_leaf: 0,
+            admin: true,
+            read_log_seq,
+            genesis: Vec::new(),
+            token_root_pk: [8_u8; 32],
+            warnings: Vec::new(),
+            open_per_day: 0,
+            open_spent: 0,
+            member: true,
+            removed: false,
+            last_commit_ms: 0,
+        }
+    }
+
+    fn sample_accepted_tombstone(group_id: [u8; 32]) -> ramflux_crypto::large_group::Envelope {
+        use ramflux_crypto::large_group::{
+            EnvAuth, EnvHeader, EnvKind, Envelope, Lifecycle, Token, TokenBucket,
+        };
+        Envelope {
+            header: EnvHeader {
+                group_id,
+                authority_hash: group_id,
+                ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+                revoke_ban_ids: Vec::new(),
+                lifecycle: Lifecycle::None,
+                kind: EnvKind::Tombstone,
+                epoch: 1,
+                post_id: [9_u8; 16],
+                bucket: Some(TokenBucket::Post),
+                tags: [[0_u8; 16]; 8],
+                del_hash: None,
+                blob_ref: None,
+                welcome_ref: None,
+                added_p: Vec::new(),
+                added_nonces: Vec::new(),
+                removed: Vec::new(),
+                join_pk_new: None,
+                auth: EnvAuth::Token(Token { te: 1, input: [11_u8; 32], tag: [12_u8; 32] }),
+            },
+            payload: vec![1, 2, 3, 4],
+        }
+    }
+
+    #[test]
+    fn mark_read_accepts_confirmed_sent_seq_before_catch_up_and_rejects_unconfirmed_seq()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture =
+            crate::client::native_test_support::account::blocking("group-mark-read", "local")?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [42_u8; 32];
+        store.put_group(&seeded_group_row(group_id, 64, 64))?;
+
+        // Negative control 1: unconfirmed future log_seq > observed ceiling (64) is rejected.
+        let unconfirmed_err = engine
+            .mark_read_json(&group_id, 65)
+            .expect_err("test: unconfirmed future log_seq must fail before send");
+        assert!(matches!(unconfirmed_err, SdkError::Mls { code: "bad_request", .. }));
+        assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 64);
+
+        // Negative control 2: a queued/pending local row (log_seq: None) must not inflate ceiling.
+        let mut pending = post_by("account-x", true);
+        pending.post_id = b64(&[64_u8; 16]);
+        pending.log_seq = None;
+        pending.state = "pending".to_owned();
+        store.put_history(&group_id, &[pending])?;
+        let pending_err = engine
+            .mark_read_json(&group_id, 65)
+            .expect_err("test: queued unconfirmed post must not authorize mark_read(65)");
+        assert!(matches!(pending_err, SdkError::Mls { code: "bad_request", .. }));
+        assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 64);
+
+        // Positive proof: host-confirmed group.send row at log_seq=65 while group.log_seq is 64.
+        let mut sent = post_by("account-x", true);
+        sent.post_id = b64(&[65_u8; 16]);
+        sent.log_seq = Some(65);
+        sent.state = "sent".to_owned();
+        store.put_history(&group_id, &[sent])?;
+
+        let marked = engine.mark_read_json(&group_id, 65)?;
+        assert_eq!(marked, json!({ "read_log_seq": 65, "unread": 0, "unread_mentions": 0 }));
+        let events = engine.take_events();
+        assert_eq!(events.len(), 1, "test: mark_read_json must emit one read event");
+        assert_eq!(events[0].read_log_seq, Some(65));
+        assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 65);
+        assert_eq!(engine.history_json(&group_id, None, None, None)?["last_log_seq"], json!(65));
+        let current_row = store.group(&group_id)?.expect("test: active row");
+        let parts =
+            Parts { mls: engine.runtime.mls(), store: &store, root: join::data_root(client)? };
+        assert_eq!(catch_up_view(&parts, &current_row)?["state"], json!("idle"));
+
+        // Negative control 3: sent_log_seq + 1 (66) is still unconfirmed and must be rejected.
+        let beyond_sent = engine
+            .mark_read_json(&group_id, 66)
+            .expect_err("test: log_seq above confirmed sent ceiling must still fail");
+        assert!(matches!(beyond_sent, SdkError::Mls { code: "bad_request", .. }));
+        assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 65);
+
+        // Accepted op ceiling + remote read-through clamping until catch-up reaches 99.
+        store.note_accepted(&group_id, 67, &sample_accepted_tombstone(group_id).encode())?;
+        assert_eq!(engine.mark_read_json(&group_id, 67)?["read_log_seq"], json!(67));
+        assert!(engine.mark_read_json(&group_id, 68).is_err());
+        store.write(super::super::read_sync::POSITION, &group_id, &99_u64)?;
+        store.put_group_progress(&store.group(&group_id)?.expect("test: group row"))?;
+        assert_eq!(store.group(&group_id)?.expect("test: clamped row").read_log_seq, 67);
+        let mut caught_up = store.group(&group_id)?.expect("test: caught-up base");
+        caught_up.log_seq = 99;
+        caught_up.applied_seq = 99;
+        store.put_group_progress(&caught_up)?;
+        assert_eq!(store.group(&group_id)?.expect("test: caught-up row").read_log_seq, 99);
+        drop(fixture);
+        Ok(())
+    }
+
+    #[test]
+    fn departed_group_caps_observed_log_seq_at_departure_position()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture =
+            crate::client::native_test_support::account::blocking("group-departed-cap", "local")?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [43_u8; 32];
+        let mut departed = seeded_group_row(group_id, 50, 50);
+        departed.removed = true;
+        departed.member = false;
+        store.put_group(&departed)?;
+
+        let mut trailing = post_by("account-x", true);
+        trailing.post_id = b64(&[55_u8; 16]);
+        trailing.log_seq = Some(55);
+        store.put_history(&group_id, &[trailing])?;
+        store.note_accepted(&group_id, 58, &sample_accepted_tombstone(group_id).encode())?;
+
+        assert_eq!(
+            store.observed_log_seq(&departed)?,
+            50,
+            "test: departed member observed_log_seq must stay capped at departure log_seq"
+        );
+        assert_eq!(engine.history_json(&group_id, None, None, None)?["last_log_seq"], json!(50));
+        store.write(super::super::read_sync::POSITION, &group_id, &58_u64)?;
+        store.put_group_progress(&departed)?;
+        assert_eq!(store.group(&group_id)?.expect("test: departed row").read_log_seq, 50);
+        drop(fixture);
+        Ok(())
     }
 }

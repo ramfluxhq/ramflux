@@ -382,7 +382,25 @@ impl Store {
         if envelope.header.kind == ramflux_crypto::large_group::EnvKind::Commit {
             self.write("rf/lg/accepted-roster", &key, &self.roster(group)?)?;
         }
+        let previous: u64 = self.read("rf/lg/accepted-seq", group)?.unwrap_or(0);
+        if seq > previous {
+            self.write("rf/lg/accepted-seq", group, &seq)?;
+        }
         self.write("rf/lg/accepted", &key, blake3::hash(bytes).as_bytes())
+    }
+
+    pub(crate) fn observed_log_seq(&self, group: &GroupRow) -> Result<u64, SdkError> {
+        if super::commit::departure_state(group).is_some() {
+            return Ok(group.log_seq);
+        }
+        let accepted = self.read::<u64>("rf/lg/accepted-seq", &group.group_id)?.unwrap_or(0);
+        let history_max = self
+            .history(&group.group_id)?
+            .iter()
+            .filter_map(|item| item.log_seq)
+            .max()
+            .unwrap_or(0);
+        Ok(group.log_seq.max(accepted).max(history_max))
     }
 
     pub(crate) fn accepted(
@@ -444,7 +462,8 @@ impl Store {
             row.read_log_seq = row.read_log_seq.max(fresh.read_log_seq);
             super::presentation::warning_changes(self, &fresh, &row)?;
         }
-        row.read_log_seq = row.read_log_seq.min(row.log_seq);
+        let ceiling = self.observed_log_seq(&row)?;
+        row.read_log_seq = row.read_log_seq.min(ceiling);
         super::presentation::catch_up(self, &row)?;
         self.put_group(&row)
     }

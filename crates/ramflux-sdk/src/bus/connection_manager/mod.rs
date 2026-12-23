@@ -394,6 +394,17 @@ impl SessionContext {
         }
     }
 
+    pub(crate) fn stopping_receiver(&self) -> watch::Receiver<bool> {
+        self.connection.stop.subscribe()
+    }
+
+    #[must_use]
+    pub(crate) fn is_stopping(&self) -> bool {
+        *self.cancel.borrow()
+            || *self.connection.stop.borrow()
+            || self.connection.generation() != self.generation
+    }
+
     pub(crate) fn call_deadline(&self) -> Instant {
         Instant::now() + self.connection.shared.timeouts.call
     }

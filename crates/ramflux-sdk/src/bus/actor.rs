@@ -616,6 +616,15 @@ impl AccountActor {
         self.readers.lock().is_ok_and(|readers| readers.is_some())
     }
 
+    pub(in crate::bus) fn networking_snapshot(
+        &self,
+    ) -> Option<super::connection_manager::NetworkingSnapshot> {
+        self.readers
+            .lock()
+            .ok()
+            .and_then(|readers| readers.as_ref().and_then(AccountReaders::networking_snapshot))
+    }
+
     #[cfg(test)]
     pub(super) fn has_stopped(&self) -> bool {
         matches!(*self.done.borrow(), ActorExit::Complete(_))

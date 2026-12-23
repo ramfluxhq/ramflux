@@ -88,12 +88,8 @@ impl AccountRuntime {
         if let Some(account) = self.state.accounts.get(&self.id) {
             account.client.recover_received_attachment_fetches()?;
         }
-        if let Some(handle) =
-            self.state.accounts.get(&self.id).and_then(|account| account.connection.clone())
-        {
-            handle.stop_with_reason(super::super::connection_manager::DisconnectReason::Lock).await;
-        }
-        self.stop_connection().await;
+        self.stop_connection_with_reason(super::super::connection_manager::DisconnectReason::Lock)
+            .await;
         self.stop_courier().await;
         self.close_readers().await;
         Ok(())

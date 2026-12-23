@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 const LIFECYCLE_TASKS_MS: u64 = 1000;
 const BACKUP_JOBS_MS: u64 = 500;
 const BACKUP_EXPIRY_MS: u64 = 250;
-const ACTORS_MS: u64 = 1500;
+const ACTORS_MS: u64 = 3000;
 /// Cleanup of the aborted lifecycle tasks after their budget ran out.
 const ABORT_JOIN_MS: u64 = 250;
-const WATCHDOG: Duration = Duration::from_millis(4500);
+const WATCHDOG: Duration = Duration::from_millis(6000);
 const PHASE_IDLE: &str = "idle";
 const PHASE_FINISHED: &str = "finished";
 

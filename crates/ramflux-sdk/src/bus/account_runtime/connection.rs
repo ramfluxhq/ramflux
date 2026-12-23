@@ -182,12 +182,57 @@ impl AccountRuntime {
     }
 
     pub(super) async fn stop_connection(&mut self) {
+        self.stop_connection_with_reason(super::super::connection_manager::DisconnectReason::Stop)
+            .await;
+    }
+
+    pub(super) async fn stop_connection_with_reason(
+        &mut self,
+        reason: super::super::connection_manager::DisconnectReason,
+    ) {
         self.clear_transient_host();
         self.transient = super::transient::TransientHost::default();
-        if let Some(handle) =
-            self.state.accounts.get_mut(&self.id).and_then(|account| account.connection.take())
+        let Some(handle) =
+            self.state.accounts.get(&self.id).and_then(|account| account.connection.clone())
+        else {
+            return;
+        };
+        let generation = handle.generation();
+        while let Some(work) = self.deferred.pop_front() {
+            self.apply_stopping_work(generation, work);
+        }
+        let stopping = handle.stop_with_reason(reason);
+        tokio::pin!(stopping);
+        let mut work_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stopping => break,
+                item = self.connection_work.recv(), if work_open => {
+                    if let Some(work) = item {
+                        self.apply_stopping_work(generation, work);
+                    } else {
+                        work_open = false;
+                    }
+                }
+            }
+        }
+        while let Ok(work) = self.connection_work.try_recv() {
+            self.apply_stopping_work(generation, work);
+        }
+        if let Some(account) = self.state.accounts.get_mut(&self.id) {
+            account.connection = None;
+        }
+    }
+
+    fn apply_stopping_work(&mut self, generation: u64, work: AccountWork) {
+        let (work, _stamp) = work.take_stamp();
+        if let AccountWork::OwnCopy(work) = work
+            && matches!(&*work, super::super::own_device_copy::OwnCopyWork::Complete { .. })
+            && work.generation() == generation
+            && let Some(account) = self.state.accounts.get(&self.id)
         {
-            handle.stop().await;
+            super::super::own_device_copy::apply_background(account, *work);
         }
     }
 

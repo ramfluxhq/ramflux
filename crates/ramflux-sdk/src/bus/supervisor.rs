@@ -1236,26 +1236,52 @@ impl Supervisor {
             .borrow()
             .iter()
             .filter(|(_, actor)| actor.is_open())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        super::account_local::include_open(&mut known, &open);
-        let active = active.filter(|id| open.contains(id));
+            .map(|(id, actor)| (id.clone(), actor.networking_snapshot()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let open_ids = open.keys().cloned().collect::<Vec<_>>();
+        super::account_local::include_open(&mut known, &open_ids);
+        let active = active.filter(|id| open.contains_key(id));
         let restore_states = self.restore_states.borrow().clone();
         let mobile_allowed = crate::custody::mobile_primary_allowed(&self.config);
         for row in &mut known {
             if !mobile_allowed {
                 crate::custody::AccountDeleteCapabilities::desktop().write_into(row);
             }
-            if row.get("custody_v3_observed").and_then(serde_json::Value::as_bool) == Some(true) {
+            let id = super::account_local::row_id(row).to_owned();
+            let is_native =
+                row.get("custody_v3_observed").and_then(serde_json::Value::as_bool) == Some(true);
+            if is_native {
                 let networking = row.get("state").cloned().unwrap_or(serde_json::Value::Null);
                 if let Some(map) = row.as_object_mut() {
                     map.insert("networking".to_owned(), networking);
                 }
             }
-            let id = super::account_local::row_id(row).to_owned();
+            if let Some(Some(snapshot)) = open.get(&id) {
+                let live_state = serde_json::json!(snapshot.state);
+                if row.get("networking") != Some(&live_state)
+                    && let Some(map) = row.as_object_mut()
+                {
+                    map.insert("networking".to_owned(), live_state);
+                    map.insert("networking_reason".to_owned(), serde_json::json!(snapshot.cause));
+                    map.remove("networking_hint");
+                }
+                if snapshot
+                    .cause
+                    .as_ref()
+                    .is_some_and(crate::AccountNetworkingReason::agent_retired)
+                    && let Some(map) = row.as_object_mut()
+                {
+                    map.insert("local_device_authorized".to_owned(), serde_json::json!(false));
+                    map.insert("networking_reason".to_owned(), serde_json::json!(snapshot.cause));
+                    map.remove("networking_hint");
+                }
+            }
+            if is_native {
+                super::host_branch::overlay_status(row, &self.config.data_root, &id);
+            }
             let state = match restore_states.get(&id) {
                 Some(RestoreState::Pending(_)) => "restore_pending",
-                None if open.iter().any(|account| account == &id) => "unlocked",
+                None if open.contains_key(&id) => "unlocked",
                 None => "locked",
             };
             if let Some(map) = row.as_object_mut() {

@@ -85,8 +85,15 @@ pub(crate) async fn run(
     writer: crate::bus::connection_manager::WorkSender,
 ) {
     let mut cancel = context.cancel.clone();
+    let mut stopping = context.stopping_receiver();
     loop {
-        let result = tokio::select! {biased; _=cancel.changed()=>break, result=pass(&context,&writer)=>result};
+        if context.is_stopping() {
+            break;
+        }
+        let result = pass(&context, &writer).await;
+        if context.is_stopping() {
+            break;
+        }
         let failed = result.is_err();
         let active = match result {
             Ok(active) => active,
@@ -110,7 +117,13 @@ pub(crate) async fn run(
         };
         let delay =
             if active { std::time::Duration::from_millis(10) } else { context.network_wait() };
-        tokio::select! {biased; _=cancel.changed()=>break, ()=tokio::time::sleep(delay)=>{}, ()=context.courier_wake("own-device-copy"), if !failed=>{}}
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => break,
+            _ = stopping.changed() => break,
+            () = tokio::time::sleep(delay) => {},
+            () = context.courier_wake("own-device-copy"), if !failed => {},
+        }
     }
 }
 async fn pass(
@@ -134,15 +147,26 @@ async fn deliver_plan(
     } else if let Some(manifest) = plan.manifest.take() {
         Ok(Some(manifest))
     } else {
+        if context.is_stopping() {
+            return Err(stopped());
+        }
+        let mut cancel = context.cancel.clone();
+        let mut stopping = context.stopping_receiver();
         let path = format!("/mvp1/device-manifest/{}", plan.root);
         let started = std::time::Instant::now();
         let fetch = crate::prekey::sdk_gateway_get_json::<Option<SdkDeviceManifestResponse>>(
             &plan.config,
             &path,
         );
-        tokio::time::timeout(context.network_wait(), fetch)
-            .await
-            .map_err(|_| stopped())?
+        let fetched = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err(stopped()),
+            _ = stopping.changed() => return Err(stopped()),
+            fetched = tokio::time::timeout(context.network_wait(), fetch) => {
+                fetched.map_err(|_| stopped())?
+            }
+        };
+        fetched
             .and_then(|manifest| {
                 manifest
                     .ok_or_else(|| {
@@ -196,24 +220,32 @@ async fn fetch_draft_materials(
     context: &SessionContext,
     draft: &mut DraftPlan,
 ) -> Result<Vec<SendMaterial>, SdkError> {
+    let mut cancel = context.cancel.clone();
+    let mut stopping = context.stopping_receiver();
     let mut materials = Vec::new();
     let mut kept_indices = Vec::new();
     let mut failure = None;
     let broadcast = draft.plan.work.audience.is_none();
     for (index, request) in std::mem::take(&mut draft.requests).into_iter().enumerate() {
+        if context.is_stopping() {
+            return Err(stopped());
+        }
         let shared_dm = request.dm.is_some();
-        match tokio::time::timeout(
-            context.network_wait(),
-            crate::bus::couriers::pair_material::fetch(
-                context,
-                &draft.plan.config,
-                request,
-                crate::bus::connection_manager::CallClass::Bulk,
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| Err(stopped()))
-        {
+        let fetched = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err(stopped()),
+            _ = stopping.changed() => return Err(stopped()),
+            fetched = tokio::time::timeout(
+                context.network_wait(),
+                crate::bus::couriers::pair_material::fetch(
+                    context,
+                    &draft.plan.config,
+                    request,
+                    crate::bus::connection_manager::CallClass::Bulk,
+                ),
+            ) => fetched.unwrap_or_else(|_| Err(stopped())),
+        };
+        match fetched {
             Ok(material) => {
                 kept_indices.push(index);
                 materials.push(material);
@@ -543,7 +575,7 @@ fn seal_generated(
         return Ok(None);
     }
     plan.fingerprint = serde_json::to_value(&plan.work)?;
-    persist_generated(account, plan, generated).map(Some)
+    persist_generated(account, plan, generated)
 }
 
 fn resume_generated(
@@ -572,14 +604,13 @@ fn resume_generated(
         plan,
         generated.into_iter().map(|copy| (copy.device, copy.envelope)).collect(),
     )
-    .map(Some)
 }
 
 fn persist_generated(
     account: &LocalBusAccountState,
     mut plan: Plan,
     generated: Vec<(String, Envelope)>,
-) -> Result<SendPlan, SdkError> {
+) -> Result<Option<SendPlan>, SdkError> {
     let now = now_unix_timestamp();
     let due: Vec<String> = plan
         .work
@@ -592,16 +623,17 @@ fn persist_generated(
         target.charge(now);
     }
     if !persist_work(&account.client, &plan.key, &plan.work)? {
-        return Err(SdkError::LocalBus("own-device retry capacity exceeded".into()));
+        finish(account, &plan.key, &plan.work, "failed")?;
+        return Ok(None);
     }
     plan.fingerprint = serde_json::to_value(&plan.work)?;
-    Ok(SendPlan {
+    Ok(Some(SendPlan {
         plan,
         generated: generated
             .into_iter()
             .filter(|(device, _)| due.iter().any(|id| id == device))
             .collect(),
-    })
+    }))
 }
 
 fn owner_trace(work: &Work) -> Option<(String, String)> {
@@ -690,13 +722,28 @@ async fn fanout_generated(
     context: &SessionContext,
     plan: &SendPlan,
 ) -> Result<Vec<String>, SdkError> {
+    let mut cancel = context.cancel.clone();
+    let mut stopping = context.stopping_receiver();
     let mut delivered = Vec::new();
     let mut failure = None;
     for (device, envelope) in &plan.generated {
+        if context.is_stopping() {
+            failure = failure.or_else(|| Some(stopped()));
+            break;
+        }
         let envelope = envelope.clone();
         let device = device.clone();
-        let submitted = context
-            .call(
+        let submitted = tokio::select! {
+            biased;
+            _ = cancel.changed() => {
+                failure = failure.or_else(|| Some(stopped()));
+                break;
+            }
+            _ = stopping.changed() => {
+                failure = failure.or_else(|| Some(stopped()));
+                break;
+            }
+            submitted = context.call(
                 move |engine| {
                     Box::pin(async move {
                         engine.submit_envelope(envelope).await?;
@@ -704,14 +751,22 @@ async fn fanout_generated(
                     })
                 },
                 context.call_deadline(),
-            )
-            .await;
+            ) => submitted,
+        };
         match submitted {
             Ok(device) => delivered.push(device),
             Err(error) => {
                 // The target stays unconfirmed, so the existing per-target retry parks it.
                 tracing::warn!(%error, "own-device target copy deferred");
+                let abort_remaining = context.is_stopping()
+                    || matches!(
+                        error,
+                        SdkError::Transport(ramflux_transport::TransportError::ShutdownDraining)
+                    );
                 failure = failure.or(Some(error));
+                if abort_remaining {
+                    break;
+                }
             }
         }
     }
@@ -773,6 +828,309 @@ mod budget_tests {
         }
         assert!(prepare(&account)?.is_none());
         assert!(!account.client.account_db()?.actor_state_exists(&key)?);
+        drop(sibling);
+        drop(account);
+        Ok(())
+    }
+
+    fn sample_own_copy_envelope(tag: &str, payload_len: usize) -> Envelope {
+        use ramflux_protocol::{DeliveryClass, Ext, Priority, SignatureAlg, SignedFields};
+        Envelope {
+            schema: "ramflux.envelope".to_owned(),
+            version: 1,
+            domain: "ramflux.message.v1".to_owned(),
+            ext: Ext::default(),
+            signed: SignedFields {
+                signing_key_id: "dev-0#1".to_owned(),
+                signature_alg: SignatureAlg::Ed25519,
+                signature: "sig".to_owned(),
+            },
+            envelope_id: format!("env-{tag}"),
+            source_principal_id: "sender-pq".to_owned(),
+            source_device_id: "dev-0".to_owned(),
+            target_delivery_id: format!("dev-{tag}"),
+            routing_set_id: None,
+            delivery_class: DeliveryClass::Message,
+            priority: Priority::Normal,
+            ttl: 3600,
+            created_at: 1_700_000_000,
+            encrypted_payload: "x".repeat(payload_len),
+            payload_hash: "hash".to_owned(),
+            delivery_mode: None,
+            collapse_tag: None,
+            report_commitment: None,
+        }
+    }
+
+    fn populate_seven_sibling_generated(
+        plan: &mut Plan,
+        payload_len: usize,
+    ) -> Vec<(String, Envelope)> {
+        let envelopes: Vec<(String, Envelope)> = (1..=7)
+            .map(|idx| {
+                (format!("sib-{idx}"), sample_own_copy_envelope(&idx.to_string(), payload_len))
+            })
+            .collect();
+        plan.work.targets =
+            envelopes.iter().map(|(dev, _)| Target::new(dev.clone(), 0, 0)).collect();
+        plan.work.generated = Some(
+            envelopes
+                .iter()
+                .map(|(dev, env)| GeneratedCopy { device: dev.clone(), envelope: env.clone() })
+                .collect(),
+        );
+        envelopes
+    }
+
+    #[test]
+    fn own_copy_persist_generated_accepts_born_pq_8dev_burst_and_retires_over_budget_row()
+    -> Result<(), SdkError> {
+        use crate::client::native_test_support::{Fixture as Native, bus as native_bus};
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let (account, sibling) = runtime
+            .block_on(async {
+                let mut account = Native::with_device("sender-pq", "phone").await?.into_bus();
+                let sibling =
+                    Box::pin(native_bus::sibling(&mut account, "sender-pq-laptop", "laptop"))
+                        .await?;
+                Ok::<_, Box<dyn std::error::Error>>((account, sibling))
+            })
+            .map_err(|error| SdkError::LocalBus(error.to_string()))?;
+
+        // Positive proof: ~10.5 MiB 7-sibling Born-PQ row (> old 8 MiB, <= 64 MiB) fits.
+        super::super::stage(
+            &account.client,
+            OwnMessageInput {
+                payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                id: "copy-pq-burst",
+                created_at: now_unix_timestamp(),
+                conversation: "thread-pq",
+                body: b"born-pq-body",
+            },
+            Some(("message", "msg-pq-burst")),
+        )?;
+        let mut burst_plan = prepare(&account)?
+            .ok_or_else(|| SdkError::LocalBus("missing burst own-copy plan".into()))?;
+        let burst_key = burst_plan.key.clone();
+        let seven_envelopes = populate_seven_sibling_generated(&mut burst_plan, 1_500_000);
+        assert!(persist_work(&account.client, &burst_key, &burst_plan.work)?);
+        let send_plan = persist_generated(&account, burst_plan, seven_envelopes)?
+            .ok_or_else(|| SdkError::LocalBus("expected SendPlan under 64 MiB budget".into()))?;
+        assert_eq!(send_plan.generated.len(), 7);
+        account.client.account_db()?.remove_actor_state(&burst_key)?;
+
+        // Negative control: > 64 MiB generated row retires as "failed" without wedging tail.
+        for (id, body, msg, offset) in [
+            ("copy-over-budget", &b"over-budget"[..], "msg-over-budget", 0),
+            ("copy-healthy-tail", &b"tail-ok"[..], "msg-healthy-tail", 1),
+        ] {
+            super::super::stage(
+                &account.client,
+                OwnMessageInput {
+                    payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                    id,
+                    created_at: now_unix_timestamp().saturating_add(offset),
+                    conversation: "thread-pq",
+                    body,
+                },
+                Some(("message", msg)),
+            )?;
+        }
+        let mut over_plan = prepare(&account)?
+            .ok_or_else(|| SdkError::LocalBus("missing over-budget own-copy plan".into()))?;
+        let over_key = over_plan.key.clone();
+        let huge_envelopes = populate_seven_sibling_generated(&mut over_plan, 10_000_000);
+        assert!(persist_generated(&account, over_plan, huge_envelopes)?.is_none());
+        assert!(!account.client.account_db()?.actor_state_exists(&over_key)?);
+        let owner_record = account
+            .client
+            .account_db()?
+            .client_record("message", "msg-over-budget")?
+            .ok_or_else(|| SdkError::LocalBus("missing message owner record".into()))?;
+        assert_eq!(owner_record["own_device_copy_state"], serde_json::json!("failed"));
+        let tail_plan = prepare(&account)?
+            .ok_or_else(|| SdkError::LocalBus("healthy tail row wedged".into()))?;
+        assert_eq!(tail_plan.work.intent.id, "copy-healthy-tail");
+        drop(sibling);
+        drop(account);
+        Ok(())
+    }
+
+    type FrameFuture<'a, T> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<T, ramflux_transport::TransportError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    struct CancelOnSecondGateway {
+        last: Option<crate::gateway::GatewayClientFrame>,
+        submitted: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        entered_second: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    impl ramflux_transport::GatewaySessionFrameSink for CancelOnSecondGateway {
+        fn send_frame<'a>(&'a mut self, bytes: &'a [u8]) -> FrameFuture<'a, ()> {
+            Box::pin(async move {
+                let frame: crate::gateway::GatewayClientFrame = serde_json::from_slice(bytes)
+                    .map_err(|err| ramflux_transport::TransportError::Quic(err.to_string()))?;
+                if let crate::gateway::GatewayClientFrame::Submit { submit } = &frame {
+                    self.submitted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(submit.envelope.target_delivery_id.clone());
+                }
+                self.last = Some(frame);
+                Ok(())
+            })
+        }
+
+        fn finish(&mut self) -> Result<(), ramflux_transport::TransportError> {
+            Ok(())
+        }
+    }
+
+    impl ramflux_transport::GatewaySessionFrameSource for CancelOnSecondGateway {
+        fn recv_idle_frame(&mut self) -> FrameFuture<'_, Vec<u8>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn recv_frame(&mut self) -> FrameFuture<'_, Vec<u8>> {
+            Box::pin(async move {
+                let Some(crate::gateway::GatewayClientFrame::Submit { submit }) = self.last.take()
+                else {
+                    return Err(ramflux_transport::TransportError::Quic(
+                        "test: unexpected client frame".into(),
+                    ));
+                };
+                let count =
+                    self.submitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+                if count >= 2 {
+                    self.entered_second.notify_one();
+                    return std::future::pending().await;
+                }
+                serde_json::to_vec(&crate::gateway::GatewayServerFrame::Deliver {
+                    entry: crate::gateway::GatewayInboxEntry {
+                        forwarded: false,
+                        inbox_seq: 1,
+                        target_delivery_id: submit.envelope.target_delivery_id.clone(),
+                        envelope: submit.envelope,
+                    },
+                })
+                .map_err(|err| ramflux_transport::TransportError::Quic(err.to_string()))
+            })
+        }
+    }
+
+    fn seed_three_sibling_generated_row(
+        account: &LocalBusAccountState,
+    ) -> Result<String, SdkError> {
+        super::super::stage(
+            &account.client,
+            OwnMessageInput {
+                payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                id: "copy-cancel-mid",
+                created_at: now_unix_timestamp(),
+                conversation: "thread-cancel",
+                body: b"mid-fanout",
+            },
+            Some(("message", "msg-cancel-mid")),
+        )?;
+        let key =
+            format!("{}{}", super::super::PREFIX, copy_id(&account.client, "copy-cancel-mid")?);
+        let mut seeded: Work = account
+            .client
+            .account_db()?
+            .load_actor_state(&key)?
+            .ok_or_else(|| SdkError::LocalBus("missing staged work".into()))?;
+        let envelopes: Vec<(String, Envelope)> = (1..=3)
+            .map(|idx| (format!("sib-{idx}"), sample_own_copy_envelope(&idx.to_string(), 64)))
+            .collect();
+        seeded.targets = envelopes.iter().map(|(dev, _)| Target::new(dev.clone(), 0, 0)).collect();
+        seeded.generated = Some(
+            envelopes
+                .into_iter()
+                .map(|(device, envelope)| GeneratedCopy { device, envelope })
+                .collect(),
+        );
+        account.client.account_db()?.persist_actor_state(&key, &seeded)?;
+        Ok(key)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_background_mid_fanout_cancellation_persists_delivered_sibling_and_aborts_rest()
+    -> Result<(), SdkError> {
+        use crate::client::native_test_support::{Fixture as Native, bus as native_bus};
+
+        let mut account = Native::with_device("sender-cancel", "phone")
+            .await
+            .map_err(|err| SdkError::LocalBus(err.to_string()))?
+            .into_bus();
+        let sibling = Box::pin(native_bus::sibling(&mut account, "sender-cancel-laptop", "laptop"))
+            .await
+            .map_err(|err| SdkError::LocalBus(err.to_string()))?;
+
+        let submitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entered_second = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gateway = CancelOnSecondGateway {
+            last: None,
+            submitted: std::sync::Arc::clone(&submitted),
+            entered_second: std::sync::Arc::clone(&entered_second),
+        };
+        account.install_test_session(crate::GatewaySessionEngine::with_test_transport(
+            account.gateway_config.clone(),
+            Box::new(gateway),
+        ));
+        let client = account.session_client().await?;
+        account.apply_session_metadata(client);
+        let key = seed_three_sibling_generated_row(&account)?;
+
+        let (writer, mut work_rx) = crate::bus::connection_manager::WorkSender::channel(4);
+        let mut context = account
+            .connection
+            .as_ref()
+            .ok_or(SdkError::GatewaySessionNotEstablished)?
+            .test_context_with_work(writer.clone());
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        context.cancel = cancel_rx;
+
+        let runner = run(context.clone(), writer);
+        tokio::pin!(runner);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut cancel_armed = true;
+            loop {
+                tokio::select! {
+                    () = &mut runner => break,
+                    () = entered_second.notified(), if cancel_armed => {
+                        cancel_armed = false;
+                        cancel_tx.send_replace(true);
+                    }
+                    item = work_rx.recv() => match item {
+                        Some(AccountWork::OwnCopy(work)) if work.generation() == context.generation => {
+                            apply(&account, *work);
+                        }
+                        Some(other) => {
+                            crate::bus::connection_manager::test_work::apply(&mut account, other).await?;
+                        }
+                        None => return Err(stopped()),
+                    },
+                }
+            }
+            Ok::<_, SdkError>(())
+        })
+        .await
+        .map_err(|_| SdkError::LocalBus("test: mid-fanout cancellation timed out".into()))??;
+
+        let attempted = submitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert_eq!(attempted, vec!["dev-1".to_owned(), "dev-2".to_owned()]);
+        let persisted: Work =
+            account.client.account_db()?.load_actor_state(&key)?.ok_or_else(|| {
+                SdkError::LocalBus("partial fanout row must stay persisted".into())
+            })?;
+        assert!(persisted.targets[0].acknowledged());
+        assert!(!persisted.targets[1].acknowledged() && !persisted.targets[2].acknowledged());
         drop(sibling);
         drop(account);
         Ok(())

@@ -337,3 +337,64 @@ async fn a_real_rfd_missing_account_emits_a_typed_loss_that_stops_the_host() -> 
     result??;
     Ok(())
 }
+
+#[tokio::test]
+async fn transient_networking_pending_codes_return_bus_error_while_forbidden_stays_not_permitted()
+-> TestResult {
+    const MAX_FRAME_BYTES: usize = 64 * 1024;
+    let f = Fixture::new()?;
+    let listener = tokio::net::UnixListener::bind(&f.config.socket)?;
+    let codes =
+        ["NetworkingPending", "NoNodeSelected", "InboundPending", "host_unreachable", "forbidden"];
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        for code in codes {
+            let length = usize::try_from(socket.read_u32().await?)?;
+            if length > MAX_FRAME_BYTES {
+                return Err("oversized request frame".into());
+            }
+            let mut bytes = vec![0; length.min(MAX_FRAME_BYTES)];
+            socket.read_exact(&mut bytes).await?;
+            let mut frame: LocalBusFrame = serde_json::from_slice(&bytes)?;
+            frame.kind = LocalBusFrameKind::Error;
+            frame.ok = Some(false);
+            frame.body = json!(null);
+            frame.error = Some(LocalBusErrorBody {
+                details: None,
+                reason_code: Some(code.into()),
+                code: code.into(),
+                message: "redacted".into(),
+                retry_after_ms: Some(1000),
+                cause: None,
+            });
+            let wire = serde_json::to_vec(&frame)?;
+            socket.write_u32(u32::try_from(wire.len())?).await?;
+            socket.write_all(&wire).await?;
+        }
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let mut bus = RfdBus::connect_owner(&f.config.socket, "agent").await?;
+    for transient in ["NetworkingPending", "NoNodeSelected", "InboundPending", "host_unreachable"] {
+        let err = bus
+            .request("group.send", json!({"group_id":"grp-1","text":"hi"}), None)
+            .await
+            .expect_err("test: transient networking code must fail");
+        assert!(
+            matches!(err, Error::Bus),
+            "test: {transient} must classify as retryable Error::Bus, got {err:?}"
+        );
+        assert!(!err.stops_host(), "test: {transient} must not stop agent host");
+    }
+    // Negative control: permanent group refusal still classifies as SurfaceRefused(NotPermitted).
+    let permanent = bus
+        .request("group.send", json!({"group_id":"grp-1","text":"hi"}), None)
+        .await
+        .expect_err("test: forbidden must fail");
+    assert!(
+        matches!(permanent, Error::SurfaceRefused(Code::NotPermitted)),
+        "test: permanent refusal must stay NotPermitted, got {permanent:?}"
+    );
+    server.await?.map_err(|error| error.to_string())?;
+    Ok(())
+}

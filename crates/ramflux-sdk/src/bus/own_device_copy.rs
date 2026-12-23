@@ -10,7 +10,7 @@ mod targets;
 use targets::Target;
 const PREFIX: &str = "own-device/send/";
 const MAX_PENDING: u32 = 256;
-const MAX_PENDING_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PENDING_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 struct Intent {
     payload_kind: crate::client::own_device_copy::OwnPayloadKind,

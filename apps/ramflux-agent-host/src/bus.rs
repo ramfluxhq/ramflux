@@ -127,6 +127,10 @@ impl AgentBus for RfdBus {
                 | "DeadlineExceeded"
                 | "Unauthenticated"
                 | "NotAuthenticated"
+                | "NetworkingPending"
+                | "NoNodeSelected"
+                | "InboundPending"
+                | "host_unreachable"
                 | "upload_parked"
                 | "account_command_backpressure" => Error::Bus,
                 "AccountNotOpen" | "AccountLocked" | "AccountNotFound" => Error::IdentityLost,

@@ -76,12 +76,29 @@ impl Children {
         if let Some(cancel) = self.cancel.take() {
             cancel.send_replace(true);
         }
-        let running = std::mem::take(&mut self.running);
-        for task in running.values() {
-            task.abort();
-        }
-        for (_, task) in running {
-            let _ = task.await;
+        let mut running = std::mem::take(&mut self.running);
+        let mut current: Option<JoinHandle<()>> = None;
+        let drained = tokio::time::timeout(Duration::from_millis(50), async {
+            while let Some((_, task)) = running.pop_first() {
+                let slot = current.insert(task);
+                let _ = slot.await;
+                current = None;
+            }
+        })
+        .await;
+        if drained.is_err() {
+            if let Some(task) = &current {
+                task.abort();
+            }
+            for task in running.values() {
+                task.abort();
+            }
+            if let Some(task) = current {
+                let _ = task.await;
+            }
+            for (_, task) in running {
+                let _ = task.await;
+            }
         }
     }
 }

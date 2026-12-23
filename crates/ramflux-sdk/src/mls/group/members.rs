@@ -186,7 +186,8 @@ pub(crate) fn history_page(
     if !more {
         rows.extend(pending);
     }
-    Ok((rows, group.floor_seq, group.log_seq, more))
+    let last_log_seq = parts.store.observed_log_seq(&group)?;
+    Ok((rows, group.floor_seq, last_log_seq, more))
 }
 
 pub(crate) fn my_role(group: &GroupRow) -> &'static str {
