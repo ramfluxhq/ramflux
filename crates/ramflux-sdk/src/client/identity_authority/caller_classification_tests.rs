@@ -302,6 +302,8 @@ const HISTORICAL_TASK_SITES: &[(&str, &str)] = &[
     ("client/task/historical.rs:51", "project_historical_task_event"),
     // Historical committed certificates retain native signature checks without a network fetch-age check.
     ("client/task/certificate.rs:161", "check_task_certificate_at"),
+    // Continuation pages check witnessed historical signer keys before deferring for Page 0, never live admission.
+    ("client/task/own_history.rs:344", "foreign_task_signer_awaits_manifest_page"),
 ];
 
 // Historical scope bypasses only the fetch-age clock. The retained-input worker

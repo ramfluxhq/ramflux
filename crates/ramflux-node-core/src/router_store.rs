@@ -682,6 +682,20 @@ impl RouterRedbStore {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_custody_budgets_for_test(
+        &mut self,
+        per_prefix_per_day: Option<u64>,
+        per_minute: Option<u64>,
+    ) {
+        if let Some(limit) = per_prefix_per_day {
+            self.custody_new_principals_per_prefix_per_day = Some(limit);
+        }
+        if let Some(limit) = per_minute {
+            self.custody_new_principals_per_minute = limit;
+        }
+    }
+
     /// Shared ordinary/maintenance prelude, before pending or cursor reads.
     pub(crate) fn initialize_open_schema(db: &redb::Database) -> Result<(), NodeCoreError> {
         startup_format::validate(db)?;

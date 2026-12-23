@@ -554,7 +554,8 @@ fn custody_mesh_unauthenticated_ipv6_prefix_cannot_exhaust_other_sources() -> Re
 #[test]
 fn custody_publication_quota_refusal_does_not_occupy_successful_replay_cache() -> Result {
     let path = temp_store_path("custody-publication-quota-admission")?;
-    let store = RouterRedbStore::open_without_wal(&path)?;
+    let mut store = RouterRedbStore::open_without_wal(&path)?;
+    store.set_custody_budgets_for_test(Some(8), None);
     let router = RouterCore::new();
     store.bootstrap_router(&router)?;
     let first = Driver::new("quota-first", 150)?;

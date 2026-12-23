@@ -161,6 +161,28 @@ impl RamfluxClient {
             .transpose()
     }
 
+    /// True when local custody authority already lists an active message-capable sibling that is
+    /// missing from the stored own manifest (`identity/manifest-root/<own>`).
+    pub(crate) fn own_contact_has_unreachable_sibling(&self) -> Result<bool, SdkError> {
+        let Some(own) = self.read_device_identity()? else {
+            return Ok(false);
+        };
+        let Some(authority) =
+            self.current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
+        else {
+            return Ok(false);
+        };
+        let principal = authority.envelope().body.principal_id.as_str();
+        let Some(roster) = self.custody_message_roster(own.root_commitment(), principal)? else {
+            return Ok(false);
+        };
+        if roster.devices.len() < 2 {
+            return Ok(false);
+        }
+        let reachable = self.own_copy_reachable_siblings(&own, &roster.devices)?;
+        Ok(reachable.len().saturating_add(1) < roster.devices.len())
+    }
+
     /// Message-capable siblings that the stored own manifest lists, sorted.
     fn own_copy_reachable_siblings(
         &self,
@@ -623,6 +645,36 @@ mod tests {
                 .filter(|job| job["intent"]["conversation"] == "own-contact")
                 .count();
             assert_eq!(contact_jobs, 1, "contact backfill must stage exactly one contact job");
+            Ok(())
+        })
+        .await?
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn unreachable_sibling_is_detected_until_own_manifest_lists_it() -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+            let mut primary =
+                Fixture::named("own-reach-owner", "own-reach-owner", "primary").await?;
+            let stale_manifest = primary.manifest.clone();
+            primary.client.persist_identity_directory(&stale_manifest)?;
+            assert!(
+                !primary.client.own_contact_has_unreachable_sibling()?,
+                "single-device account has no unreachable sibling"
+            );
+            let _sibling = primary.enroll_sibling("own-reach-desktop", "desktop").await?;
+            // Overwrite stored own manifest with pre-enrollment snapshot to model stale node fetch.
+            primary.client.account_db()?.persist_actor_state(
+                &format!("identity/manifest-root/{}", primary.manifest.principal_commitment),
+                &stale_manifest,
+            )?;
+            assert!(
+                primary.client.own_contact_has_unreachable_sibling()?,
+                "approved sibling absent from stored own manifest must trigger refresh"
+            );
+            primary.client.persist_identity_directory(&primary.manifest)?;
+            assert!(
+                !primary.client.own_contact_has_unreachable_sibling()?,
+                "once stored own manifest lists sibling, refresh trigger clears"
+            );
             Ok(())
         })
         .await?

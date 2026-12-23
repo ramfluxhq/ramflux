@@ -32,6 +32,27 @@ fn frames(directory: &Directory) -> Result<Vec<GatewayInboxEntry>, SdkError> {
 async fn flush(state: &mut LocalBusDaemonState, who: &str) -> Result<usize, SdkError> {
     contact_requests::flush(state.accounts.get_mut(who).ok_or_else(|| invalid("account"))?).await
 }
+async fn reestablish_rotated_request(
+    state: &mut LocalBusDaemonState,
+    directory: &Directory,
+) -> Result<(), SdkError> {
+    let now = u64::try_from(now_unix_timestamp().max(0)).unwrap_or(0);
+    crate::client::native_test_support::mls::ensure_dm(
+        account(state, "alice")?,
+        account(state, "bob")?,
+        now,
+    )?;
+    directory.reinstall_session(state, "alice")?;
+    let db = account(state, "alice")?.account_db()?;
+    for key in db.actor_state_keys("contact-request/send/")? {
+        if let Some(mut row) = db.load_actor_state::<Value>(&key)? {
+            row["next_at"] = json!(0);
+            db.persist_actor_state(&key, &row)?;
+        }
+    }
+    flush(state, "alice").await?;
+    Ok(())
+}
 async fn deliver(
     state: &mut LocalBusDaemonState,
     who: &str,
@@ -423,6 +444,7 @@ async fn contact02_fresh_request_after_decline_cooldown_does_not_clear_a_block_b
         let _ = flush(&mut state, "bob").await?;
         let _ = frames(&directory)?;
         contact(&mut state, "alice", "contact.add", json!({"principal_id":"bob"})).await?;
+        reestablish_rotated_request(&mut state, &directory).await?;
         let entries = frames(&directory)?;
         assert_eq!(entries.len(), 1);
         let _ = deliver(&mut state, "bob", &original).await;
@@ -644,6 +666,7 @@ async fn contact02_expired_request_can_recover_a_lost_acceptance_without_reopeni
         now_unix_timestamp(),
     )?;
     contact(&mut state, "alice", "contact.add", json!({"principal_id":"bob"})).await?;
+    reestablish_rotated_request(&mut state, &directory).await?;
     for entry in frames(&directory)? {
         deliver(&mut state, "bob", &entry).await?;
     }

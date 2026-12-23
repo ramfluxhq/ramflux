@@ -152,7 +152,8 @@ fn custody_publication_prefix_budget_and_incremental_head_survive_restart() -> T
     let source = "192.0.2.1".parse()?;
     let first = native("budget-0", 10)?;
     {
-        let store = RouterRedbStore::open_without_wal(&path)?;
+        let mut store = RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(Some(8), None);
         let router = RouterCore::new();
         store.bootstrap_router(&router)?;
         router.publish_custody_record_from(&first, now, &store, source)?;
@@ -189,7 +190,8 @@ fn custody_publication_prefix_budget_and_incremental_head_survive_restart() -> T
         )?;
     }
     {
-        let store = RouterRedbStore::open_without_wal(&path)?;
+        let mut store = RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(Some(8), None);
         let router = store.load_router()?.ok_or("missing router")?;
         assert_eq!(
             router.custody_record(&first.record.body.account_anchor, now)?,
@@ -216,7 +218,8 @@ fn custody_global_principal_rate_is_shared_across_prefixes_and_durable() -> Test
     let path = temp_store_path("custody-global-principal-rate")?;
     let now = 1_760_000_000;
     {
-        let store = RouterRedbStore::open_without_wal(&path)?;
+        let mut store = RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(None, Some(16));
         let router = RouterCore::new();
         store.bootstrap_router(&router)?;
         for n in 0_u8..8 {
@@ -239,7 +242,8 @@ fn custody_global_principal_rate_is_shared_across_prefixes_and_durable() -> Test
         }
     }
     {
-        let store = RouterRedbStore::open_without_wal(&path)?;
+        let mut store = RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(None, Some(16));
         let router = store.load_router()?.ok_or("router")?;
         let honest = native("global-honest", 130)?;
         router.publish_custody_record_from(&honest, now, &store, "203.0.113.1".parse()?)?;

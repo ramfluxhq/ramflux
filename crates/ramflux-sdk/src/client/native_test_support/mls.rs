@@ -426,6 +426,18 @@ fn ensure_pair(
         (Some(group_id), None) => {
             return join_dm_member(creator, joiner, anchor_creator, anchor_joiner, group_id, now);
         }
+        (None, Some(existing))
+            if crate::bus::dispatch::conversation_security::forgotten_scope_replaceable(
+                creator,
+                &creator_scope,
+                anchor_joiner,
+                &existing,
+            )? =>
+        {
+            let joiner_runtime = MlsRuntime::open_for(joiner, &[anchor_creator])?;
+            let store = ConvStore::new(joiner_runtime.mls().kv());
+            store.remove_scope(joiner_runtime.mls(), &joiner_scope.conversation_id)?;
+        }
         _ => {
             return Err(SdkError::Mls {
                 code: "internal",

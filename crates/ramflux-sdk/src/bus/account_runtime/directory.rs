@@ -352,7 +352,9 @@ fn prepare_backfill(
     let db = client.account_db()?;
     let now = now_unix_timestamp();
     let last = db.load_actor_state::<i64>("own-contact/last-refresh")?.unwrap_or(0);
-    let (kind, root) = if now.saturating_sub(last) >= OWN_BACKFILL_REFRESH_SECS {
+    let own_refresh_due = now.saturating_sub(last) >= OWN_BACKFILL_REFRESH_SECS
+        || (last <= now && client.own_contact_has_unreachable_sibling()?);
+    let (kind, root) = if own_refresh_due {
         db.persist_actor_state("own-contact/last-refresh", &now)?;
         (BackfillKind::Own, client.owned_device_identity()?.root_commitment().to_owned())
     } else if let Some(root) = client.claim_contact_backfill_refresh(now)? {
@@ -381,7 +383,14 @@ fn stage_backfill(
     account: &crate::bus::state::LocalBusAccountState,
 ) -> Result<BackfillProgress, SdkError> {
     let staged = account.client.stage_contact_backfill_batch()?;
-    if staged == 0 && account.client.contact_backfill_complete()? {
+    let now = now_unix_timestamp();
+    let last = account
+        .client
+        .account_db()?
+        .load_actor_state::<i64>("own-contact/last-refresh")?
+        .unwrap_or(0);
+    let needs_own_refresh = last <= now && account.client.own_contact_has_unreachable_sibling()?;
+    if staged == 0 && !needs_own_refresh && account.client.contact_backfill_complete()? {
         Ok(BackfillProgress::Idle)
     } else {
         Ok(BackfillProgress::Pending)

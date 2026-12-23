@@ -256,22 +256,24 @@ pub(crate) fn verified_failure_policy(
         .as_ref()
         .and_then(|record| record["principal_id"].as_str())
         .filter(|principal| *principal == entry.envelope.source_principal_id);
-    let related =
-        admitted_source.as_ref().is_some_and(|source| Some(source) == verified_source.as_ref())
-            || verified_source.as_ref().is_some_and(|source| {
-                client.friend_link_peer_is_accepted(source.root_commitment()).unwrap_or(false)
-                    || client
-                        .local_device_identity(local)
-                        .and_then(|local| client.pair_recovery_pending(&local, source))
-                        .unwrap_or(false)
-            })
-            || verified_principal.is_some_and(|principal| {
-                client.friend_link_peer_is_accepted(principal).unwrap_or(false)
-                    || client
-                        .device_branch
-                        .as_ref()
-                        .is_some_and(|branch| branch.principal_id == principal)
-            });
+    let related = admitted_source
+        .as_ref()
+        .is_some_and(|source| Some(source) == verified_source.as_ref())
+        || verified_source.as_ref().is_some_and(|source| {
+            client.own_account_anchor().is_ok_and(|own| source.root_commitment() == own)
+                || client.friend_link_peer_is_accepted(source.root_commitment()).unwrap_or(false)
+                || client
+                    .local_device_identity(local)
+                    .and_then(|local| client.pair_recovery_pending(&local, source))
+                    .unwrap_or(false)
+        })
+        || verified_principal.is_some_and(|principal| {
+            client.friend_link_peer_is_accepted(principal).unwrap_or(false)
+                || client
+                    .device_branch
+                    .as_ref()
+                    .is_some_and(|branch| branch.principal_id == principal)
+        });
     // A failed cache lookup is a dependency miss, not a second failure that wedges the inbox.
     let missing_manifest =
         source_record.as_ref().is_none_or(|record| record.get("x25519_identity_public").is_none());
@@ -515,5 +517,86 @@ mod immutable_crypto_refusal_tests {
         {
             assert_eq!(deterministic(&SdkError::Crypto(error)), None);
         }
+    }
+
+    #[test]
+    fn own_sibling_without_device_directory_row_is_trusted_while_stranger_stays_untrusted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::native_test_support::people::{native_person, native_sibling};
+        let mut primary = native_person("own-trust-owner", "primary")?;
+        let desktop = native_sibling(&mut primary, "own-trust-desktop", "desktop")?;
+        let stranger = native_person("own-trust-stranger", "primary")?;
+
+        let sign_for = |sender: &crate::bus::state::LocalBusAccountState,
+                        target: &crate::bus::state::LocalBusAccountState|
+         -> Result<crate::GatewayInboxEntry, Box<dyn std::error::Error>> {
+            let branch = sender.client.device_branch.as_ref().ok_or("sender branch")?;
+            let target_delivery_id = ramflux_protocol::qualified_device_id(
+                &target.client.own_account_anchor()?,
+                &target.gateway_config.device_id,
+            )?;
+            let mut envelope = ramflux_protocol::Envelope {
+                schema: ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.to_owned(),
+                version: 2,
+                domain: ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.to_owned(),
+                ext: ramflux_protocol::Ext::default(),
+                signed: crate::gateway::helpers::sdk_device_signed_fields(&branch.device_id, ""),
+                envelope_id: ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
+                source_principal_id: branch.principal_id.clone(),
+                source_device_id: branch.device_id.clone(),
+                target_delivery_id: target_delivery_id.clone(),
+                routing_set_id: None,
+                delivery_class: ramflux_protocol::DeliveryClass::Message,
+                priority: ramflux_protocol::Priority::Normal,
+                ttl: 3600,
+                created_at: 1_760_000_000,
+                encrypted_payload: ramflux_protocol::encode_base64url(b"payload"),
+                payload_hash: ramflux_crypto::blake3_256_base64url(
+                    ramflux_protocol::domain::ENVELOPE,
+                    ramflux_protocol::encode_base64url(b"payload").as_bytes(),
+                ),
+                delivery_mode: Some("durable".into()),
+                collapse_tag: None,
+                report_commitment: Some(ramflux_protocol::encode_base64url([0_u8; 32])),
+            };
+            crate::dm::apply_candidate_named_fields_with(&mut envelope, None, None);
+            envelope.ext.ext.insert(
+                "source_root_commitment".into(),
+                serde_json::Value::String(sender.client.own_account_anchor()?),
+            );
+            envelope.signed.signature =
+                ramflux_crypto::sign_protocol_object_with_device_branch(branch, &envelope)?;
+            Ok(crate::GatewayInboxEntry {
+                forwarded: false,
+                inbox_seq: 1,
+                target_delivery_id,
+                envelope,
+            })
+        };
+
+        // Positive control: newly paired desktop has no `client_device_record` for primary yet,
+        // only its Born-v3 custody authority, and must still classify primary as trusted.
+        let from_primary = sign_for(&primary, &desktop)?;
+        let own_policy = super::verified_failure_policy(
+            &desktop.client,
+            &desktop.gateway_config.device_id,
+            &from_primary,
+            1_760_000_000,
+        )?;
+        assert!(
+            own_policy.trusted(),
+            "authenticated own-account sibling must be trusted even before directory cache sync"
+        );
+
+        // Negative control: unaccepted stranger must remain untrusted.
+        let from_stranger = sign_for(&stranger, &desktop)?;
+        let stranger_policy = super::verified_failure_policy(
+            &desktop.client,
+            &desktop.gateway_config.device_id,
+            &from_stranger,
+            1_760_000_000,
+        )?;
+        assert!(!stranger_policy.trusted(), "unaccepted stranger must stay untrusted");
+        Ok(())
     }
 }
