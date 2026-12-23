@@ -195,6 +195,7 @@ async fn drive_page(
     let mut active = false;
     let mut paused = false;
     let mut highest_staged_seq = turn.cursor;
+    let mut highest_preparing_seq = turn.cursor;
     let records = page.entries.clone();
     loop {
         let before = turn.cursor;
@@ -212,6 +213,7 @@ async fn drive_page(
                 break;
             }
             Step::NeedStage { sequence, cursor: next } => {
+                note_preparing_seq(&mut highest_preparing_seq, sequence, progress);
                 turn.cursor = next;
                 let (accepted, next_bp) = stage_page_entry(
                     handle,
@@ -240,6 +242,7 @@ async fn drive_page(
                 }
             }
             Step::NeedPoint { seq, cursor: next } => {
+                note_preparing_seq(&mut highest_preparing_seq, seq, progress);
                 turn.cursor = next;
                 let (next_paused, next_bp) = fetch_apply_point(
                     handle,
@@ -265,6 +268,22 @@ async fn drive_page(
         }
     }
     Ok((active, paused, backpressure, applied))
+}
+
+fn note_preparing_seq(
+    highest_preparing_seq: &mut u64,
+    seq: u64,
+    progress: Option<&Progress>,
+) -> bool {
+    if seq > *highest_preparing_seq {
+        if let Some(progress) = progress {
+            progress.advanced(*highest_preparing_seq, seq);
+        }
+        *highest_preparing_seq = seq;
+        true
+    } else {
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments, reason = "catch-up leftover shares the live handles")]
@@ -886,6 +905,34 @@ mod entry_point_tests {
             &entry_point_step(&mut turn, 4, ApplyOutcome::NeedFetch { after: 9 }),
             &turn,
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preparing_sequence_renews_watchdog_once_per_new_sequence_and_stalls_on_repeat()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let budget = std::time::Duration::from_secs(20);
+        let (progress, observed) = Progress::start();
+        let started = tokio::time::Instant::now();
+        let outcome = super::super::progress::until_stalled(budget, observed, async {
+            let mut highest_preparing_seq = 38_u64;
+            // Simulate a 19.75 s post-connect writer wait inside apply_resume before NeedStage(39).
+            tokio::time::sleep(std::time::Duration::from_millis(19_753)).await;
+            assert!(note_preparing_seq(&mut highest_preparing_seq, 39, Some(&progress)));
+            // Positive control: stage_page_entry(39) now has a renewed 20 s budget instead of 247 ms.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            // Negative control: repeating seq 39 or lower never renews the stalled watchdog.
+            assert!(!note_preparing_seq(&mut highest_preparing_seq, 39, Some(&progress)));
+            assert!(!note_preparing_seq(&mut highest_preparing_seq, 38, Some(&progress)));
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(outcome.is_err(), "a genuinely stalled sequence must still time out");
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_millis(19_753) + budget,
+            "NeedStage(39) renewed once at 19.753 s and stalled 20 s later without repeat renewal"
+        );
+        Ok(())
     }
 }
 

@@ -108,11 +108,20 @@ pub(crate) fn store_owner_copy(
         return Ok(());
     };
     if let Err(error) = fan_out(client, state_kind, &stored) {
-        tracing::warn!(
-            %error,
-            reason_code = "owner_fanout_failed",
-            "agent activity owner copy is stored; sibling delivery was not staged"
-        );
+        if state_kind.starts_with("agent-progress/")
+            && matches!(&error, SdkError::LocalBus(msg) if msg == "own-device retry capacity exceeded")
+        {
+            tracing::debug!(
+                %error,
+                "transient agent progress sibling fanout shed under full own-device queue"
+            );
+        } else {
+            tracing::warn!(
+                %error,
+                reason_code = "owner_fanout_failed",
+                "agent activity owner copy is stored; sibling delivery was not staged"
+            );
+        }
     }
     Ok(())
 }
@@ -177,6 +186,23 @@ pub(crate) fn fan_out(
                 body: &body,
             },
             PROGRESS_ID_PREFIX,
+        );
+    }
+    if let Some(run_id) =
+        state_kind.strip_prefix("agent-job-session/").filter(|run_id| !run_id.is_empty())
+    {
+        let prefix = format!("agent-job:{run_id}:");
+        let id = format!("{prefix}{digest}");
+        return crate::bus::own_device_copy::stage_coalesced_control_prefix(
+            client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: &id,
+                created_at: crate::time::now_unix_timestamp(),
+                conversation: &conversation,
+                body: &body,
+            },
+            &prefix,
         );
     }
     crate::bus::own_device_copy::stage(
@@ -479,6 +505,89 @@ mod tests {
 
         // Negative control: invalid state_kind must still fail closed.
         assert!(store_owner_copy(&phone.client, "invalid/key", json!({"x": 1})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn owner_copy_coalesces_job_sessions_and_evicts_stale_progress_at_capacity() -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        const DM_OTHER: &str = "dm:aZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut phone2 = native_person("owner-human-2", "primary")?;
+        let desktop2 = native_sibling(&mut phone2, "owner-desktop-2", "desktop")?;
+        install_native_directories(&[&phone2, &desktop2])?;
+        for step in ["queued", "running", "streaming"] {
+            store_owner_copy(
+                &phone2.client,
+                "agent-job-session/run-coalesce-1",
+                json!({
+                    "conversation_id": DM,
+                    "run_id": "run-coalesce-1",
+                    "status": step,
+                    "source": "prx"
+                }),
+            )?;
+        }
+        store_owner_copy(
+            &phone2.client,
+            "agent-job-session/run-coalesce-2",
+            json!({
+                "conversation_id": DM,
+                "run_id": "run-coalesce-2",
+                "status": "running",
+                "source": "prx"
+            }),
+        )?;
+        let db2 = phone2.client.account_db()?;
+        assert_eq!(
+            db2.actor_state_keys("own-device/send/")?.len(),
+            2,
+            "3 updates for run-coalesce-1 must coalesce to 1 slot while run-coalesce-2 keeps 1 slot"
+        );
+
+        store_owner_copy(
+            &phone2.client,
+            "agent-progress/run-old/delta/0",
+            json!({
+                "conversation_id": DM_OTHER,
+                "run_id": "run-old",
+                "idx": 0,
+                "kind": "delta",
+                "text": "old",
+                "source": "prx"
+            }),
+        )?;
+        let used = db2.actor_state_keys("own-device/send/")?.len();
+        for slot in used..256 {
+            crate::bus::own_device_copy::stage(
+                &phone2.client,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: &format!("fill2-{slot}"),
+                    created_at: 1_760_000_000,
+                    conversation: DM,
+                    body: b"fill",
+                },
+                None,
+            )?;
+        }
+        assert_eq!(db2.actor_state_keys("own-device/send/")?.len(), 256);
+        fan_out(
+            &phone2.client,
+            "agent-progress/run-new/delta/1",
+            &json!({
+                "conversation_id": DM,
+                "run_id": "run-new",
+                "idx": 1,
+                "kind": "delta",
+                "text": "fresh",
+                "source": "prx"
+            }),
+        )?;
+        assert_eq!(
+            db2.actor_state_keys("own-device/send/")?.len(),
+            256,
+            "new progress row must evict stale cross-conversation progress row at 256 capacity"
+        );
         Ok(())
     }
 }

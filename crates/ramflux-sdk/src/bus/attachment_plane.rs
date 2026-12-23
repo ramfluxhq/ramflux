@@ -19,7 +19,7 @@ use crate::attachment_send::{
     UploadQuery,
 };
 
-const CALL_BUDGET: Duration = Duration::from_secs(60);
+const CALL_BUDGET: Duration = Duration::from_secs(15);
 
 /// Captures enable's admitted session with the command deadline for the Authority call.
 pub(crate) async fn authority(

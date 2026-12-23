@@ -305,7 +305,136 @@ impl<E: EngineProvider> AgentHost<E> {
                 }
             }
         }
+        self.sweep_orphan_prx_tasks(bus, now_ms).await?;
         Ok(events)
+    }
+
+    async fn sweep_orphan_prx_tasks(&mut self, bus: &mut impl AgentBus, now_ms: u64) -> Result<()> {
+        const SWEEP_INTERVAL_MS: u64 = 60_000;
+        const MAX_DIRECT_CONVERSATIONS: usize = 32;
+        if (!self.engine.signed_bridge_approvals()
+            && self.config.engine.as_ref().and_then(crate::EngineConfig::prx).is_none())
+            || self.state.principal_id.is_empty()
+        {
+            return Ok(());
+        }
+        if self
+            .last_orphan_task_sweep_ms
+            .is_some_and(|last| now_ms >= last && now_ms.saturating_sub(last) < SWEEP_INTERVAL_MS)
+        {
+            return Ok(());
+        }
+        self.last_orphan_task_sweep_ms = Some(now_ms);
+        let mut conversations = std::collections::BTreeSet::new();
+        if let Some(scope) = &self.custodian_scope
+            && !scope.dm_conversation_id.is_empty()
+        {
+            conversations.insert(scope.dm_conversation_id.clone());
+        }
+        match bus.request("conversation.directory", json!({}), None).await {
+            Ok(directory) => {
+                if let Some(rows) = directory["conversations"].as_array() {
+                    for row in rows {
+                        if conversations.len() >= MAX_DIRECT_CONVERSATIONS {
+                            break;
+                        }
+                        if row["kind"] == "direct"
+                            && let Some(id) = row["id"].as_str().filter(|id| !id.is_empty())
+                        {
+                            conversations.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+            Err(error) if error.stops_host() => return Err(error),
+            Err(_) => {}
+        }
+        let active_tasks = self
+            .state
+            .approvals
+            .values()
+            .map(|bridge| bridge.task_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        for conversation_id in conversations {
+            let page = match bus
+                .request(
+                    "task.list",
+                    json!({"conversation_id": conversation_id, "limit": 100}),
+                    None,
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(error) if error.stops_host() => return Err(error),
+                Err(_) => continue,
+            };
+            let Some(tasks) = page["tasks"].as_array() else {
+                continue;
+            };
+            for view in tasks {
+                self.retire_orphan_prx_task(bus, &conversation_id, view, &active_tasks).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn retire_orphan_prx_task(
+        &mut self,
+        bus: &mut impl AgentBus,
+        conversation_id: &str,
+        view: &Value,
+        active_tasks: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        let Some(task_id) = view["task_id"].as_str().filter(|id| id.starts_with("prx-")) else {
+            return Ok(());
+        };
+        if active_tasks.contains(task_id)
+            || view["assignee"].as_str() != Some(self.state.principal_id.as_str())
+            || !matches!(view["state"].as_str(), Some("running" | "needs_me"))
+        {
+            return Ok(());
+        }
+        let Some(version) = view["version"].as_u64().and_then(|v| v.checked_add(1)) else {
+            return Ok(());
+        };
+        let Some(old_steps) = view["steps"].as_array() else {
+            return Ok(());
+        };
+        let mut steps = Vec::with_capacity(old_steps.len());
+        for step in old_steps {
+            if matches!(step["state"].as_str(), Some("done" | "failed" | "cancelled")) {
+                steps.push(step.clone());
+            } else {
+                let (Some(id), Some(title)) = (step["id"].as_str(), step["title"].as_str()) else {
+                    return Ok(());
+                };
+                steps.push(json!({"id": id, "title": title, "state": "failed"}));
+            }
+        }
+        let operation = ramflux_protocol::hash_base64url(
+            "ramflux.agent.prx.task.operation.v1",
+            format!("{task_id}:orphan-failed:{version}").as_bytes(),
+        );
+        match bus
+            .request(
+                "task.update",
+                json!({
+                    "conversation_id": conversation_id,
+                    "task_id": task_id,
+                    "message_id": format!("prx-orphan-{operation}"),
+                    "version": version,
+                    "state": "failed",
+                    "steps": steps,
+                    "result_summary": "Detached PRX approval task retired"
+                }),
+                Some(&operation),
+            )
+            .await
+        {
+            Ok(_) | Err(Error::SurfaceRefused(_)) => Ok(()),
+            Err(error) if error.stops_host() => Err(error),
+            Err(_) => Ok(()),
+        }
     }
 
     async fn drive_approval(
@@ -1016,9 +1145,14 @@ mod tests {
     #[derive(Default)]
     struct TestEngine {
         decisions: Vec<(String, String, bool)>,
+        signed_bridge: bool,
     }
 
     impl EngineProvider for TestEngine {
+        fn signed_bridge_approvals(&self) -> bool {
+            self.signed_bridge
+        }
+
         fn intents(&mut self, _input: &ConversationInput<'_>) -> Result<Vec<Intent>> {
             Ok(Vec::new())
         }
@@ -1101,6 +1235,16 @@ mod tests {
                     } else {
                         Value::Null
                     }
+                }
+                "task.list" => {
+                    let tasks = if !self.task.is_null()
+                        && self.task["conversation_id"] == body["conversation_id"]
+                    {
+                        vec![self.task.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    json!({"tasks": tasks, "next_cursor": null})
                 }
                 "task.propose" => {
                     self.task = json!({
@@ -2026,6 +2170,139 @@ mod tests {
                 return Err(err.to_string().into());
             }
         }
+        Ok(())
+    }
+
+    struct MultiTaskBus {
+        tasks: Vec<Value>,
+        updates: Vec<Value>,
+    }
+
+    impl AgentBus for MultiTaskBus {
+        fn request(
+            &mut self,
+            method: &str,
+            body: Value,
+            _operation: Option<&str>,
+        ) -> impl std::future::Future<Output = Result<Value>> {
+            let response = match method {
+                "conversation.directory" => Ok(json!({
+                    "conversations": [
+                        {"id": "dm-custodian", "kind": "direct", "participants": ["agent-principal", "human-principal"]}
+                    ],
+                    "next_cursor": null
+                })),
+                "task.list" => Ok(json!({"tasks": self.tasks.clone(), "next_cursor": null})),
+                "task.get" => Ok(self
+                    .tasks
+                    .iter()
+                    .find(|row| row["task_id"] == body["task_id"])
+                    .cloned()
+                    .unwrap_or(Value::Null)),
+                "task.update" => {
+                    if let Some(existing) =
+                        self.tasks.iter_mut().find(|row| row["task_id"] == body["task_id"])
+                    {
+                        existing["version"] = body["version"].clone();
+                        existing["state"] = body["state"].clone();
+                        existing["steps"] = body["steps"].clone();
+                    }
+                    self.updates.push(body);
+                    Ok(json!({"accepted": true}))
+                }
+                _ => Err(Error::Unauthorized),
+            };
+            std::future::ready(response)
+        }
+
+        async fn next_event(&mut self) -> Result<LocalBusFrame> {
+            std::future::pending().await
+        }
+    }
+
+    fn seeded_multi_task_bus() -> MultiTaskBus {
+        MultiTaskBus {
+            tasks: vec![
+                json!({
+                    "conversation_id": "dm-custodian",
+                    "task_id": "prx-pIjqmNDlhvyn",
+                    "assignee": "agent-principal",
+                    "version": 3,
+                    "state": "needs_me",
+                    "steps": [{"id": "approval", "title": "Approve shell", "state": "needs_me", "needs_me": {"kind": "approval", "grant_id": "grant-old"}}],
+                    "approval_decisions": []
+                }),
+                json!({
+                    "conversation_id": "dm-custodian",
+                    "task_id": "prx-wr5IKtAtOZ6t",
+                    "assignee": "agent-principal",
+                    "version": 2,
+                    "state": "running",
+                    "steps": [{"id": "approval", "title": "Approve read", "state": "running"}],
+                    "approval_decisions": []
+                }),
+                json!({
+                    "conversation_id": "dm-custodian",
+                    "task_id": "prx-active-1",
+                    "assignee": "agent-principal",
+                    "version": 3,
+                    "state": "needs_me",
+                    "steps": [{"id": "approval", "title": "Approve shell", "state": "needs_me", "needs_me": {"kind": "approval", "grant_id": "grant-active"}}],
+                    "approval_decisions": []
+                }),
+                json!({
+                    "conversation_id": "dm-custodian",
+                    "task_id": "manual-task-1",
+                    "assignee": "agent-principal",
+                    "version": 2,
+                    "state": "running",
+                    "steps": [{"id": "step-1", "title": "Manual work", "state": "running"}],
+                    "approval_decisions": []
+                }),
+            ],
+            updates: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn orphan_prx_task_sweep_retires_detached_needs_me_and_running_without_touching_active()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (_root, mut host) = host()?;
+        host.engine.signed_bridge = true;
+        host.custodian_scope = Some(crate::CustodianApprovalScope {
+            owner_principal_id: "human-principal".into(),
+            owner_anchor: "human-anchor".into(),
+            dm_conversation_id: "dm-custodian".into(),
+        });
+        host.state.approvals.insert(
+            "dm-custodian".into(),
+            ApprovalBridge {
+                conversation_id: "dm-custodian".into(),
+                task_conversation_id: Some("dm-custodian".into()),
+                message_id: "msg-active".into(),
+                decision_id: "dec-active".into(),
+                task_id: "prx-active-1".into(),
+                step_id: "approval".into(),
+                pending_tool: "shell".into(),
+                grant_id: "grant-active".into(),
+                approval_id: "app-active".into(),
+                deadline_ms: Some(90_000),
+                phase: ApprovalPhase::AwaitingDecision,
+            },
+        );
+
+        let mut bus = seeded_multi_task_bus();
+        host.drive_approvals(&mut bus, 1_000).await?;
+        assert_eq!(bus.updates.len(), 2);
+        assert_eq!(bus.tasks[0]["state"], json!("failed"));
+        assert!(bus.tasks[0]["steps"][0]["needs_me"].is_null());
+        assert_eq!(bus.tasks[1]["state"], json!("failed"));
+        assert_eq!(bus.tasks[2]["state"], json!("needs_me"));
+        assert_eq!(bus.tasks[3]["state"], json!("running"));
+
+        let count_before = bus.updates.len();
+        host.drive_approvals(&mut bus, 30_000).await?;
+        assert_eq!(bus.updates.len(), count_before);
         Ok(())
     }
 }

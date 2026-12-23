@@ -50,8 +50,12 @@ pub(super) async fn hosted_agents(
         return Err(SdkError::CustodySetupInvalid);
     }
     let path = format!("/mvp1/device-manifest/{anchor}");
-    let manifest =
-        crate::prekey::sdk_gateway_get_json::<Option<serde_json::Value>>(&config, &path).await?;
+    let manifest = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::prekey::sdk_gateway_get_json::<Option<serde_json::Value>>(&config, &path),
+    )
+    .await
+    .map_err(|_| SdkError::NetworkingPending)??;
     let Some(manifest) = manifest else {
         return Ok(Some((anchor, Vec::new())));
     };

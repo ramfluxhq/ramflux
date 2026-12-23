@@ -58,8 +58,14 @@ pub(super) async fn poll(
     engine: &GroupEngine<'_>,
     store: &Store,
     now_ms: u64,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<(), SdkError> {
     for id in store.index_ids()? {
+        if command_waiting
+            .is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
+        {
+            break;
+        }
         let Some(intent) = store.read::<Intent>(INTENT, &id)? else { continue };
         let Some(group) = store.group(&id)? else {
             store.remove(INTENT, &id)?;

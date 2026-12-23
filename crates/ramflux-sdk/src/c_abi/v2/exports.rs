@@ -806,7 +806,31 @@ pub(super) fn error_code(name: &str) -> i32 {
     hierarchy_code(name)
         .or_else(|| open_account_status(name))
         .or_else(|| account_delete_status(name))
+        .or_else(|| agent_approval_status(name))
         .unwrap_or_else(|| status_code(name))
+}
+
+fn agent_approval_status(name: &str) -> Option<i32> {
+    use RamfluxErrorCode as E;
+    match name {
+        "model_capabilities_unknown"
+        | "prx_command"
+        | "home_missing"
+        | "memory_missing"
+        | "provider_missing"
+        | "runtime_invalid"
+        | "runtime_mode"
+        | "input_invalid"
+        | "input_missing"
+        | "prx_spawn"
+        | "approval_decided"
+        | "approval_already_decided"
+        | "approval_unknown"
+        | "approval_not_found"
+        | "approval_expired"
+        | "approval_run_mismatch" => Some(E::InvalidArgument as i32),
+        _ => None,
+    }
 }
 
 fn account_delete_status(name: &str) -> Option<i32> {
@@ -854,22 +878,6 @@ fn status_code(name: &str) -> i32 {
         | "edit_conflict"
         | "field_invalid"
         | "ConfirmationRequired"
-        | "model_capabilities_unknown"
-        | "prx_command"
-        | "home_missing"
-        | "memory_missing"
-        | "provider_missing"
-        | "runtime_invalid"
-        | "runtime_mode"
-        | "input_invalid"
-        | "input_missing"
-        | "prx_spawn"
-        | "approval_decided"
-        | "approval_already_decided"
-        | "approval_unknown"
-        | "approval_not_found"
-        | "approval_expired"
-        | "approval_run_mismatch"
         | "authority_unavailable"
         | "layout_invalid"
         | "recipient_empty"
@@ -1206,5 +1214,32 @@ mod open_account_status_tests {
         );
         assert_eq!(error_code("PairingRefused"), RamfluxErrorCode::PairingRefused as i32);
         assert_eq!(error_code("PairingStale"), RamfluxErrorCode::PairingStale as i32);
+    }
+
+    #[test]
+    fn approval_and_agent_host_refusals_map_to_invalid_argument() {
+        for code in [
+            "approval_decided",
+            "approval_already_decided",
+            "approval_unknown",
+            "approval_not_found",
+            "approval_expired",
+            "approval_run_mismatch",
+            "model_capabilities_unknown",
+            "prx_command",
+            "runtime_invalid",
+            "prx_spawn",
+        ] {
+            assert_eq!(
+                error_code(code),
+                RamfluxErrorCode::InvalidArgument as i32,
+                "expected InvalidArgument mapping for {code}"
+            );
+        }
+        assert_eq!(
+            error_code("unmapped_unknown_refusal_code"),
+            RamfluxErrorCode::Internal as i32,
+            "unknown refusal codes must stay mapped to Internal"
+        );
     }
 }

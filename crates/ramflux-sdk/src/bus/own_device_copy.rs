@@ -131,8 +131,10 @@ pub(crate) fn stage_coalesced(
 }
 
 /// Queues a control packet, replacing any older unsealed broadcast control packet in the same
-/// conversation whose `intent.id` shares `id_prefix`. Message, surface, and non-matching
-/// control copies stay untouched.
+/// conversation whose `intent.id` shares `id_prefix`. When the own-device queue is at
+/// `MAX_PENDING`, an ephemeral `agent-progress:` packet also evicts the oldest unsealed
+/// `agent-progress:` broadcast packet across conversations. Sealed, message, surface, and
+/// non-matching control copies stay untouched.
 /// # Errors
 /// Same as [`stage`].
 pub(crate) fn stage_coalesced_control_prefix(
@@ -140,21 +142,34 @@ pub(crate) fn stage_coalesced_control_prefix(
     input: OwnMessageInput<'_>,
     id_prefix: &str,
 ) -> Result<(), SdkError> {
+    const EPHEMERAL_PROGRESS_PREFIX: &str = "agent-progress:";
     let encoded = ramflux_protocol::encode_base64url(input.body);
     let db = client.account_db()?;
     let keys = db.actor_state_keys(PREFIX)?;
     let mut current = false;
     db.join_write(|| {
+        let mut oldest_ephemeral: Option<(u64, String, String)> = None;
         for key in &keys {
             let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
-            if work.intent.conversation != input.conversation
-                || !matches!(
+            let is_unsealed_broadcast_control = !work.held
+                && work.audience.is_none()
+                && !sealed(&work)
+                && matches!(
                     work.intent.payload_kind,
                     crate::client::own_device_copy::OwnPayloadKind::Control
-                )
+                );
+            if id_prefix == EPHEMERAL_PROGRESS_PREFIX
+                && is_unsealed_broadcast_control
+                && work.intent.id.starts_with(EPHEMERAL_PROGRESS_PREFIX)
+                && work.intent.conversation != input.conversation
+                && oldest_ephemeral.as_ref().is_none_or(|(seq, _, _)| work.intent.sequence < *seq)
+            {
+                oldest_ephemeral =
+                    Some((work.intent.sequence, key.clone(), work.intent.copy_id.clone()));
+            }
+            if work.intent.conversation != input.conversation
+                || !is_unsealed_broadcast_control
                 || !work.intent.id.starts_with(id_prefix)
-                || work.audience.is_some()
-                || sealed(&work)
             {
                 continue;
             }
@@ -164,6 +179,13 @@ pub(crate) fn stage_coalesced_control_prefix(
             }
             db.remove_actor_state(key)?;
             db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        if !current
+            && let Some((_, evict_key, evict_copy_id)) = oldest_ephemeral
+            && db.own_copy_actor_usage(PREFIX)?.0 >= u64::from(MAX_PENDING)
+        {
+            db.remove_actor_state(&evict_key)?;
+            db.remove_actor_state(&format!("own-device/status/{evict_copy_id}"))?;
         }
         Ok::<(), SdkError>(())
     })?;
@@ -483,6 +505,71 @@ mod retention_compatibility_tests {
         let intent: Intent = serde_json::from_value(stored.clone())?;
         assert_eq!(intent.expiry(), 900, "the stored expiry is the only lifetime");
         assert_eq!(serde_json::to_value(intent)?, stored, "the intent must round trip unchanged");
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_progress_never_evicts_an_already_sealed_progress_packet_at_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::native_test_support::people::{
+            install_native_directories, native_person, native_sibling,
+        };
+        use crate::client::own_device_copy::OwnPayloadKind;
+
+        const DM_A: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        const DM_B: &str = "dm:aZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut phone = native_person("owner-sealed-guard", "primary")?;
+        let desktop = native_sibling(&mut phone, "owner-sealed-desk", "desktop")?;
+        install_native_directories(&[&phone, &desktop])?;
+
+        stage_coalesced_control_prefix(
+            &phone.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: "agent-progress:sealed-1",
+                created_at: 1_760_000_000,
+                conversation: DM_A,
+                body: b"sealed-progress",
+            },
+            "agent-progress:",
+        )?;
+        let sealed_key = send_key(&phone.client, "agent-progress:sealed-1")?;
+        let db = phone.client.account_db()?;
+        let mut work = db.load_actor_state::<Work>(&sealed_key)?.ok_or("missing staged work")?;
+        work.generated = Some(Vec::new());
+        db.persist_actor_state(&sealed_key, &work)?;
+
+        for slot in 1..MAX_PENDING {
+            stage(
+                &phone.client,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: &format!("durable-{slot}"),
+                    created_at: 1_760_000_000,
+                    conversation: DM_A,
+                    body: b"durable",
+                },
+                None,
+            )?;
+        }
+        assert_eq!(db.actor_state_keys(PREFIX)?.len(), MAX_PENDING as usize);
+
+        let attempt = stage_coalesced_control_prefix(
+            &phone.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: "agent-progress:new-2",
+                created_at: 1_760_000_001,
+                conversation: DM_B,
+                body: b"fresh-progress",
+            },
+            "agent-progress:",
+        );
+        assert!(attempt.is_err(), "full queue with only a sealed progress row must refuse stage");
+        assert!(
+            db.actor_state_exists(&sealed_key)?,
+            "negative control: sealed progress packet must never be evicted"
+        );
         Ok(())
     }
 }

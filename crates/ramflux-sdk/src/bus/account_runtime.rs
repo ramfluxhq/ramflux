@@ -42,7 +42,7 @@ pub(crate) mod head_refresh;
 pub(crate) mod lifecycle_fence;
 mod publication_complete;
 mod readers;
-mod ready_commands;
+pub(in crate::bus) mod ready_commands;
 pub(crate) mod session_thread;
 pub(super) mod uploads;
 pub(super) mod writer_slice;

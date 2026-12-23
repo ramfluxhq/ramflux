@@ -24,8 +24,10 @@ struct DownloadView {
 
 #[derive(Clone, Default)]
 pub(super) struct AccountView {
+    pub captured: bool,
     pub native: Option<Box<crate::custody::BornAccount>>,
     pub account_root: Option<std::path::PathBuf>,
+    pub gateway_config: Option<crate::gateway::GatewaySessionConfig>,
     pub connection: Option<super::super::connection_manager::ConnectionHandle>,
     mobile_primary_allowed: bool,
     principal: String,
@@ -84,7 +86,9 @@ impl AccountView {
             status["authority_blocked"] = json!(native.authority_blocked());
         }
         Ok(Self {
+            captured: true,
             account_root: native.as_ref().map(|_| client.account_index().map(|index| index.root().to_path_buf())).transpose()?,
+            gateway_config: native.as_ref().map(|_| account.gateway_config.clone()),
             native,
             connection: account.connection.clone(),
             mobile_primary_allowed: crate::custody::mobile_primary_allowed(&state.config),

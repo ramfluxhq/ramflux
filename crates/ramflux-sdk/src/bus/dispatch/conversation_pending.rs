@@ -144,7 +144,10 @@ pub(super) fn complete(
     })
 }
 
-pub(super) async fn drain(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
+pub(super) async fn drain(
+    account: &mut LocalBusAccountState,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+) -> Result<(), SdkError> {
     let now = now_unix_timestamp();
     let db = account.client.account_db()?;
     db.expire_actor_states(PREFIX, now)?;
@@ -154,6 +157,11 @@ pub(super) async fn drain(account: &mut LocalBusAccountState) -> Result<(), SdkE
     let selected: Vec<_> =
         keys.iter().skip(start).chain(keys.iter().take(start)).take(BATCH).cloned().collect();
     for key in selected {
+        if command_waiting
+            .is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
+        {
+            break;
+        }
         let db = account.client.account_db()?;
         db.persist_actor_state(
             CURSOR,

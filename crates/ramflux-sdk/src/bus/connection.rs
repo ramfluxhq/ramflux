@@ -500,6 +500,9 @@ async fn admit_frame(
         .map_err(|_| closed())?;
         return Ok(Admit::Stay);
     }
+    if super::agent_methods::handles(&incoming.frame()?.method) {
+        return spawn_agent_method(incoming, state, access, refusal).await;
+    }
     let mut request = incoming.take()?;
     if let Err(error) = super::requests::deadline(&request) {
         state.outbound.send(rejected_request(&mut request, &error)).await.map_err(|_| closed())?;
@@ -540,6 +543,38 @@ async fn admit_frame(
     Ok(Admit::Stay)
 }
 
+async fn spawn_agent_method(
+    mut incoming: super::custody_setup::Incoming,
+    state: &mut AdmitState<'_>,
+    access: Option<super::app_lock_fence::Token>,
+    refusal: LocalBusFrame,
+) -> Result<Admit, SdkError> {
+    let id = incoming.frame()?.request_id.clone();
+    if !state.inflight.insert(id.clone()) {
+        let mut request = incoming.take()?;
+        let error = SdkError::LocalBus("duplicate in-flight request_id".to_owned());
+        state.outbound.send(rejected_request(&mut request, &error)).await.map_err(|_| closed())?;
+        return Ok(Admit::Stay);
+    }
+    let supervisor = Rc::clone(state.supervisor);
+    let secrets = state.secrets.clone();
+    state.requests.spawn_local(async move {
+        let result = async {
+            let bytes = super::agent_methods::respond(incoming.frame()?, &supervisor).await?;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                secrets.send(SecretResponse { bytes, access, refusal }),
+            )
+            .await
+            .map_err(|_| closed())?
+            .map_err(|_| closed())
+        }
+        .await;
+        (id, result)
+    });
+    Ok(Admit::Stay)
+}
+
 async fn local_method(
     incoming: &mut super::custody_setup::Incoming,
     supervisor: &Rc<Supervisor>,
@@ -558,7 +593,7 @@ async fn local_method(
             super::host_manage::respond(incoming, Arc::clone(channel), supervisor).await?,
         ));
     }
-    if super::custody_setup::handles(&method) || super::agent_methods::handles(&method) {
+    if super::custody_setup::handles(&method) {
         return Ok(Some(
             custody_response(incoming, supervisor, ceremony, recovery, disconnected).await?,
         ));
@@ -619,9 +654,6 @@ async fn custody_response(
     disconnected: &mut watch::Receiver<bool>,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, SdkError> {
     let frame = incoming.frame()?;
-    if super::agent_methods::handles(&frame.method) {
-        return super::agent_methods::respond(frame, supervisor).await;
-    }
     if frame.method.starts_with("account.recover.") {
         return super::recovery::respond(frame, supervisor, recovery, disconnected).await;
     }

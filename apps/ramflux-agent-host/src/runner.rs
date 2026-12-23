@@ -27,6 +27,8 @@ pub struct AgentHost<E> {
     pub(crate) loop_guard: crate::loop_guard::LoopGuard,
     /// This account's roster anchor in MLS groups; stable for the account, read once.
     pub(crate) group_anchor: Option<String>,
+    /// Last timestamp when detached `prx-*` approval tasks were swept against `state.approvals`.
+    pub(crate) last_orphan_task_sweep_ms: Option<u64>,
 }
 struct IntentDelivery<'a> {
     conversation_id: &'a str,
@@ -91,6 +93,7 @@ impl<E: EngineProvider> AgentHost<E> {
             deferred_events: VecDeque::new(),
             loop_guard: crate::loop_guard::LoopGuard::default(),
             group_anchor: None,
+            last_orphan_task_sweep_ms: None,
         })
     }
     pub(crate) fn save_state(&mut self) -> Result<()> {

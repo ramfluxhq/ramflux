@@ -23,7 +23,7 @@ pub(crate) async fn owned_pair_with_vault(
 ) -> TestResult<(RamfluxClient, RamfluxClient, Arc<TestVault>)> {
     crate::mls::init_process_crypto()?;
     std::fs::create_dir_all(root)?;
-    let now = crate::custody::network_now()?;
+    let now = crate::custody::network_now()?.saturating_sub(4);
     let vault = Arc::new(TestVault::default());
     let input = |id: &str, kind, custodian| CreateInput {
         local_account_id: id.into(),
@@ -259,7 +259,7 @@ async fn enroll_surface_sibling(
     let primary = vault.primary_for_public_key(
         &native.publication.record.body.master_certificate.body.self_signing_public_key,
     )?;
-    let now = crate::custody::network_now()?;
+    let now = crate::custody::network_now()?.max(native.publication.record.body.issued_at);
     native.custodian_publication = source
         .born_v3_account
         .as_ref()
@@ -368,7 +368,7 @@ fn native_manifest(client: &RamfluxClient) -> TestResult<crate::prekey::SdkDevic
     let manifest = crate::prekey::SdkDeviceManifestResponse::from_native(CustodyManifest {
         custodian_publication: account.custodian_publication(
             client.account_index()?.root(),
-            crate::custody::network_now()?,
+            crate::custody::network_now()?.max(publication.record.body.issued_at),
         )?,
         devices: vec![CustodyManifestDevice {
             message_layer: crate::custody::layer_declaration::endorsed_for(

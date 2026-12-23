@@ -188,7 +188,12 @@ async fn call_actor_with_hosted_fallback(
     call: AgentCall,
     record_anchor: Option<&str>,
 ) -> Result<g::AgentConfigResult, SdkError> {
-    match actor.agent_call(call).await {
+    let result = if let Some(read_result) = read_stored_agent_call(actor, &call) {
+        read_result
+    } else {
+        actor.agent_call(call).await
+    };
+    match result {
         Ok(result) => Ok(result),
         Err(SdkError::AgentCreationRefused("agent_not_found")) => match record_anchor {
             Some(anchor) => match super::agent_directory::hosted_record(actor, anchor).await {
@@ -199,6 +204,54 @@ async fn call_actor_with_hosted_fallback(
         },
         Err(error) => Err(error),
     }
+}
+
+fn read_stored_agent_call(
+    actor: &AccountActor,
+    call: &AgentCall,
+) -> Option<Result<g::AgentConfigResult, SdkError>> {
+    if !matches!(call, AgentCall::List(_) | AgentCall::Record(_) | AgentCall::Watch(_)) {
+        return None;
+    }
+    let store = match actor.reader_pool().ok()?.agent_record_store()? {
+        Ok(store) => store,
+        Err(error) => return Some(Err(error)),
+    };
+    Some(match call {
+        AgentCall::List(list) => (|| {
+            let (records, next) = store
+                .page(list.cursor.as_deref(), usize::try_from(list.limit).unwrap_or(usize::MAX))?;
+            let head = store.head()?;
+            Ok(g::AgentConfigResult {
+                value: Some(g::agent_config_result::Value::Page(g::AgentPage {
+                    records: records.iter().map(crate::agent_record::to_wire_listed).collect(),
+                    next,
+                    journal_cursor: head.to_string(),
+                })),
+            })
+        })(),
+        AgentCall::Record(agent) => store
+            .load(agent)
+            .and_then(|record| record.ok_or(SdkError::AgentCreationRefused("agent_not_found")))
+            .map(|record| g::AgentConfigResult {
+                value: Some(g::agent_config_result::Value::Record(crate::agent_record::to_wire(
+                    &record,
+                ))),
+            }),
+        AgentCall::Watch(watch) => crate::agent_record::parse_cursor(&watch.journal_cursor)
+            .and_then(|cursor| store.changes(cursor))
+            .map(|changes| {
+                let cursor = changes.cursor.to_string();
+                g::AgentConfigResult {
+                    value: Some(g::agent_config_result::Value::Page(g::AgentPage {
+                        records: changes.records.iter().map(crate::agent_record::to_wire).collect(),
+                        next: changes.more.then(|| cursor.clone()),
+                        journal_cursor: cursor,
+                    })),
+                }
+            }),
+        _ => return None,
+    })
 }
 
 async fn check_parent(

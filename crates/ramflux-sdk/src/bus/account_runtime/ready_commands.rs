@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
-//! Claimed mailbox commands waiting for the current preparation checkpoint.
+//! Retained mailbox commands waiting for the current preparation checkpoint.
 
 use crate::bus::actor::AccountCommand;
 use tokio::sync::mpsc;
@@ -61,13 +61,8 @@ pub(super) async fn receive(
     Some((permit, command))
 }
 
-pub(super) fn retain(permit: mpsc::OwnedPermit<AccountCommand>, command: AccountCommand) {
-    if let Some(admission) = &command.admission {
-        // Claim against the original residence deadline. An already expired command
-        // remains expired and will be discarded by the ordinary admission check.
-        let _ = admission.claim();
-    }
-    tracing::debug!(phase = "actor_prepare", event = "command_claimed",
+pub(in crate::bus) fn retain(permit: mpsc::OwnedPermit<AccountCommand>, command: AccountCommand) {
+    tracing::debug!(phase = "actor_prepare", event = "command_retained",
         method = %command.request.method, "account command phase");
     permit.send(command);
 }

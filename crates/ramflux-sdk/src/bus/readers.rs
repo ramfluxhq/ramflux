@@ -42,6 +42,11 @@ pub(crate) async fn test_account_reader_request(
     result
 }
 
+pub(super) enum CachedGateway {
+    Uncaptured,
+    Ready(Box<Option<crate::gateway::GatewaySessionConfig>>),
+}
+
 #[derive(Clone)]
 pub(super) struct AccountReaders {
     generation_path: std::path::PathBuf,
@@ -255,6 +260,35 @@ impl AccountReaders {
     /// The PCM gate the actor published with its last account view.
     pub(super) fn pcm_gate(&self) -> crate::bus::dispatch::call::call_transport::PcmGate {
         self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner).pcm.clone()
+    }
+
+    /// Cached gateway config once the actor has published its first account view.
+    pub(super) fn cached_agent_gateway(&self) -> CachedGateway {
+        let view = self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if view.captured {
+            CachedGateway::Ready(Box::new(view.gateway_config.clone()))
+        } else {
+            CachedGateway::Uncaptured
+        }
+    }
+
+    /// Read-only agent record store from the actor's published born account view.
+    pub(super) fn agent_record_store(
+        &self,
+    ) -> Option<Result<crate::agent_record::AgentRecordStore, SdkError>> {
+        let view = self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !view.captured {
+            return None;
+        }
+        Some(match view.native.as_deref() {
+            Some(native) => native
+                .agent_creation_store()
+                .map(|store| crate::agent_record::AgentRecordStore::at(store.agent_record_dir())),
+            None => Err(SdkError::GeneratedRefused {
+                code: crate::error::GeneratedRefusalCode::Content,
+                reason: "agent custody needs the unlocked human account".into(),
+            }),
+        })
     }
 
     pub(super) fn set_identity(

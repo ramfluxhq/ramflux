@@ -165,8 +165,13 @@ impl AccountRuntime {
         super::super::media::apply(account, command)
     }
 
-    fn apply_media_page_hint(&self, body: &serde_json::Value) {
-        if let Some(account) = self.state.accounts.get(&self.id) {
+    fn apply_media_page_hint(
+        &self,
+        group_id: &str,
+        pending: &std::sync::Mutex<BTreeMap<String, serde_json::Value>>,
+    ) {
+        let body = pending.lock().ok().and_then(|mut map| map.remove(group_id));
+        if let (Some(account), Some(body)) = (self.state.accounts.get(&self.id), body.as_ref()) {
             let _ = super::super::dispatch::group::queue_media_page_hint(account, body);
         }
     }
@@ -229,8 +234,8 @@ impl AccountRuntime {
             super::super::actor::PrivateCommand::CardSweep => {
                 crate::client::surface::card_session::sweep_closed(&self.id);
             }
-            super::super::actor::PrivateCommand::GroupMediaPageHint { body } => {
-                self.apply_media_page_hint(&body);
+            super::super::actor::PrivateCommand::GroupMediaPageHint { group_id, pending } => {
+                self.apply_media_page_hint(&group_id, &pending);
             }
             super::super::actor::PrivateCommand::DropGroupRoutes { reply } => {
                 let result = self.drop_group_routes_now().await;

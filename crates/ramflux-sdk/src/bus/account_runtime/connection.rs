@@ -634,7 +634,18 @@ impl AccountRuntime {
 
     async fn yield_unlock_commands(&mut self) -> Result<(), SdkError> {
         tokio::task::yield_now().await;
+        self.service_waiting_commands().await?;
+        self.service_urgent_connection_work().await?;
         self.service_waiting_commands().await
+    }
+
+    async fn service_urgent_connection_work(&mut self) -> Result<(), SdkError> {
+        self.prefer_demanded_head().await?;
+        let batch = take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
+        for work in batch {
+            Box::pin(self.finish_connection_work(work)).await?;
+        }
+        Ok(())
     }
 
     async fn apply_mls_unlock_pausing(
@@ -708,6 +719,7 @@ impl AccountRuntime {
                 break;
             }
         }
+        let waiting = std::sync::Arc::clone(&self.command_waiting);
         for stage in 0..4_u8 {
             let step = {
                 let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
@@ -715,9 +727,9 @@ impl AccountRuntime {
                 };
                 match stage {
                     0 => unlock::recover_marked_step(account).await,
-                    1 => unlock::self_group_step(account).await,
+                    1 => unlock::self_group_step(account, Some(&waiting)).await,
                     2 => unlock::resume_and_drain_welcomes_step(account).await,
-                    _ => unlock::tick_scopes_step(account, daily).await,
+                    _ => unlock::tick_scopes_step(account, daily, Some(&waiting)).await,
                 }
             };
             match step {
@@ -730,7 +742,7 @@ impl AccountRuntime {
         let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
             return Ok(None);
         };
-        Ok(Some(unlock::drain_pending_step(account).await))
+        Ok(Some(unlock::drain_pending_step(account, Some(&waiting)).await))
     }
 
     async fn apply_mls_prepare(
@@ -1237,6 +1249,61 @@ impl AccountRuntime {
     }
 }
 
+/// Drains urgent connection items in strict FIFO order (`deferred` before `incoming`) while
+/// keeping non-urgent background items parked in `deferred` up to `CONNECTION_WORK_QUEUE + 1`.
+fn take_urgent_connection_batch(
+    deferred: &mut std::collections::VecDeque<AccountWork>,
+    incoming: &mut tokio::sync::mpsc::Receiver<AccountWork>,
+) -> Vec<AccountWork> {
+    const MAX_URGENT_BATCH: usize = 8;
+    let deferred_cap = super::CONNECTION_WORK_QUEUE + 1;
+    let mut urgent = Vec::new();
+    let mut kept = std::collections::VecDeque::with_capacity(deferred.len());
+    while let Some(work) = deferred.pop_front() {
+        if urgent.len() < MAX_URGENT_BATCH && is_urgent_connection_work(work.peek()) {
+            urgent.push(work);
+        } else {
+            kept.push_back(work);
+        }
+    }
+    *deferred = kept;
+    while urgent.len() < MAX_URGENT_BATCH && deferred.len() < deferred_cap {
+        let Ok(work) = incoming.try_recv() else {
+            break;
+        };
+        if is_urgent_connection_work(work.peek()) {
+            urgent.push(work);
+        } else {
+            deferred.push_back(work);
+        }
+    }
+    urgent
+}
+
+fn is_urgent_connection_work(work: &AccountWork) -> bool {
+    matches!(
+        work,
+        AccountWork::PrepareReceiveEpoch { .. }
+            | AccountWork::ResetReceiveEpoch { .. }
+            | AccountWork::PrepareReceive { .. }
+            | AccountWork::ApplyPage { .. }
+            | AccountWork::SettleRetained { .. }
+            | AccountWork::ReceiveObservation { .. }
+            | AccountWork::StageIntake { .. }
+            | AccountWork::PrepareMlsReceive { .. }
+            | AccountWork::AckPermit { .. }
+            | AccountWork::AckResults { .. }
+            | AccountWork::AckFlush { .. }
+            | AccountWork::Courier(_)
+            | AccountWork::Metadata { .. }
+            | AccountWork::Prepare { .. }
+            | AccountWork::Connected { .. }
+            | AccountWork::Failed { .. }
+            | AccountWork::Fatal { .. }
+            | AccountWork::RemoteDeleted
+    )
+}
+
 /// Waits until `session` has no exchange in flight or is no longer live, at most
 /// [`STOP_EXCHANGE_WAIT`]. Returns the time spent.
 async fn wait_exchange_end(session: &crate::bus::connection_manager::ConnectionHandle) -> Duration {
@@ -1622,4 +1689,44 @@ pub(crate) fn settle_retained(
         }
     })
     .map_err(SdkError::from)
+}
+
+#[cfg(test)]
+mod urgent_batch_tests {
+    use super::*;
+
+    fn urgent_failed(generation: u64) -> AccountWork {
+        AccountWork::Failed { generation, error: SdkError::NetworkingPending }
+    }
+
+    fn group_poll(generation: u64) -> AccountWork {
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        AccountWork::GroupPoll { generation, notices: Vec::new(), foreground: false, reply }
+    }
+
+    fn failed_generation(work: &AccountWork) -> Option<u64> {
+        match work.peek() {
+            AccountWork::Failed { generation, .. } => Some(*generation),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn urgent_batch_preserves_deferred_fifo_skips_non_urgent_and_caps_deferred_growth()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (sender, mut receiver) = crate::bus::connection_manager::WorkSender::channel(8);
+        let mut deferred = std::collections::VecDeque::from([group_poll(10), urgent_failed(1)]);
+        sender.send(group_poll(20)).await.map_err(|_| "send failed")?;
+        sender.send(urgent_failed(2)).await.map_err(|_| "send failed")?;
+        sender.send(group_poll(30)).await.map_err(|_| "send failed")?;
+        sender.send(urgent_failed(3)).await.map_err(|_| "send failed")?;
+
+        let batch = take_urgent_connection_batch(&mut deferred, &mut receiver);
+        let generations: Vec<Option<u64>> = batch.iter().map(failed_generation).collect();
+        assert_eq!(generations, vec![Some(1), Some(2)]);
+        assert_eq!(deferred.len(), super::super::CONNECTION_WORK_QUEUE + 1);
+        let remaining = receiver.try_recv().ok();
+        assert_eq!(remaining.as_ref().and_then(failed_generation), Some(3));
+        Ok(())
+    }
 }

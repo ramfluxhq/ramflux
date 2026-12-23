@@ -243,22 +243,42 @@ async fn poll_background(
         if interactive_waiting(command_waiting) {
             break;
         }
-        if let Err(error) =
-            crate::attachment_send::group_import::hydrate(account, &group, now_ms()?).await
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::attachment_send::group_import::hydrate(account, &group, now_ms()?),
+        )
+        .await
         {
-            tracing::debug!(%error, "group metadata fetch deferred");
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "group metadata fetch deferred"),
+            Err(_) => tracing::debug!("group metadata fetch timed out; deferred"),
         }
     }
-    if !interactive_waiting(command_waiting)
-        && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await
-    {
-        tracing::debug!(%error, "group attachment cleanup deferred");
+    if !interactive_waiting(command_waiting) {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::attachment_send::group_cleanup::sweep(account),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "group attachment cleanup deferred"),
+            Err(_) => tracing::debug!("group attachment cleanup timed out; deferred"),
+        }
     }
     outcome
 }
 
 fn now_ms() -> Result<u64, SdkError> {
     crate::push_keyset::unix_millis_now().ok_or_else(|| host::fail("internal", "clock"))
+}
+
+struct ReplayTurn<'a> {
+    ids: Vec<[u8; 32]>,
+    due: &'a [[u8; 32]],
+    foreground: bool,
+    now_ms: u64,
+    command_waiting: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -328,8 +348,12 @@ impl GroupEngine<'_> {
         store: &Store,
         ids: &mut Vec<[u8; 32]>,
         now_ms: u64,
+        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
     ) -> Result<(), SdkError> {
         for row in store.pending()? {
+            if interactive_waiting(command_waiting) {
+                break;
+            }
             let outcome = match self.welcome_poll(&row.group_id, now_ms).await {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -385,7 +409,7 @@ impl GroupEngine<'_> {
         let caught_up_before = caught_up_groups(&store)?;
         let scanned = super::revocation::scan(self.client, &store, now_ms)?;
         ids.extend(scanned.iter().copied());
-        self.poll_welcomes(&store, &mut ids, now_ms).await?;
+        self.poll_welcomes(&store, &mut ids, now_ms, command_waiting).await?;
         // A turn reads only groups that were notified, are behind, have local work waiting, or
         // belong to the current sweep slice (`sweep.rs`). It never reads every held group.
         let mut maintain: Vec<[u8; 32]> = scanned;
@@ -444,7 +468,11 @@ impl GroupEngine<'_> {
             caught_up = caught_up_before.len(),
             "group poll turn"
         );
-        self.apply_ids(&store, ids.clone(), &due, now_ms, command_waiting).await?;
+        self.apply_ids(
+            &store,
+            ReplayTurn { ids: ids.clone(), due: &due, foreground, now_ms, command_waiting },
+        )
+        .await?;
         if !interactive_waiting(command_waiting) {
             self.poll_request_desks(&store, &ids, now_ms, command_waiting).await?;
         }
@@ -455,20 +483,14 @@ impl GroupEngine<'_> {
             .into_iter()
             .filter(|(id, _)| maintain.binary_search(id).is_ok())
             .collect();
-        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms)).await
+        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms, command_waiting)).await
     }
 
     /// Replays every group read this turn; a read refused by the gateway backoff stays due.
-    async fn apply_ids(
-        &self,
-        store: &Store,
-        ids: Vec<[u8; 32]>,
-        due: &[[u8; 32]],
-        now_ms: u64,
-        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
-    ) -> Result<(), SdkError> {
+    async fn apply_ids(&self, store: &Store, turn: ReplayTurn<'_>) -> Result<(), SdkError> {
+        let ReplayTurn { ids, due, foreground, now_ms, command_waiting } = turn;
         for (idx, id) in ids.into_iter().enumerate() {
-            if idx > 0 && interactive_waiting(command_waiting) {
+            if (idx > 0 || !foreground) && interactive_waiting(command_waiting) {
                 break;
             }
             match self.apply(&id, now_ms).await {
@@ -552,14 +574,17 @@ impl GroupEngine<'_> {
         store: &Store,
         caught_up_before: Vec<([u8; 32], u64)>,
         now_ms: u64,
+        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
     ) -> Result<(), SdkError> {
         // Admission is distinct from replay: it runs on any turn (timer, push or client-demanded),
         // but only on groups whose replay cursor was already at the head before this turn.
         // A client that keeps issuing group commands makes every turn a foreground turn, so
         // gating on `!foreground` would starve admission while the UI is in use.
         session::close_departed(&join::data_root(self.client)?, store).await?;
-        self.maintain_caught_up(store, caught_up_before, now_ms).await?;
-        super::leave::poll(self, store, now_ms).await?;
+        self.maintain_caught_up(store, caught_up_before, now_ms, command_waiting).await?;
+        if !interactive_waiting(command_waiting) {
+            super::leave::poll(self, store, now_ms, command_waiting).await?;
+        }
         session::close_departed(&join::data_root(self.client)?, store).await?;
         Ok(())
     }
@@ -568,10 +593,14 @@ impl GroupEngine<'_> {
         store: &Store,
         caught_up_before: Vec<([u8; 32], u64)>,
         now_ms: u64,
+        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
     ) -> Result<(), SdkError> {
         let active =
             session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
         for (id, before) in caught_up_before {
+            if interactive_waiting(command_waiting) {
+                break;
+            }
             if !active.contains(&id) {
                 continue;
             }

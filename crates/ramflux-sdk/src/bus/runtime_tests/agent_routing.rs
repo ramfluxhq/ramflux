@@ -486,3 +486,134 @@ async fn watch_case(pair: &mut Pair) -> TestResult {
     desk_sup.shutdown().await?;
     Ok(())
 }
+
+#[test]
+fn multiplexed_connection_serves_account_list_and_agent_list_while_account_actor_is_held()
+-> TestResult {
+    let mut pair = pair("bus-nonblocking-agent")?;
+    run(nonblocking_agent_case(&mut pair))
+}
+
+async fn hold_actor(
+    actor: crate::bus::actor::AccountActor,
+    account_id: String,
+) -> TestResult<(
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<crate::bus::actor::ActorResponse, crate::SdkError>>,
+)> {
+    use crate::bus::actor::{AccountCommand, PrivateCommand};
+    use std::collections::BTreeSet;
+
+    let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let held = tokio::task::spawn_local(async move {
+        actor
+            .request(AccountCommand {
+                admission: None,
+                private: Some(PrivateCommand::HoldLocalMutation { entered, release: release_rx }),
+                request: LocalBusFrame::request(
+                    "hold-actor",
+                    Some(account_id),
+                    "account",
+                    "bot.trust.add",
+                    serde_json::json!({}),
+                ),
+                connection_id: 1,
+                topics: BTreeSet::new(),
+                attended: false,
+                nodes: None,
+                outbound: outbound.into(),
+                reply: None,
+            })
+            .await
+    });
+    entered_rx.await?;
+    Ok((release, held))
+}
+
+async fn nonblocking_agent_case(pair: &mut Pair) -> TestResult {
+    use std::time::{Duration, Instant};
+
+    let desk_id = pair.laptop.client.account_db()?.local_account_id.clone();
+    let agent = ramflux_protocol::encode_base64url([29_u8; 32]);
+    let at = now()?;
+    let author = pair.laptop.client.own_device_ref()?;
+    crate::agent_record::seed_for_test(
+        &pair.laptop.client.agent_record_store()?,
+        &agent,
+        &author,
+        at,
+    )?;
+    let desk_dir = super::root("agent-nonblocking-desk");
+    let desk_sup = serve_one(&desk_dir, &pair.laptop, SIBLING_PASSPHRASE)?;
+    let (bus, server) = client(Rc::clone(&desk_sup), 1).await?;
+
+    let warm = call(
+        &bus,
+        "agent.get",
+        request("warm-get", &desk_id, "agent.get", serde_json::json!({"agent_anchor": agent})),
+    )
+    .await?;
+    assert!(refusal_code(&warm).is_none(), "warm agent.get must succeed: {warm:?}");
+
+    let actor = desk_sup.account_actor(&desk_id).ok_or("missing desktop actor")?;
+    let (release, held) = hold_actor(actor, desk_id.clone()).await?;
+
+    let slow_bus = bus.clone();
+    let slow_desk = desk_id.clone();
+    let slow_op = tokio::task::spawn_local(async move {
+        call(
+            &slow_bus,
+            "agent.operation.get",
+            request(
+                "slow-op-get",
+                &slow_desk,
+                "agent.operation.get",
+                serde_json::json!({"operation_id": "op-missing"}),
+            ),
+        )
+        .await
+    });
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    let started = Instant::now();
+    let accounts = call(
+        &bus,
+        "account.list",
+        LocalBusFrame::request("acct-list", None, "account", "account.list", serde_json::json!({})),
+    )
+    .await?;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(refusal_code(&accounts).is_none(), "account.list must succeed: {accounts:?}");
+
+    let list_started = Instant::now();
+    let listed = call(
+        &bus,
+        "agent.list",
+        request("fast-agent-list", &desk_id, "agent.list", serde_json::json!({"limit": 10})),
+    )
+    .await?;
+    assert!(list_started.elapsed() < Duration::from_secs(2));
+    let Some(g::agent_config_result::Value::Page(page)) = config_result(&listed)?.value else {
+        return Err("test: agent.list did not return a page".into());
+    };
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].agent_anchor, agent);
+
+    let slow_resp = slow_op.await??;
+    assert_eq!(
+        refusal_code(&slow_resp),
+        Some("account_command_backpressure"),
+        "actor-bound agent method must expire with account_command_backpressure: {slow_resp:?}"
+    );
+
+    let _ = release.send(());
+    let _ = held.await;
+    drop(bus);
+    server.await??;
+    desk_sup.shutdown().await?;
+    Ok(())
+}

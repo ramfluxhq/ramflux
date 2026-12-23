@@ -29,14 +29,14 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
             Err(error) => tracing::warn!(%error, "mls key package top-up"),
         }
         Box::pin(recovery::recover_marked(account, &mut engine)).await?;
-        run_self_group(account, &mut engine).await;
+        run_self_group(account, &mut engine, None).await;
         resume_inflight_and_welcomes(&account.client, &mut engine).await?;
-        tick_scopes(account, &mut engine, daily).await
+        tick_scopes(account, &mut engine, daily, None).await
     }
     .await;
     account.apply_session_metadata(engine);
     ignore_not_yet_available(tick)?;
-    Box::pin(super::super::conversation_pending::drain(account)).await
+    Box::pin(super::super::conversation_pending::drain(account, None)).await
 }
 
 pub(crate) fn prepare_step(account: &LocalBusAccountState) -> Result<bool, SdkError> {
@@ -112,13 +112,16 @@ pub(crate) async fn recover_marked_step(
     map_step(result)
 }
 
-pub(crate) async fn self_group_step(account: &mut LocalBusAccountState) -> Result<bool, SdkError> {
+pub(crate) async fn self_group_step(
+    account: &mut LocalBusAccountState,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
         Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    run_self_group(account, &mut engine).await;
+    run_self_group(account, &mut engine, command_waiting).await;
     account.apply_session_metadata(engine);
     Ok(true)
 }
@@ -139,24 +142,29 @@ pub(crate) async fn resume_and_drain_welcomes_step(
 pub(crate) async fn tick_scopes_step(
     account: &mut LocalBusAccountState,
     daily: bool,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
         Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let result = tick_scopes(account, &mut engine, daily).await;
+    let result = tick_scopes(account, &mut engine, daily, command_waiting).await;
     account.apply_session_metadata(engine);
     map_step(result)
 }
 
-pub(crate) async fn drain_pending_step(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
-    Box::pin(super::super::conversation_pending::drain(account)).await
+pub(crate) async fn drain_pending_step(
+    account: &mut LocalBusAccountState,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+) -> Result<(), SdkError> {
+    Box::pin(super::super::conversation_pending::drain(account, command_waiting)).await
 }
 
 async fn run_self_group(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
 ) {
     if let Err(error) = ensure_self_group(account, engine).await
         && !welcome_wait::is_transient_self_group_wait(&error)
@@ -171,6 +179,11 @@ async fn run_self_group(
     let peers = account.client.reconcile_accepted_custodian_agent_contacts().unwrap_or_default();
     let Ok(own) = account.client.own_account_anchor() else { return };
     for peer in peers {
+        if command_waiting
+            .is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
+        {
+            break;
+        }
         if let Ok(scope) = super::Scope::dm_homed(&account.client, &own, &peer) {
             let _ = super::remember_scope_activity(
                 &account.client,

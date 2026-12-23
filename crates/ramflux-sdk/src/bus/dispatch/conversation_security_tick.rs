@@ -112,10 +112,15 @@ impl TickThrottle {
     }
 }
 
+fn waiting_on_command(command_waiting: Option<&std::sync::atomic::AtomicUsize>) -> bool {
+    command_waiting.is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
+}
+
 pub(super) async fn tick_scopes(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     daily: bool,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<(), SdkError> {
     let now = now_u64();
     quiet::sweep(&account.client, now)?;
@@ -145,8 +150,13 @@ pub(super) async fn tick_scopes(
             || any_uninitialized
             || account.mls_tick.scope_sweep_due(now, rows.len());
         if sweep_due && !rows.is_empty() {
-            account.mls_tick.note_scope_sweep(now);
-            for row in &rows {
+            let mut yielded_immediately = false;
+            for (idx, row) in rows.iter().enumerate() {
+                if waiting_on_command(command_waiting) {
+                    skipped = true;
+                    yielded_immediately = idx == 0;
+                    break;
+                }
                 let Some(scope) = scope_of_row(&account.client, row) else { continue };
                 let quiet = quiet::is_quiet(&account.client, row)?;
                 // One scope's refusal (orderer error, fork) never stops the others,
@@ -173,11 +183,18 @@ pub(super) async fn tick_scopes(
                     }
                 }
             }
+            if !yielded_immediately {
+                account.mls_tick.note_scope_sweep(now);
+            }
         }
     } else {
         skipped = true;
     }
-    drain_device_adds(account, engine).await?;
+    if waiting_on_command(command_waiting) {
+        skipped = true;
+    } else {
+        drain_device_adds(account, engine, command_waiting).await?;
+    }
     if context.custody_head_changed && !skipped {
         clear_custody(&account.client)?;
     }
@@ -379,6 +396,7 @@ fn self_group_sole_member(client: &RamfluxClient, scope: &Scope) -> bool {
 async fn drain_device_adds(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<(), SdkError> {
     let now = now_u64();
     let mut scope_rows = scopes(&account.client)?;
@@ -409,8 +427,15 @@ async fn drain_device_adds(
         }
     }
     for (key, add) in due {
+        if waiting_on_command(command_waiting) {
+            break;
+        }
         let mut complete = true;
         for row in &scope_rows {
+            if waiting_on_command(command_waiting) {
+                complete = false;
+                break;
+            }
             let Some(scope) = scope_of_row(&account.client, row) else { continue };
             if !scope.anchors.contains(&add.anchor) {
                 continue;

@@ -45,10 +45,9 @@ struct GroupSocket {
     live_since_ms: Option<u64>,
 }
 
-// The frame budget covers large catch-up pages. Connection liveness is separate: the QUIC
-// carrier uses the gateway session's keep-alive (`SESSION_MAX_IDLE_TIMEOUT`, 20 s), so a lost
-// gateway is noticed before the account command expires.
-const GROUP_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+// The frame budget covers large catch-up pages while staying below the 20 s receive watchdog and
+// 25 s command deadline. Connection liveness uses the gateway session's keep-alive (20 s).
+const GROUP_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn open(
     endpoint: &str,
@@ -166,10 +165,9 @@ async fn establish(
     member: bool,
 ) -> Result<GroupSocket, SdkError> {
     crate::gateway::engine::write_gateway_client_frame(&mut *socket.stream, first).await?;
-    let opened =
-        tokio::time::timeout(std::time::Duration::from_secs(60), read_opened(&mut *socket.stream))
-            .await
-            .map_err(|_| fail("host_unreachable", "group open timed out"))??;
+    let opened = tokio::time::timeout(GROUP_FRAME_TIMEOUT, read_opened(&mut *socket.stream))
+        .await
+        .map_err(|_| fail("host_unreachable", "group open timed out"))??;
     if opened != "ok" {
         return Err(fail(status_code(&opened), opened));
     }
@@ -206,7 +204,7 @@ async fn read_opened(
 impl GroupSocket {
     async fn call(&mut self, op: &str, body: &[u8]) -> Result<GroupHostReply, SdkError> {
         super::transport_cause::phase(op, "session.exchange", 1, async {
-            tokio::time::timeout(std::time::Duration::from_secs(60), self.exchange(op, body))
+            tokio::time::timeout(GROUP_FRAME_TIMEOUT, self.exchange(op, body))
                 .await
                 .map_err(|_| fail("host_unreachable", "group operation timed out"))?
         })
