@@ -42,11 +42,11 @@ impl OpaqueDeviceInbox {
         let mut added = Vec::new();
         for record in &cursor.dead_letters {
             if !previous_dead_letters.contains(&record.inbox_seq)
-                && let Some(entry) =
+                && let Some(row) =
                     self.pending.get(&target).and_then(|rows| rows.get(&record.inbox_seq))
             {
                 let mut record = record.clone();
-                record.retain_until = record.retain_until.min(self.retain_until(entry));
+                record.retain_until = record.retain_until.min(self.retain_until_row(row));
                 added.push(record);
             }
         }
@@ -79,8 +79,8 @@ impl OpaqueDeviceInbox {
             self.retire_pending(&target, *seq);
         }
         for seq in &cursor.retired_inbox_seqs {
-            if let Some(entry) = self.retire_pending(&target, *seq) {
-                retired_ids.push(entry.envelope.envelope_id);
+            if let Some(row) = self.retire_pending(&target, *seq) {
+                retired_ids.push(row.envelope_id);
             }
         }
         self.restore_cursor_state(cursor);

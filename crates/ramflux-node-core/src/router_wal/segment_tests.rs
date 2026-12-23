@@ -13,9 +13,8 @@ fn store(root: &Path, pipeline: bool) -> std::result::Result<RouterWalStore, Nod
     // A tiny segment limit exercises the real production writer and fsync loops.
     let writer = RouterWalWriter::start(root, 1, 1, &recovered.shards, &state, pipeline)?;
     Ok(RouterWalStore {
-        root: root.to_path_buf(),
+        reader: RouterWalEntryReader::new(root.to_path_buf()),
         state,
-        segment_file_gate: std::sync::RwLock::new(()),
         writer,
         association: None,
     })

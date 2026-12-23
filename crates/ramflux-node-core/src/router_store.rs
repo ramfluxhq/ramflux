@@ -952,13 +952,15 @@ impl RouterRedbStore {
         let save_started = Instant::now();
         let replay_started = Instant::now();
         let local_delivery = local_delivery_classification(entry, sender_root_commitment);
+        let mut backed_entry = None;
         if let Some(wal) = &self.submission_wal {
-            let _location = wal.record_submission_classified(
+            let (_location, backed) = wal.record_submission_classified_backed(
                 replay_key,
                 replay_expires_at,
                 entry,
                 local_delivery,
             )?;
+            backed_entry = backed;
         } else {
             self.commit_router_op(RouterCommitOp::Submission {
                 replay_key: replay_key.to_owned(),
@@ -973,6 +975,9 @@ impl RouterRedbStore {
         publication::operation::complete_unassigned();
         for write in writes {
             write.accepted_durable();
+        }
+        if let Some(backed) = backed_entry {
+            self.demote_published_entry(backed);
         }
         Ok(())
     }
@@ -1031,8 +1036,8 @@ impl RouterRedbStore {
         let replay_started = Instant::now();
         let local_delivery = local_delivery_classification(entry, sender_root_commitment);
         if let Some(wal) = &self.submission_wal {
-            let _location = wal
-                .record_submission_classified_with_lease_async(
+            let (_location, backed) = wal
+                .record_submission_classified_with_lease_backed_async(
                     replay_key,
                     replay_expires_at,
                     entry,
@@ -1040,6 +1045,9 @@ impl RouterRedbStore {
                     submission,
                 )
                 .await?;
+            if let Some(backed) = backed {
+                self.demote_published_entry(backed);
+            }
         } else {
             let _submission = submission;
             self.commit_router_op(RouterCommitOp::Submission {
@@ -1671,13 +1679,29 @@ impl RouterRedbStore {
         Ok(Some(router))
     }
 
+    fn demote_published_entry(&self, backed: crate::router_wal::WalBackedInboxEntry) {
+        let core =
+            self.publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(core) = core {
+            let target = backed.meta().target_delivery_id.clone();
+            let seq = backed.meta().inbox_seq;
+            core.demote_entry(&target, seq, backed);
+        }
+    }
+
     /// Mailbox entries, cursors and replay tuples from redb plus the submission WAL. Sequence
     /// watermarks of every logged record are observed, so no sequence is reissued.
     pub(crate) fn load_delivery_state(
         &self,
         now: i64,
     ) -> Result<(OpaqueDeviceInbox, NodeReplayGuardState), NodeCoreError> {
-        let mut incremental_entries = self.load_incremental_inbox_entries()?;
+        let mut incremental_rows = self
+            .load_incremental_inbox_entries()?
+            .into_iter()
+            .map(|(entry, retain_until)| {
+                (crate::inbox::PendingInboxRow::from_entry(entry), retain_until)
+            })
+            .collect::<Vec<_>>();
         let incremental_cursors = self.load_incremental_cursor_states()?;
         let mut incremental_replay_tuples = self.load_incremental_replay_tuples(now)?;
         let issued_watermarks =
@@ -1685,11 +1709,10 @@ impl RouterRedbStore {
         self.merge_wal_submissions(
             now,
             &incremental_cursors,
-            &mut incremental_entries,
+            &mut incremental_rows,
             &mut incremental_replay_tuples,
         )?;
-        let has_incremental_inbox =
-            !incremental_entries.is_empty() || !incremental_cursors.is_empty();
+        let has_incremental_inbox = !incremental_rows.is_empty() || !incremental_cursors.is_empty();
         let has_incremental_replay = !incremental_replay_tuples.is_empty();
         let mut inbox = if has_incremental_inbox {
             OpaqueDeviceInbox::new()
@@ -1697,8 +1720,8 @@ impl RouterRedbStore {
             load_snapshot(&self.db, ROUTER_SNAPSHOT_TABLE, ROUTER_INBOX_SLICE_KEY)?
                 .unwrap_or_default()
         };
-        for (entry, retain_until) in incremental_entries {
-            inbox.restore_pending_entry_until(entry, retain_until);
+        for (row, retain_until) in incremental_rows {
+            inbox.restore_pending_row_until(row, retain_until);
         }
         for cursor in incremental_cursors {
             inbox.restore_cursor_state(cursor);
@@ -1751,7 +1774,7 @@ impl RouterRedbStore {
         &self,
         now_unix_seconds: i64,
         incremental_cursors: &[CursorAckState],
-        incremental_entries: &mut Vec<(InboxEntry, i64)>,
+        incremental_rows: &mut Vec<(crate::inbox::PendingInboxRow, i64)>,
         incremental_replay_tuples: &mut Vec<(String, i64)>,
     ) -> Result<(), NodeCoreError> {
         let Some(wal) = &self.submission_wal else {
@@ -1760,7 +1783,7 @@ impl RouterRedbStore {
         wal.recover_live_submissions(
             now_unix_seconds,
             incremental_cursors,
-            incremental_entries,
+            incremental_rows,
             incremental_replay_tuples,
         )
     }
@@ -1783,11 +1806,7 @@ impl RouterRedbStore {
         &self,
         router: &crate::RouterCoreSnapshot,
     ) -> Result<(), NodeCoreError> {
-        let pending_entries = router
-            .inbox
-            .pending_entries_with_deadline()
-            .map(|(entry, deadline)| (entry.clone(), deadline))
-            .collect::<Vec<_>>();
+        let pending_entries = router.inbox.materialize_pending_entries_with_deadline()?;
         let cursor_states = router.inbox.cursor_states().cloned().collect::<Vec<_>>();
         let replay_tuples = router
             .replay_guard_state

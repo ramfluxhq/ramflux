@@ -237,7 +237,7 @@ impl RouterCore {
         EphemeralDispatchObservation {
             durable_enqueues: self.ephemeral_durable_enqueues.load(Ordering::SeqCst),
             forward_dispatches: self.ephemeral_forward_dispatches.load(Ordering::SeqCst),
-            pending_inbox: self.pending_entries_for_target(target).len(),
+            pending_inbox: self.target_shard(target).inbox.pending_count(target),
             forwarding_reservations: self
                 .forwarding_reservations
                 .shards

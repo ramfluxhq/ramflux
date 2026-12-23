@@ -141,8 +141,8 @@ pub(super) fn initialize_snapshot_index(tx: &redb::WriteTransaction) -> Result<(
             .map(|value| value.value().to_vec());
         if let Some(value) = value {
             let inbox: OpaqueDeviceInbox = serde_json::from_slice(&value).map_err(storage)?;
-            for (entry, until) in inbox.pending_entries_with_deadline() {
-                record_inbox_entry_until_in_txn(tx, entry, until)?;
+            for (entry, until) in inbox.materialize_pending_entries_with_deadline()? {
+                record_inbox_entry_until_in_txn(tx, &entry, until)?;
             }
             let mut table = tx.open_table(ROUTER_CURSOR_STATE_TABLE).map_err(storage)?;
             for cursor in inbox.cursor_states() {

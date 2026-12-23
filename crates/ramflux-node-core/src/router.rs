@@ -267,28 +267,41 @@ impl RouterCore {
         }
         let _ = self.publication.set(Arc::clone(&core));
         let targets = self.target_shards.iter().map(Arc::downgrade).collect::<Vec<_>>();
+        let demote_targets = self.target_shards.iter().map(Arc::downgrade).collect::<Vec<_>>();
         let indexes =
             self.envelope_target_index_shards.iter().map(Arc::downgrade).collect::<Vec<_>>();
         let replays = self.replay_guard_shards.iter().map(Arc::downgrade).collect::<Vec<_>>();
         core.install_cleanup(
             Arc::new(move |target, seq| {
-                if let Some(shard) = targets[target_shard_index(target)].upgrade() {
-                    let entry = lock_unpoisoned(&shard).inbox.retire_pending(target, seq);
-                    if let Some(entry) = entry
+                if let Some(shard) =
+                    targets.get(target_shard_index(target)).and_then(std::sync::Weak::upgrade)
+                {
+                    let row = lock_unpoisoned(&shard).inbox.retire_pending(target, seq);
+                    if let Some(row) = row
                         && let Some(index) = indexes
-                            [envelope_target_index_shard_index(&entry.envelope.envelope_id)]
-                        .upgrade()
+                            .get(envelope_target_index_shard_index(&row.envelope_id))
+                            .and_then(std::sync::Weak::upgrade)
                     {
-                        lock_unpoisoned(&index).remove(&entry.envelope.envelope_id);
+                        lock_unpoisoned(&index).remove(&row.envelope_id);
                     }
                 }
             }),
             Arc::new(move |resource| {
-                if let Some(replay) = replays[replay_guard_shard_index(resource)].upgrade() {
+                if let Some(replay) = replays
+                    .get(replay_guard_shard_index(resource))
+                    .and_then(std::sync::Weak::upgrade)
+                {
                     lock_unpoisoned(&replay).retain_keys(|key| key != resource);
                 }
             }),
         );
+        core.install_demote(Arc::new(move |target, seq, wal| {
+            if let Some(shard) =
+                demote_targets.get(target_shard_index(target)).and_then(std::sync::Weak::upgrade)
+            {
+                lock_unpoisoned(&shard).inbox.demote_pending_to_wal(target, seq, wal);
+            }
+        }));
         for shard in &self.target_shards {
             lock_unpoisoned(shard).inbox.publication = Some(Arc::clone(&core));
         }
@@ -961,15 +974,31 @@ impl RouterCore {
         limit: usize,
         now: i64,
     ) -> InboxFetchResponse {
-        InboxFetchResponse {
-            target_delivery_id: target_delivery_id.to_owned(),
-            entries: self.target_shard(target_delivery_id).inbox.pull_live_after(
-                target_delivery_id,
-                after_inbox_seq,
-                limit,
-                now,
-            ),
-        }
+        self.try_mvp1_inbox_at(target_delivery_id, after_inbox_seq, limit, now).unwrap_or_else(
+            |_| InboxFetchResponse {
+                target_delivery_id: target_delivery_id.to_owned(),
+                entries: Vec::new(),
+            },
+        )
+    }
+
+    /// Checked variant of [`Self::mvp1_inbox_at`] that fails closed on storage read errors.
+    /// # Errors
+    /// Returns durability fence or WAL entry read errors without releasing an empty response.
+    pub fn try_mvp1_inbox_at(
+        &self,
+        target_delivery_id: &str,
+        after_inbox_seq: u64,
+        limit: usize,
+        now: i64,
+    ) -> Result<InboxFetchResponse, NodeCoreError> {
+        let entries = self.target_shard(target_delivery_id).inbox.pull_live_after_checked(
+            target_delivery_id,
+            after_inbox_seq,
+            limit,
+            now,
+        )?;
+        Ok(InboxFetchResponse { target_delivery_id: target_delivery_id.to_owned(), entries })
     }
 
     /// Fans out at the current server time.
@@ -1837,12 +1866,12 @@ impl RouterCore {
                 .registry
                 .restore_session(session.clone());
         }
-        for (entry, deadline) in snapshot.inbox.pending_entries_with_deadline() {
-            router.index_envelope_target(entry);
+        for (row, deadline) in snapshot.inbox.pending_rows_with_deadline() {
+            router.index_envelope_target_id(&row.envelope_id, &row.target_delivery_id);
             router
-                .target_shard(&entry.target_delivery_id)
+                .target_shard(&row.target_delivery_id)
                 .inbox
-                .restore_pending_entry_until(entry.clone(), deadline);
+                .restore_pending_row_until(row.clone(), deadline);
         }
         for cursor in snapshot.inbox.cursor_states().cloned().collect::<Vec<_>>() {
             router.index_cursor_targets(&cursor);
@@ -1894,11 +1923,11 @@ impl RouterCore {
                 .registry
                 .restore_session(session.clone());
         }
-        for (entry, deadline) in snapshot.inbox.pending_entries_with_deadline() {
-            self.index_envelope_target(entry);
-            self.target_shard(&entry.target_delivery_id)
+        for (row, deadline) in snapshot.inbox.pending_rows_with_deadline() {
+            self.index_envelope_target_id(&row.envelope_id, &row.target_delivery_id);
+            self.target_shard(&row.target_delivery_id)
                 .inbox
-                .restore_pending_entry_until(entry.clone(), deadline);
+                .restore_pending_row_until(row.clone(), deadline);
         }
         for cursor in snapshot.inbox.cursor_states().cloned().collect::<Vec<_>>() {
             self.index_cursor_targets(&cursor);
@@ -2010,11 +2039,15 @@ impl RouterCore {
     }
 
     fn index_envelope_target(&self, entry: &InboxEntry) {
-        lock_unpoisoned(
-            &self.envelope_target_index_shards
-                [envelope_target_index_shard_index(&entry.envelope.envelope_id)],
-        )
-        .insert(entry.envelope.envelope_id.clone(), entry.target_delivery_id.clone());
+        self.index_envelope_target_id(&entry.envelope.envelope_id, &entry.target_delivery_id);
+    }
+
+    fn index_envelope_target_id(&self, envelope_id: &str, target_delivery_id: &str) {
+        if let Some(shard) =
+            self.envelope_target_index_shards.get(envelope_target_index_shard_index(envelope_id))
+        {
+            lock_unpoisoned(shard).insert(envelope_id.to_owned(), target_delivery_id.to_owned());
+        }
     }
 
     fn index_cursor_targets(&self, cursor: &CursorAckState) {

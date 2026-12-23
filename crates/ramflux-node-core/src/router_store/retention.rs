@@ -51,12 +51,12 @@ impl RouterRedbStore {
                         serde_json::from_slice(&bytes).map_err(redb_error)?;
                     removed += inbox.expire(now);
                     if !dry_run {
-                        if inbox.pending_entries().next().is_none() {
-                            table.remove(ROUTER_INBOX_SLICE_KEY).map_err(redb_error)?;
-                        } else {
+                        if inbox.has_any_pending() {
                             table
                                 .insert(ROUTER_INBOX_SLICE_KEY, serialize_value(&inbox)?.as_slice())
                                 .map_err(redb_error)?;
+                        } else {
+                            table.remove(ROUTER_INBOX_SLICE_KEY).map_err(redb_error)?;
                         }
                     }
                 }

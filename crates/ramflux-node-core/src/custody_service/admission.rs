@@ -717,12 +717,14 @@ impl CustodyService {
                 if limit == 0 || limit > 100 {
                     return Err(CustodyRefusal::InvalidInput);
                 }
-                let inbox = router.mvp1_inbox_at(
-                    &session.target_delivery_id,
-                    after_seq,
-                    limit as usize,
-                    i64::try_from(now).map_err(invalid)?,
-                );
+                let inbox = router
+                    .try_mvp1_inbox_at(
+                        &session.target_delivery_id,
+                        after_seq,
+                        limit as usize,
+                        i64::try_from(now).map_err(invalid)?,
+                    )
+                    .map_err(|_| CustodyRefusal::PersistenceUnavailable)?;
                 let entries = inbox
                     .entries
                     .iter()

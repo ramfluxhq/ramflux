@@ -280,9 +280,8 @@ impl RouterWalStore {
             Some(&association),
         )?;
         Ok(Self {
-            root: root.into(),
+            reader: super::RouterWalEntryReader::new(root.into()),
             state,
-            segment_file_gate: std::sync::RwLock::new(()),
             writer,
             association: Some(association),
         })

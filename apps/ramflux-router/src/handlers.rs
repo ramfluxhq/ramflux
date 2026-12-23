@@ -1665,12 +1665,12 @@ fn handle_mvp1_inbox_fetch(
         }
     }
     // Reads filter by deadline only; the periodic sweep owns deletion.
-    let response = state.mvp1_inbox_at(
+    let response = state.try_mvp1_inbox_at(
         target_delivery_id,
         after_inbox_seq,
         limit,
         i64::try_from(ramflux_node_core::now_unix_seconds())?,
-    );
+    )?;
     tracing::info!(
         after_inbox_seq,
         limit,

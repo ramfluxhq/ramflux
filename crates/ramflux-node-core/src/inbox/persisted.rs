@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Persisted inboxes require the server deadline of every pending delivery.
-use super::{BTreeMap, CursorAckState, Deserialize, InboxEntry, OpaqueDeviceInbox, pending_rows};
+use super::{
+    BTreeMap, CursorAckState, Deserialize, OpaqueDeviceInbox, PendingInboxRow, pending_rows,
+};
 
 #[derive(Deserialize)]
 pub(super) struct StoredInbox {
@@ -12,7 +14,7 @@ pub(super) struct StoredInbox {
     #[serde(default)]
     incarnations: BTreeMap<String, String>,
     #[serde(with = "pending_rows")]
-    pending: BTreeMap<String, BTreeMap<crate::inbox_page::SequenceKey, InboxEntry>>,
+    pending: BTreeMap<String, BTreeMap<crate::inbox_page::SequenceKey, PendingInboxRow>>,
     cursors: BTreeMap<String, CursorAckState>,
     #[serde(default)]
     retain_until: BTreeMap<String, BTreeMap<u64, i64>>,
