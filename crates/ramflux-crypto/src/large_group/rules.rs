@@ -20,7 +20,8 @@ pub const SETTLE_REPLY_DELAY_MS: u64 = 0;
 pub const SKEW_MS: u64 = 30_000;
 /// Upper bound of the per-client per-epoch uniform draw (disabled: `0 ms`).
 pub const ROLL_U_MAX_MS: u64 = 0;
-const LATE_REPLY_WINDOW_MS: u64 = 180_000;
+/// Maximum normal host response window for a token batch request (`30 s`).
+const LATE_REPLY_WINDOW_MS: u64 = SKEW_MS;
 const MAX_LEDGER_RECORDS: usize = 64;
 
 /// Instant at which a token of epoch `te` may be spent (no artificial hold when delays are `0`).
@@ -37,10 +38,10 @@ pub const fn late_roll(roll_appended_at_ms: u64, received_ms: u64) -> bool {
     received_ms > roll_appended_at_ms.saturating_add(SKEW_MS)
 }
 
-/// A batch reply arrived later than `A + 180 s`: same warning.
+/// A token batch reply arrived later than `request_sent_ms + 30 s`: same warning.
 #[must_use]
-pub const fn late_reply(roll_appended_at_ms: u64, received_ms: u64) -> bool {
-    received_ms > roll_appended_at_ms.saturating_add(LATE_REPLY_WINDOW_MS)
+pub const fn late_reply(request_sent_ms: u64, reply_received_ms: u64) -> bool {
+    reply_received_ms.saturating_sub(request_sent_ms) > LATE_REPLY_WINDOW_MS
 }
 
 /// `appended_at` must be non-decreasing in `log_seq` and at most local receipt + 30 s.
@@ -253,5 +254,41 @@ mod tests {
         assert_eq!(post_padded_len(16 * 1024 + 1), Some(64 * 1024), "just over 16 KiB");
         assert_eq!(post_padded_len(64 * 1024), Some(64 * 1024), "64 KiB");
         assert_eq!(post_padded_len(64 * 1024 + 1), None, "over 64 KiB is not a post");
+    }
+
+    #[test]
+    fn late_roll_flags_only_past_thirty_second_skew_budget() {
+        let roll_at = 1_700_000_000_000;
+        assert!(!late_roll(roll_at, roll_at), "immediate roll delivery is timely");
+        assert!(
+            !late_roll(roll_at, roll_at + SKEW_MS),
+            "delivery at the exact 30 s skew boundary is timely"
+        );
+        assert!(
+            late_roll(roll_at, roll_at + SKEW_MS + 1),
+            "delivery 1 ms past the 30 s skew boundary is late"
+        );
+    }
+
+    #[test]
+    fn late_reply_measures_request_elapsed_time_not_epoch_age() {
+        let roll_at = 1_700_000_000_000;
+        let hours_into_epoch = roll_at + 10 * 60 * 60 * 1000;
+        assert!(
+            !late_reply(hours_into_epoch, hours_into_epoch + 50),
+            "50 ms token reply hours into an epoch must not trigger late_reply"
+        );
+        assert!(
+            !late_reply(hours_into_epoch, hours_into_epoch + SKEW_MS),
+            "reply at the exact 30 s request window is timely"
+        );
+        assert!(
+            late_reply(hours_into_epoch, hours_into_epoch + SKEW_MS + 1),
+            "reply 1 ms over the 30 s request window triggers late_reply"
+        );
+        assert!(
+            !late_reply(hours_into_epoch + 100, hours_into_epoch),
+            "clock clamp with received <= sent must not underflow into a false warning"
+        );
     }
 }

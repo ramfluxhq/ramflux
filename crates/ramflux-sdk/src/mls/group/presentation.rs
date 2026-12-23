@@ -17,6 +17,10 @@ use crate::SdkError;
 const SERVICES: &str = "rf/lg/service-history";
 const PUBLICATIONS: &str = "rf/lg/event-publications";
 const VIEW: &str = "rf/lg/presentation";
+pub(super) const HOST_UNUSUAL_AT: &str = "rf/lg/host-unusual-at";
+/// Idle head-sync observation window before clearing a newly raised `host_unusual` warning when
+/// no fresh timely traffic or submission has occurred (`60 s`).
+pub(super) const HOST_UNUSUAL_IDLE_CLEAR_MS: u64 = 60_000;
 // Match the protocol retention window without imposing a lifetime row quota.
 const SERVICE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_PUBLICATIONS: usize = 4096;
@@ -155,6 +159,56 @@ pub(super) fn warning(group: &mut GroupRow, code: &str, params: Value) {
 
 pub(super) fn clear_warning(group: &mut GroupRow, code: &str) {
     group.warnings.retain(|row| row.code != code);
+}
+
+#[must_use]
+pub(super) fn has_host_unusual(group: &GroupRow) -> bool {
+    group.warnings.iter().any(|row| row.code == "host_unusual")
+}
+
+pub(super) fn raise_host_unusual(
+    store: &Store,
+    group: &mut GroupRow,
+    kind: &str,
+    now_ms: u64,
+) -> Result<(), SdkError> {
+    warning(group, "host_unusual", json!({ "kind": kind }));
+    store.write(HOST_UNUSUAL_AT, &group.group_id, &now_ms)
+}
+
+pub(super) fn clear_host_unusual(store: &Store, group: &mut GroupRow) -> Result<bool, SdkError> {
+    let had = has_host_unusual(group);
+    clear_warning(group, "host_unusual");
+    store.remove(HOST_UNUSUAL_AT, &group.group_id)?;
+    Ok(had)
+}
+
+pub(super) fn maybe_heal_host_unusual(
+    store: &Store,
+    group: &mut GroupRow,
+    now_ms: u64,
+    active_traffic: bool,
+) -> Result<bool, SdkError> {
+    if !has_host_unusual(group) {
+        return Ok(false);
+    }
+    let warned_at: Option<u64> = store.read(HOST_UNUSUAL_AT, &group.group_id)?;
+    if active_traffic && warned_at.is_none_or(|since| now_ms > since) {
+        return clear_host_unusual(store, group);
+    }
+    if warned_at.is_none_or(|since| now_ms >= since.saturating_add(HOST_UNUSUAL_IDLE_CLEAR_MS)) {
+        return clear_host_unusual(store, group);
+    }
+    Ok(false)
+}
+
+pub(super) fn sync_stored_warnings(store: &Store, group: &mut GroupRow) -> Result<(), SdkError> {
+    if let Some(fresh) = store.group(&group.group_id)? {
+        group.te = group.te.max(fresh.te);
+        group.open_spent = group.open_spent.max(fresh.open_spent);
+        group.warnings = fresh.warnings;
+    }
+    Ok(())
 }
 
 pub(super) fn warning_changes(
@@ -530,5 +584,221 @@ mod tests {
         event.log_seq = Some(9);
         assert_eq!(event.kind, "membership");
         assert_eq!(event.log_seq, Some(9));
+    }
+
+    fn seeded_warning_group(group_id: [u8; 32]) -> super::GroupRow {
+        super::GroupRow {
+            group_id,
+            name: "Warning Lifecycle Group".to_owned(),
+            host_node_id: "node.test".to_owned(),
+            approval: false,
+            created_at_ms: 1_700_000_000_000,
+            joined_at_ms: 1_700_000_000_000,
+            owner_seed: [21_u8; 32],
+            owner_p: [22_u8; 32],
+            authority_hash: group_id,
+            ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+            dissolved_seq: None,
+            join_pk: vec![23_u8; 32],
+            join_sk: [24_u8; 32],
+            mention_key: [25_u8; 32],
+            epoch: 1,
+            log_seq: 12,
+            applied_seq: 12,
+            te: 2,
+            floor_seq: 1,
+            leaf_count: 2,
+            own_leaf: 0,
+            admin: true,
+            read_log_seq: 12,
+            genesis: Vec::new(),
+            token_root_pk: [26_u8; 32],
+            warnings: Vec::new(),
+            open_per_day: 0,
+            open_spent: 0,
+            member: true,
+            removed: false,
+            last_commit_ms: 0,
+        }
+    }
+
+    #[test]
+    fn host_unusual_heals_legacy_rows_and_active_traffic_without_clearing_fork_alarm()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::client::native_test_support::account::blocking(
+            "group-host-unusual-active",
+            "local",
+        )?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = super::GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [71_u8; 32];
+        let mut group = seeded_warning_group(group_id);
+
+        super::warning(&mut group, "host_unusual", json!({ "kind": "late_roll" }));
+        super::warning(&mut group, "fork_alarm", json!({ "head_n": 12 }));
+        store.put_group(&group)?;
+        assert!(
+            super::maybe_heal_host_unusual(&store, &mut group, 1_700_000_010_000, false)?,
+            "legacy persisted host_unusual without timestamp must heal on first healthy sync"
+        );
+        store.put_group_progress(&group)?;
+        let after_legacy = store.group(&group_id)?.expect("test: group row");
+        assert!(!super::has_host_unusual(&after_legacy), "host_unusual must clear on legacy heal");
+        assert!(
+            after_legacy.warnings.iter().any(|w| w.code == "fork_alarm"),
+            "fork_alarm equivocation warning must never be cleared by host_unusual self-heal"
+        );
+        store.clear_publications(&group_id)?;
+
+        let warned_at = 1_700_000_100_000;
+        super::raise_host_unusual(&store, &mut group, "late_reply", warned_at)?;
+        store.put_group_progress(&group)?;
+        store.clear_publications(&group_id)?;
+
+        assert!(
+            !super::maybe_heal_host_unusual(&store, &mut group, warned_at, true)?,
+            "an operation must never erase a host_unusual warning raised in the same turn"
+        );
+        assert!(
+            !super::maybe_heal_host_unusual(&store, &mut group, warned_at + 10_000, false)?,
+            "a 10 s idle background sweep must not flash-hide a newly raised host_unusual"
+        );
+        assert!(
+            super::maybe_heal_host_unusual(&store, &mut group, warned_at + 5_000, true)?,
+            "subsequent healthy active send/receive must immediately clear host_unusual"
+        );
+        store.put_group_progress(&group)?;
+        let after_active = store.group(&group_id)?.expect("test: group row");
+        assert!(!super::has_host_unusual(&after_active), "active traffic must clear host_unusual");
+        assert!(
+            after_active.warnings.iter().any(|w| w.code == "fork_alarm"),
+            "fork_alarm must remain intact after active-traffic self-heal"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_unusual_heals_after_idle_window_and_on_member_departure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::client::native_test_support::account::blocking(
+            "group-host-unusual-idle",
+            "local",
+        )?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = super::GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [72_u8; 32];
+        let mut group = seeded_warning_group(group_id);
+        super::warning(&mut group, "fork_alarm", json!({ "head_n": 9 }));
+        store.put_group(&group)?;
+
+        let quiet_warned_at = 1_700_000_200_000;
+        super::raise_host_unusual(&store, &mut group, "late_roll", quiet_warned_at)?;
+        store.put_group_progress(&group)?;
+        store.clear_publications(&group_id)?;
+
+        assert!(
+            !super::maybe_heal_host_unusual(
+                &store,
+                &mut group,
+                quiet_warned_at + super::HOST_UNUSUAL_IDLE_CLEAR_MS - 1,
+                false,
+            )?,
+            "idle sync 1 ms before the 60 s hold window must retain host_unusual"
+        );
+        assert!(
+            super::maybe_heal_host_unusual(
+                &store,
+                &mut group,
+                quiet_warned_at + super::HOST_UNUSUAL_IDLE_CLEAR_MS,
+                false,
+            )?,
+            "idle sync at the 60 s hold boundary must self-heal host_unusual"
+        );
+        store.put_group_progress(&group)?;
+        let pubs: Vec<_> = store
+            .publications(&group_id)?
+            .into_iter()
+            .filter(|p| p.event.kind == "warning")
+            .collect();
+        assert_eq!(pubs.len(), 1, "expected one cleared warning publication");
+        assert_eq!(
+            pubs[0].event.body,
+            Some(json!({
+                "code": "host_unusual",
+                "params": { "kind": "late_roll" },
+                "cleared": true
+            })),
+            "idle self-heal must queue warning cleared=true"
+        );
+
+        super::raise_host_unusual(&store, &mut group, "late_reply", quiet_warned_at + 90_000)?;
+        store.put_group_progress(&group)?;
+        group.member = false;
+        store.put_group_progress(&group)?;
+        let departed = store.group(&group_id)?.expect("test: departed group row");
+        assert!(!super::has_host_unusual(&departed), "leaving or removal must clear host_unusual");
+        assert!(
+            store.read::<u64>(super::HOST_UNUSUAL_AT, &group_id)?.is_none(),
+            "leaving or removal must purge the host_unusual timestamp marker"
+        );
+        assert!(
+            departed.warnings.iter().any(|w| w.code == "fork_alarm"),
+            "leaving or removal must never clear fork_alarm"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_receive_preserves_stored_warnings_on_stale_in_memory_group_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::client::native_test_support::account::blocking(
+            "group-rotation-warning-sync",
+            "local",
+        )?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = super::GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let parts = super::super::Parts {
+            mls: runtime.mls(),
+            store: &store,
+            root: super::super::join::data_root(client)?,
+        };
+        let group_id = [73_u8; 32];
+        let (join_public, join_secret) = super::super::join::fresh_join_key()?;
+        let mut stale_caller_row = seeded_warning_group(group_id);
+        stale_caller_row.join_pk.clone_from(&join_public);
+        store.put_group(&stale_caller_row)?;
+
+        // Simulate `tokens::take` persisting `late_reply` in SQLite while caller still holds `stale_caller_row`.
+        let mut stored = store.group(&group_id)?.expect("test: stored group");
+        super::raise_host_unusual(&store, &mut stored, "late_reply", 1_700_000_500_000)?;
+        store.put_group_progress(&stored)?;
+        assert!(!super::has_host_unusual(&stale_caller_row));
+
+        let payload = json!({
+            "kind": "join_key",
+            "join_pk": super::super::host::b64(&join_public),
+            "join_sk": super::super::host::b64(&join_secret),
+        });
+        super::super::rotation::receive(
+            &parts,
+            &mut stale_caller_row,
+            &payload,
+            1_700_000_500_100,
+        )?;
+        let after = store.group(&group_id)?.expect("test: group after rotation");
+        assert!(
+            super::has_host_unusual(&after),
+            "join-key install must preserve stored host_unusual warning instead of clobbering it"
+        );
+        Ok(())
     }
 }

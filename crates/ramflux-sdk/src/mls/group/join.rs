@@ -738,6 +738,7 @@ pub(crate) async fn welcome_poll(
     group.join_pk = replacement_join_key.unwrap_or(genesis.join_pk_0);
     group.join_sk = [0; 32];
     super::authority::verify_head(&group, accepted)?;
+    super::presentation::sync_stored_warnings(store, &mut group)?;
     let checkpoint = store.staging();
     checkpoint.write("rf/lg/admin-chain", group_id, &page.admin_chain)?;
     checkpoint.write("rf/lg/head-cursor", group_id, &(accepted.seq, accepted.head))?;
@@ -795,6 +796,12 @@ fn welcome_bootstrap(
     group.admin = false;
     if fresh {
         store.put_group(&group)?;
+    } else {
+        super::presentation::clear_warning(&mut group, "rejoin_needed");
+        super::presentation::clear_warning(&mut group, "undecryptable");
+        super::presentation::clear_warning(&mut group, "head_commit_rejected");
+        let _ = super::presentation::clear_host_unusual(store, &mut group)?;
+        store.put_group_progress(&group)?;
     }
     Ok((group, commit_seq, blob_ref, total, size))
 }

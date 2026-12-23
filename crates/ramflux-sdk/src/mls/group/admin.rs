@@ -387,6 +387,7 @@ async fn remove_leaf_attempt(
     group.log_seq = group.log_seq.max(seq);
     drop_roster(parts, &group.group_id, &target)?;
     super::roster::prune(parts.store, &group.group_id, &[Removal { p: target, ground }])?;
+    super::presentation::sync_stored_warnings(parts.store, group)?;
     parts.store.put_group_merged(parts.mls, group)?;
     super::rotation::publish(parts, group, now_ms).await?;
     Ok(seq)

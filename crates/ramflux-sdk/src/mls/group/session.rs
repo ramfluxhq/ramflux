@@ -13,12 +13,36 @@ use crate::gateway::{GatewayClientFrame, GatewayServerFrame, GroupHostReply};
 
 use super::host::{b64, b64_bytes, fail};
 
+/// Log high-water mark and logical timestamp at which uninterrupted live observation began on a
+/// subscribed `GroupSocket`. Entries at `seq <= head_seq` or `appended_at_ms < since_ms` belong
+/// to pre-session, offline, or post-suspend catch-up rather than live host withholding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveBaseline {
+    pub head_seq: u64,
+    pub since_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MemberOpMeta {
+    pub live_baseline: Option<LiveBaseline>,
+    pub call_elapsed_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TrackedMemberOp<'a> {
+    pub op: &'a str,
+    pub body: &'a [u8],
+    pub now_ms: u64,
+}
+
 struct GroupSocket {
     /// QUIC connection owner; `None` when the TCP-TLS carrier won the dial.
     _transport: Option<ramflux_transport::QuicGatewayClient>,
     stream: Box<dyn ramflux_transport::GatewaySessionTransport + Send>,
     seq: u64,
     last_log_seq: Option<u64>,
+    subscribed_head_seq: Option<u64>,
+    live_since_ms: Option<u64>,
 }
 
 // The frame budget covers large catch-up pages. Connection liveness is separate: the QUIC
@@ -104,7 +128,36 @@ async fn connect_once(endpoint: &str, data_root: &Path) -> Result<GroupSocket, S
         "group session carrier connected"
     );
     let (transport, stream) = dialed.into_parts();
-    Ok(GroupSocket { _transport: transport, stream, seq: 0, last_log_seq: None })
+    Ok(GroupSocket {
+        _transport: transport,
+        stream,
+        seq: 0,
+        last_log_seq: None,
+        subscribed_head_seq: None,
+        live_since_ms: None,
+    })
+}
+
+fn parse_op_head_seq(op: &str, reply: &GroupHostReply) -> Option<u64> {
+    if reply.status != "ok" {
+        return None;
+    }
+    let bytes = reply_bytes(reply).ok()?;
+    match op {
+        "subscribe" | "status" => {
+            let mut dec = ramflux_crypto::large_group::LgReader::new(&bytes);
+            let _epoch = dec.u64().ok()?;
+            dec.u64().ok()
+        }
+        "read" => {
+            ramflux_crypto::large_group::ReadReply::decode(&bytes).ok().map(|page| page.last_seq)
+        }
+        "submit" => {
+            let mut dec = ramflux_crypto::large_group::LgReader::new(&bytes);
+            dec.u64().ok()
+        }
+        _ => None,
+    }
 }
 
 async fn establish(
@@ -125,6 +178,10 @@ async fn establish(
         if reply.status != "ok" {
             return Err(fail(status_code(&reply.status), reply.status));
         }
+        let Some(head_seq) = parse_op_head_seq("subscribe", &reply) else {
+            return Err(fail("bad_request", "group subscribe status"));
+        };
+        socket.subscribed_head_seq = Some(head_seq);
     }
     Ok(socket)
 }
@@ -405,6 +462,51 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<GatewayClientFrame, SdkError>>,
 {
+    Ok(member_op_inner(
+        endpoint,
+        context,
+        group_id,
+        MemberCall { op, body, now_ms: None },
+        open_frame,
+    )
+    .await?
+    .0)
+}
+
+pub(crate) async fn member_op_tracked<F, Fut>(
+    endpoint: &str,
+    context: MemberContext<'_>,
+    group_id: [u8; 32],
+    request: TrackedMemberOp<'_>,
+    open_frame: F,
+) -> Result<(GroupHostReply, MemberOpMeta), SdkError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<GatewayClientFrame, SdkError>>,
+{
+    let call = MemberCall { op: request.op, body: request.body, now_ms: Some(request.now_ms) };
+    member_op_inner(endpoint, context, group_id, call, open_frame).await
+}
+
+#[derive(Clone, Copy)]
+struct MemberCall<'a> {
+    op: &'a str,
+    body: &'a [u8],
+    now_ms: Option<u64>,
+}
+
+async fn member_op_inner<F, Fut>(
+    endpoint: &str,
+    context: MemberContext<'_>,
+    group_id: [u8; 32],
+    call: MemberCall<'_>,
+    open_frame: F,
+) -> Result<(GroupHostReply, MemberOpMeta), SdkError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<GatewayClientFrame, SdkError>>,
+{
+    let MemberCall { op, body, now_ms } = call;
     let MemberContext { root: data_root, store: owner } = context;
     let key = (data_root.to_path_buf(), owner.session_owner()?.to_owned(), group_id);
     let slot = HELD
@@ -432,11 +534,27 @@ where
         owner.forget_open_grant(&group_id)?;
     }
     if let Some(live) = socket.as_mut() {
+        let prior_baseline = live
+            .subscribed_head_seq
+            .zip(live.live_since_ms)
+            .map(|(head_seq, since_ms)| LiveBaseline { head_seq, since_ms });
         let started = std::time::Instant::now();
         tracing::debug!(op, "group cached exchange begin");
         if let Ok(reply) = live.call(op, body).await {
+            let call_elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if (live.subscribed_head_seq.is_none() || live.live_since_ms.is_none())
+                && let Some(now_ms) = now_ms
+            {
+                if let Some(head) = parse_op_head_seq(op, &reply) {
+                    live.subscribed_head_seq =
+                        Some(live.subscribed_head_seq.map_or(head, |prev| prev.max(head)));
+                }
+                if live.subscribed_head_seq.is_some() && live.live_since_ms.is_none() {
+                    live.live_since_ms = Some(now_ms);
+                }
+            }
             super::pacing::note_gateway_status(&paced_key, &reply.status);
-            return Ok(reply);
+            return Ok((reply, MemberOpMeta { live_baseline: prior_baseline, call_elapsed_ms }));
         }
         tracing::debug!(
             op,
@@ -454,14 +572,24 @@ where
         elapsed_ms = started.elapsed().as_millis(),
         "group session reopened and subscribed"
     );
+    let call_started = std::time::Instant::now();
     let result = fresh.call(op, body).await;
+    let call_elapsed_ms = u64::try_from(call_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Ok(reply) = &result {
         super::pacing::note_gateway_status(&paced_key, &reply.status);
+        if let Some(head) = parse_op_head_seq(op, reply) {
+            fresh.subscribed_head_seq =
+                Some(fresh.subscribed_head_seq.map_or(head, |prev| prev.max(head)));
+        }
+        if let Some(now_ms) = now_ms
+            && fresh.subscribed_head_seq.is_some()
+        {
+            fresh.live_since_ms = Some(now_ms);
+        }
     }
-    if result.is_ok() {
-        *socket = Some(fresh);
-    }
-    result
+    let reply = result?;
+    *socket = Some(fresh);
+    Ok((reply, MemberOpMeta { live_baseline: None, call_elapsed_ms }))
 }
 
 /// A transport error retains the exact proof. Only an explicit host refusal of
@@ -621,6 +749,18 @@ pub(super) async fn held_groups(root: &Path, account: &str) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// Reset live-withholding baselines after an OS suspend/freeze so post-wake catch-up never blames
+/// local process suspension on the group host.
+pub(super) async fn mark_resumed(root: &Path, account: &str) {
+    for (_, slot) in account_slots(root, account).await {
+        let mut held = slot.acquire().await;
+        if let Some(socket) = held.as_mut() {
+            socket.subscribed_head_seq = None;
+            socket.live_since_ms = None;
+        }
+    }
+}
+
 pub(crate) async fn close(root: &Path, account: &str) {
     let sockets = {
         let mut held = HELD.lock().await;
@@ -659,4 +799,74 @@ pub(crate) fn forget_all_grants(store: &Store) -> Result<(), SdkError> {
         store.forget_open_grant(&group)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ramflux_crypto::large_group::{LgWriter, ReadReply};
+
+    fn host_reply(status: &str, body: &[u8]) -> GroupHostReply {
+        GroupHostReply {
+            status: status.to_owned(),
+            body: b64(body),
+            epoch: None,
+            floor_seq: None,
+            join_pk: None,
+            te: None,
+            retry_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn parse_op_head_seq_extracts_baseline_sequences_across_group_ops() {
+        let mut status_body = LgWriter::default();
+        status_body.u64(3).u64(42).u32(7);
+        let status_bytes = status_body.finish();
+        let status_reply = host_reply("ok", &status_bytes);
+        assert_eq!(
+            parse_op_head_seq("subscribe", &status_reply),
+            Some(42),
+            "subscribe status reply must expose initial log_seq baseline"
+        );
+        assert_eq!(
+            parse_op_head_seq("status", &status_reply),
+            Some(42),
+            "status reply must expose current log_seq baseline"
+        );
+
+        let read_page = ReadReply {
+            genesis: vec![1, 2, 3],
+            te: 7,
+            epoch: 3,
+            last_seq: 99,
+            floor_seq: 1,
+            now_ms: 1_700_000_000_000,
+            admin_chain: Vec::new(),
+            closure: None,
+            entries: Vec::new(),
+        };
+        let read_reply = host_reply("ok", &read_page.encode());
+        assert_eq!(
+            parse_op_head_seq("read", &read_reply),
+            Some(99),
+            "read reply must expose last_seq baseline"
+        );
+
+        let mut submit_body = LgWriter::default();
+        submit_body.u64(105).u64(1_700_000_005_000).fixed(&[8_u8; 32]).fixed(&[9_u8; 64]).var(&[]);
+        let submit_reply = host_reply("ok", &submit_body.finish());
+        assert_eq!(
+            parse_op_head_seq("submit", &submit_reply),
+            Some(105),
+            "submit receipt must expose appended log_seq baseline"
+        );
+
+        let refused = host_reply("rate_limited", &status_bytes);
+        assert_eq!(
+            parse_op_head_seq("subscribe", &refused),
+            None,
+            "non-ok reply status must never seed a live baseline"
+        );
+    }
 }

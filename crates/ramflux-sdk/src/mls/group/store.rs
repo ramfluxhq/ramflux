@@ -451,8 +451,12 @@ impl Store {
         row.read_log_seq = row.read_log_seq.max(read_position);
         if row.removed || !row.member {
             row.warnings.retain(|warning| {
-                !matches!(warning.code.as_str(), "host_ip_visible" | "admission_needs_online")
+                !matches!(
+                    warning.code.as_str(),
+                    "host_ip_visible" | "admission_needs_online" | "host_unusual"
+                )
             });
+            self.remove(super::presentation::HOST_UNUSUAL_AT, &row.group_id)?;
         }
         if let Some(fresh) = self.group(&row.group_id)? {
             if fresh.dissolved_seq.is_some() && row.dissolved_seq != fresh.dissolved_seq {

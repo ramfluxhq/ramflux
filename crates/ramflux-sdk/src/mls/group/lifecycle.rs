@@ -171,6 +171,8 @@ async fn background(
         };
         tokio::select! { biased; _ = cancel.changed() => break, result = sender.send(work) => if result.is_err() { break; } }
         tokio::select! { biased; _ = cancel.changed() => break, _ = done => {} }
+        let wait_mono = std::time::Instant::now();
+        let wait_wall = now_ms().ok();
         foreground = tokio::select! {
             biased;
             _ = cancel.changed() => break,
@@ -181,6 +183,14 @@ async fn background(
                 false
             }
         };
+        let mono_ms = u64::try_from(wait_mono.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let skew_ms = ramflux_crypto::large_group::SKEW_MS;
+        let wall_slept = wait_wall.zip(now_ms().ok()).is_some_and(|(before, after)| {
+            after.saturating_sub(before) > mono_ms.saturating_add(skew_ms)
+        });
+        if mono_ms > POLL_SECONDS.saturating_mul(1000).saturating_add(skew_ms) || wall_slept {
+            session::mark_resumed(&root, &account).await;
+        }
     }
 }
 
@@ -321,6 +331,9 @@ impl GroupEngine<'_> {
                         for code in ["rejoin_needed", "undecryptable", "head_commit_rejected"] {
                             super::presentation::clear_warning(&mut group, code);
                         }
+                        let _ = super::presentation::maybe_heal_host_unusual(
+                            store, &mut group, now_ms, true,
+                        )?;
                         store.put_group_progress(&group)?;
                     }
                     ids.push(group_id);

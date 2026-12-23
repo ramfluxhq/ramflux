@@ -276,6 +276,7 @@ fn dissolve_from(
     for code in ["admission_needs_online", "head_commit_rejected", "rejoin_needed"] {
         presentation::clear_warning(group, code);
     }
+    presentation::clear_host_unusual(parts.store, group)?;
     parts.store.clear_outbox(&group.group_id)?;
     parts.store.remove(ramflux_mls::group::undo::OWNER_UNDO_LABEL, &group.group_id)?;
     parts.store.remove("rf/lg/snapshot-due", &group.group_id)?;

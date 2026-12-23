@@ -4,7 +4,8 @@
 //! Replay the host log with durable per-entry projections. Maintenance is a separate turn.
 
 use ramflux_crypto::large_group::{
-    EnvKind, LgReader, ReadReply, ReadRequest, late_roll, parse_void_payload,
+    EnvKind, LgReader, ReadReply, ReadRequest, RollPayload, late_reply, late_roll,
+    parse_void_payload,
 };
 use serde_json::{Value, json};
 
@@ -15,9 +16,47 @@ use super::events::{self, GroupEvent};
 use super::host::{b64, fail};
 use super::post::{self, draw_u};
 use super::presentation::{self, ServiceRow};
-use super::session::{member_op, reply_bytes};
+use super::session::{LiveBaseline, TrackedMemberOp, member_op_tracked, reply_bytes};
 use super::store::{GroupRow, HistoryRow};
 use crate::SdkError;
+
+#[derive(Clone, Copy)]
+struct ReplayPass {
+    live_baseline: Option<LiveBaseline>,
+    page_te: u32,
+    now_ms: u64,
+    read_prompt: bool,
+    raised_host_unusual: bool,
+}
+
+struct ReadPageMeta {
+    live_baseline: Option<LiveBaseline>,
+    read_prompt: bool,
+    late_open: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RollCheck {
+    pub baseline: Option<LiveBaseline>,
+    pub joined_at_ms: u64,
+    pub page_te: u32,
+    pub roll_te: u32,
+    pub entry_seq: u64,
+    pub appended_at_ms: u64,
+    pub now_ms: u64,
+}
+
+#[must_use]
+pub(super) fn roll_is_live_withheld(check: RollCheck) -> bool {
+    let Some(baseline) = check.baseline else {
+        return false;
+    };
+    if check.entry_seq <= baseline.head_seq || check.roll_te < check.page_te {
+        return false;
+    }
+    let effective_start_ms = check.appended_at_ms.max(baseline.since_ms).max(check.joined_at_ms);
+    late_roll(effective_start_ms, check.now_ms)
+}
 
 pub(crate) async fn apply(
     parts: &Parts<'_>,
@@ -33,20 +72,30 @@ pub(crate) async fn apply(
         return Err(fail("state_lost", "group MLS state is missing"));
     }
     let mut events = Vec::new();
+    let mut raised_host_unusual = false;
+    let mut saw_timely_live_entry = false;
+    let mut all_reads_prompt = true;
     for _ in 0..8 {
-        let page = match read_page(parts, &mut group, now_ms).await {
-            Ok(page) => {
+        let (page, page_meta) = match read_page(parts, &mut group, now_ms).await {
+            Ok(outcome) => {
                 super::unconfirmed::served(parts.store, &mut group)?;
-                page
+                outcome
             }
             Err(error) => {
                 if super::unconfirmed::is_refusal(&error) {
+                    presentation::sync_stored_warnings(parts.store, &mut group)?;
                     super::unconfirmed::refused(parts.store, &mut group, now_ms)?;
                     parts.store.put_group_progress(&group)?;
                 }
                 return Err(error);
             }
         };
+        if page_meta.late_open {
+            raised_host_unusual = true;
+        }
+        if !page_meta.read_prompt {
+            all_reads_prompt = false;
+        }
         if page.entries.first().is_none_or(|entry| entry.seq > group.applied_seq.saturating_add(1))
             && page.closure.is_some()
         {
@@ -58,42 +107,29 @@ pub(crate) async fn apply(
             group.log_seq = page.last_seq;
             break;
         }
-        for entry in &page.entries {
-            if entry.seq <= group.applied_seq {
-                continue;
-            }
-            if entry.seq != group.applied_seq.saturating_add(1) {
-                return Err(fail("apply_failed", "host log sequence gap"));
-            }
-            let started = std::time::Instant::now();
-            let mut entry = entry.clone();
-            if let Some(reference) = entry.envelope.header.blob_ref {
-                entry.envelope.payload = fetch_blob(parts, &group, &reference, now_ms).await?;
-            }
-            if apply_checked(parts, &mut group, &entry, now_ms, &mut events).is_err()
-                && let Err(error) =
-                    retry_entry(parts, &mut group, &entry, now_ms, &mut events).await
-            {
-                if page.closure.as_ref().is_some_and(|closure| closure.seq == entry.seq) {
-                    super::authority::terminal(parts, &mut group, &page)?;
-                    return Ok(events);
-                }
-                return Err(error);
-            }
-            group.applied_seq = entry.seq;
-            group.log_seq = page.last_seq;
-            parts.store.put_group_progress(&group)?;
-            if entry.envelope.header.kind == EnvKind::Commit {
-                tracing::debug!(
-                    log_seq = entry.seq,
-                    elapsed_us = started.elapsed().as_micros(),
-                    "group catch-up commit applied"
-                );
-            }
-            if group.removed || group.dissolved_seq.is_some() {
-                break;
-            }
+        let mut pass = ReplayPass {
+            live_baseline: page_meta.live_baseline,
+            page_te: page.te,
+            now_ms,
+            read_prompt: page_meta.read_prompt,
+            raised_host_unusual: page_meta.late_open,
+        };
+        if apply_page_entries(
+            parts,
+            &mut group,
+            &page,
+            &mut pass,
+            &mut saw_timely_live_entry,
+            &mut events,
+        )
+        .await?
+        {
+            return Ok(events);
         }
+        if !pass.read_prompt {
+            all_reads_prompt = false;
+        }
+        raised_host_unusual |= pass.raised_host_unusual;
         group.te = page.te;
         group.log_seq = page.last_seq;
         if group.removed || group.dissolved_seq.is_some() || group.applied_seq >= page.last_seq {
@@ -106,6 +142,19 @@ pub(crate) async fn apply(
         group.leaf_count =
             u32::try_from(status.leaves).map_err(|_| fail("internal", "leaf count"))?;
     }
+    if !group.removed
+        && group.dissolved_seq.is_none()
+        && group.applied_seq == group.log_seq
+        && !raised_host_unusual
+        && all_reads_prompt
+    {
+        let _ = presentation::maybe_heal_host_unusual(
+            parts.store,
+            &mut group,
+            now_ms,
+            saw_timely_live_entry,
+        )?;
+    }
     parts.store.put_group_progress(&group)?;
     // Replaying a backlog must never produce commits or application posts.
     if group.applied_seq < group.log_seq || group.removed {
@@ -114,14 +163,75 @@ pub(crate) async fn apply(
     Ok(events)
 }
 
+async fn apply_page_entries(
+    parts: &Parts<'_>,
+    group: &mut GroupRow,
+    page: &ReadReply,
+    pass: &mut ReplayPass,
+    saw_timely_live_entry: &mut bool,
+    events: &mut Vec<GroupEvent>,
+) -> Result<bool, SdkError> {
+    for entry in &page.entries {
+        if entry.seq <= group.applied_seq {
+            continue;
+        }
+        if entry.seq != group.applied_seq.saturating_add(1) {
+            return Err(fail("apply_failed", "host log sequence gap"));
+        }
+        let started = std::time::Instant::now();
+        let mut entry = entry.clone();
+        if let Some(reference) = entry.envelope.header.blob_ref {
+            let (payload, blob_late_open, blob_prompt) =
+                fetch_blob(parts, group, &reference, pass.now_ms).await?;
+            entry.envelope.payload = payload;
+            pass.raised_host_unusual |= blob_late_open;
+            pass.read_prompt &= blob_prompt;
+        }
+        let before_raised = pass.raised_host_unusual;
+        if apply_checked(parts, group, &entry, pass, events).is_err()
+            && let Err(error) = retry_entry(parts, group, &entry, pass, events).await
+        {
+            if page.closure.as_ref().is_some_and(|closure| closure.seq == entry.seq) {
+                super::authority::terminal(parts, group, page)?;
+                return Ok(true);
+            }
+            return Err(error);
+        }
+        if pass.raised_host_unusual == before_raised
+            && !late_roll(entry.appended_at_ms, pass.now_ms)
+        {
+            *saw_timely_live_entry = true;
+        }
+        group.applied_seq = entry.seq;
+        group.log_seq = page.last_seq;
+        parts.store.put_group_progress(group)?;
+        if entry.envelope.header.kind == EnvKind::Commit {
+            tracing::debug!(
+                log_seq = entry.seq,
+                elapsed_us = started.elapsed().as_micros(),
+                "group catch-up commit applied"
+            );
+        }
+        if group.removed || group.dissolved_seq.is_some() {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 async fn retry_entry(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
-    now_ms: u64,
+    pass: &mut ReplayPass,
     events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
-    let retry = read_page(parts, group, now_ms).await?;
+    let now_ms = pass.now_ms;
+    let (retry, retry_meta) = read_page(parts, group, now_ms).await?;
+    if retry_meta.late_open {
+        pass.raised_host_unusual = true;
+    }
+    pass.read_prompt &= retry_meta.read_prompt;
     let retry_head = retry.last_seq;
     let corrective_target = super::ban_policy::corrective_target(parts.store, group, entry)?;
     let target = corrective_target.unwrap_or(entry.seq);
@@ -153,9 +263,22 @@ async fn retry_entry(
         .find(|row| row.seq == entry.seq)
         .ok_or_else(|| fail("apply_failed", "failed commit disappeared on refetch"))?;
     if let Some(reference) = refetched.envelope.header.blob_ref {
-        refetched.envelope.payload = fetch_blob(parts, group, &reference, now_ms).await?;
+        let (payload, blob_late_open, blob_prompt) =
+            fetch_blob(parts, group, &reference, now_ms).await?;
+        refetched.envelope.payload = payload;
+        pass.raised_host_unusual |= blob_late_open;
+        pass.read_prompt &= blob_prompt;
     }
-    if let Err(error) = apply_checked(parts, group, &refetched, now_ms, events) {
+    let mut retry_pass = ReplayPass {
+        live_baseline: retry_meta.live_baseline.or(pass.live_baseline),
+        page_te: retry.te,
+        now_ms,
+        read_prompt: pass.read_prompt,
+        raised_host_unusual: pass.raised_host_unusual,
+    };
+    let retry_result = apply_checked(parts, group, &refetched, &mut retry_pass, events);
+    pass.raised_host_unusual = retry_pass.raised_host_unusual;
+    if let Err(error) = retry_result {
         let gate =
             matches!(&error, SdkError::Mls { code: "policy_rejected" | "credential_rejected", .. });
         let mut rejected: Option<(u64, u64)> =
@@ -205,15 +328,27 @@ pub(crate) async fn maintain(
     if group.applied_seq != group.log_seq {
         return Ok(());
     }
-    let status = member_op(
+    let late_open = std::cell::Cell::new(false);
+    let (status, status_meta) = member_op_tracked(
         &group.host_node_id,
         super::session::MemberContext { root: &parts.root, store: parts.store },
         group.group_id,
-        "status",
-        &[],
-        || commit::open_frame(parts.store, &group, &parts.root, now_ms, &group.owner_seed),
+        TrackedMemberOp { op: "status", body: &[], now_ms },
+        || async {
+            let outcome = commit::open_frame_outcome(
+                parts.store,
+                &group,
+                &parts.root,
+                now_ms,
+                &group.owner_seed,
+            )
+            .await?;
+            late_open.set(outcome.late_reply);
+            Ok(outcome.frame)
+        },
     )
     .await?;
+    presentation::sync_stored_warnings(parts.store, &mut group)?;
     if status.status != "ok" {
         return Err(fail(super::session::status_code(&status.status), status.status));
     }
@@ -227,10 +362,17 @@ pub(crate) async fn maintain(
         parts.store.put_group_progress(&group)?;
         return Ok(());
     }
+    if !late_open.get()
+        && !late_reply(0, status_meta.call_elapsed_ms)
+        && presentation::maybe_heal_host_unusual(parts.store, &mut group, now_ms, false)?
+    {
+        parts.store.put_group_progress(&group)?;
+    }
     let had_outbox = parts.store.outbox(&group.group_id)?.is_some();
     if let Err(error) = resubmit(client, parts, &mut group, now_ms, events).await
         && !soft(&error)
     {
+        presentation::sync_stored_warnings(parts.store, &mut group)?;
         parts.store.put_group_merged(parts.mls, &group)?;
         return Err(error);
     }
@@ -263,9 +405,11 @@ pub(crate) async fn maintain(
     if let Err(error) = commit::elect(client, parts, &mut group, now_ms).await
         && !soft(&error)
     {
+        presentation::sync_stored_warnings(parts.store, &mut group)?;
         parts.store.put_group_merged(parts.mls, &group)?;
         return Err(error);
     }
+    presentation::sync_stored_warnings(parts.store, &mut group)?;
     parts.store.put_group_progress(&group)?;
     super::rotation::publish(parts, &mut group, now_ms).await?;
     super::display::flush_pending(parts, group_id, now_ms).await;
@@ -302,15 +446,17 @@ fn apply_checked(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
-    now_ms: u64,
+    pass: &mut ReplayPass,
     events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
     let before = group.clone();
+    let before_raised = pass.raised_host_unusual;
     let count = events.len();
-    match apply_one(parts, group, entry, now_ms, events) {
+    match apply_one(parts, group, entry, pass, events) {
         Ok(()) => Ok(()),
         Err(error) => {
             *group = before;
+            pass.raised_host_unusual = before_raised;
             events.truncate(count);
             Err(error)
         }
@@ -321,9 +467,10 @@ fn apply_one(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
-    now_ms: u64,
+    pass: &mut ReplayPass,
     events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
+    let now_ms = pass.now_ms;
     super::authority::check_entry(parts.store, group, entry)?;
     super::authority::remember_transfer_candidate(parts.store, group, entry)?;
     super::ban_policy::remember_candidate(parts.store, group, entry)?;
@@ -333,14 +480,14 @@ fn apply_one(
         wire.payload.clear();
     }
     let encoded = wire.encode();
-    if apply_own(parts, group, entry, now_ms, events, &encoded)? {
+    if apply_own(parts, group, entry, pass, events, &encoded)? {
         return Ok(());
     }
     match header.kind {
         EnvKind::Leave | EnvKind::Void | EnvKind::Roll | EnvKind::Admin => {
             let pending = parts.store.staging();
             let projected = Parts { mls: parts.mls, store: &pending, root: parts.root.clone() };
-            record_plain(&projected, group, entry, now_ms, events)?;
+            record_plain(&projected, group, entry, pass, events)?;
             group.applied_seq = entry.seq;
             note_head(&pending, group, entry)?;
             if let Some(target) = pending.read::<u64>("rf/lg/rewind-owner", &group.group_id)? {
@@ -414,10 +561,11 @@ fn apply_own(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
-    now_ms: u64,
+    pass: &mut ReplayPass,
     events: &mut Vec<GroupEvent>,
     encoded: &[u8],
 ) -> Result<bool, SdkError> {
+    let now_ms = pass.now_ms;
     let header = &entry.envelope.header;
     if parts.store.accepted(&group.group_id, entry.seq)? == Some(*blake3::hash(encoded).as_bytes())
         && (header.kind != EnvKind::Commit
@@ -433,7 +581,7 @@ fn apply_own(
             header.kind,
             EnvKind::Leave | EnvKind::Void | EnvKind::Roll | EnvKind::Admin
         ) {
-            record_plain(&projected, group, entry, now_ms, events)?;
+            record_plain(&projected, group, entry, pass, events)?;
         }
         group.applied_seq = entry.seq;
         group.log_seq = group.log_seq.max(entry.seq);
@@ -658,9 +806,10 @@ fn record_plain(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     entry: &ramflux_crypto::large_group::LogView,
-    now_ms: u64,
+    pass: &mut ReplayPass,
     _events: &mut Vec<GroupEvent>,
 ) -> Result<(), SdkError> {
+    let now_ms = pass.now_ms;
     match entry.envelope.header.kind {
         EnvKind::Admin => super::authority::role(parts, group, entry)?,
         EnvKind::Void => {
@@ -689,10 +838,26 @@ fn record_plain(
             presentation::clear_warning(group, "head_commit_rejected");
         }
         EnvKind::Roll => {
-            if late_roll(entry.appended_at_ms, now_ms) {
-                presentation::warning(group, "host_unusual", json!({"kind":"late_roll"}));
-            } else {
-                presentation::clear_warning(group, "host_unusual");
+            let roll = RollPayload::decode(&entry.envelope.payload)
+                .map_err(|error| fail("bad_request", error.to_string()))?;
+            group.te = group.te.max(roll.te);
+            if roll_is_live_withheld(RollCheck {
+                baseline: pass.live_baseline,
+                joined_at_ms: group.joined_at_ms,
+                page_te: pass.page_te,
+                roll_te: roll.te,
+                entry_seq: entry.seq,
+                appended_at_ms: entry.appended_at_ms,
+                now_ms,
+            }) {
+                presentation::raise_host_unusual(parts.store, group, "late_roll", now_ms)?;
+                pass.raised_host_unusual = true;
+            } else if !pass.raised_host_unusual
+                && pass.read_prompt
+                && roll.te == pass.page_te
+                && !late_roll(entry.appended_at_ms, now_ms)
+            {
+                let _ = presentation::maybe_heal_host_unusual(parts.store, group, now_ms, true)?;
             }
             let mut privacy = parts.store.privacy(&group.group_id)?;
             if privacy.roll_appended_at_ms != entry.appended_at_ms {
@@ -831,17 +996,29 @@ async fn read_page(
     parts: &Parts<'_>,
     group: &mut GroupRow,
     now_ms: u64,
-) -> Result<ReadReply, SdkError> {
+) -> Result<(ReadReply, ReadPageMeta), SdkError> {
     let body = ReadRequest { from_seq: group.applied_seq.saturating_add(1), limit: 64 }.encode();
-    let reply = member_op(
+    let late_open = std::cell::Cell::new(false);
+    let (reply, meta) = member_op_tracked(
         &group.host_node_id,
         super::session::MemberContext { root: &parts.root, store: parts.store },
         group.group_id,
-        "read",
-        &body,
-        || commit::open_frame(parts.store, group, &parts.root, now_ms, &group.owner_seed),
+        TrackedMemberOp { op: "read", body: &body, now_ms },
+        || async {
+            let outcome = commit::open_frame_outcome(
+                parts.store,
+                group,
+                &parts.root,
+                now_ms,
+                &group.owner_seed,
+            )
+            .await?;
+            late_open.set(outcome.late_reply);
+            Ok(outcome.frame)
+        },
     )
     .await?;
+    presentation::sync_stored_warnings(parts.store, group)?;
     if reply.status != "ok" {
         return Err(fail(super::session::status_code(&reply.status), reply.status));
     }
@@ -857,28 +1034,53 @@ async fn read_page(
     super::authority::state(group, &page.admin_chain, None)?;
     // Later links remain proof material; only accepted log entries alter current roles.
     parts.store.write("rf/lg/authority-proof-cache", &group.group_id, &page.admin_chain)?;
-    Ok(page)
+    Ok((
+        page,
+        ReadPageMeta {
+            live_baseline: meta.live_baseline,
+            read_prompt: !late_reply(0, meta.call_elapsed_ms),
+            late_open: late_open.get(),
+        },
+    ))
 }
 
 async fn fetch_blob(
     parts: &Parts<'_>,
-    group: &GroupRow,
+    group: &mut GroupRow,
     reference: &[u8; 32],
     now_ms: u64,
-) -> Result<Vec<u8>, SdkError> {
+) -> Result<(Vec<u8>, bool, bool), SdkError> {
     let mut bytes = Vec::new();
+    let mut any_late_open = false;
+    let mut all_prompt = true;
     for idx in 0..=32 {
         let mut body = ramflux_crypto::large_group::LgWriter::default();
         body.fixed(reference).u32(idx);
-        let reply = member_op(
+        let late_open = std::cell::Cell::new(false);
+        let (reply, meta) = member_op_tracked(
             &group.host_node_id,
             super::session::MemberContext { root: &parts.root, store: parts.store },
             group.group_id,
-            "blob.get",
-            &body.finish(),
-            || commit::open_frame(parts.store, group, &parts.root, now_ms, &group.owner_seed),
+            TrackedMemberOp { op: "blob.get", body: &body.finish(), now_ms },
+            || async {
+                let outcome = commit::open_frame_outcome(
+                    parts.store,
+                    group,
+                    &parts.root,
+                    now_ms,
+                    &group.owner_seed,
+                )
+                .await?;
+                late_open.set(outcome.late_reply);
+                Ok(outcome.frame)
+            },
         )
         .await?;
+        presentation::sync_stored_warnings(parts.store, group)?;
+        any_late_open |= late_open.get();
+        if late_reply(0, meta.call_elapsed_ms) {
+            all_prompt = false;
+        }
         if reply.status == "not_found" && idx > 0 {
             break;
         }
@@ -899,7 +1101,7 @@ async fn fetch_blob(
     if blake3::hash(&bytes).as_bytes() != reference {
         return Err(fail("bad_request", "group blob content address"));
     }
-    Ok(bytes)
+    Ok((bytes, any_late_open, all_prompt))
 }
 
 async fn resubmit(
@@ -1385,3 +1587,6 @@ fn project_received(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
