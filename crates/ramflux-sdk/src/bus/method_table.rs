@@ -318,6 +318,7 @@ methods! {
     ];
     LocalRead(Always) => Reader: [
         "group.bans.list",
+        "group.history",
         "group.info",
         "group.invite.list",
         "group.join.pending",
@@ -326,7 +327,6 @@ methods! {
     ];
     LocalRead(Always) => Actor: [
         "group.avatar.get",
-        "group.history",
     ];
     LocalMutation(Always) => Actor: [
         "group.mark_read",

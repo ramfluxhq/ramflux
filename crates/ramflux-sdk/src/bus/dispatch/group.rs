@@ -73,8 +73,33 @@ fn read_group_inner(
         "group.bans.list" => {
             engine.bans_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))
         }
+        "group.history" => engine.history_json(
+            &gid(body)?,
+            opt_u64(body, "after_log_seq"),
+            opt_u64(body, "before_log_seq"),
+            opt_u32(body, "limit"),
+        ),
         method => Err(SdkError::LocalBus(format!("unsupported group reader request: {method}"))),
     }
+}
+
+pub(in crate::bus) fn queue_media_page_hint(
+    account: &LocalBusAccountState,
+    body: &Value,
+) -> Result<(), SdkError> {
+    let mut slot = None;
+    let runtime = account.client.mls_runtime(&mut slot)?;
+    let group = gid(body)?;
+    let engine = GroupEngine::new(&account.client, runtime);
+    if engine.media_group_gate(&group).is_ok() {
+        engine.queue_media_page(
+            &group,
+            opt_u64(body, "after_log_seq"),
+            opt_u64(body, "before_log_seq"),
+            opt_u32(body, "limit"),
+        )?;
+    }
+    Ok(())
 }
 
 async fn drive(
@@ -155,8 +180,24 @@ async fn drive(
                 continue;
             }
             if let Some(id) = row.get("group_id").and_then(Value::as_str) {
-                crate::attachment_send::group_import::hydrate(account, &parse_gid(id)?, now_ms)
-                    .await?;
+                let gid = parse_gid(id)?;
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    crate::attachment_send::group_import::hydrate(account, &gid, now_ms),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, group_id = id, "foreground group media hydrate deferred");
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            group_id = id,
+                            "foreground group media hydrate budget elapsed; background poll continues"
+                        );
+                    }
+                }
             }
         }
     }

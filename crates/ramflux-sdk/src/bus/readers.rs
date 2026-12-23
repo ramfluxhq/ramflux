@@ -50,6 +50,8 @@ pub(super) struct AccountReaders {
     view: Arc<RwLock<Arc<local::AccountView>>>,
     senders: Vec<mpsc::Sender<ReadCommand>>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    import_senders: Vec<mpsc::Sender<ReadCommand>>,
+    import_next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     suspended: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -94,11 +96,22 @@ impl AccountReaders {
     ) -> Option<super::connection_manager::ConnectionHandle> {
         self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner).connection.clone()
     }
-    fn enqueue(&self, mut command: ReadCommand) -> Result<(), SdkError> {
-        let first =
-            self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.senders.len();
-        for offset in 0..self.senders.len() {
-            match self.senders[(first + offset) % self.senders.len()].try_send(command) {
+    fn enqueue(&self, command: ReadCommand) -> Result<(), SdkError> {
+        Self::enqueue_to(&self.senders, &self.next, command)
+    }
+
+    fn enqueue_import(&self, command: ReadCommand) -> Result<(), SdkError> {
+        Self::enqueue_to(&self.import_senders, &self.import_next, command)
+    }
+
+    fn enqueue_to(
+        pool: &[mpsc::Sender<ReadCommand>],
+        cursor: &std::sync::atomic::AtomicUsize,
+        mut command: ReadCommand,
+    ) -> Result<(), SdkError> {
+        let first = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % pool.len();
+        for offset in 0..pool.len() {
+            match pool[(first + offset) % pool.len()].try_send(command) {
                 Ok(()) => return Ok(()),
                 Err(mpsc::error::TrySendError::Full(returned)) => command = returned,
                 Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
@@ -109,6 +122,84 @@ impl AccountReaders {
             in_flight: 128,
         }
         .into())
+    }
+
+    fn spawn_pool(
+        db: &AccountDb,
+        thread_name: &str,
+        search: Option<&Arc<crate::search::LocalSearch>>,
+        identity: &ReaderIdentity,
+        view: &Arc<RwLock<Arc<local::AccountView>>>,
+        suspended: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<mpsc::Sender<ReadCommand>>, SdkError> {
+        let mut pool = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let reader = db.open_reader()?;
+            let search = search.cloned();
+            let identity = Arc::clone(identity);
+            let view = Arc::clone(view);
+            let suspended = Arc::clone(suspended);
+            let (sender, mut receiver) = mpsc::channel::<ReadCommand>(64);
+            std::thread::Builder::new().name(thread_name.to_owned()).spawn(move || {
+                let mut client = RamfluxClient::new();
+                client.active_account_db = Some(reader);
+                while let Some(command) = receiver.blocking_recv() {
+                    match command {
+                        ReadCommand::Search(work, reply) => {
+                            if !reply.is_closed() {
+                                let result = search::execute(
+                                    &mut client,
+                                    &identity,
+                                    &view,
+                                    search.as_ref(),
+                                    work,
+                                );
+                                let _ = reply.send(result);
+                            }
+                        }
+                        ReadCommand::Request(request, reply) => {
+                            if !reply.is_closed() {
+                                let result = reader_request(
+                                    &mut client,
+                                    &identity,
+                                    &view,
+                                    &suspended,
+                                    &request,
+                                );
+                                let _ = reply.send(result);
+                            }
+                        }
+                        ReadCommand::MissingAttachments(reply) => {
+                            if !reply.is_closed() {
+                                let result = client.account_db().and_then(|db| {
+                                    db.read_snapshot(|| {
+                                        let selectors = db.backup_missing_selectors()?;
+                                        Ok(super::backup_jobs::MissingAttachments {
+                                            account_id: db.local_account_id.clone(),
+                                            total: selectors.len() as u64,
+                                            selectors,
+                                        })
+                                    })
+                                });
+                                let _ = reply.send(result);
+                            }
+                        }
+                        ReadCommand::Stop(reply) => {
+                            drop(client);
+                            let _ = reply.send(());
+                            return;
+                        }
+                        #[cfg(test)]
+                        ReadCommand::Hold { entered, release } => {
+                            let _ = entered.send(());
+                            let _ = release.recv();
+                        }
+                    }
+                }
+            })?;
+            pool.push(sender);
+        }
+        Ok(pool)
     }
 
     pub(super) fn start(
@@ -122,75 +213,22 @@ impl AccountReaders {
             .ok()
             .and_then(|activation| crate::search::LocalSearch::for_db(db, activation).ok());
         let suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut senders = Vec::new();
-        for _ in 0..2 {
-            let reader = db.open_reader()?;
-            let search = search.clone();
-            let identity = Arc::clone(&identity);
-            let view = Arc::clone(&view);
-            let suspended = Arc::clone(&suspended);
-            let (sender, mut receiver) = mpsc::channel::<ReadCommand>(64);
-            std::thread::Builder::new().name("ramflux-account-reader".to_owned()).spawn(
-                move || {
-                    let mut client = RamfluxClient::new();
-                    client.active_account_db = Some(reader);
-                    while let Some(command) = receiver.blocking_recv() {
-                        match command {
-                            ReadCommand::Search(work, reply) => {
-                                if !reply.is_closed() {
-                                    let result = search::execute(
-                                        &mut client,
-                                        &identity,
-                                        &view,
-                                        search.as_ref(),
-                                        work,
-                                    );
-                                    let _ = reply.send(result);
-                                }
-                            }
-                            ReadCommand::Request(request, reply) => {
-                                if !reply.is_closed() {
-                                    let result = reader_request(
-                                        &mut client,
-                                        &identity,
-                                        &view,
-                                        &suspended,
-                                        &request,
-                                    );
-                                    let _ = reply.send(result);
-                                }
-                            }
-                            ReadCommand::MissingAttachments(reply) => {
-                                if !reply.is_closed() {
-                                    let result = client.account_db().and_then(|db| {
-                                        db.read_snapshot(|| {
-                                            let selectors = db.backup_missing_selectors()?;
-                                            Ok(super::backup_jobs::MissingAttachments {
-                                                account_id: db.local_account_id.clone(),
-                                                total: selectors.len() as u64,
-                                                selectors,
-                                            })
-                                        })
-                                    });
-                                    let _ = reply.send(result);
-                                }
-                            }
-                            ReadCommand::Stop(reply) => {
-                                drop(client);
-                                let _ = reply.send(());
-                                return;
-                            }
-                            #[cfg(test)]
-                            ReadCommand::Hold { entered, release } => {
-                                let _ = entered.send(());
-                                let _ = release.recv();
-                            }
-                        }
-                    }
-                },
-            )?;
-            senders.push(sender);
-        }
+        let senders = Self::spawn_pool(
+            db,
+            "ramflux-account-reader",
+            search.as_ref(),
+            &identity,
+            &view,
+            &suspended,
+        )?;
+        let import_senders = Self::spawn_pool(
+            db,
+            "ramflux-account-import-io",
+            search.as_ref(),
+            &identity,
+            &view,
+            &suspended,
+        )?;
         Ok(Self {
             generation_path: db.path.clone(),
             search,
@@ -198,6 +236,8 @@ impl AccountReaders {
             view,
             senders,
             next: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            import_senders,
+            import_next: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             suspended,
         })
     }
@@ -230,7 +270,13 @@ impl AccountReaders {
         request: LocalBusFrame,
     ) -> Result<serde_json::Value, SdkError> {
         let (sender, receiver) = oneshot::channel();
-        self.enqueue(ReadCommand::Request(Box::new(request), sender))?;
+        let route_import = import_io(&request.method);
+        let cmd = ReadCommand::Request(Box::new(request), sender);
+        if route_import {
+            self.enqueue_import(cmd)?;
+        } else {
+            self.enqueue(cmd)?;
+        }
         receiver.await.map_err(|_| closed())?
     }
 
@@ -247,7 +293,7 @@ impl AccountReaders {
         if let Some(search) = self.search.as_ref() {
             search.invalidate();
         }
-        for sender in &self.senders {
+        for sender in self.senders.iter().chain(self.import_senders.iter()) {
             let (reply, done) = oneshot::channel();
             if sender.send(ReadCommand::Stop(reply)).await.is_ok() {
                 let _ = done.await;
@@ -284,11 +330,12 @@ fn reader_request(
     })
 }
 
+fn import_io(method: &str) -> bool {
+    matches!(method, "attachment.import.read" | "attachment.import.export")
+}
+
 fn import_read(method: &str) -> bool {
-    matches!(
-        method,
-        "attachment.import.status" | "attachment.import.read" | "attachment.import.export"
-    )
+    method == "attachment.import.status" || import_io(method)
 }
 
 pub(super) fn read_account(
@@ -326,6 +373,7 @@ pub(super) fn waits_for_startup_restore(method: &str) -> bool {
                 | "task.list"
                 | "call.list"
                 | "group.list"
+                | "group.history"
                 | "group.info"
                 | "group.members"
                 | "group.invite.list"
@@ -359,6 +407,7 @@ pub(super) fn read(
     if matches!(
         request.method.as_str(),
         "group.list"
+            | "group.history"
             | "group.info"
             | "group.members"
             | "group.invite.list"
@@ -675,6 +724,7 @@ mod read_model_selector_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         for name in [
             "group.list",
+            "group.history",
             "group.info",
             "group.members",
             "group.invite.list",
@@ -684,8 +734,8 @@ mod read_model_selector_tests {
             assert!(is_reader_request(name), "{name} must route to AccountReaders");
             assert!(waits_for_startup_restore(name), "{name} must wait for startup restore");
         }
-        // Negative controls: media-queuing and mutating group methods stay off AccountReaders.
-        for non_reader in ["group.history", "group.avatar.get", "group.send", "group.mark_read"] {
+        // Negative controls: mutating and avatar-blob group methods stay off AccountReaders.
+        for non_reader in ["group.avatar.get", "group.send", "group.mark_read"] {
             assert!(!is_reader_request(non_reader), "{non_reader} must stay on Actor");
         }
 
@@ -772,6 +822,113 @@ mod read_model_selector_tests {
             "revoked branch must fence AccountReaders group.list, got {revoked_res:?}"
         );
 
+        readers.stop().await;
+        drop(state);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn blocking_import_io_pool_never_starves_sqlite_readers_or_group_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let own = Box::pin(crate::client::native_test_support::Fixture::new("import-io-isolation"))
+            .await?;
+        let own_root = own.manifest.principal_commitment.clone();
+        let reference = own.client.owned_device_identity()?;
+        let root_dir = own.root.0.clone();
+        let account = LocalBusAccountState::disconnected(own.client, own.config, own_root);
+        let state = LocalBusDaemonState {
+            account_index: None,
+            nodes: crate::node::NodeStore::default(),
+            config: LocalBusConfig::new(root_dir.join("bus.sock"), &root_dir),
+            accounts: BTreeMap::from([("import-io-isolation".into(), account)]),
+            active_account_id: None,
+            attended_accounts: BTreeSet::new(),
+            subscribers: BTreeMap::new(),
+        };
+        let account_ref = state.accounts.get("import-io-isolation").ok_or("missing account")?;
+        let db = account_ref.client.account_db()?;
+        let readers = AccountReaders::start(db, Some(reference))?;
+        readers.set_account_view(&state, "import-io-isolation")?;
+
+        // Hold both threads of the dedicated import-I/O pool.
+        let mut releases = Vec::new();
+        for worker in &readers.import_senders {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            worker.try_send(ReadCommand::Hold { entered: entered_tx, release: release_rx })?;
+            entered_rx.recv()?;
+            releases.push(release_tx);
+        }
+
+        // Negative control: saturating all 128 queued slots on import_senders rejects the 129th
+        // attachment.import.read with BackpressureRejected, proving import I/O uses import_senders.
+        let mut held_import_replies = Vec::new();
+        for idx in 0..128 {
+            let (tx, rx) = oneshot::channel();
+            readers.enqueue_import(ReadCommand::Request(
+                Box::new(LocalBusFrame::request(
+                    format!("imp-{idx}"),
+                    Some("import-io-isolation".into()),
+                    "attachment",
+                    "attachment.import.read",
+                    json!({}),
+                )),
+                tx,
+            ))?;
+            held_import_replies.push(rx);
+        }
+        let overflow = readers
+            .request(LocalBusFrame::request(
+                "imp-overflow",
+                Some("import-io-isolation".into()),
+                "attachment",
+                "attachment.import.export",
+                json!({}),
+            ))
+            .await;
+        assert!(
+            matches!(
+                overflow,
+                Err(SdkError::Transport(
+                    ramflux_transport::TransportError::BackpressureRejected { .. }
+                ))
+            ),
+            "import_senders overflow must reject with BackpressureRejected, got {overflow:?}"
+        );
+
+        // Positive control: while import_senders is 100% blocked and full, message.read and
+        // group.history on AccountReaders complete immediately.
+        let page = readers
+            .request(LocalBusFrame::request(
+                "msg-fast",
+                Some("import-io-isolation".into()),
+                "message",
+                "message.read",
+                json!({ "conversation_id": "conv-1", "limit": 10 }),
+            ))
+            .await?;
+        assert_eq!(page["messages"], json!([]));
+
+        let unknown_gid = ramflux_protocol::encode_base64url([9_u8; 32]);
+        let history_res = readers
+            .request(LocalBusFrame::request(
+                "grp-hist-fast",
+                Some("import-io-isolation".into()),
+                "group",
+                "group.history",
+                json!({ "group_id": unknown_gid, "limit": 20 }),
+            ))
+            .await;
+        assert!(
+            matches!(&history_res, Err(SdkError::LocalBusRefused { code, .. }) if code == "not_member"),
+            "group.history must execute on SQLite reader pool while import I/O is blocked, got {history_res:?}"
+        );
+
+        drop(held_import_replies);
+        for release in releases {
+            let _ = release.send(());
+        }
         readers.stop().await;
         drop(state);
         Ok(())

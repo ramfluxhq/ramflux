@@ -103,11 +103,14 @@ fn dispatch_mcp_approval_granted(
     let account = local_bus_account_mut(state, account_id)?;
     if request.body.get("signature").is_some() {
         let body: LocalBusMcpApprovalGrantRequest = serde_json::from_value(request.body.clone())?;
-        let approval =
-            account.mcp_pending_approvals.get(&body.approval_id).cloned().ok_or_else(|| {
-                SdkError::LocalBus(format!("approval not found: {}", body.approval_id))
-            })?;
-        let grant = mcp_remote_grant_from_approval(account, approval.clone(), body, None)?;
+        let approval = take_live_mcp_approval(account, &body.approval_id)?;
+        let grant = match mcp_remote_grant_from_approval(account, approval.clone(), body, None) {
+            Ok(grant) => grant,
+            Err(error) => {
+                account.mcp_pending_approvals.insert(approval.approval_id.clone(), approval);
+                return Err(error);
+            }
+        };
         let event_body = mcp_approval_granted_event_body(&approval, &grant);
         mcp_emit_lifecycle_event(
             request,
@@ -117,15 +120,11 @@ fn dispatch_mcp_approval_granted(
             "mcp.approval.granted",
             event_body,
         )?;
-        account.mcp_pending_approvals.remove(&approval.approval_id);
         Ok(local_bus_ok(serde_json::to_value(grant)?))
     } else {
         let body: LocalBusMcpApprovalDecisionRequest =
             serde_json::from_value(request.body.clone())?;
-        let approval =
-            account.mcp_pending_approvals.remove(&body.approval_id).ok_or_else(|| {
-                SdkError::LocalBus(format!("approval not found: {}", body.approval_id))
-            })?;
+        let approval = take_live_mcp_approval(account, &body.approval_id)?;
         let grant = mcp_local_grant_from_approval(account, approval.clone())?;
         let event_body = mcp_approval_granted_event_body(&approval, &grant);
         mcp_emit_lifecycle_event(
@@ -151,10 +150,7 @@ fn dispatch_mcp_approval_denied(
     }
     let body: LocalBusMcpApprovalDecisionRequest = serde_json::from_value(request.body.clone())?;
     let account = local_bus_account_mut(state, account_id)?;
-    let mut approval = account
-        .mcp_pending_approvals
-        .remove(&body.approval_id)
-        .ok_or_else(|| SdkError::LocalBus(format!("approval not found: {}", body.approval_id)))?;
+    let mut approval = take_live_mcp_approval(account, &body.approval_id)?;
     "denied".clone_into(&mut approval.status);
     account
         .client
@@ -329,6 +325,110 @@ fn dispatch_standing_approval_list(
     })))
 }
 
+fn take_live_mcp_approval(
+    account: &mut LocalBusAccountState,
+    approval_id: &str,
+) -> Result<LocalMcpApprovalRecord, SdkError> {
+    if let Some(mut approval) = account.mcp_pending_approvals.remove(approval_id) {
+        if approval.expires_at <= now_unix_timestamp() {
+            "expired".clone_into(&mut approval.status);
+            account
+                .client
+                .account_db()?
+                .persist_actor_state(&format!("mcp/expired/{}", approval.approval_id), &approval)?;
+            return Err(super::agent_activity::refused(
+                "approval_expired",
+                approval_id,
+                None,
+                Some("expired"),
+            ));
+        }
+        return Ok(approval);
+    }
+    Err(mcp_missing_or_decided_approval_error(account, approval_id)?)
+}
+
+fn mcp_missing_or_decided_approval_error(
+    account: &LocalBusAccountState,
+    approval_id: &str,
+) -> Result<SdkError, SdkError> {
+    if account.mcp_grants.values().any(|grant| grant.signing_body.approval_id == approval_id) {
+        return Ok(super::agent_activity::refused(
+            "approval_already_decided",
+            approval_id,
+            Some("approved"),
+            None,
+        ));
+    }
+    let db = account.client.account_db()?;
+    if db
+        .load_actor_state::<LocalMcpApprovalRecord>(&format!("mcp/denied/{approval_id}"))?
+        .is_some()
+    {
+        return Ok(super::agent_activity::refused(
+            "approval_already_decided",
+            approval_id,
+            Some("denied"),
+            None,
+        ));
+    }
+    if db
+        .load_actor_state::<LocalMcpApprovalRecord>(&format!("mcp/expired/{approval_id}"))?
+        .is_some()
+    {
+        return Ok(super::agent_activity::refused(
+            "approval_expired",
+            approval_id,
+            None,
+            Some("expired"),
+        ));
+    }
+    if let Some(stored) =
+        db.load_actor_state::<serde_json::Value>(&format!("directory/approval/{approval_id}"))?
+    {
+        match stored.get("status").and_then(serde_json::Value::as_str) {
+            Some("approved") => {
+                return Ok(super::agent_activity::refused(
+                    "approval_already_decided",
+                    approval_id,
+                    Some("approved"),
+                    None,
+                ));
+            }
+            Some("denied") => {
+                return Ok(super::agent_activity::refused(
+                    "approval_already_decided",
+                    approval_id,
+                    Some("denied"),
+                    None,
+                ));
+            }
+            Some("expired") => {
+                return Ok(super::agent_activity::refused(
+                    "approval_expired",
+                    approval_id,
+                    None,
+                    Some("expired"),
+                ));
+            }
+            _ => {}
+        }
+        if stored
+            .get("expires_at")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|exp| exp <= now_unix_timestamp())
+        {
+            return Ok(super::agent_activity::refused(
+                "approval_expired",
+                approval_id,
+                None,
+                Some("expired"),
+            ));
+        }
+    }
+    Ok(super::agent_activity::refused("approval_not_found", approval_id, None, None))
+}
+
 fn dispatch_grant_approve(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
@@ -341,10 +441,7 @@ fn dispatch_grant_approve(
         return Ok(local_bus_ok(result));
     }
     let account = local_bus_account_mut(state, account_id)?;
-    let approval = account
-        .mcp_pending_approvals
-        .remove(&body.approval_id)
-        .ok_or_else(|| SdkError::LocalBus(format!("approval not found: {}", body.approval_id)))?;
+    let approval = take_live_mcp_approval(account, &body.approval_id)?;
     let grant = mcp_local_grant_from_approval(account, approval.clone())?;
     let event_body = mcp_approval_granted_event_body(&approval, &grant);
     mcp_emit_lifecycle_event(
@@ -369,11 +466,12 @@ fn dispatch_grant_deny(
         return Ok(local_bus_ok(result));
     }
     let account = local_bus_account_mut(state, account_id)?;
-    let mut approval = account
-        .mcp_pending_approvals
-        .remove(&body.approval_id)
-        .ok_or_else(|| SdkError::LocalBus(format!("approval not found: {}", body.approval_id)))?;
+    let mut approval = take_live_mcp_approval(account, &body.approval_id)?;
     "denied".clone_into(&mut approval.status);
+    account
+        .client
+        .account_db()?
+        .persist_actor_state(&format!("mcp/denied/{}", approval.approval_id), &approval)?;
     let event_body = mcp_approval_denied_event_body(&approval);
     mcp_emit_lifecycle_event(
         request,

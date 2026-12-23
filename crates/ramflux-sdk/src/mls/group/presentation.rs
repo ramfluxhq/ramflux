@@ -379,7 +379,7 @@ impl GroupEngine<'_> {
         }
         parts.store.write("rf/lg/requests-polled-at", &group.group_id, &now_ms)?;
         let rows = tokio::time::timeout(
-            std::time::Duration::from_secs(90),
+            std::time::Duration::from_secs(10),
             super::admin::requests(parts, &group.group_id, now_ms),
         )
         .await

@@ -453,10 +453,14 @@ impl Store {
             row.warnings.retain(|warning| {
                 !matches!(
                     warning.code.as_str(),
-                    "host_ip_visible" | "admission_needs_online" | "host_unusual"
+                    "host_ip_visible"
+                        | "admission_needs_online"
+                        | "host_unusual"
+                        | super::unconfirmed::WARNING_CODE
                 )
             });
             self.remove(super::presentation::HOST_UNUSUAL_AT, &row.group_id)?;
+            self.remove(super::unconfirmed::REFUSALS_LABEL, &row.group_id)?;
         }
         if let Some(fresh) = self.group(&row.group_id)? {
             if fresh.dissolved_seq.is_some() && row.dissolved_seq != fresh.dissolved_seq {

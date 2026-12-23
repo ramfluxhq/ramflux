@@ -25,9 +25,21 @@ impl RamfluxClient {
         let packet = db
             .load_actor_state::<Packet>(&key("approval_in", id))?
             .or(db.load_actor_state::<Packet>(&key("approval_decision_in", id))?)
-            .ok_or_else(|| invalid("task approval not found"))?;
+            .ok_or_else(|| {
+                crate::bus::dispatch::agent_activity::refused(
+                    "approval_not_found",
+                    scoped,
+                    None,
+                    None,
+                )
+            })?;
         if packet.deadline() <= crate::time::now_unix_timestamp() {
-            return Err(invalid("task approval expired"));
+            return Err(crate::bus::dispatch::agent_activity::refused(
+                "approval_expired",
+                scoped,
+                None,
+                Some("expired"),
+            ));
         }
         let request = packet.request().clone();
         let device = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;

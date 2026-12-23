@@ -92,6 +92,10 @@ pub(super) enum PrivateCommand {
     },
     /// Drop the card sessions of bus connections that closed. Fire and forget.
     CardSweep,
+    /// Queue media metadata hints discovered during a read-only `group.history` page read.
+    GroupMediaPageHint {
+        body: serde_json::Value,
+    },
     /// Best-effort `route.delete` for every joined group before the account is erased.
     DropGroupRoutes {
         reply: oneshot::Sender<Result<(), SdkError>>,
@@ -656,12 +660,15 @@ impl AccountActor {
             None
         };
         if let Some(readers) = readers {
-            return Ok(ActorResponse {
-                body: readers.request(command.request).await?,
-                events: Vec::new(),
-                nodes: None,
-                owner_copy: None,
-            });
+            let history_hint_body =
+                (command.request.method == "group.history").then(|| command.request.body.clone());
+            let body = readers.request(command.request).await?;
+            if let Some(req_body) = history_hint_body
+                && group_history_needs_media_hint(&body)
+            {
+                let _ = self.send_private(PrivateCommand::GroupMediaPageHint { body: req_body });
+            }
+            return Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None });
         }
         let (sender, receiver) = oneshot::channel();
         let method = super::method_table::classify(&command.request.method);
@@ -715,6 +722,18 @@ impl AccountActor {
             .command_waiting
             .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| queued.checked_sub(1));
     }
+}
+
+fn group_history_needs_media_hint(body: &serde_json::Value) -> bool {
+    body.get("posts").and_then(serde_json::Value::as_array).is_some_and(|posts| {
+        posts.iter().any(|post| {
+            post.get("kind").and_then(serde_json::Value::as_str) == Some("attachment")
+                && post
+                    .get("attachments")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(Vec::is_empty)
+        })
+    })
 }
 
 fn stopped() -> SdkError {

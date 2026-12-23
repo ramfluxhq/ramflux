@@ -198,14 +198,26 @@ pub(crate) async fn poll_account(
     account: &mut LocalBusAccountState,
     notices: Vec<[u8; 32]>,
     foreground: bool,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<(), SdkError> {
-    Box::pin(super::pacing::background(poll_background(account, notices, foreground))).await
+    Box::pin(super::pacing::background(poll_background(
+        account,
+        notices,
+        foreground,
+        command_waiting,
+    )))
+    .await
+}
+
+fn interactive_waiting(command_waiting: Option<&std::sync::atomic::AtomicUsize>) -> bool {
+    command_waiting.is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
 }
 
 async fn poll_background(
     account: &mut LocalBusAccountState,
     notices: Vec<[u8; 32]>,
     foreground: bool,
+    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<(), SdkError> {
     if let Err(error) = super::revocation::require_not_revoked(&account.client) {
         let db = account.client.account_db()?;
@@ -218,20 +230,28 @@ async fn poll_background(
     let engine = GroupEngine::new(&account.client, runtime);
     let now = now_ms()?;
     engine.drain_owner_controls(now).await?;
-    if let Err(error) = engine.poll_device_exchanges(now).await {
+    if !interactive_waiting(command_waiting)
+        && let Err(error) = engine.poll_device_exchanges(now).await
+    {
         super::device_exchange::warn_failure(&error, 0, now);
     }
-    let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
+    let outcome =
+        Box::pin(engine.poll_cooperative(notices, foreground, now, command_waiting)).await;
     journal_events(&account.client, &engine.take_events())?;
     let media_due = std::mem::take(&mut *engine.media_due.borrow_mut());
     for group in media_due {
+        if interactive_waiting(command_waiting) {
+            break;
+        }
         if let Err(error) =
             crate::attachment_send::group_import::hydrate(account, &group, now_ms()?).await
         {
             tracing::debug!(%error, "group metadata fetch deferred");
         }
     }
-    if let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
+    if !interactive_waiting(command_waiting)
+        && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await
+    {
         tracing::debug!(%error, "group attachment cleanup deferred");
     }
     outcome
@@ -334,6 +354,7 @@ impl GroupEngine<'_> {
                         let _ = super::presentation::maybe_heal_host_unusual(
                             store, &mut group, now_ms, true,
                         )?;
+                        super::unconfirmed::clear(store, &mut group)?;
                         store.put_group_progress(&group)?;
                     }
                     ids.push(group_id);
@@ -346,9 +367,19 @@ impl GroupEngine<'_> {
 
     pub(crate) async fn poll(
         &self,
+        ids: Vec<[u8; 32]>,
+        foreground: bool,
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        self.poll_cooperative(ids, foreground, now_ms, None).await
+    }
+
+    pub(crate) async fn poll_cooperative(
+        &self,
         mut ids: Vec<[u8; 32]>,
         foreground: bool,
         now_ms: u64,
+        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         let caught_up_before = caught_up_groups(&store)?;
@@ -413,8 +444,13 @@ impl GroupEngine<'_> {
             caught_up = caught_up_before.len(),
             "group poll turn"
         );
-        self.apply_ids(&store, ids.clone(), &due, now_ms).await?;
-        self.poll_request_desks(&store, &ids, now_ms).await?;
+        self.apply_ids(&store, ids.clone(), &due, now_ms, command_waiting).await?;
+        if !interactive_waiting(command_waiting) {
+            self.poll_request_desks(&store, &ids, now_ms, command_waiting).await?;
+        }
+        if interactive_waiting(command_waiting) {
+            return Ok(());
+        }
         let caught_up_before: Vec<_> = caught_up_before
             .into_iter()
             .filter(|(id, _)| maintain.binary_search(id).is_ok())
@@ -429,8 +465,12 @@ impl GroupEngine<'_> {
         ids: Vec<[u8; 32]>,
         due: &[[u8; 32]],
         now_ms: u64,
+        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
     ) -> Result<(), SdkError> {
-        for id in ids {
+        for (idx, id) in ids.into_iter().enumerate() {
+            if idx > 0 && interactive_waiting(command_waiting) {
+                break;
+            }
             match self.apply(&id, now_ms).await {
                 Ok(events) => {
                     if due.binary_search(&id).is_ok() {
@@ -485,8 +525,12 @@ impl GroupEngine<'_> {
         store: &Store,
         ids: &[[u8; 32]],
         now_ms: u64,
+        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
     ) -> Result<(), SdkError> {
         for id in ids {
+            if interactive_waiting(command_waiting) {
+                break;
+            }
             let Some(group) = store.group(id)? else { continue };
             if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
@@ -584,4 +628,85 @@ fn caught_up_groups(store: &Store) -> Result<Vec<([u8; 32], u64)>, SdkError> {
         }
     }
     Ok(caught_up_before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mls::group::store::GroupRow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn admin_group(group_id: [u8; 32]) -> GroupRow {
+        GroupRow {
+            group_id,
+            name: "Cooperative Poll Group".to_owned(),
+            host_node_id: "127.0.0.1:9".to_owned(),
+            approval: true,
+            created_at_ms: 1_700_000_000_000,
+            joined_at_ms: 1_700_000_000_000,
+            owner_seed: [1_u8; 32],
+            owner_p: [2_u8; 32],
+            authority_hash: group_id,
+            ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+            dissolved_seq: None,
+            join_pk: vec![3_u8; 32],
+            join_sk: [4_u8; 32],
+            mention_key: [5_u8; 32],
+            epoch: 1,
+            log_seq: 1,
+            applied_seq: 1,
+            te: 1,
+            floor_seq: 1,
+            leaf_count: 1,
+            own_leaf: 0,
+            admin: true,
+            read_log_seq: 1,
+            genesis: Vec::new(),
+            token_root_pk: [6_u8; 32],
+            warnings: Vec::new(),
+            open_per_day: 0,
+            open_spent: 0,
+            member: true,
+            removed: false,
+            last_commit_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_request_desks_yields_immediately_when_interactive_command_is_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::client::native_test_support::Fixture::with_device(
+            "group-cooperative-poll",
+            "local",
+        )
+        .await?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let gid = [91_u8; 32];
+        store.put_group(&admin_group(gid))?;
+        let now = 1_700_000_050_000_u64;
+
+        // Positive control: waiting interactive command (> 0) skips background request-desk RPC.
+        let waiting = AtomicUsize::new(1);
+        engine.poll_request_desks(&store, &[gid], now, Some(&waiting)).await?;
+        assert_eq!(
+            store.read::<u64>("rf/lg/requests-polled-at", &gid)?,
+            None,
+            "background request-desk poll must yield before starting RPC when interactive command waits"
+        );
+
+        // Negative control: when no interactive command waits (0), poll_request_desks enters poll_requests.
+        waiting.store(0, Ordering::Release);
+        engine.poll_request_desks(&store, &[gid], now, Some(&waiting)).await?;
+        assert_eq!(
+            store.read::<u64>("rf/lg/requests-polled-at", &gid)?,
+            Some(now),
+            "when idle, poll_request_desks must proceed to poll_requests"
+        );
+        drop(fixture);
+        Ok(())
+    }
 }

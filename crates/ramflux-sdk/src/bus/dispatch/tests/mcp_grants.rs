@@ -642,6 +642,7 @@ fn mcp_grant_signature_uses_stored_approval_expiry() {
 
 #[test]
 fn expired_mcp_grant_is_rejected_even_with_valid_signature() {
+    let _clock = crate::time::FixedClock::set(1_700_000_000);
     let (_temp, mut state) = test_state();
     install_tool(
         &mut state,
@@ -668,13 +669,13 @@ fn expired_mcp_grant_is_rejected_even_with_valid_signature() {
     .response_body["approval"]
         .clone();
     let approval_id = approval["approval_id"].as_str().expect("approval id").to_owned();
-    let expired_at = now_unix_timestamp().saturating_sub(1);
+    let short_expires_at = 1_700_000_010;
     let pending = account_mut(&mut state)
         .mcp_pending_approvals
         .get_mut(&approval_id)
         .expect("pending approval");
-    pending.expires_at = expired_at;
-    pending.details["expires_at"] = serde_json::json!(expired_at);
+    pending.expires_at = short_expires_at;
+    pending.details["expires_at"] = serde_json::json!(short_expires_at);
 
     let grant: LocalMcpGrantRecord = serde_json::from_value(
         dispatch_grant_bus_request(
@@ -682,13 +683,14 @@ fn expired_mcp_grant_is_rejected_even_with_valid_signature() {
             &mut state,
             &mut test_connection(2),
         )
-        .expect("approve expired grant")
+        .expect("approve short-lived grant before expiry")
         .response_body,
     )
-    .expect("expired grant record");
-    assert_eq!(grant.signing_body.expires_at, expired_at);
+    .expect("short-lived grant record");
+    assert_eq!(grant.signing_body.expires_at, short_expires_at);
     assert!(mcp_verify_grant_signature(&grant).is_ok());
 
+    crate::time::FixedClock::advance_to(short_expires_at + 1);
     let error = match dispatch_mcp_bus_request(
         &request(
             "mcp.tool.started",
@@ -1019,4 +1021,214 @@ fn mcp_grant_scope_is_covered_by_device_signature() {
 
     grant.signing_body.tool_scope = Some("thread_b".to_owned());
     assert!(mcp_verify_grant_signature(&grant).is_err());
+}
+
+#[tokio::test]
+async fn structured_approval_refusals_distinguish_expired_already_decided_and_not_found() {
+    let _clock = crate::time::FixedClock::set(1_700_000_000);
+    let (_temp, mut state) = test_state();
+    install_tool(
+        &mut state,
+        "srv",
+        "echo",
+        McpCapability::ReadConversation,
+        Some("thread_refusal"),
+        RiskLevel::Low,
+    );
+    let assert_refusal = |err: SdkError, expected: &str| match err {
+        SdkError::LocalBusRefused { code, body, .. } => {
+            assert_eq!(code, expected);
+            assert_eq!(body["reason_code"], serde_json::json!(expected));
+        }
+        other => panic!("expected LocalBusRefused({expected}), got {other:?}"),
+    };
+
+    // 1. Not found on unknown MCP approval id and unknown task_approval_* id.
+    let missing_err = dispatch_grant_bus_request(
+        &request("grant.approve", serde_json::json!({ "approval_id": "approval_nonexistent" })),
+        &mut state,
+        &mut test_connection(1),
+    )
+    .err()
+    .expect("unknown approval must fail");
+    assert_refusal(missing_err, "approval_not_found");
+
+    let missing_task_err = dispatch_grant_bus_request(
+        &request("grant.deny", serde_json::json!({ "approval_id": "task_approval_nonexistent" })),
+        &mut state,
+        &mut test_connection(2),
+    )
+    .err()
+    .expect("unknown task approval must fail");
+    assert_refusal(missing_task_err, "approval_not_found");
+
+    // 2. Already decided on second tap after approve and after deny.
+    let create_one = |state: &mut LocalBusDaemonState, arg: &str, conn: u64| -> String {
+        dispatch_mcp_bus_request(
+            &request(
+                "mcp.tool.started",
+                serde_json::json!({
+                    "server_id": "srv",
+                    "tool_name": "echo",
+                    "arguments": { "case": arg },
+                    "operation_origin": "ai_mcp",
+                }),
+            ),
+            state,
+            &mut test_connection(conn),
+        )
+        .expect("create approval")
+        .response_body["approval"]["approval_id"]
+            .as_str()
+            .expect("approval id")
+            .to_owned()
+    };
+
+    let approved_id = create_one(&mut state, "approve_twice", 3);
+    dispatch_grant_bus_request(
+        &request("grant.approve", serde_json::json!({ "approval_id": approved_id })),
+        &mut state,
+        &mut test_connection(4),
+    )
+    .expect("first approve succeeds");
+    let second_approve = dispatch_grant_bus_request(
+        &request("grant.approve", serde_json::json!({ "approval_id": approved_id })),
+        &mut state,
+        &mut test_connection(5),
+    )
+    .err()
+    .expect("second approve must report already decided");
+    assert_refusal(second_approve, "approval_already_decided");
+
+    // Remove the active grant so the next tool request creates a fresh pending approval.
+    account_mut(&mut state).mcp_grants.clear();
+    let denied_id = create_one(&mut state, "deny_twice", 6);
+    dispatch_grant_bus_request(
+        &request("grant.deny", serde_json::json!({ "approval_id": denied_id })),
+        &mut state,
+        &mut test_connection(7),
+    )
+    .expect("first deny succeeds");
+    let second_deny = dispatch_grant_bus_request(
+        &request("grant.approve", serde_json::json!({ "approval_id": denied_id })),
+        &mut state,
+        &mut test_connection(8),
+    )
+    .err()
+    .expect("approve after deny must report already decided");
+    assert_refusal(second_deny, "approval_already_decided");
+
+    // 3. Expired pending MCP approval returns approval_expired on both first and second tap.
+    let expired_id = create_one(&mut state, "expire_case", 9);
+    let pending_exp = account_mut(&mut state)
+        .mcp_pending_approvals
+        .get_mut(&expired_id)
+        .expect("pending approval")
+        .expires_at;
+    crate::time::FixedClock::advance_to(pending_exp);
+    let expired_err = dispatch_grant_bus_request(
+        &request("grant.approve", serde_json::json!({ "approval_id": expired_id })),
+        &mut state,
+        &mut test_connection(10),
+    )
+    .err()
+    .expect("expired approval must fail");
+    assert_refusal(expired_err, "approval_expired");
+    let expired_again = dispatch_grant_bus_request(
+        &request("grant.deny", serde_json::json!({ "approval_id": expired_id })),
+        &mut state,
+        &mut test_connection(11),
+    )
+    .err()
+    .expect("repeated tap on expired approval must remain approval_expired");
+    assert_refusal(expired_again, "approval_expired");
+
+    // 4. agent.approval.decide returns approval_not_found, approval_expired (on expired card),
+    // idempotent ok on same decision, and approval_already_decided on conflicting decision.
+    let agent_missing = super::agent_activity::dispatch(
+        &request(
+            "agent.approval.decide",
+            serde_json::json!({ "approval_id": "missing_card", "decision": "approved" }),
+        ),
+        &mut state,
+    )
+    .await
+    .err()
+    .expect("missing agent approval card must fail");
+    assert_refusal(agent_missing, "approval_not_found");
+
+    super::agent_activity::dispatch(
+        &request(
+            "agent.approval.publish",
+            serde_json::json!({
+                "approval_id": "expired_card",
+                "conversation_id": "conv_1",
+                "source": "prx",
+                "status": "pending",
+                "expires_at": "2023-11-14T22:13:19Z",
+                "tool": "shell_exec",
+                "preview": "Tool request expired."
+            }),
+        ),
+        &mut state,
+    )
+    .await
+    .expect("publish expired card");
+    let card_expired = super::agent_activity::dispatch(
+        &request(
+            "agent.approval.decide",
+            serde_json::json!({ "approval_id": "expired_card", "decision": "approved" }),
+        ),
+        &mut state,
+    )
+    .await
+    .err()
+    .expect("tapping expired card must return approval_expired");
+    assert_refusal(card_expired, "approval_expired");
+
+    super::agent_activity::dispatch(
+        &request(
+            "agent.approval.publish",
+            serde_json::json!({
+                "approval_id": "live_card",
+                "conversation_id": "conv_1",
+                "source": "prx",
+                "status": "pending",
+                "tool": "shell_exec",
+                "preview": "Run command"
+            }),
+        ),
+        &mut state,
+    )
+    .await
+    .expect("publish pending card");
+    super::agent_activity::dispatch(
+        &request(
+            "agent.approval.decide",
+            serde_json::json!({ "approval_id": "live_card", "decision": "denied" }),
+        ),
+        &mut state,
+    )
+    .await
+    .expect("first deny on live card succeeds");
+    super::agent_activity::dispatch(
+        &request(
+            "agent.approval.decide",
+            serde_json::json!({ "approval_id": "live_card", "decision": "denied" }),
+        ),
+        &mut state,
+    )
+    .await
+    .expect("same decision replay is idempotent");
+    let conflict = super::agent_activity::dispatch(
+        &request(
+            "agent.approval.decide",
+            serde_json::json!({ "approval_id": "live_card", "decision": "approved" }),
+        ),
+        &mut state,
+    )
+    .await
+    .err()
+    .expect("opposite decision on decided card must return approval_already_decided");
+    assert_refusal(conflict, "approval_already_decided");
 }

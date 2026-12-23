@@ -801,6 +801,7 @@ fn welcome_bootstrap(
         super::presentation::clear_warning(&mut group, "undecryptable");
         super::presentation::clear_warning(&mut group, "head_commit_rejected");
         let _ = super::presentation::clear_host_unusual(store, &mut group)?;
+        super::unconfirmed::clear(store, &mut group)?;
         store.put_group_progress(&group)?;
     }
     Ok((group, commit_seq, blob_ref, total, size))

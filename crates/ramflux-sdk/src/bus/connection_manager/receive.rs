@@ -379,6 +379,16 @@ async fn run_one_anchored(
         }
         Ok(Err(error)) => {
             tracing::debug!(%error, "receive pass deferred");
+            let cid = crate::diag::events::new_cid();
+            crate::diag::events::recv_pass_end(
+                &cid,
+                serde_json::json!({
+                    "outcome": "deferred",
+                    "generation": generation,
+                    "trigger": format!("{trigger:?}"),
+                    "error": error.to_string(),
+                }),
+            );
             #[cfg(test)]
             {
                 *handle
@@ -390,6 +400,15 @@ async fn run_one_anchored(
         }
         Err(_) => {
             tracing::debug!("receive pass deadline expired");
+            let cid = crate::diag::events::new_cid();
+            crate::diag::events::recv_pass_end(
+                &cid,
+                serde_json::json!({
+                    "outcome": "deadline_expired",
+                    "generation": generation,
+                    "trigger": format!("{trigger:?}"),
+                }),
+            );
             #[cfg(test)]
             {
                 *handle

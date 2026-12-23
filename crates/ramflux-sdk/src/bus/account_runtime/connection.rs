@@ -579,12 +579,23 @@ impl AccountRuntime {
         foreground: bool,
         reply: tokio::sync::oneshot::Sender<()>,
     ) -> bool {
+        let _ = self.service_waiting_commands().await;
         let current = self.groups.as_ref().is_some_and(|groups| groups.generation == generation)
             && !reply.is_closed();
+        if current && !self.ready_commands.is_empty() {
+            let _ = reply.send(());
+            return true;
+        }
+        let waiting = std::sync::Arc::clone(&self.command_waiting);
         if current
             && let Some(account) = self.state.accounts.get_mut(&self.id)
-            && let Err(error) =
-                Box::pin(crate::mls::group::poll_account(account, notices, foreground)).await
+            && let Err(error) = Box::pin(crate::mls::group::poll_account(
+                account,
+                notices,
+                foreground,
+                Some(&waiting),
+            ))
+            .await
         {
             tracing::debug!(%error, "group lifecycle deferred");
         }

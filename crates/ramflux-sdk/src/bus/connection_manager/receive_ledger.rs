@@ -101,6 +101,7 @@ pub(super) async fn catch_up_ledger(job: CatchUp<'_>) -> Result<LedgerCatchUp, S
     let mut paused = false;
     let mut pages = 0_u32;
     let mut applied = 0_usize;
+    let mut highest_fetched_end = cursor;
     let writer = Writer::new(work.clone(), generation);
     let probed_high_water = backpressure.resume_high_water(turn.cursor) > 0 && cursor > turn.cursor;
     if probed_high_water {
@@ -110,6 +111,14 @@ pub(super) async fn catch_up_ledger(job: CatchUp<'_>) -> Result<LedgerCatchUp, S
     } else {
         loop {
             let page = resume_one(handle, cursor, limit, call_timeout).await?;
+            if let Some(page_end) = page.entries.iter().map(|entry| entry.entry.inbox_seq).max()
+                && page_end > highest_fetched_end
+            {
+                if let Some(progress) = progress {
+                    progress.advanced(highest_fetched_end, page_end);
+                }
+                highest_fetched_end = page_end;
+            }
             pass.note_page(page.entries.len(), page.issued_inbox_seq);
             pages = pages.saturating_add(1);
             if catch_up_yields(pages) {
@@ -185,6 +194,7 @@ async fn drive_page(
 ) -> Result<(bool, bool, Box<crate::bus::contact_backpressure::Backpressure>, usize), SdkError> {
     let mut active = false;
     let mut paused = false;
+    let mut highest_staged_seq = turn.cursor;
     let records = page.entries.clone();
     loop {
         let before = turn.cursor;
@@ -218,9 +228,12 @@ async fn drive_page(
                 .await?;
                 active |= accepted;
                 backpressure = next_bp;
+                let stage_water = turn.cursor.max(sequence);
+                let prev_water = before.max(highest_staged_seq);
                 if let Some(progress) = progress {
-                    progress.advanced(before, turn.cursor);
+                    progress.advanced(prev_water, stage_water);
                 }
+                highest_staged_seq = highest_staged_seq.max(stage_water);
                 applied = applied.saturating_add(1);
                 if applied.is_multiple_of(ACK_FLUSH_COUNT) {
                     flush_acks(handle, work, generation, false, call_timeout).await?;

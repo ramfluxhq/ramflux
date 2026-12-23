@@ -165,6 +165,12 @@ impl AccountRuntime {
         super::super::media::apply(account, command)
     }
 
+    fn apply_media_page_hint(&self, body: &serde_json::Value) {
+        if let Some(account) = self.state.accounts.get(&self.id) {
+            let _ = super::super::dispatch::group::queue_media_page_hint(account, body);
+        }
+    }
+
     async fn apply_private(
         &mut self,
         backup: super::super::actor::PrivateCommand,
@@ -222,6 +228,9 @@ impl AccountRuntime {
             }
             super::super::actor::PrivateCommand::CardSweep => {
                 crate::client::surface::card_session::sweep_closed(&self.id);
+            }
+            super::super::actor::PrivateCommand::GroupMediaPageHint { body } => {
+                self.apply_media_page_hint(&body);
             }
             super::super::actor::PrivateCommand::DropGroupRoutes { reply } => {
                 let result = self.drop_group_routes_now().await;
@@ -287,6 +296,9 @@ impl AccountRuntime {
             #[cfg(feature = "c-abi")]
             Some(super::super::actor::PrivateCommand::LiveCallProbe { .. }) => "private_call_probe",
             Some(super::super::actor::PrivateCommand::CardSweep) => "private_card_sweep",
+            Some(super::super::actor::PrivateCommand::GroupMediaPageHint { .. }) => {
+                "private_group_media_hint"
+            }
             Some(super::super::actor::PrivateCommand::Media { .. }) => "private_media",
             Some(_) => "private_command",
             None => &command.request.method,

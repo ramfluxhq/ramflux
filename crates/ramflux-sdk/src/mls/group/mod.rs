@@ -400,22 +400,22 @@ impl<'a> GroupEngine<'a> {
         let mut group = commit::load_group(&store, group_id)?;
         ownership::require_active(&group)?;
         let known_log_seq = store.observed_log_seq(&group)?;
-        if log_seq > known_log_seq {
-            return Err(host::fail("bad_request", "read position exceeds group log"));
-        }
-        if log_seq > group.read_log_seq {
-            group.read_log_seq = log_seq;
+        let target_log_seq = log_seq.min(known_log_seq);
+        if target_log_seq > group.read_log_seq {
+            group.read_log_seq = target_log_seq;
             self.client.account_db()?.join_write(|| {
                 let previous: u64 = store.read(read_sync::POSITION, group_id)?.unwrap_or(0);
-                if log_seq > previous {
-                    store.write(read_sync::POSITION, group_id, &log_seq)?;
+                if target_log_seq > previous {
+                    store.write(read_sync::POSITION, group_id, &target_log_seq)?;
                 }
                 store.put_group_progress(&group)?;
-                read_sync::stage(self.client, group_id, log_seq)
+                read_sync::stage(self.client, group_id, target_log_seq)
             })?;
         }
-        let unread = known_log_seq.saturating_sub(group.read_log_seq);
-        Ok(events::read_event(&group.group_id, group.read_log_seq, unread, 0))
+        let parts =
+            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
+        let (unread, mentions) = json_out::unread_counts(self, &parts, &group)?;
+        Ok(events::read_event(&group.group_id, group.read_log_seq, unread, mentions))
     }
 
     pub(crate) fn pending_joins(&self) -> Result<Vec<PendingRow>, SdkError> {

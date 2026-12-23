@@ -810,15 +810,15 @@ impl State {
         self.cards.values().any(|card| {
             card.conversation == conversation
                 && card.message == message
-                && card
-                    .resolution
-                    .as_ref()
-                    .and_then(|resolution| resolution.error_code.as_deref())
-                    .is_some_and(|code| match code {
-                        "bridge_lost" => *failure == crate::EngineFailure::BridgeLost,
-                        "prx_restarted" => *failure == crate::EngineFailure::PrxRestarted,
-                        _ => *failure == crate::EngineFailure::Rejected,
-                    })
+                && card.resolution.as_ref().is_some_and(|resolution| {
+                    resolution.outcome == EngineApprovalOutcome::Expired
+                        && *failure == crate::EngineFailure::ApprovalTimeout
+                        || resolution.error_code.as_deref().is_some_and(|code| match code {
+                            "bridge_lost" => *failure == crate::EngineFailure::BridgeLost,
+                            "prx_restarted" => *failure == crate::EngineFailure::PrxRestarted,
+                            _ => *failure == crate::EngineFailure::Rejected,
+                        })
+                })
         })
     }
 
@@ -923,7 +923,7 @@ impl Request {
 }
 
 impl super::outbox::Journal {
-    pub(super) fn cancel_approval(&self, scope: (&str, &str, &str)) -> Result<()> {
+    pub(super) fn cancel_approval(&self, scope: (&str, &str, &str), now_ms: u64) -> Result<()> {
         self.update(|state| {
             let Some(pending) = state.approvals.pending.get(scope.2) else {
                 return Ok(());
@@ -932,15 +932,31 @@ impl super::outbox::Journal {
                 return Err(Error::Unauthorized);
             }
             let unannounced = !pending.announced;
+            let expired = pending.request.expired(now_ms);
             let turn = pending.request.turn_id.clone();
             state.cancel_one(&super::outbox::State::key(scope.0, &turn))?;
-            if unannounced && let Some(card) = state.approvals.cards.get_mut(scope.2) {
-                let resolution = card.resolution.get_or_insert_with(|| Resolution {
-                    outcome: EngineApprovalOutcome::Cancelled,
-                    reason: "cancelled".into(),
-                    error_code: Some("cancelled".into()),
-                    decided_at: crate::bus::now_ms().max(1),
-                    ready: true,
+            if (unannounced || expired)
+                && let Some(card) = state.approvals.cards.get_mut(scope.2)
+            {
+                let decided_at = now_ms.max(1);
+                let resolution = card.resolution.get_or_insert_with(|| {
+                    if expired {
+                        Resolution {
+                            outcome: EngineApprovalOutcome::Expired,
+                            reason: "deadline".into(),
+                            error_code: None,
+                            decided_at,
+                            ready: true,
+                        }
+                    } else {
+                        Resolution {
+                            outcome: EngineApprovalOutcome::Cancelled,
+                            reason: "cancelled".into(),
+                            error_code: Some("cancelled".into()),
+                            decided_at: crate::bus::now_ms().max(1),
+                            ready: true,
+                        }
+                    }
                 });
                 resolution.ready = true;
                 card.announced = true;
@@ -980,9 +996,38 @@ impl super::outbox::Journal {
             return Ok(());
         }
         self.update(|state| {
-            for pending in state.approvals.pending.values_mut() {
+            let mut expired_entries = Vec::new();
+            for (id, pending) in &mut state.approvals.pending {
                 if pending.waiting() && pending.request.expired(now_ms) {
                     pending.phase = Phase::Unavailable;
+                    expired_entries.push((
+                        id.clone(),
+                        pending.request.conversation_id.clone(),
+                        pending.request.turn_id.clone(),
+                        pending.reply_boundary,
+                        pending.announced,
+                    ));
+                }
+            }
+            for (id, conversation, turn_id, reply_boundary, announced) in expired_entries {
+                if let Some(turn) =
+                    state.turns.get_mut(&super::outbox::State::key(&conversation, &turn_id))
+                {
+                    turn.approval_failure(reply_boundary, crate::EngineFailure::ApprovalTimeout)?;
+                }
+                state.approvals.schedule_cancel(&conversation, &turn_id);
+                if let Some(card) = state.approvals.cards.get_mut(&id) {
+                    let resolution = card.resolution.get_or_insert_with(|| Resolution {
+                        outcome: EngineApprovalOutcome::Expired,
+                        reason: "deadline".into(),
+                        error_code: None,
+                        decided_at: now_ms.max(1),
+                        ready: true,
+                    });
+                    resolution.ready = true;
+                    if !announced {
+                        card.announced = true;
+                    }
                 }
             }
             Ok(())

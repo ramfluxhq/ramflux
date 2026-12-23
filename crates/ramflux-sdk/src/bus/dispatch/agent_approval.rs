@@ -234,7 +234,7 @@ pub(super) async fn decide_bound(
         receipt.as_ref().map(|row| if row.approved { "approved" } else { "denied" }).or(repeated);
     if stored.is_some_and(|old| old != decision) {
         return Err(super::agent_activity::refused(
-            "approval_decided",
+            "approval_already_decided",
             &binding.approval_id,
             stored,
             None,
@@ -249,19 +249,32 @@ pub(super) async fn decide_bound(
         ));
     }
     let native = binding.requester_id(client)?;
-    client.account_db()?.write_transaction(|| {
-        if decision == "approved" && receipt.is_none() {
-            super::notification_class::require_approved_proof(
-                client,
-                account,
-                &binding.approval_id,
-                &request.body,
-            )?;
-        }
-        // The native entry signs and admits the task decision, preserving its first signer.
-        client.decide_task_approval(&native, decision == "approved")?;
-        Ok::<_, SdkError>(())
-    })?;
+    client
+        .account_db()?
+        .write_transaction(|| {
+            if decision == "approved" && receipt.is_none() {
+                super::notification_class::require_approved_proof(
+                    client,
+                    account,
+                    &binding.approval_id,
+                    &request.body,
+                )?;
+            }
+            // The native entry signs and admits the task decision, preserving its first signer.
+            client.decide_task_approval(&native, decision == "approved")?;
+            Ok::<_, SdkError>(())
+        })
+        .map_err(|error| match error {
+            SdkError::TaskRefused { reason: crate::TaskRefusalCode::DecisionConsumed, .. } => {
+                super::agent_activity::refused(
+                    "approval_already_decided",
+                    &binding.approval_id,
+                    stored,
+                    None,
+                )
+            }
+            other => other,
+        })?;
     resolve_native(request, state, &binding, decision == "approved").await?;
     record["decision"] = json!(decision);
     record["source"] = json!("owner");

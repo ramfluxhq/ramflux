@@ -346,13 +346,14 @@ impl EngineProvider for BridgeEngine {
         message: &'a str,
         decision: &'a str,
         approved: bool,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> impl std::future::Future<Output = Result<()>> + 'a {
         let result = if approved {
             Err(Error::Unauthorized)
         } else {
-            self.journal()
-                .and_then(|journal| journal.cancel_approval((conversation, message, decision)))
+            self.journal().and_then(|journal| {
+                journal.cancel_approval((conversation, message, decision), now_ms)
+            })
         };
         std::future::ready(result)
     }

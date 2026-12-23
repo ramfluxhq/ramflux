@@ -188,19 +188,23 @@ async fn decide(
         client.account_db()?.load_actor_state::<Value>(&state_kind)?
     };
     let Some(existing) = existing else {
-        return Err(refused("approval_unknown", id, None, None));
+        return Err(refused("approval_not_found", id, None, None));
     };
-    // A stored decision wins over the expiry clock. The other device then sees `approval_decided`.
+    // A stored decision wins over the expiry clock. Another tap with a conflicting choice sees
+    // `approval_already_decided`, while a card closed by deadline expiry sees `approval_expired`.
     if existing.get("status").and_then(Value::as_str) == Some("decided") {
         let stored_decision = existing.get("decision").and_then(Value::as_str);
         if stored_decision == Some(decision) {
             return Ok(local_bus_ok(existing));
         }
+        if existing.get("outcome").and_then(Value::as_str) == Some("expired") {
+            return Err(refused("approval_expired", id, stored_decision, Some("expired")));
+        }
         return Err(refused(
-            "approval_decided",
+            "approval_already_decided",
             id,
             stored_decision,
-            existing.get("cause").and_then(Value::as_str),
+            existing.get("outcome").or_else(|| existing.get("cause")).and_then(Value::as_str),
         ));
     }
     if let Some(expires_at) = existing.get("expires_at").and_then(Value::as_str)
@@ -517,7 +521,7 @@ fn field_invalid(key: &str) -> SdkError {
     }
 }
 
-pub(super) fn refused(
+pub(crate) fn refused(
     code: &str,
     approval_id: &str,
     decision: Option<&str>,

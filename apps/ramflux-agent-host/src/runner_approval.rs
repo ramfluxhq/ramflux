@@ -324,22 +324,36 @@ impl<E: EngineProvider> AgentHost<E> {
             return Err(Error::State);
         }
         validate_task(&view, bridge, &self.state.principal_id)?;
-        if self.engine.signed_bridge_approvals()
-            && self.engine.approval_result((
+        let bridge_result = if self.engine.signed_bridge_approvals() {
+            self.engine.approval_result((
                 &bridge.conversation_id,
                 &bridge.message_id,
                 &bridge.decision_id,
-            ))? == Some(false)
-        {
-            return Ok(events);
-        }
-        if !self.engine.signed_bridge_approvals()
-            && bridge.phase != ApprovalPhase::Resuming
+            ))?
+        } else {
+            None
+        };
+        if bridge.phase != ApprovalPhase::Resuming
+            && bridge_result != Some(true)
             && bridge.deadline_ms.is_some_and(|deadline| now_ms >= deadline)
         {
             self.decline_bridge(bridge, now_ms).await?;
-            self.fail_approval(bus, bridge, &view, EngineFailure::ApprovalTimeout, &mut events)
-                .await?;
+            if self.engine.signed_bridge_approvals() {
+                self.publish_bridge_closure(bus, bridge, true, now_ms).await?;
+            }
+            if self.state.approvals.contains_key(&bridge.conversation_id) {
+                self.fail_approval(bus, bridge, &view, EngineFailure::ApprovalTimeout, &mut events)
+                    .await?;
+            } else {
+                events.push(EngineEvent::VisibleFailure {
+                    conversation_id: bridge.conversation_id.clone(),
+                    message_id: bridge.message_id.clone(),
+                    reason: EngineFailure::ApprovalTimeout,
+                });
+            }
+            return Ok(events);
+        }
+        if self.engine.signed_bridge_approvals() && bridge_result == Some(false) {
             return Ok(events);
         }
         if bridge.phase != ApprovalPhase::Resuming && terminal(&view) {
@@ -589,26 +603,56 @@ impl<E: EngineProvider> AgentHost<E> {
                 Ok(true)
             }
             Some(false) => {
-                let view = self.task_view(bus, &bridge).await?;
-                if view.is_null()
-                    || validate_task(&view, &bridge, &self.state.principal_id).is_err()
-                {
-                    self.state.approvals.remove(conversation);
-                    self.save_state()?;
-                } else {
-                    let reason = if bridge.deadline_ms.is_some_and(|deadline| now_ms >= deadline) {
-                        EngineFailure::ApprovalTimeout
+                let expired = bridge.deadline_ms.is_some_and(|deadline| now_ms >= deadline);
+                self.publish_bridge_closure(bus, &bridge, expired, now_ms).await?;
+                if self.state.approvals.contains_key(conversation) {
+                    let view = self.task_view(bus, &bridge).await?;
+                    if view.is_null()
+                        || validate_task(&view, &bridge, &self.state.principal_id).is_err()
+                    {
+                        self.state.approvals.remove(conversation);
+                        self.save_state()?;
                     } else {
-                        EngineFailure::ApprovalUnavailable
-                    };
-                    let mut notice = Vec::new();
-                    // The engine already owns the timeline outcome; retire only the RF task here.
-                    self.fail_approval(bus, &bridge, &view, reason, &mut notice).await?;
+                        let reason = if expired {
+                            EngineFailure::ApprovalTimeout
+                        } else {
+                            EngineFailure::ApprovalUnavailable
+                        };
+                        let mut notice = Vec::new();
+                        // The engine already owns the timeline outcome; retire only the RF task here.
+                        self.fail_approval(bus, &bridge, &view, reason, &mut notice).await?;
+                    }
                 }
                 Ok(false)
             }
             None => Ok(bridge.phase == ApprovalPhase::Resuming),
         }
+    }
+
+    async fn publish_bridge_closure(
+        &mut self,
+        bus: &mut impl AgentBus,
+        bridge: &ApprovalBridge,
+        expired: bool,
+        decided_at: u64,
+    ) -> Result<()> {
+        let (outcome, reason, error_code) = if expired {
+            (crate::EngineApprovalOutcome::Expired, "deadline", None)
+        } else {
+            (crate::EngineApprovalOutcome::Cancelled, "cancelled", Some("cancelled"))
+        };
+        let event = EngineEvent::ApprovalResolved {
+            conversation_id: bridge.conversation_id.clone(),
+            message_id: bridge.message_id.clone(),
+            decision_id: bridge.decision_id.clone(),
+            tool: bridge.pending_tool.clone(),
+            outcome,
+            reason: reason.to_owned(),
+            error_code: error_code.map(str::to_owned),
+            decided_at: decided_at.max(1),
+            decider: None,
+        };
+        self.apply_approval_outcome(bus, &event).await
     }
 
     pub(crate) async fn apply_approval_outcome(
@@ -1004,13 +1048,43 @@ mod tests {
     }
 
     impl TestBus {
+        fn apply_task_update(&mut self, body: Value) -> Result<Value> {
+            let blocked_by_needs_me = self.task["steps"].as_array().is_some_and(|old_steps| {
+                old_steps.iter().filter(|s| !s["needs_me"].is_null()).any(|old| {
+                    let Some(new) = body["steps"].as_array().and_then(|steps| {
+                        steps.iter().find(|candidate| candidate["id"] == old["id"])
+                    }) else {
+                        return true;
+                    };
+                    if new == old {
+                        return false;
+                    }
+                    !(body["state"] == "failed"
+                        && new["needs_me"].is_null()
+                        && (new["state"] == "failed" || new["state"] == "cancelled")
+                        && new["title"] == old["title"])
+                })
+            });
+            if self.task["state"] == "proposed" || blocked_by_needs_me {
+                return Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotPermitted));
+            }
+            let assignee = self.task["assignee"].clone();
+            let decisions = self.task["approval_decisions"].clone();
+            self.task = body;
+            self.task["assignee"] = assignee;
+            self.task["approval_decisions"] = decisions;
+            Ok(json!({"accepted":true}))
+        }
+
         fn respond(&mut self, method: &str, body: Value) -> Result<Value> {
             self.requests.push((method.into(), body.clone()));
             if self.refuse_method == Some(method) {
                 return Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotPermitted));
             }
             Ok(match method {
-                "mcp.server.add" => json!({"accepted":true}),
+                "mcp.server.add" | "agent.approval.publish" | "agent.progress" => {
+                    json!({"accepted":true})
+                }
                 "mcp.tool.started" if self.standing_grant => {
                     json!({"status":"ok","standing_approval_id":"standing"})
                 }
@@ -1040,23 +1114,7 @@ mod tests {
                     });
                     json!({"accepted":true})
                 }
-                "task.update" => {
-                    if self.task["state"] == "proposed"
-                        || self.task["steps"].as_array().is_some_and(|steps| {
-                            steps.iter().any(|step| !step["needs_me"].is_null())
-                        }) && self.task["steps"] != body["steps"]
-                    {
-                        return Err(Error::SurfaceRefused(
-                            ramflux_sdk::SurfaceRefusalCode::NotPermitted,
-                        ));
-                    }
-                    let assignee = self.task["assignee"].clone();
-                    let decisions = self.task["approval_decisions"].clone();
-                    self.task = body;
-                    self.task["assignee"] = assignee;
-                    self.task["approval_decisions"] = decisions;
-                    json!({"accepted":true})
-                }
+                "task.update" => self.apply_task_update(body)?,
                 "account.status" => {
                     json!({"principal_id":"agent-principal","client_mode":"headless_ai","local_device_authorized":true})
                 }
@@ -1064,7 +1122,7 @@ mod tests {
                     json!({"principal_id":"agent-principal","local_device_id":"agent-device","devices":[{"device_id":"agent-device"}]})
                 }
                 "identity.directory" => {
-                    json!({"identities":[{"principal_id":"agent-principal","is_self":true,"kind":"headless_ai"},{"principal_id":"human-principal","contact_identity_commitment":"human-commitment","devices":[{"device_id":"human-device","target_delivery_id":"human-target"}]}],"next_cursor":null})
+                    json!({"identities":[{"principal_id":"agent-principal","is_self":true,"kind":"headless_ai"},{"principal_id":"human-principal","kind":"human","contact_identity_commitment":"human-commitment","devices":[{"device_id":"human-device","target_delivery_id":"human-target"}]}],"next_cursor":null})
                 }
                 "conversation.directory" if self.removed => {
                     json!({"conversations":[],"next_cursor":null})
@@ -1078,9 +1136,13 @@ mod tests {
                 "message.read" => {
                     json!({"schema":ramflux_sdk::typed_read_model::READ_MODEL_SCHEMA,"snapshot_sequence":11,
                         "message":{"id":body["message_id"],"conversation_id":body["conversation_id"],
+                            "hlc_ms":90_u64,"revision":1_u64,
                             "is_own":false,"state":"content","kind":"message","text":"hello",
                             "author":{"account_anchor":"human-commitment","device_id":"human-device","device_epoch":1},
                             "content":{"message":{"text":"hello"}}}})
+                }
+                "attachment.limits" => {
+                    json!({"max_file_bytes":1_048_576_u64,"max_files":4_u64})
                 }
                 "message.receive" => json!({}),
                 "message.submit" => {
@@ -1322,10 +1384,9 @@ mod tests {
                 human_decision(&mut bus, false);
             }
             let events = host.drive_approvals(&mut bus, if timeout { 1000 } else { 4 }).await?;
-            assert_eq!(bus.task["state"], if timeout { "needs_me" } else { "failed" });
-            if timeout {
-                assert!(host.state.last_refusal.is_some());
-            }
+            assert_eq!(bus.task["state"], "failed");
+            assert!(bus.task["steps"][0]["needs_me"].is_null());
+            assert!(host.state.last_refusal.is_none());
             assert!(host.state.approvals.is_empty());
             assert!(
                 matches!(events.as_slice(), [EngineEvent::VisibleFailure {reason, ..}] if *reason == if timeout {EngineFailure::ApprovalTimeout} else {EngineFailure::ApprovalDeclined})
@@ -1743,6 +1804,228 @@ mod tests {
             .find(|(method, _)| method == "task.propose")
             .ok_or("missing task.propose")?;
         assert_eq!(propose.1["conversation_id"], json!(dm_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn signed_bridge_approval_closes_card_and_task_on_expiry_or_turn_failure()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        for expire_by_deadline in [true, false] {
+            let root = tempfile::tempdir()?;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+            let bridge_sock = root.path().join("bridge.sock");
+            let listener = UnixListener::bind(&bridge_sock)?;
+            std::fs::set_permissions(&bridge_sock, std::fs::Permissions::from_mode(0o600))?;
+            let bridge_cfg = crate::BridgeConfig {
+                sync: None,
+                socket: bridge_sock,
+                workspace_dir: root.path().join("prx-ws"),
+                authorization: crate::BridgeAuthorization::Supervised,
+            };
+            std::fs::create_dir(&bridge_cfg.workspace_dir)?;
+            let config = Config {
+                socket: root.path().join("rfd.sock"),
+                state_file: root.path().join("state.json"),
+                account_id: "agent".into(),
+                rules: Vec::new(),
+                engine: Some(crate::EngineConfig::Bridge { bridge: bridge_cfg.clone() }),
+                poll_interval_ms: 250,
+                max_pending_turns: 8,
+            };
+            let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await?;
+                let (reader, mut writer) = socket.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let hello_line = lines.next_line().await?.ok_or("missing hello")?;
+                let hello_msg: Value = serde_json::from_str(&hello_line)?;
+                writer
+                    .write_all(
+                        format!(
+                            "{}\n",
+                            json!({"jsonrpc":"2.0","id":hello_msg["id"],"result":{"ok":true,"prx_version":"fixture","effective_autonomy":"supervised","capabilities":["bridge_v1","bridge_multi_account_v1","bridge_reply_attachment_v1","bridge_attachment_verify_v1","bridge_named_agent_v1","bridge_object_ref_v1","bridge_approval_outcome_v1","bridge_agent_runtime_v1"]}})
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                let mut inbound_seen = false;
+                while !inbound_seen {
+                    let line = lines.next_line().await?.ok_or("missing inbound")?;
+                    let frame: Value = serde_json::from_str(&line)?;
+                    let method = frame.get("method").and_then(Value::as_str);
+                    if method == Some("inbound.message") {
+                        inbound_seen = true;
+                        writer
+                            .write_all(
+                                format!(
+                                    "{}\n",
+                                    json!({"jsonrpc":"2.0","id":frame["id"],"result":{"ok":true}})
+                                )
+                                .as_bytes(),
+                            )
+                            .await?;
+                    } else if frame.get("id").is_some() {
+                        writer
+                            .write_all(
+                                format!(
+                                    "{}\n",
+                                    json!({"jsonrpc":"2.0","id":frame["id"],"result":{"ok":true}})
+                                )
+                                .as_bytes(),
+                            )
+                            .await?;
+                    }
+                }
+                writer
+                    .write_all(
+                        format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc":"2.0",
+                                "id":"ask-1",
+                                "method":"approval.request",
+                                "params":{
+                                    "conversation_id":"conversation",
+                                    "turn_id":"m.msg-1",
+                                    "approval_id":"dec-bridge-1",
+                                    "tool_name":"filesystem.write",
+                                    "arguments_redacted":{"path":"out.txt"},
+                                    "args_hash":"0000000000000000000000000000000000000000000000000000000000000000",
+                                    "risk":"high",
+                                    "expires_at_ms":5_000_u64
+                                }
+                            })
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                let _ack = lines.next_line().await?.ok_or("missing ask ack")?;
+                let _ = asked_tx.send(());
+                let _ = release_rx.await;
+                if expire_by_deadline {
+                    let cancel_line = lines.next_line().await?.ok_or("missing turn.cancel")?;
+                    let cancel_msg: Value = serde_json::from_str(&cancel_line)?;
+                    assert_eq!(cancel_msg["method"], json!("turn.cancel"));
+                    writer
+                        .write_all(
+                            format!(
+                                "{}\n",
+                                json!({"jsonrpc":"2.0","id":cancel_msg["id"],"result":{"ok":true}})
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
+                } else {
+                    writer
+                        .write_all(
+                            format!(
+                                "{}\n",
+                                json!({
+                                    "jsonrpc":"2.0",
+                                    "id":"fail-1",
+                                    "method":"turn.status",
+                                    "params":{
+                                        "conversation_id":"conversation",
+                                        "turn_id":"m.msg-1",
+                                        "state":"failed",
+                                        "error":{"code":"tool_crash"}
+                                    }
+                                })
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
+                    let _fail_ack = lines.next_line().await?.ok_or("missing fail ack")?;
+                }
+                let _ = done_tx.send(());
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            });
+
+            let engine = crate::BridgeEngine::new(&bridge_cfg, "agent")?;
+            let mut host = AgentHost::new(config, engine)?;
+            host.state.principal_id = "agent-principal".into();
+            host.state.device_id = "agent-device".into();
+            host.engine.configure_authorization(&ramflux_protocol::message::AgentRecord {
+                lifecycle: "U".into(),
+                config: Some(ramflux_protocol::message::AgentConfigData {
+                    autonomy: "supervised".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })?;
+            let mut bus = TestBus::default();
+            host.apply(&mut bus, incoming("conversation", "msg-1", 1), 100).await?;
+            asked_rx.await?;
+            for _ in 0..20 {
+                host.poll(&mut bus, 200).await?;
+                if host.state.approvals.contains_key("conversation") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(host.state.approvals.contains_key("conversation"));
+            bus.task["version"] = json!(2);
+            bus.task["state"] = json!("running");
+            host.drive_approvals(&mut bus, 300).await?;
+
+            // Negative control: before deadline_ms (5_000) with no turn failure, card and task stay open.
+            host.poll(&mut bus, 4_999).await?;
+            assert_eq!(bus.task["state"], json!("needs_me"));
+            assert!(!bus.task["steps"][0]["needs_me"].is_null());
+            assert!(host.state.approvals["conversation"].phase == ApprovalPhase::AwaitingDecision);
+
+            let _ = release_tx.send(());
+            if expire_by_deadline {
+                host.poll(&mut bus, 5_000).await?;
+                done_rx.await?;
+            } else {
+                done_rx.await?;
+                for _ in 0..20 {
+                    host.poll(&mut bus, 1_000).await?;
+                    if host.state.approvals.is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            assert!(
+                host.state.approvals.is_empty(),
+                "bridge approval entry must clear on expiry/turn failure (expire={expire_by_deadline})"
+            );
+            assert_eq!(bus.task["state"], json!("failed"));
+            assert!(bus.task["steps"][0]["needs_me"].is_null());
+            let decided_publish = bus
+                .requests
+                .iter()
+                .rev()
+                .find(|(method, body)| {
+                    method == "agent.approval.publish" && body["status"] == "decided"
+                })
+                .map(|(_, body)| body)
+                .ok_or("missing decided agent.approval.publish")?;
+            assert_eq!(decided_publish["approval_id"], json!("dec-bridge-1"));
+            assert!(decided_publish["decider"].is_null());
+            if expire_by_deadline {
+                assert_eq!(decided_publish["outcome"], json!("expired"));
+                assert_eq!(decided_publish["reason"], json!("deadline"));
+                assert!(decided_publish["error_code"].is_null());
+            } else {
+                assert_eq!(decided_publish["outcome"], json!("cancelled"));
+                assert_eq!(decided_publish["error_code"], json!("tool_crash"));
+            }
+            host.engine.shutdown().await;
+            if let Err(err) = peer.await? {
+                return Err(err.to_string().into());
+            }
+        }
         Ok(())
     }
 }

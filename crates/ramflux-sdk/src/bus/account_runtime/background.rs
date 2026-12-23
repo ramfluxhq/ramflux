@@ -324,7 +324,7 @@ fn reject_private(private: PrivateCommand) {
         PrivateCommand::JournalBackup { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        PrivateCommand::CardSweep => {}
+        PrivateCommand::CardSweep | PrivateCommand::GroupMediaPageHint { .. } => {}
         PrivateCommand::DropGroupRoutes { reply } => {
             let _ = reply.send(Err(error));
         }

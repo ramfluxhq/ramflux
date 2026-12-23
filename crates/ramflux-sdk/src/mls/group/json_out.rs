@@ -708,7 +708,7 @@ impl GroupEngine<'_> {
         now_ms: u64,
     ) -> Result<Value, SdkError> {
         Box::pin(self.poll(group_id.into_iter().collect(), group_id.is_none(), now_ms)).await?;
-        let store = self.store_handle()?;
+        open_parts!(self, store, parts);
         let ids = group_id.map_or_else(|| store.index_ids(), |id| Ok(vec![id]))?;
         let mut groups = Vec::new();
         for id in ids {
@@ -723,8 +723,9 @@ impl GroupEngine<'_> {
             {
                 return Err(error);
             }
+            let (new_posts, _) = unread_counts(self, &parts, &group)?;
             groups.push(json!({ "group_id": b64(&id), "last_log_seq": group.log_seq,
-                "new_posts": group.log_seq.saturating_sub(group.read_log_seq),
+                "new_posts": new_posts,
                 "readiness": readiness_value(&store, &group, &roster, known_owner(&owner))? }));
         }
         Ok(json!({ "groups": groups }))
@@ -735,18 +736,13 @@ impl GroupEngine<'_> {
         group_id: &[u8; 32],
         log_seq: u64,
     ) -> Result<Value, SdkError> {
-        let _ = self.mark_read(group_id, log_seq)?;
-        open_parts!(self, store, parts);
-        let group = super::commit::load_group(&store, group_id)?;
-        let (unread, mentions) = unread_counts(self, &parts, &group)?;
-        self.push_events(vec![events::read_event(
-            &group.group_id,
-            group.read_log_seq,
-            unread,
-            mentions,
-        )]);
+        let event = self.mark_read(group_id, log_seq)?;
+        let read_log_seq = event.read_log_seq.unwrap_or(0);
+        let unread = event.unread.unwrap_or(0);
+        let mentions = event.unread_mentions.unwrap_or(0);
+        self.push_events(vec![event]);
         Ok(json!({
-            "read_log_seq": group.read_log_seq,
+            "read_log_seq": read_log_seq,
             "unread": unread,
             "unread_mentions": mentions,
         }))
@@ -1623,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_read_accepts_confirmed_sent_seq_before_catch_up_and_rejects_unconfirmed_seq()
+    fn mark_read_accepts_confirmed_sent_seq_before_catch_up_and_clamps_unconfirmed_seq()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture =
             crate::client::native_test_support::account::blocking("group-mark-read", "local")?;
@@ -1635,12 +1631,18 @@ mod tests {
         let group_id = [42_u8; 32];
         store.put_group(&seeded_group_row(group_id, 64, 64))?;
 
-        // Negative control 1: unconfirmed future log_seq > observed ceiling (64) is rejected.
-        let unconfirmed_err = engine
-            .mark_read_json(&group_id, 65)
-            .expect_err("test: unconfirmed future log_seq must fail before send");
-        assert!(matches!(unconfirmed_err, SdkError::Mls { code: "bad_request", .. }));
+        // Negative control 1: benign out-of-range log_seq > observed ceiling (64) clamps cleanly
+        // without error or pre-advancing read_sync::POSITION past 64.
+        let clamped_initial = engine.mark_read_json(&group_id, 65)?;
+        assert_eq!(
+            clamped_initial,
+            json!({ "read_log_seq": 64, "unread": 0, "unread_mentions": 0 })
+        );
         assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 64);
+        assert_eq!(
+            store.read::<u64>(super::super::read_sync::POSITION, &group_id)?.unwrap_or(0),
+            0
+        );
 
         // Negative control 2: a queued/pending local row (log_seq: None) must not inflate ceiling.
         let mut pending = post_by("account-x", true);
@@ -1648,10 +1650,8 @@ mod tests {
         pending.log_seq = None;
         pending.state = "pending".to_owned();
         store.put_history(&group_id, &[pending])?;
-        let pending_err = engine
-            .mark_read_json(&group_id, 65)
-            .expect_err("test: queued unconfirmed post must not authorize mark_read(65)");
-        assert!(matches!(pending_err, SdkError::Mls { code: "bad_request", .. }));
+        let clamped_pending = engine.mark_read_json(&group_id, 65)?;
+        assert_eq!(clamped_pending["read_log_seq"], json!(64));
         assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 64);
 
         // Positive proof: host-confirmed group.send row at log_seq=65 while group.log_seq is 64.
@@ -1659,6 +1659,7 @@ mod tests {
         sent.post_id = b64(&[65_u8; 16]);
         sent.log_seq = Some(65);
         sent.state = "sent".to_owned();
+        let _ = engine.take_events();
         store.put_history(&group_id, &[sent])?;
 
         let marked = engine.mark_read_json(&group_id, 65)?;
@@ -1673,17 +1674,38 @@ mod tests {
             Parts { mls: engine.runtime.mls(), store: &store, root: join::data_root(client)? };
         assert_eq!(catch_up_view(&parts, &current_row)?["state"], json!("idle"));
 
-        // Negative control 3: sent_log_seq + 1 (66) is still unconfirmed and must be rejected.
-        let beyond_sent = engine
-            .mark_read_json(&group_id, 66)
-            .expect_err("test: log_seq above confirmed sent ceiling must still fail");
-        assert!(matches!(beyond_sent, SdkError::Mls { code: "bad_request", .. }));
+        // Negative control 3: sent_log_seq + 10 (75) clamps to 65 and MUST NOT poison unread
+        // counts when a peer post subsequently arrives at log_seq = 66.
+        let clamped_beyond_sent = engine.mark_read_json(&group_id, 75)?;
+        assert_eq!(clamped_beyond_sent["read_log_seq"], json!(65));
         assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 65);
+        assert_eq!(
+            store.read::<u64>(super::super::read_sync::POSITION, &group_id)?,
+            Some(65),
+            "test: persisted POSITION must record clamped ceiling, never unclamped future seq"
+        );
+
+        let mut peer_post = post_by("peer-account", false);
+        peer_post.post_id = b64(&[66_u8; 16]);
+        peer_post.log_seq = Some(66);
+        peer_post.state = "sent".to_owned();
+        store.put_history(&group_id, &[peer_post])?;
+        let mut at_66 = store.group(&group_id)?.expect("test: row at 66");
+        at_66.log_seq = 66;
+        at_66.applied_seq = 66;
+        store.put_group_progress(&at_66)?;
+        let refreshed_66 = store.group(&group_id)?.expect("test: refreshed row at 66");
+        assert_eq!(refreshed_66.read_log_seq, 65);
+        assert_eq!(
+            unread_counts(&engine, &parts, &refreshed_66)?,
+            (1, 0),
+            "test: peer post arriving after clamped mark_read(75) must still count as unread"
+        );
 
         // Accepted op ceiling + remote read-through clamping until catch-up reaches 99.
         store.note_accepted(&group_id, 67, &sample_accepted_tombstone(group_id).encode())?;
         assert_eq!(engine.mark_read_json(&group_id, 67)?["read_log_seq"], json!(67));
-        assert!(engine.mark_read_json(&group_id, 68).is_err());
+        assert_eq!(engine.mark_read_json(&group_id, 68)?["read_log_seq"], json!(67));
         store.write(super::super::read_sync::POSITION, &group_id, &99_u64)?;
         store.put_group_progress(&store.group(&group_id)?.expect("test: group row"))?;
         assert_eq!(store.group(&group_id)?.expect("test: clamped row").read_log_seq, 67);
@@ -1692,6 +1714,58 @@ mod tests {
         caught_up.applied_seq = 99;
         store.put_group_progress(&caught_up)?;
         assert_eq!(store.group(&group_id)?.expect("test: caught-up row").read_log_seq, 99);
+        drop(fixture);
+        Ok(())
+    }
+
+    #[test]
+    fn unread_counts_and_mark_read_event_ignore_non_post_log_entries_and_own_or_deleted_posts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture =
+            crate::client::native_test_support::account::blocking("group-unread-posts", "local")?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [44_u8; 32];
+        let row = seeded_group_row(group_id, 25, 10);
+        let mine_p = b64(&display::our_p(&row.owner_seed));
+        store.put_group(&row)?;
+
+        // Sequences 11..=25 span 15 log entries, mostly Roll/State/Commit/Admin entries plus
+        // one deleted post (14) and one own post (16), and only 2 visible peer posts (12, 18).
+        let mut peer_plain = post_by("peer-a", false);
+        peer_plain.post_id = b64(&[12_u8; 16]);
+        peer_plain.log_seq = Some(12);
+
+        let mut peer_deleted = post_by("peer-a", false);
+        peer_deleted.post_id = b64(&[14_u8; 16]);
+        peer_deleted.log_seq = Some(14);
+        peer_deleted.state = "deleted".to_owned();
+
+        let mut own = post_by("local-self", true);
+        own.post_id = b64(&[16_u8; 16]);
+        own.log_seq = Some(16);
+
+        let mut peer_mention = post_by("peer-b", false);
+        peer_mention.post_id = b64(&[18_u8; 16]);
+        peer_mention.log_seq = Some(18);
+        peer_mention.mentions = vec![mine_p];
+
+        store.put_history(&group_id, &[peer_plain, peer_deleted, own, peer_mention])?;
+
+        // Negative control: log_seq - read_log_seq is 15, but unread visible peer posts are 2.
+        let event_at_10 = engine.mark_read(&group_id, 10)?;
+        assert_eq!(event_at_10.read_log_seq, Some(10));
+        assert_eq!(event_at_10.unread, Some(2));
+        assert_eq!(event_at_10.unread_mentions, Some(1));
+
+        let marked_12 = engine.mark_read_json(&group_id, 12)?;
+        assert_eq!(marked_12, json!({ "read_log_seq": 12, "unread": 1, "unread_mentions": 1 }));
+
+        let clamped_all = engine.mark_read_json(&group_id, 500)?;
+        assert_eq!(clamped_all, json!({ "read_log_seq": 25, "unread": 0, "unread_mentions": 0 }));
         drop(fixture);
         Ok(())
     }

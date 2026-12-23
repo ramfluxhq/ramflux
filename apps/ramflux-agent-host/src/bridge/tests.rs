@@ -1727,7 +1727,7 @@ fn cancelling_unannounced_approval_suppresses_spurious_resolved_event() -> TestR
     let (_dir, initial_store) = store()?;
     let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let journal = setup_group_approval_journal(initial_store, group_id, "dec_prevent_1")?;
-    journal.cancel_approval((group_id, "post1", "dec_prevent_1"))?;
+    journal.cancel_approval((group_id, "post1", "dec_prevent_1"), 1_000)?;
     journal.update(|state| {
         state.approvals.terminal(group_id, "m.post1", "cancelled")?;
         state.approvals.release_outcomes();
