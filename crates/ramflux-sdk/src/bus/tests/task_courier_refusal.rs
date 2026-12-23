@@ -502,12 +502,12 @@ async fn timed_out(
     key: &str,
 ) -> Case {
     let guard = tokio::time::Instant::now() + Duration::from_secs(15);
-    while gateway.lock().unwrap().attempts.is_empty() {
+    while gateway.lock().unwrap().task_attempts() == 0 {
         assert!(tokio::time::Instant::now() < guard, "the stalled write never reached the gateway");
         tokio::task::yield_now().await;
     }
     gateway.lock().unwrap().stall_submit = false;
-    while gateway.lock().unwrap().attempts.len() < 2 {
+    while gateway.lock().unwrap().task_attempts() < 2 {
         assert!(tokio::time::Instant::now() < guard, "the row was never selected and resent");
         let items = run.step().await?;
         assert!(items.iter().all(|item| item.0 == key && item.1 == 0), "{items:?}");
@@ -698,6 +698,7 @@ async fn task_delivery_rows() -> Case {
     for nack in [CONFLICT, "capacity_retry_after"] {
         let mut fixture = Box::pin(Fixture::new("courier-refusal-s4")).await?;
         let first = carrier(&fixture.source, "healthy", "healthy-task")?;
+        separate_own_copies(&fixture.gateway, &fixture.source)?;
         fixture.gateway.lock().map_err(|_| "gateway")?.nack_submit = Some(nack.to_owned());
         let result = crate::bus::dispatch::task_transport::send(&mut fixture.source, &first).await;
         assert!(
@@ -716,15 +717,16 @@ async fn task_delivery_rows() -> Case {
             Ok(())
         };
         expect_failed(fixture.source.client.account_db()?)?;
-        assert_eq!(fixture.gateway.lock().map_err(|_| "gateway")?.attempts.len(), 1, "{nack}");
+        assert_eq!(fixture.gateway.lock().map_err(|_| "gateway")?.task_attempts(), 1, "{nack}");
         reopen(&mut fixture.source)?;
+        separate_own_copies(&fixture.gateway, &fixture.source)?;
         expect_failed(fixture.source.client.account_db()?)?;
         fixture.gateway.lock().map_err(|_| "gateway")?.nack_submit = None;
         let root = fixture.root.clone();
         let account =
             with_actor(fixture.source, &root, |_| {}, async |run| run.idle(3).await).await?;
         expect_failed(account.client.account_db()?)?;
-        assert_eq!(fixture.gateway.lock().map_err(|_| "gateway")?.attempts.len(), 1, "{nack}");
+        assert_eq!(fixture.gateway.lock().map_err(|_| "gateway")?.task_attempts(), 1, "{nack}");
         std::fs::remove_dir_all(&root)?;
     }
     Ok(())
