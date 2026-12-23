@@ -139,6 +139,21 @@ impl StoredRouterWalPayload {
             _ => false,
         }
     }
+
+    fn validate_persisted_format(&self) -> Result<(), NodeCoreError> {
+        match self {
+            Self::Incarnated { payload, .. } | Self::SenderAssigned { payload } => {
+                payload.validate_persisted_format()
+            }
+            Self::Submission { .. } => {
+                Err(NodeCoreError::UnsupportedPersistedFormat("router WAL acceptance time"))
+            }
+            Self::SubmissionAccepted { replay_key, .. }
+            | Self::SubmissionClassified { replay_key, .. } => {
+                crate::replay_guard::key_format::require_current_key(replay_key)
+            }
+        }
+    }
 }
 
 impl TryFrom<&RouterWalPayload> for StoredRouterWalPayload {
@@ -345,7 +360,6 @@ pub struct RouterWalSubmissionRecord {
     pub accepted_at: Option<i64>,
     pub local_delivery: Option<RouterWalLocalDelivery>,
     pub location: RouterWalRecordLocation,
-    sender_assigned: bool,
 }
 
 impl RouterWalSubmissionRecord {
@@ -361,12 +375,44 @@ impl RouterWalSubmissionRecord {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RouterWalDiskLocation {
+    shard_id: Option<usize>,
+    location: RouterWalRecordLocation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RouterWalEntryMeta {
+    inbox_seq: u64,
+    target_delivery_id: String,
+    retain_until: i64,
+}
+
+#[derive(Clone, Debug)]
+struct RouterWalIndexedSubmission {
+    replay_key: String,
+    replay_expires_at: i64,
+    entry_meta: Option<RouterWalEntryMeta>,
+    accepted_at: Option<i64>,
+    local_delivery: Option<RouterWalLocalDelivery>,
+    disk_location: RouterWalDiskLocation,
+    sender_assignment: Option<crate::router_store::sender_retry::SenderAssignment>,
+}
+
+impl RouterWalIndexedSubmission {
+    #[must_use]
+    fn retain_until(&self) -> i64 {
+        self.entry_meta.as_ref().map_or(self.replay_expires_at, |meta| meta.retain_until)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RouterWalState {
     #[cfg(test)]
     ack_pause: Arc<Mutex<Option<acknowledgement_test::Pause>>>,
-    submissions_by_replay_key: BTreeMap<String, RouterWalSubmissionRecord>,
+    submissions_by_replay_key: BTreeMap<String, RouterWalIndexedSubmission>,
     submissions_by_target: BTreeMap<String, BTreeMap<u64, BTreeSet<String>>>,
+    segment_record_counts: BTreeMap<(Option<usize>, u64), usize>,
     local_delivery_by_sender_envelope:
         HashMap<String, HashMap<(String, String), RouterWalLocalDeliveryIndex>>,
     /// Highest sequence ever logged per mailbox, including records that later expired.
@@ -386,12 +432,25 @@ struct RouterWalLocalDeliveryIndex {
 }
 
 impl RouterWalState {
+    #[cfg(test)]
     fn apply(&mut self, payload: RouterWalPayload, location: RouterWalRecordLocation) {
-        self.apply_with_sender_assignment(payload, location, true);
+        self.apply_in_shard(payload, None, location, true);
     }
+
+    #[cfg(test)]
     fn apply_with_sender_assignment(
         &mut self,
         payload: RouterWalPayload,
+        location: RouterWalRecordLocation,
+        sender_assigned: bool,
+    ) {
+        self.apply_in_shard(payload, None, location, sender_assigned);
+    }
+
+    fn apply_in_shard(
+        &mut self,
+        payload: RouterWalPayload,
+        shard_id: Option<usize>,
         location: RouterWalRecordLocation,
         sender_assigned: bool,
     ) {
@@ -403,19 +462,47 @@ impl RouterWalState {
                 accepted_at,
                 local_delivery,
             } => {
+                let mut entry_meta = None;
+                let mut sender_assignment = None;
                 if let Some(entry) = entry.as_ref() {
                     let issued =
                         self.issued_by_target.entry(entry.target_delivery_id.clone()).or_default();
                     *issued = (*issued).max(entry.inbox_seq);
+                    let retain_until = accepted_at.map_or(i64::MIN, |accepted_at| {
+                        crate::inbox_retain_until(&entry.envelope, accepted_at)
+                    });
+                    if local_delivery.is_some() && sender_assigned {
+                        sender_assignment = self
+                            .incarnations
+                            .get(&entry.target_delivery_id)
+                            .map(|id| {
+                                crate::router_store::sender_retry::SenderAssignment::new(
+                                    entry,
+                                    id.clone(),
+                                    retain_until,
+                                )
+                            })
+                            .transpose()
+                            .unwrap_or_else(|_| {
+                                crate::fatal_durability::fence(false);
+                                None
+                            });
+                    }
+                    entry_meta = Some(RouterWalEntryMeta {
+                        inbox_seq: entry.inbox_seq,
+                        target_delivery_id: entry.target_delivery_id.clone(),
+                        retain_until,
+                    });
                 }
-                let record = RouterWalSubmissionRecord {
+                drop(entry);
+                let record = RouterWalIndexedSubmission {
                     replay_key: replay_key.clone(),
                     replay_expires_at,
-                    entry: entry.map(|entry| *entry),
+                    entry_meta,
                     accepted_at,
                     local_delivery,
-                    location,
-                    sender_assigned,
+                    disk_location: RouterWalDiskLocation { shard_id, location },
+                    sender_assignment,
                 };
                 if let Some(previous) = self.submissions_by_replay_key.remove(&replay_key) {
                     self.unindex(&previous);
@@ -426,16 +513,19 @@ impl RouterWalState {
         }
     }
 
-    fn index(&mut self, record: &RouterWalSubmissionRecord) {
+    fn index(&mut self, record: &RouterWalIndexedSubmission) {
+        let segment_key = (record.disk_location.shard_id, record.disk_location.location.segment_id);
+        let segment_count = self.segment_record_counts.entry(segment_key).or_default();
+        *segment_count = segment_count.saturating_add(1);
         self.replay_due.insert((record.replay_expires_at, record.replay_key.clone()));
-        if let Some(entry) = &record.entry {
+        if let Some(entry) = &record.entry_meta {
             self.submissions_by_target
                 .entry(entry.target_delivery_id.clone())
                 .or_default()
                 .entry(entry.inbox_seq)
                 .or_default()
                 .insert(record.replay_key.clone());
-            self.entry_due.insert((record.retain_until(), record.replay_key.clone()));
+            self.entry_due.insert((entry.retain_until, record.replay_key.clone()));
         }
         if let Some(delivery) = &record.local_delivery {
             self.local_delivery_by_sender_envelope
@@ -447,34 +537,24 @@ impl RouterWalState {
                         replay_key: record.replay_key.clone(),
                         target_delivery_id: delivery.target_delivery_id.clone(),
                         replay_expires_at: record.replay_expires_at,
-                        assignment: record
-                            .entry
-                            .as_ref()
-                            .filter(|_| record.sender_assigned)
-                            .and_then(|entry| {
-                                self.incarnations.get(&entry.target_delivery_id).map(|id| {
-                                    crate::router_store::sender_retry::SenderAssignment::new(
-                                        entry,
-                                        id.clone(),
-                                        record.retain_until(),
-                                    )
-                                })
-                            })
-                            .transpose()
-                            .unwrap_or_else(|_| {
-                                crate::fatal_durability::fence(false);
-                                None
-                            }),
+                        assignment: record.sender_assignment.clone(),
                     },
                 );
         }
     }
 
-    fn unindex(&mut self, record: &RouterWalSubmissionRecord) {
+    fn unindex(&mut self, record: &RouterWalIndexedSubmission) {
+        let segment_key = (record.disk_location.shard_id, record.disk_location.location.segment_id);
+        if let Some(segment_count) = self.segment_record_counts.get_mut(&segment_key) {
+            *segment_count = segment_count.saturating_sub(1);
+            if *segment_count == 0 {
+                self.segment_record_counts.remove(&segment_key);
+            }
+        }
         self.replay_due.remove(&(record.replay_expires_at, record.replay_key.clone()));
-        if let Some(entry) = &record.entry {
+        if let Some(entry) = &record.entry_meta {
             self.unindex_target(entry, &record.replay_key);
-            self.entry_due.remove(&(record.retain_until(), record.replay_key.clone()));
+            self.entry_due.remove(&(entry.retain_until, record.replay_key.clone()));
         }
         if let Some(delivery) = &record.local_delivery {
             let remove_sender = if let Some(by_envelope) =
@@ -499,7 +579,7 @@ impl RouterWalState {
         }
     }
 
-    fn unindex_target(&mut self, entry: &InboxEntry, key: &str) {
+    fn unindex_target(&mut self, entry: &RouterWalEntryMeta, key: &str) {
         if let Some(sequences) = self.submissions_by_target.get_mut(&entry.target_delivery_id) {
             if let Some(keys) = sequences.get_mut(&entry.inbox_seq) {
                 keys.remove(key);
@@ -526,12 +606,11 @@ impl RouterWalState {
             }
         }
         for key in keys {
-            if let Some(record) = self.submissions_by_replay_key.get_mut(&key) {
-                let deadline = record.retain_until();
-                if let Some(entry) = record.entry.take() {
-                    self.entry_due.remove(&(deadline, key.clone()));
-                    self.unindex_target(&entry, &key);
-                }
+            if let Some(record) = self.submissions_by_replay_key.get_mut(&key)
+                && let Some(entry) = record.entry_meta.take()
+            {
+                self.entry_due.remove(&(entry.retain_until, key.clone()));
+                self.unindex_target(&entry, &key);
             }
         }
     }
@@ -555,7 +634,7 @@ impl RouterWalState {
             }
             self.entry_due.pop_first();
             if let Some(record) = self.submissions_by_replay_key.get_mut(&key)
-                && let Some(entry) = record.entry.take()
+                && let Some(entry) = record.entry_meta.take()
             {
                 self.unindex_target(&entry, &key);
                 removed += 1;
@@ -586,11 +665,16 @@ impl RouterWalState {
         self.replay_due.iter().take_while(|(expires_at, _)| *expires_at < now).count()
             + self.entry_due.iter().take_while(|(deadline, _)| *deadline <= now).count()
     }
+
+    fn has_segment_records(&self, shard_id: Option<usize>, segment_id: u64) -> bool {
+        self.segment_record_counts.get(&(shard_id, segment_id)).is_some_and(|count| *count > 0)
+    }
 }
 
 pub struct RouterWalStore {
     root: PathBuf,
     state: Arc<Mutex<RouterWalState>>,
+    segment_file_gate: std::sync::RwLock<()>,
     writer: RouterWalWriter,
     association: Option<Arc<identity::Association>>,
 }
@@ -638,7 +722,7 @@ impl RouterWalStore {
                 }
                 while let Ok(Some((stored, _))) = read_router_wal_record(&mut file) {
                     if let Err(error @ NodeCoreError::UnsupportedPersistedFormat(_)) =
-                        RouterWalPayload::try_from(stored)
+                        stored.validate_persisted_format()
                     {
                         return Err(error);
                     }
@@ -681,7 +765,13 @@ impl RouterWalStore {
             &state,
             pipeline,
         )?;
-        Ok(Self { root, state, writer, association: None })
+        Ok(Self {
+            root,
+            state,
+            segment_file_gate: std::sync::RwLock::new(()),
+            writer,
+            association: None,
+        })
     }
 
     /// # Errors
@@ -861,7 +951,7 @@ impl RouterWalStore {
                 state
                     .submissions_by_replay_key
                     .get(key)?
-                    .entry
+                    .entry_meta
                     .as_ref()
                     .map(|entry| entry.target_delivery_id.clone())
             })
@@ -912,9 +1002,14 @@ impl RouterWalStore {
         &self,
         target: &str,
     ) -> Result<(u64, Vec<RouterWalSubmissionRecord>), NodeCoreError> {
-        let state = self.state.lock().map_err(|error| NodeCoreError::Redb(error.to_string()))?;
-        let records =
-            state
+        let _file_gate = self
+            .segment_file_gate
+            .read()
+            .map_err(|error| NodeCoreError::Redb(error.to_string()))?;
+        let (issued, indexed) = {
+            let state =
+                self.state.lock().map_err(|error| NodeCoreError::Redb(error.to_string()))?;
+            let indexed = state
                 .submissions_by_target
                 .get(target)
                 .into_iter()
@@ -925,7 +1020,82 @@ impl RouterWalStore {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-        Ok((state.issued_by_target.get(target).copied().unwrap_or(0), records))
+            (state.issued_by_target.get(target).copied().unwrap_or(0), indexed)
+        };
+        let mut files = BTreeMap::new();
+        let records = indexed
+            .into_iter()
+            .map(|record| materialize_router_wal_submission(&self.root, &mut files, record))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((issued, records))
+    }
+
+    pub(crate) fn recover_live_submissions(
+        &self,
+        now_unix_seconds: i64,
+        incremental_cursors: &[crate::CursorAckState],
+        incremental_entries: &mut Vec<(InboxEntry, i64)>,
+        incremental_replay_tuples: &mut Vec<(String, i64)>,
+    ) -> Result<(), NodeCoreError> {
+        let _file_gate = self.segment_file_gate.read().map_err(identity::error)?;
+        let indexed = {
+            let state = self.state.lock().map_err(identity::error)?;
+            state
+                .submissions_by_replay_key
+                .values()
+                .filter(|record| record.replay_expires_at >= now_unix_seconds)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut seen_replay_keys = incremental_replay_tuples
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let cursors_by_target = incremental_cursors
+            .iter()
+            .map(|cursor| (cursor.target_delivery_id.as_str(), cursor))
+            .collect::<BTreeMap<_, _>>();
+        let mut seen_inbox_coords = incremental_entries
+            .iter()
+            .map(|(entry, _)| (entry.target_delivery_id.clone(), entry.inbox_seq))
+            .collect::<BTreeSet<_>>();
+        let mut files = BTreeMap::new();
+        for submission in indexed {
+            if submission.accepted_at.is_none()
+                || !crate::replay_guard::key_format::is_current_key(&submission.replay_key)
+            {
+                return Err(NodeCoreError::UnsupportedPersistedFormat("router WAL authority"));
+            }
+            if seen_replay_keys.insert(submission.replay_key.clone()) {
+                incremental_replay_tuples
+                    .push((submission.replay_key.clone(), submission.replay_expires_at));
+            }
+            let Some(meta) = submission.entry_meta else {
+                continue;
+            };
+            if meta.retain_until <= now_unix_seconds {
+                continue;
+            }
+            if cursors_by_target.get(meta.target_delivery_id.as_str()).is_some_and(|cursor| {
+                cursor.acked_inbox_seqs.contains(&meta.inbox_seq)
+                    || meta.inbox_seq <= cursor.settled_inbox_seq
+            }) {
+                continue;
+            }
+            let coord = (meta.target_delivery_id.clone(), meta.inbox_seq);
+            if seen_inbox_coords.contains(&coord) {
+                continue;
+            }
+            let entry = read_router_wal_entry_cached(
+                &self.root,
+                &mut files,
+                &submission.disk_location,
+                &meta,
+            )?;
+            seen_inbox_coords.insert(coord);
+            incremental_entries.push((entry, meta.retain_until));
+        }
+        Ok(())
     }
 
     /// Removes expired recovery records and closed segment files older than the full retention
@@ -945,13 +1115,24 @@ impl RouterWalStore {
         )
         .unwrap_or(u64::MAX)
         .saturating_add(ROUTER_WAL_RETIRE_MARGIN_SECONDS);
-        let roots = std::iter::once(self.root.clone())
-            .chain(router_wal_existing_shard_roots(&self.root)?.into_iter().map(|(_, path)| path));
-        for root in roots {
+        let roots = std::iter::once((None, self.root.clone())).chain(
+            router_wal_existing_shard_roots(&self.root)?
+                .into_iter()
+                .map(|(shard_id, path)| (Some(shard_id), path)),
+        );
+        for (shard_id, root) in roots {
             let mut ids = router_wal_segment_ids(&root)?;
             ids.sort_unstable();
             ids.pop();
             for id in ids {
+                let has_indexed_records = self
+                    .state
+                    .lock()
+                    .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?
+                    .has_segment_records(shard_id, id);
+                if has_indexed_records {
+                    continue;
+                }
                 let path = router_wal_segment_path(&root, id);
                 let expired = fs::metadata(&path)
                     .and_then(|metadata| metadata.modified())
@@ -964,8 +1145,27 @@ impl RouterWalStore {
                     {
                         continue;
                     }
-                    fs::remove_file(&path)
-                        .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?;
+                    let unlinked = {
+                        let _file_gate = self
+                            .segment_file_gate
+                            .write()
+                            .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?;
+                        let still_referenced = self
+                            .state
+                            .lock()
+                            .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?
+                            .has_segment_records(shard_id, id);
+                        if still_referenced {
+                            false
+                        } else {
+                            fs::remove_file(&path)
+                                .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?;
+                            true
+                        }
+                    };
+                    if !unlinked {
+                        continue;
+                    }
                     durability_io::sync_dir(&root).map_err(identity::error)?;
                     removed += 1;
                 }
@@ -976,17 +1176,32 @@ impl RouterWalStore {
 
     #[must_use]
     pub fn submissions(&self, now_unix_seconds: i64) -> Vec<RouterWalSubmissionRecord> {
-        self.state.lock().map_or_else(
-            |_| Vec::new(),
-            |state| {
-                state
-                    .submissions_by_replay_key
-                    .values()
-                    .filter(|record| record.replay_expires_at >= now_unix_seconds)
-                    .cloned()
-                    .collect()
-            },
-        )
+        let Ok(_file_gate) = self.segment_file_gate.read() else {
+            return Vec::new();
+        };
+        let Ok(indexed) = self.state.lock().map(|state| {
+            state
+                .submissions_by_replay_key
+                .values()
+                .filter(|record| record.replay_expires_at >= now_unix_seconds)
+                .cloned()
+                .collect::<Vec<_>>()
+        }) else {
+            return Vec::new();
+        };
+        let mut files = BTreeMap::new();
+        let mut records = Vec::with_capacity(indexed.len());
+        for record in indexed {
+            if let Ok(materialized) =
+                materialize_router_wal_submission(&self.root, &mut files, record)
+            {
+                records.push(materialized);
+            } else {
+                crate::fatal_durability::fence(false);
+                return Vec::new();
+            }
+        }
+        records
     }
 
     #[must_use]
@@ -1115,7 +1330,7 @@ impl RouterWalWriter {
                 let fsync_thread = thread::Builder::new()
                     .name(format!("ramflux-router-wal-fsync-{shard_id}"))
                     .spawn(move || {
-                        router_wal_fsync_loop(&fsync_receiver, &fsync_wal_state);
+                        router_wal_fsync_loop(Some(shard_id), &fsync_receiver, &fsync_wal_state);
                     })
                     .map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
                 let thread = thread::Builder::new()
@@ -1139,7 +1354,14 @@ impl RouterWalWriter {
                 let thread = thread::Builder::new()
                     .name(format!("ramflux-router-wal-writer-{shard_id}"))
                     .spawn(move || {
-                        router_wal_writer_loop(state, &receiver, &wal_state, batch_max, window);
+                        router_wal_writer_loop(
+                            Some(shard_id),
+                            state,
+                            &receiver,
+                            &wal_state,
+                            batch_max,
+                            window,
+                        );
                     })
                     .map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
                 shards.push(RouterWalWriterShard {
@@ -1472,6 +1694,7 @@ struct RouterWalFsyncGroup {
 }
 
 fn router_wal_writer_loop(
+    shard_id: Option<usize>,
     mut state: RouterWalWriterState,
     receiver: &mpsc::Receiver<RouterWalAppendRequest>,
     wal_state: &Arc<Mutex<RouterWalState>>,
@@ -1514,7 +1737,14 @@ fn router_wal_writer_loop(
         let payloads = batch.iter().map(|request| request.payload.clone()).collect::<Vec<_>>();
         match state.append_batch(&payloads) {
             Ok(locations) => {
-                router_wal_ack_success(batch, &payloads, locations, wal_state, &state.root);
+                router_wal_ack_success(
+                    shard_id,
+                    batch,
+                    &payloads,
+                    locations,
+                    wal_state,
+                    &state.root,
+                );
             }
             Err(error) => router_wal_ack_error(batch, &error),
         }
@@ -1592,6 +1822,7 @@ fn router_wal_pipeline_writer_loop(
 }
 
 fn router_wal_fsync_loop(
+    shard_id: Option<usize>,
     receiver: &mpsc::Receiver<RouterWalFsyncGroup>,
     wal_state: &Arc<Mutex<RouterWalState>>,
 ) {
@@ -1625,6 +1856,7 @@ fn router_wal_fsync_loop(
                 crate::record_router_wal_batch(record_count, sync_us);
                 for group in groups {
                     router_wal_ack_success(
+                        shard_id,
                         group.batch,
                         &group.payloads,
                         group.locations,
@@ -1645,6 +1877,7 @@ fn router_wal_fsync_loop(
 }
 
 fn router_wal_ack_success(
+    shard_id: Option<usize>,
     batch: Vec<RouterWalAppendRequest>,
     payloads: &[RouterWalPayload],
     locations: Vec<RouterWalRecordLocation>,
@@ -1664,7 +1897,7 @@ fn router_wal_ack_success(
         .map(|mut guard| {
             let _gate = crate::fatal_durability::publication().map_err(|e| e.to_string())?;
             for (payload, location) in payloads.iter().cloned().zip(locations.iter().cloned()) {
-                guard.apply(payload, location);
+                guard.apply_in_shard(payload, shard_id, location, true);
             }
             Ok::<_, String>(())
         })
@@ -1724,12 +1957,13 @@ fn recover_router_wal_at(
     anchors: &BTreeMap<String, u64>,
 ) -> Result<RouterWalRecovery, NodeCoreError> {
     let mut state = RouterWalState::default();
-    let _legacy = recover_router_wal_directory(root, &mut state, anchors.get("").copied())?;
+    let _legacy = recover_router_wal_directory(root, None, &mut state, anchors.get("").copied())?;
     let mut shards = BTreeMap::new();
     for (shard_id, shard_root) in router_wal_existing_shard_roots(root)? {
         let key = shard_root.strip_prefix(root).map_err(identity::error)?.to_string_lossy();
         let recovered = recover_router_wal_directory(
             &shard_root,
+            Some(shard_id),
             &mut state,
             anchors.get(key.as_ref()).copied(),
         )?;
@@ -1745,6 +1979,7 @@ fn recover_router_wal_at(
 
 fn recover_router_wal_directory(
     root: &Path,
+    shard_id: Option<usize>,
     state: &mut RouterWalState,
     anchor: Option<u64>,
 ) -> Result<RouterWalRecoveredShard, NodeCoreError> {
@@ -1757,8 +1992,13 @@ fn recover_router_wal_directory(
     let mut current_offset = 0_u64;
     let mut last_segment_id = None;
     for segment_id in segments {
-        let offset =
-            recover_router_wal_segment(root, segment_id, newest == Some(segment_id), state)?;
+        let offset = recover_router_wal_segment(
+            root,
+            shard_id,
+            segment_id,
+            newest == Some(segment_id),
+            state,
+        )?;
         current_offset = offset;
         last_segment_id = Some(segment_id);
     }
@@ -1767,6 +2007,7 @@ fn recover_router_wal_directory(
 
 fn recover_router_wal_segment(
     root: &Path,
+    shard_id: Option<usize>,
     segment_id: u64,
     newest: bool,
     state: &mut RouterWalState,
@@ -1780,6 +2021,7 @@ fn recover_router_wal_segment(
     // Only a newest header with no following bytes can be an empty crash residue.
     let size =
         file.metadata().map_err(|source| NodeCoreError::ItestJson(source.to_string()))?.len();
+    let mut header_repaired = false;
     if newest && size <= ROUTER_WAL_MAGIC.len() as u64 {
         let mut header = Vec::new();
         file.read_to_end(&mut header)
@@ -1791,6 +2033,7 @@ fn recover_router_wal_segment(
             durability_io::write_header(&mut file, &path, ROUTER_WAL_MAGIC)
                 .map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
             file.rewind().map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
+            header_repaired = true;
         }
     }
     identity::repair_empty_header(&mut file, &path, newest)
@@ -1806,13 +2049,75 @@ fn recover_router_wal_segment(
         let location = RouterWalRecordLocation { segment_id, offset: record_offset, len };
         let sender_assigned = stored.sender_assigned();
         let payload = identity::decode_payload(stored, state)?;
-        state.apply_with_sender_assignment(payload, location, sender_assigned);
+        state.apply_in_shard(payload, shard_id, location, sender_assigned);
     }
-    durability_io::set_len(&file, &path, offset)
-        .map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
+    if !header_repaired && (newest || offset != size) {
+        durability_io::set_len(&file, &path, offset)
+            .map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
+    }
     durability_io::sync_file(&file, &path)
         .map_err(|source| NodeCoreError::ItestJson(source.to_string()))?;
     Ok(offset)
+}
+
+fn materialize_router_wal_submission(
+    root: &Path,
+    files: &mut BTreeMap<(Option<usize>, u64), File>,
+    indexed: RouterWalIndexedSubmission,
+) -> Result<RouterWalSubmissionRecord, NodeCoreError> {
+    let entry = match &indexed.entry_meta {
+        Some(expected) => {
+            Some(read_router_wal_entry_cached(root, files, &indexed.disk_location, expected)?)
+        }
+        None => None,
+    };
+    Ok(RouterWalSubmissionRecord {
+        replay_key: indexed.replay_key,
+        replay_expires_at: indexed.replay_expires_at,
+        entry,
+        accepted_at: indexed.accepted_at,
+        local_delivery: indexed.local_delivery,
+        location: indexed.disk_location.location,
+    })
+}
+
+fn read_router_wal_entry_cached(
+    root: &Path,
+    files: &mut BTreeMap<(Option<usize>, u64), File>,
+    disk_location: &RouterWalDiskLocation,
+    expected: &RouterWalEntryMeta,
+) -> Result<InboxEntry, NodeCoreError> {
+    let key = (disk_location.shard_id, disk_location.location.segment_id);
+    let file = match files.entry(key) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            let directory = match disk_location.shard_id {
+                Some(shard_id) => router_wal_shard_root(root, shard_id),
+                None => root.to_path_buf(),
+            };
+            let path = router_wal_segment_path(&directory, disk_location.location.segment_id);
+            let opened = File::open(&path).map_err(identity::error)?;
+            slot.insert(opened)
+        }
+    };
+    file.seek(io::SeekFrom::Start(disk_location.location.offset)).map_err(identity::error)?;
+    let Some((stored, len)) = read_router_wal_record(file)? else {
+        return Err(identity::error("indexed router WAL record missing at offset"));
+    };
+    if len != disk_location.location.len {
+        return Err(identity::error("indexed router WAL record length mismatch"));
+    }
+    let RouterWalPayload::Submission { entry: Some(entry), .. } =
+        RouterWalPayload::try_from(stored)?
+    else {
+        return Err(identity::error("indexed router WAL record missing inbox entry"));
+    };
+    if entry.target_delivery_id != expected.target_delivery_id
+        || entry.inbox_seq != expected.inbox_seq
+    {
+        return Err(identity::error("indexed router WAL record coordinate mismatch"));
+    }
+    Ok(*entry)
 }
 
 fn read_router_wal_magic(file: &mut File) -> Result<u64, NodeCoreError> {
@@ -2717,6 +3022,195 @@ mod tests {
 
     fn router_wal_bench_env_usize(name: &str, default: usize) -> usize {
         crate::environment::parsed::<usize>(name).unwrap_or(default)
+    }
+
+    fn seed_born_pq_wal_fixture(
+        root_dir: &Path,
+        source: &ramflux_crypto::RootQualifiedDeviceRef,
+        target: &str,
+        now: i64,
+        authority_blob: &str,
+    ) -> Result<(Envelope, PathBuf), Box<dyn std::error::Error>> {
+        let replay_expires_at = now + 3_600;
+        let mut live_envelope = None;
+        let store = crate::router_store::incarnation::test_store(root_dir, 1, 1)?;
+        for (seq, id, created_at, ttl) in [
+            (1_u64, "env_settled", now - 20, 600_u32),
+            (2_u64, "env_expired", now - 400, 60_u32),
+            (3_u64, "env_live", now - 10, 600_u32),
+        ] {
+            let mut entry = router_wal_inbox_entry(id, target);
+            entry.inbox_seq = seq;
+            entry.envelope.created_at = created_at;
+            entry.envelope.ttl = ttl;
+            entry.envelope.ext.ext.insert(
+                "source_device_authority".into(),
+                serde_json::json!({ "born_pq_manifest": authority_blob }),
+            );
+            if seq == 3 {
+                live_envelope = Some(entry.envelope.clone());
+            }
+            let replay_key = crate::envelope_replay_tuple_key(source, &entry.envelope);
+            store.record_submission_increment_for_sender(
+                &replay_key,
+                replay_expires_at,
+                Some(&entry),
+                Some(source.root_commitment()),
+            )?;
+        }
+        let ack_cursor = crate::CursorAckState {
+            target_delivery_id: target.into(),
+            inbox_seq: 1,
+            issued_inbox_seq: 3,
+            settled_inbox_seq: 1,
+            last_acknowledged_inbox_seq: Some(1),
+            acked_inbox_seqs: BTreeSet::from([1]),
+            ..crate::CursorAckState::default()
+        };
+        store.record_ack_increment(&ack_cursor, "env_settled")?;
+        let wal_path = root_dir.join("wal");
+        let closed_segment = router_wal_segment_path(&router_wal_shard_root(&wal_path, 0), 0);
+        Ok((live_envelope.ok_or("missing live envelope snapshot")?, closed_segment))
+    }
+
+    #[test]
+    fn settled_and_expired_born_pq_wal_records_omit_resident_entries_and_preserve_live_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(
+            std::mem::size_of::<RouterWalIndexedSubmission>() < 512,
+            "WAL index record must store compact metadata rather than inline InboxEntry payloads"
+        );
+        let root = ramflux_crypto::create_identity_root("alice", [0x5a; 32]);
+        let branch = ramflux_crypto::create_device_branch(
+            "alice",
+            "device_router_wal",
+            1,
+            ramflux_crypto::FIXTURE_SIGNING_KEY_BYTES,
+        );
+        let source = ramflux_crypto::RootQualifiedDeviceRef::for_owned_device(&root, &branch)?;
+        let directory = tempfile::TempDir::new()?;
+        let db_path = directory.path().join("db");
+        let wal_path = directory.path().join("wal");
+        let authority_blob = "P".repeat(180 * 1024);
+        let target = "born_pq_target";
+        let now = router_wal_now();
+        let (live_envelope, closed_segment) =
+            seed_born_pq_wal_fixture(directory.path(), &source, target, now, &authority_blob)?;
+        let backdated = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options().write(true).open(&closed_segment)?.set_modified(backdated)?;
+
+        let reopened = crate::RouterRedbStore::open_with_wal(&db_path, &wal_path)?;
+        assert_eq!(
+            fs::metadata(&closed_segment)?.modified()?,
+            backdated,
+            "clean WAL recovery on a closed segment must preserve mtime for segment retirement"
+        );
+        {
+            let wal = reopened.submission_wal.as_ref().ok_or("expected associated WAL")?;
+            let state = wal.state.lock().map_err(|e| io::Error::other(e.to_string()))?;
+            assert_eq!(state.submissions_by_replay_key.len(), 3);
+            let active_meta_count = state
+                .submissions_by_replay_key
+                .values()
+                .filter(|record| record.entry_meta.is_some())
+                .count();
+            assert_eq!(
+                active_meta_count, 2,
+                "settled ACK cursor must clear WAL entry metadata during open"
+            );
+        }
+        let (inbox, mut guard) = reopened.load_delivery_state(now)?;
+        let pending = inbox.pending_entries().collect::<Vec<_>>();
+        assert_eq!(pending.len(), 1, "only live un-acked un-expired row must enter inbox");
+        assert_eq!(pending[0].inbox_seq, 3);
+        assert_eq!(
+            pending[0].envelope.ext.ext["source_device_authority"]["born_pq_manifest"].as_str(),
+            Some(authority_blob.as_str()),
+            "on-demand WAL read must preserve full Born-PQ source_device_authority extension"
+        );
+        assert_eq!(inbox.issued_sequence(target), 3, "issued sequence watermark must survive");
+        for id in ["env_settled", "env_expired", "env_live"] {
+            let mut probe = router_wal_envelope(id, target);
+            probe.created_at = now;
+            probe.ttl = 600;
+            assert!(
+                !guard.accept_envelope_once(&source, &probe, now)?,
+                "replay tuple for {id} must still be enforced after compact WAL recovery"
+            );
+        }
+        let assignment = reopened
+            .sender_assignment(source.root_commitment(), &live_envelope, now)?
+            .ok_or("expected preserved sender assignment for classified WAL submission")?;
+        assert_eq!(assignment.inbox_seq, 3);
+        let mut tampered_retry = live_envelope;
+        tampered_retry.encrypted_payload = "UkYxQwEAAAAQCAgICAgICAgICAgICAgICAAAAAA".into();
+        tampered_retry.payload_hash = ramflux_crypto::blake3_256_base64url(
+            ramflux_protocol::domain::ENVELOPE,
+            tampered_retry.encrypted_payload.as_bytes(),
+        );
+        assert!(
+            matches!(
+                reopened.sender_assignment(source.root_commitment(), &tampered_retry, now),
+                Err(NodeCoreError::SenderRetry(
+                    crate::router_store::sender_retry::SenderRetryRefusal::IdempotencyConflict
+                ))
+            ),
+            "negative control: altered sender payload must fail sender assignment digest check"
+        );
+        drop(reopened);
+        assert_corrupted_wal_controls(&db_path, &wal_path, &closed_segment, now)?;
+        Ok(())
+    }
+
+    fn assert_corrupted_wal_controls(
+        db_path: &Path,
+        wal_path: &Path,
+        closed_segment: &Path,
+        now: i64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let retention_store = crate::RouterRedbStore::open_with_wal(db_path, wal_path)?;
+        retention_store.sweep_delivery_retention(now, false)?;
+        assert!(
+            closed_segment.exists(),
+            "backdated closed segment must not be unlinked while indexed replay records remain live"
+        );
+        let wal = retention_store.submission_wal.as_ref().ok_or("expected associated WAL")?;
+        assert_eq!(
+            wal.submissions(now).len(),
+            3,
+            "submissions() must succeed without fencing after retention sweep on backdated segment"
+        );
+        drop(retention_store);
+
+        let live_segment = router_wal_segment_path(&router_wal_shard_root(wal_path, 0), 2);
+        let post_open = crate::RouterRedbStore::open_with_wal(db_path, wal_path)?;
+        let original_live_bytes = fs::read(&live_segment)?;
+        let mut live_bytes = original_live_bytes.clone();
+        live_bytes[identity::HEADER_LEN + 4] ^= 0xff;
+        fs::write(&live_segment, &live_bytes)?;
+        assert!(
+            post_open.load_delivery_state(now).is_err(),
+            "negative control: post-open on-demand WAL read must fail closed without hidden RAM fallback"
+        );
+        drop(post_open);
+
+        let crc_reopened = crate::RouterRedbStore::open_with_wal(db_path, wal_path)?;
+        let (crc_inbox, _) = crc_reopened.load_delivery_state(now)?;
+        assert_eq!(
+            crc_inbox.pending_entries().count(),
+            0,
+            "negative control: CRC-corrupted tail record must not be admitted on reopen"
+        );
+        drop(crc_reopened);
+
+        let mut header_bytes = fs::read(closed_segment)?;
+        header_bytes[identity::HEADER_LEN - 48] = b'!';
+        fs::write(closed_segment, header_bytes)?;
+        assert!(
+            crate::RouterRedbStore::open_with_wal(db_path, wal_path).is_err(),
+            "negative control: corrupted chained WAL header must fail closed on reopen"
+        );
+        Ok(())
     }
 }
 

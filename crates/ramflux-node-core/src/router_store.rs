@@ -610,9 +610,6 @@ impl RouterRedbStore {
             }
             .map_err(|source| NodeCoreError::Redb(source.to_string()))?,
         );
-        if let Some(root) = wal_root {
-            RouterWalStore::validate_formats(root)?;
-        }
         Self::initialize_open_schema(&db)?;
         crate::send_authority::AuthorityOrigin::initialize(&db)?;
         let mut legacy_registry: IdentityRegistry =
@@ -1760,43 +1757,12 @@ impl RouterRedbStore {
         let Some(wal) = &self.submission_wal else {
             return Ok(());
         };
-        let submissions = wal.submissions(now_unix_seconds);
-        for submission in submissions {
-            if submission.accepted_at.is_none()
-                || !crate::replay_guard::key_format::is_current_key(&submission.replay_key)
-            {
-                return Err(NodeCoreError::UnsupportedPersistedFormat("router WAL authority"));
-            }
-            if !incremental_replay_tuples
-                .iter()
-                .any(|(key, _expires_at)| key == &submission.replay_key)
-            {
-                incremental_replay_tuples
-                    .push((submission.replay_key.clone(), submission.replay_expires_at));
-            }
-            let retain_until = submission.retain_until();
-            let Some(entry) = submission.entry else {
-                continue;
-            };
-            if retain_until <= now_unix_seconds {
-                continue;
-            }
-            if incremental_cursors.iter().any(|cursor| {
-                cursor.target_delivery_id == entry.target_delivery_id
-                    && (cursor.acked_inbox_seqs.contains(&entry.inbox_seq)
-                        || entry.inbox_seq <= cursor.settled_inbox_seq)
-            }) {
-                continue;
-            }
-            if incremental_entries.iter().any(|(existing, _)| {
-                existing.target_delivery_id == entry.target_delivery_id
-                    && existing.inbox_seq == entry.inbox_seq
-            }) {
-                continue;
-            }
-            incremental_entries.push((entry, retain_until));
-        }
-        Ok(())
+        wal.recover_live_submissions(
+            now_unix_seconds,
+            incremental_cursors,
+            incremental_entries,
+            incremental_replay_tuples,
+        )
     }
 
     /// Seed an offline router fixture or initial import before live publication is bound.

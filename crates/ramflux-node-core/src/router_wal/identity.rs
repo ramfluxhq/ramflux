@@ -279,7 +279,13 @@ impl RouterWalStore {
             pipeline,
             Some(&association),
         )?;
-        Ok(Self { root: root.into(), state, writer, association: Some(association) })
+        Ok(Self {
+            root: root.into(),
+            state,
+            segment_file_gate: std::sync::RwLock::new(()),
+            writer,
+            association: Some(association),
+        })
     }
     pub(crate) fn reserve_incarnation(&self, target: &str) -> Result<String, NodeCoreError> {
         self.association
