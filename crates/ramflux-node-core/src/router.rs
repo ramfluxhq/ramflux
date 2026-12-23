@@ -398,6 +398,12 @@ impl RouterCore {
         self.target_shard(target_delivery_id).inbox.pull_after(target_delivery_id, 0, usize::MAX)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn pending_entry_count_for_target(&self, target_delivery_id: &str) -> usize {
+        self.target_shard(target_delivery_id).inbox.pending_count(target_delivery_id)
+    }
+
     pub fn set_node_franking_public_key(&self, public_key_base64url: Option<String>) {
         crate::lock_unpoisoned(&self.control).node_franking_public_key = public_key_base64url;
     }

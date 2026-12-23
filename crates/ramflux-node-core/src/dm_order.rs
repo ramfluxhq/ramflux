@@ -14,8 +14,8 @@
 //! check, spec M2).
 use crate::mls_header::{MlsContentType, parse_outer_header};
 use crate::router_store::dm_order::{
-    ANCHORS_MAX, COMMIT_MAX_BYTES, DmHead, DmLogEntry, DmScopeRow, DmWrite, GroupId,
-    RE_ESTABLISH_KEEP, SCOPE_ID_MAX_BYTES,
+    ANCHORS_MAX, DmHead, DmLogEntry, DmScopeRow, DmWrite, GroupId, RE_ESTABLISH_KEEP,
+    SCOPE_ID_MAX_BYTES,
 };
 use crate::{NodeCoreError, RouterRedbStore};
 use ramflux_protocol::message::dm_scope::{self, MLS_KIND_DM, MLS_KIND_SELF};
@@ -35,10 +35,14 @@ pub const SINCE_PER_MINUTE: usize = 60_000;
 pub const STATUS_PER_MINUTE: usize = 60_000;
 /// Most commits in one `since` answer.
 pub const SINCE_MAX_ENTRIES: usize = 64;
-/// Soft byte cap of one `since` answer (at least one entry is always returned). 3 MiB of commits
-/// is 4 MiB in base64url, which with framing stays inside the 5 MiB frame bound of the raw mesh
-/// exchange a cross-node `since` travels through.
-pub const SINCE_MAX_BYTES: usize = 3 << 20;
+/// Soft byte cap of one `since` answer (at least one entry is always returned). 512 KiB of commits
+/// is ~683 KiB in base64url, keeping multi-entry `DmOrderReply::Commits` pages comfortably inside
+/// the 1 MiB client gateway session frame bound (`MAX_GATEWAY_FRAME_BYTES`).
+pub const SINCE_MAX_BYTES: usize = 512 * 1024;
+/// Largest single commit admitted by `submit` (764 KiB raw = 1,043,115 base64url bytes, leaving
+/// over 5 KiB for JSON framing so both `DmOrder(Submit)` and single-entry `DmOrder(Commits)` fit
+/// inside the 1 MiB `MAX_GATEWAY_FRAME_BYTES` session bound).
+pub const SUBMIT_COMMIT_MAX_BYTES: usize = 764 * 1024;
 /// Nonce length of a derived group id.
 pub const GROUP_NONCE_BYTES: usize = 16;
 /// Anchors and node ids longer than this are refused.
@@ -132,7 +136,7 @@ pub struct DmSubmit {
     pub scope_id: Vec<u8>,
     /// Epoch the commit was made in.
     pub epoch: u64,
-    /// The commit, an MLS `PrivateMessage` (at most 1 MiB).
+    /// The commit, an MLS `PrivateMessage` (at most 764 KiB).
     #[serde(with = "b64")]
     pub commit: Vec<u8>,
     /// `create` or `re_establish`; absent for an ordinary commit.
@@ -185,7 +189,7 @@ pub enum DmOrderOp {
 pub enum DmRefusal {
     /// Malformed field or missing flag input.
     BadRequest,
-    /// The commit is empty or over 1 MiB.
+    /// The commit is empty or over [`SUBMIT_COMMIT_MAX_BYTES`].
     TooLarge,
     /// The outer header is not a commit of the named group and epoch.
     HeaderMismatch,
@@ -431,7 +435,7 @@ fn submit(
     request: &DmSubmit,
     now: u64,
 ) -> Result<DmOrderReply, NodeCoreError> {
-    if request.commit.is_empty() || request.commit.len() > COMMIT_MAX_BYTES {
+    if request.commit.is_empty() || request.commit.len() > SUBMIT_COMMIT_MAX_BYTES {
         return Ok(refused(DmRefusal::TooLarge));
     }
     let (Some(group), true) = (group_array(&request.group_id), scope_ok(&request.scope_id)) else {
@@ -787,4 +791,189 @@ fn status(
             log_seq: head.log_seq,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GATEWAY_SESSION_FRAME_MAX_BYTES: usize = 1024 * 1024;
+
+    fn synthetic_mls_commit(group_id: &[u8; 32], epoch: u64, total_len: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(total_len);
+        bytes.extend_from_slice(&[0, 1, 0, 2, 32]);
+        bytes.extend_from_slice(group_id);
+        bytes.extend_from_slice(&epoch.to_be_bytes());
+        bytes.push(3);
+        if bytes.len() < total_len {
+            bytes.resize(total_len, 0x5a);
+        }
+        bytes
+    }
+
+    #[test]
+    fn submit_caps_commit_so_since_reply_fits_gateway_frame_and_rejects_oversized()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = RouterRedbStore::open_without_wal(dir.path().join("router.redb"))?;
+        let service = DmOrderService::new();
+        let anchor = "A".repeat(43);
+        let origin = "N".repeat(CALLER_ID_MAX);
+        let caller = DmCaller { anchor: &anchor, origin_node: &origin, local: false };
+        let scope_id = self_scope_id(&anchor).to_vec();
+        let nonce = [7_u8; GROUP_NONCE_BYTES];
+        let group_id = dm_scope::mls_group_id(MLS_KIND_SELF, &scope_id, &nonce);
+
+        let max_commit = synthetic_mls_commit(&group_id, 0, SUBMIT_COMMIT_MAX_BYTES);
+        let accepted = service.handle(
+            &store,
+            &caller,
+            &DmOrderOp::Submit(DmSubmit {
+                group_id: group_id.to_vec(),
+                kind: DmGroupKind::SelfGroup,
+                scope_id: scope_id.clone(),
+                epoch: 0,
+                commit: max_commit,
+                flag: Some(DmSubmitFlag::Create),
+                nonce: nonce.to_vec(),
+                anchors: vec![anchor.clone()],
+            }),
+            1_000,
+        )?;
+        assert_eq!(accepted, DmOrderReply::Accepted { epoch: 1, log_seq: 1 });
+
+        let oversized = synthetic_mls_commit(&group_id, 1, SUBMIT_COMMIT_MAX_BYTES + 1);
+        let refused_reply = service.handle(
+            &store,
+            &caller,
+            &DmOrderOp::Submit(DmSubmit {
+                group_id: group_id.to_vec(),
+                kind: DmGroupKind::SelfGroup,
+                scope_id: scope_id.clone(),
+                epoch: 1,
+                commit: oversized,
+                flag: None,
+                nonce: Vec::new(),
+                anchors: Vec::new(),
+            }),
+            1_001,
+        )?;
+        assert_eq!(refused_reply, DmOrderReply::Refused { code: DmRefusal::TooLarge });
+
+        let status_reply = service.handle(
+            &store,
+            &caller,
+            &DmOrderOp::Status(DmStatus { kind: DmGroupKind::SelfGroup, scope_id }),
+            1_002,
+        )?;
+        assert_eq!(
+            status_reply,
+            DmOrderReply::Status { group_id: group_id.to_vec(), epoch: 1, log_seq: 1 }
+        );
+
+        let since_reply = service.handle(
+            &store,
+            &caller,
+            &DmOrderOp::Since(DmSince { group_id: group_id.to_vec(), log_seq: 0 }),
+            1_003,
+        )?;
+        let server_frame =
+            serde_json::to_vec(&crate::GatewayServerFrame::DmOrder { reply: since_reply })?;
+        assert!(
+            server_frame.len() <= GATEWAY_SESSION_FRAME_MAX_BYTES,
+            "single max commit server frame {} exceeds 1 MiB cap",
+            server_frame.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn since_splits_large_born_pq_commits_across_pages_under_one_mib_wire_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = RouterRedbStore::open_without_wal(dir.path().join("router.redb"))?;
+        let service = DmOrderService::new();
+        let anchor = "B".repeat(43);
+        let caller = DmCaller { anchor: &anchor, origin_node: "node.vd2", local: true };
+        let scope_id = self_scope_id(&anchor).to_vec();
+        let nonce = [3_u8; GROUP_NONCE_BYTES];
+        let group_id = dm_scope::mls_group_id(MLS_KIND_SELF, &scope_id, &nonce);
+
+        let first = synthetic_mls_commit(&group_id, 0, 400 * 1024);
+        assert_eq!(
+            service.handle(
+                &store,
+                &caller,
+                &DmOrderOp::Submit(DmSubmit {
+                    group_id: group_id.to_vec(),
+                    kind: DmGroupKind::SelfGroup,
+                    scope_id: scope_id.clone(),
+                    epoch: 0,
+                    commit: first,
+                    flag: Some(DmSubmitFlag::Create),
+                    nonce: nonce.to_vec(),
+                    anchors: vec![anchor.clone()],
+                }),
+                2_000,
+            )?,
+            DmOrderReply::Accepted { epoch: 1, log_seq: 1 }
+        );
+
+        let second = synthetic_mls_commit(&group_id, 1, 400 * 1024);
+        assert_eq!(
+            service.handle(
+                &store,
+                &caller,
+                &DmOrderOp::Submit(DmSubmit {
+                    group_id: group_id.to_vec(),
+                    kind: DmGroupKind::SelfGroup,
+                    scope_id,
+                    epoch: 1,
+                    commit: second,
+                    flag: None,
+                    nonce: Vec::new(),
+                    anchors: Vec::new(),
+                }),
+                2_001,
+            )?,
+            DmOrderReply::Accepted { epoch: 2, log_seq: 2 }
+        );
+
+        let page1 = service.handle(
+            &store,
+            &caller,
+            &DmOrderOp::Since(DmSince { group_id: group_id.to_vec(), log_seq: 0 }),
+            2_002,
+        )?;
+        let page1_frame =
+            serde_json::to_vec(&crate::GatewayServerFrame::DmOrder { reply: page1.clone() })?;
+        assert!(page1_frame.len() <= GATEWAY_SESSION_FRAME_MAX_BYTES);
+        match page1 {
+            DmOrderReply::Commits { entries, more } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].log_seq, 1);
+                assert!(more, "second 400 KiB commit must spill to next page");
+            }
+            other => return Err(format!("expected Commits page 1, got {other:?}").into()),
+        }
+
+        let page2 = service.handle(
+            &store,
+            &caller,
+            &DmOrderOp::Since(DmSince { group_id: group_id.to_vec(), log_seq: 1 }),
+            2_003,
+        )?;
+        let page2_frame =
+            serde_json::to_vec(&crate::GatewayServerFrame::DmOrder { reply: page2.clone() })?;
+        assert!(page2_frame.len() <= GATEWAY_SESSION_FRAME_MAX_BYTES);
+        match page2 {
+            DmOrderReply::Commits { entries, more } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].log_seq, 2);
+                assert!(!more);
+            }
+            other => return Err(format!("expected Commits page 2, got {other:?}").into()),
+        }
+        Ok(())
+    }
 }

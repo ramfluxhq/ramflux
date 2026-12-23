@@ -158,6 +158,10 @@ const DURABLE_INGRESS: &[(&str, Class)] = &[
         Class::NonIngress("pure request construction from an admitted plan"),
     ),
     (
+        "inbox/pending_row.rs:envelope_mut",
+        Class::NonIngress("test-only mutable accessor on an already stored pending inbox row"),
+    ),
+    (
         "pairing_relay/full_resume.rs:proof_grant",
         Class::NonIngress(
             "verified original-branch reconnect proof lookup; no delivery envelope or durable sink",
@@ -291,7 +295,7 @@ fn durable_ingress_registry_refuses_marked_envelopes() -> Result<(), Box<dyn std
         DURABLE_INGRESS.iter().filter(|(_, class)| matches!(class, Class::NonIngress(_))).count();
     assert_eq!(
         (ingress_count, sink_count, non_ingress_count),
-        (20, 7, 55),
+        (20, 7, 56),
         "registry counts match the classified live functions"
     );
     for (entry, class) in DURABLE_INGRESS {

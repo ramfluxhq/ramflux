@@ -1087,6 +1087,17 @@ where
     Ok(ramflux_protocol::parse_i_json(&body)?)
 }
 
+pub(crate) async fn read_quic_json_frame_limited<T>(
+    recv: &mut quinn::RecvStream,
+    limit: usize,
+) -> Result<T, TransportError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let body = read_quic_raw_frame_limited(recv, limit).await?;
+    Ok(ramflux_protocol::parse_i_json(&body)?)
+}
+
 pub(crate) async fn write_quic_raw_frame(
     send: &mut quinn::SendStream,
     frame: &[u8],
@@ -1118,7 +1129,7 @@ pub(crate) async fn read_quic_raw_frame_limited(
         )),
     })?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > limit.min(MAX_QUIC_FRAME_BYTES) {
+    if len > limit.min(ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES) {
         return Err(TransportError::FrameTooLarge { len });
     }
     tracing::trace!(len, "quinn QUIC reading JSON frame body");

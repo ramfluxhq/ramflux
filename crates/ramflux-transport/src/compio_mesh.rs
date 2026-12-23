@@ -221,6 +221,11 @@ impl CompioMeshQuicServer {
                 return Err(error);
             }
         };
+        if frame.len() > COMP_IO_MESH_FRAME_MAX_BYTES
+            && !crate::mesh_quic::allows_custody_mesh_frame(&request.path)
+        {
+            return Err(TransportError::FrameTooLarge { len: frame.len() });
+        }
         tracing::trace!(
             method = %request.method,
             path = %request.path,
@@ -274,6 +279,9 @@ impl CompioMeshQuicServer {
             return Err(TransportError::Quic("notification control requires JSON".into()));
         }
         if let Some(body) = frame.strip_prefix(COMP_IO_MESH_POSTCARD_MAGIC) {
+            if frame.len() > COMP_IO_MESH_FRAME_MAX_BYTES {
+                return Err(TransportError::FrameTooLarge { len: frame.len() });
+            }
             let request = postcard_from_bytes::<CompioMeshQuicPostcardRequest>(body)?;
             tracing::trace!(
                 method = %request.method,
@@ -307,6 +315,11 @@ impl CompioMeshQuicServer {
                 return Err(error);
             }
         };
+        if frame.len() > COMP_IO_MESH_FRAME_MAX_BYTES
+            && !crate::mesh_quic::allows_custody_mesh_frame(&request.path)
+        {
+            return Err(TransportError::FrameTooLarge { len: frame.len() });
+        }
         tracing::trace!(
             method = %request.method,
             path = %request.path,
@@ -530,7 +543,12 @@ async fn compio_mesh_quic_request(
     compio_write_json_message(&mut send, request).await?;
     compio_finish_send_stream(&mut send)?;
     tracing::trace!(%peer_addr, "compio mesh client reading response");
-    let response: GatewayQuicResponse = compio_read_json_frame(&mut recv).await?;
+    let response_limit = if crate::mesh_quic::allows_custody_mesh_frame(&request.path) {
+        ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES
+    } else {
+        COMP_IO_MESH_FRAME_MAX_BYTES
+    };
+    let response: GatewayQuicResponse = compio_read_json_frame(&mut recv, response_limit).await?;
     compio_drain_recv_to_fin(&mut recv).await?;
     tracing::trace!(%peer_addr, status = response.status, "compio mesh client response decoded");
     drop(send);
@@ -574,12 +592,13 @@ async fn compio_write_postcard_message<T: Serialize>(
 
 async fn compio_read_json_frame<T: DeserializeOwned>(
     recv: &mut compio_quic::RecvStream,
+    limit: usize,
 ) -> Result<T, TransportError> {
     tracing::trace!("compio mesh reading JSON frame length");
     let mut len_bytes = [0_u8; 4];
     compio_read_exact(recv, &mut len_bytes).await?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > COMP_IO_MESH_FRAME_MAX_BYTES {
+    if len > limit.min(ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES) {
         return Err(TransportError::FrameTooLarge { len });
     }
     tracing::trace!(len, "compio mesh reading JSON frame body");
@@ -607,12 +626,6 @@ async fn compio_write_raw_frame(
     Ok(())
 }
 
-async fn compio_read_raw_frame(
-    recv: &mut compio_quic::RecvStream,
-) -> Result<Vec<u8>, TransportError> {
-    compio_read_raw_frame_limited(recv, COMP_IO_MESH_FRAME_MAX_BYTES).await
-}
-
 async fn read_admitted_frame(
     recv: &mut compio_quic::RecvStream,
     control: Option<&crate::mesh_quic::control_ingress::ControlRequest>,
@@ -624,7 +637,10 @@ async fn read_admitted_frame(
         )
         .await
         .map_err(|_| TransportError::Quic("notification control read deadline exceeded".into()))?,
-        None => compio_read_raw_frame(recv).await,
+        None => {
+            compio_read_raw_frame_limited(recv, ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES)
+                .await
+        }
     }
 }
 
@@ -636,7 +652,7 @@ async fn compio_read_raw_frame_limited(
     let mut len_bytes = [0_u8; 4];
     compio_read_exact(recv, &mut len_bytes).await?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > limit.min(COMP_IO_MESH_FRAME_MAX_BYTES) {
+    if len > limit.min(ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES) {
         return Err(TransportError::FrameTooLarge { len });
     }
     tracing::trace!(len, "compio mesh reading raw frame body");
