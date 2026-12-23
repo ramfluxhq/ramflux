@@ -17,6 +17,7 @@ pub(crate) enum BackfillKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BackfillProgress {
     Idle,
+    Active,
     Pending,
 }
 pub(crate) enum BackfillPreparation {
@@ -62,6 +63,7 @@ pub(crate) enum DirectoryWork {
     },
 }
 const ATTEMPT: Duration = Duration::from_secs(5);
+const ACTIVE_STEP: Duration = Duration::from_millis(10);
 const BACKFILL_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 thread_local! {
@@ -99,6 +101,22 @@ fn backfill_delay(idle: bool, streak: &mut u32, jitter_byte: u8) -> Duration {
     }
 }
 
+fn next_backfill_delay(
+    result: &Result<BackfillProgress, SdkError>,
+    streak: &mut u32,
+    jitter_byte: u8,
+) -> (Duration, bool) {
+    match result {
+        Ok(BackfillProgress::Active) => {
+            *streak = 0;
+            (ACTIVE_STEP, false)
+        }
+        Ok(BackfillProgress::Idle) => (backfill_delay(true, streak, jitter_byte), false),
+        Ok(BackfillProgress::Pending) => (backfill_delay(false, streak, jitter_byte), false),
+        Err(_) => (backfill_delay(false, streak, jitter_byte), true),
+    }
+}
+
 pub(crate) async fn backfill(
     context: SessionContext,
     writer: crate::bus::connection_manager::WorkSender,
@@ -108,19 +126,20 @@ pub(crate) async fn backfill(
     loop {
         let pass = backfill_pass(context.generation, &writer);
         let result = tokio::select! {biased;_=cancel.changed()=>break,result=pass=>result};
-        let failed = result.is_err();
-        let idle = matches!(result, Ok(BackfillProgress::Idle));
         let jitter_byte = ramflux_crypto::random_32()
             .map_or(0, |bytes| bytes.first().copied().unwrap_or_default());
-        let delay = backfill_delay(idle, &mut streak, jitter_byte);
+        let (delay, failed) = next_backfill_delay(&result, &mut streak, jitter_byte);
         if let Err(error) = result {
             tracing::debug!(%error,"own-contact backfill deferred");
         }
-        tokio::select! {
+        let woke = tokio::select! {
             biased;
             _=cancel.changed()=>break,
-            ()=tokio::time::sleep(delay)=>{},
-            ()=context.courier_wake("own-contact-backfill"),if !failed=>{},
+            ()=tokio::time::sleep(delay)=>false,
+            ()=context.courier_wake("own-contact-backfill"),if !failed=>true,
+        };
+        if woke {
+            streak = 0;
         }
     }
 }
@@ -262,5 +281,32 @@ mod tests {
             "idle max jitter byte must add bounded +6s positive jitter"
         );
         assert_eq!(jitter_streak, 0, "idle result must reset jittered streak");
+    }
+
+    #[test]
+    fn active_backfill_uses_short_step_and_resets_streak_without_weakening_error_backoff() {
+        let mut streak = 0_u32;
+        for expected_secs in [5, 10, 20] {
+            let (delay, failed) =
+                next_backfill_delay(&Ok(BackfillProgress::Pending), &mut streak, 0);
+            assert_eq!(delay, Duration::from_secs(expected_secs));
+            assert!(!failed);
+        }
+        assert_eq!(streak, 3);
+
+        let (delay, failed) =
+            next_backfill_delay(&Ok(BackfillProgress::Active), &mut streak, u8::MAX);
+        assert_eq!(delay, ACTIVE_STEP, "local multi-pass staging must chain immediately");
+        assert!(!failed);
+        assert_eq!(streak, 0, "active local progress must reset pending backoff streak");
+
+        let (delay, failed) = next_backfill_delay(
+            &Err(SdkError::InboundPending("directory unavailable".into())),
+            &mut streak,
+            0,
+        );
+        assert_eq!(delay, Duration::from_secs(5), "errors must still back off exponentially");
+        assert!(failed, "errors must suppress courier_wake bypass");
+        assert_eq!(streak, 1);
     }
 }

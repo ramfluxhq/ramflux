@@ -892,7 +892,7 @@ pub(crate) fn maintain_local(account: &mut LocalBusAccountState) -> Result<usize
 }
 
 /// Retained ciphertext has its own retry deadline, independent of the push safety sweep.
-fn wake_due_inbox_retries(account: &LocalBusAccountState) -> Result<(), SdkError> {
+pub(crate) fn wake_due_inbox_retries(account: &LocalBusAccountState) -> Result<(), SdkError> {
     let Some(connection) = &account.connection else { return Ok(()) };
     if connection.snapshot().state != super::connection_manager::NetworkingState::Live
         || connection.resync_needed()

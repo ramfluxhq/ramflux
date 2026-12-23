@@ -884,7 +884,9 @@ pub(crate) async fn dispatch_message_receive_request(
         .iter()
         .map(|entry| entry.envelope.envelope_id.clone())
         .collect::<BTreeSet<_>>();
-    if !crate::bus::push_receiver::apply_w1::receive_executor_bound(account)? {
+    if crate::bus::push_receiver::apply_w1::receive_executor_bound(account)? {
+        super::super::sync_driver::wake_due_inbox_retries(account)?;
+    } else {
         super::super::sync_driver::run(account).await?;
     }
     if body.auto_fetch_attachments {

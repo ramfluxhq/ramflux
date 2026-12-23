@@ -120,10 +120,13 @@ impl AccountRuntime {
                 // The history courier continues the durable transfer; check again on a later pass.
                 account.client.account_db()?.requeue_pairing_own_sync(&job)?;
                 account.pairing_own_sync.note_transfer_in_flight(&job.operation_id, Instant::now());
-                if account.client.has_due_generated_history_transfer().unwrap_or(false)
-                    && let Some(connection) = &account.connection
-                {
-                    connection.wake_courier("own-history");
+                if let Some(connection) = &account.connection {
+                    if account.client.has_due_generated_history_transfer().unwrap_or(false) {
+                        connection.wake_courier("own-history");
+                    }
+                    if !account.client.contact_backfill_complete()? {
+                        connection.wake_courier("own-contact-backfill");
+                    }
                 }
                 Ok(true)
             }
@@ -139,6 +142,12 @@ impl AccountRuntime {
                 account.pairing_own_sync.clear(&job.operation_id);
                 let error = other.as_ref().err().map(local_bus_error_code);
                 account.client.account_db()?.finish_pairing_own_sync(&job, error)?;
+                if other.is_ok()
+                    && let Some(connection) = &account.connection
+                    && !account.client.contact_backfill_complete()?
+                {
+                    connection.wake_courier("own-contact-backfill");
+                }
                 if let Err(error) = &other {
                     tracing::warn!(
                         error_code = local_bus_error_code(error),

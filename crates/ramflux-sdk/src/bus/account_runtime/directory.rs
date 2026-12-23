@@ -383,6 +383,11 @@ fn stage_backfill(
     account: &crate::bus::state::LocalBusAccountState,
 ) -> Result<BackfillProgress, SdkError> {
     let staged = account.client.stage_contact_backfill_batch()?;
+    if staged > 0
+        && let Some(connection) = &account.connection
+    {
+        connection.wake_courier("own-device-copy");
+    }
     let now = now_unix_timestamp();
     let last = account
         .client
@@ -390,8 +395,10 @@ fn stage_backfill(
         .load_actor_state::<i64>("own-contact/last-refresh")?
         .unwrap_or(0);
     let needs_own_refresh = last <= now && account.client.own_contact_has_unreachable_sibling()?;
-    if staged == 0 && !needs_own_refresh && account.client.contact_backfill_complete()? {
+    if !needs_own_refresh && account.client.contact_backfill_complete()? {
         Ok(BackfillProgress::Idle)
+    } else if !needs_own_refresh && account.client.contact_backfill_local_work_ready(now)? {
+        Ok(BackfillProgress::Active)
     } else {
         Ok(BackfillProgress::Pending)
     }

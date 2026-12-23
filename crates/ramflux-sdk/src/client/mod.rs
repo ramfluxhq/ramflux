@@ -112,6 +112,7 @@ type HeldManifests = std::cell::RefCell<BTreeMap<String, crate::SdkDeviceManifes
 pub struct RamfluxClient {
     pub(crate) ephemeral_seals: std::cell::RefCell<typing::EphemeralSeals>,
     pub(crate) inbox_drain: std::cell::Cell<crate::ephemeral::receiver::InboxDrainGate>,
+    pub(crate) inbox_prerequisite_ready: std::cell::Cell<bool>,
     pub(crate) typing_receiver: std::cell::RefCell<typing::TypingReceiver>,
     /// Bounded receive preparations; plaintext and guarded MLS writes belong to one envelope.
     pub(crate) pending_routed_opens:
@@ -189,6 +190,7 @@ impl Default for RamfluxClient {
             native_bus_fixture: None,
             ephemeral_seals: std::cell::RefCell::default(),
             inbox_drain: std::cell::Cell::default(),
+            inbox_prerequisite_ready: std::cell::Cell::new(false),
             typing_receiver: std::cell::RefCell::default(),
             pending_routed_opens: std::cell::RefCell::default(),
             seal_cache: std::cell::RefCell::default(),
@@ -252,6 +254,14 @@ impl RamfluxClient {
 
     pub(crate) fn vault_secret_source(&self) -> Result<&dyn VaultSecretSource, SdkError> {
         self.vault_secret_source.as_deref().ok_or(SdkError::AccountIndexNotOpen)
+    }
+
+    pub(crate) fn note_inbox_prerequisite_ready(&self) {
+        self.inbox_prerequisite_ready.set(true);
+    }
+
+    pub(crate) fn take_inbox_prerequisite_ready(&self) -> bool {
+        self.inbox_prerequisite_ready.replace(false)
     }
 }
 

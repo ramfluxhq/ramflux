@@ -364,6 +364,11 @@ impl AccountRuntime {
             self.send_flights.wake_retries();
             self.start_send_flight();
         }
+        if let Some(account) = self.state.accounts.get(&self.id)
+            && account.client.take_inbox_prerequisite_ready()
+        {
+            super::super::sync_driver::wake_due_inbox_retries(account)?;
+        }
         if let Some(pool) = self.readers.lock().map_err(|_| super::stopped())?.as_ref() {
             pool.set_account_view(&self.state, &self.id)?;
         }

@@ -254,13 +254,49 @@ impl RamfluxClient {
         self.stage_contact_backfill_batch_at(crate::time::now_unix_timestamp())
     }
     pub(crate) fn contact_backfill_complete(&self) -> Result<bool, SdkError> {
-        if self.own_contact_roster()?.is_none_or(|(_, active, _)| active < 2) {
+        let Some((epoch, active, roster_tag)) = self.own_contact_roster()? else {
+            return Ok(true);
+        };
+        if active < 2 {
             return Ok(true);
         }
-        Ok(self
-            .account_db()?
-            .load_actor_state::<Backfill>("own-contact/backfill")?
-            .is_some_and(|progress| progress.complete && !progress.has_parked))
+        Ok(self.account_db()?.load_actor_state::<Backfill>("own-contact/backfill")?.is_some_and(
+            |progress| {
+                progress.schema_version == 2
+                    && progress.epoch == epoch
+                    && progress.roster_tag == roster_tag
+                    && progress.complete
+                    && !progress.has_parked
+            },
+        ))
+    }
+    pub(crate) fn contact_backfill_local_work_ready(&self, now: i64) -> Result<bool, SdkError> {
+        let Some((epoch, active, roster_tag)) = self.own_contact_roster()? else {
+            return Ok(false);
+        };
+        if active < 2 {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        let progress = db.load_actor_state::<Backfill>("own-contact/backfill")?.unwrap_or_default();
+        let generation =
+            db.load_actor_state::<u64>("own-contact/directory-generation")?.unwrap_or(0);
+        let reset_due = progress.epoch != epoch
+            || progress.schema_version != 2
+            || progress.roster_tag != roster_tag
+            || (progress.complete
+                && progress.has_parked
+                && (now >= progress.retry_at || progress.directory_generation != generation));
+        if reset_due {
+            return Ok(true);
+        }
+        if progress.complete {
+            return Ok(false);
+        }
+        if self.pending_contact_backfill_root()?.is_none() {
+            return Ok(true);
+        }
+        Ok(progress.missing.as_ref().is_none_or(|missing| missing.attempts >= 5))
     }
     fn stage_contact_backfill_batch_at(&self, now: i64) -> Result<usize, SdkError> {
         let own = self.owned_device_identity()?;
@@ -674,6 +710,93 @@ mod tests {
             assert!(
                 !primary.client.own_contact_has_unreachable_sibling()?,
                 "once stored own manifest lists sibling, refresh trigger clears"
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn backfill_completion_and_local_readiness_track_roster_tag_and_parked_bounds()
+    -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+            let mut primary =
+                Fixture::named("own-ready-owner", "own-ready-owner", "primary").await?;
+            let peer = Fixture::named("own-ready-peer", "own-ready-peer", "peer").await?;
+            let missing_peer =
+                Fixture::named("own-ready-missing", "own-ready-missing", "peer").await?;
+            let stale_manifest = primary.manifest.clone();
+            primary.client.persist_identity_directory(&stale_manifest)?;
+            primary.client.persist_identity_directory(&peer.manifest)?;
+            let own_root = primary.manifest.principal_commitment.clone();
+            primary.client.establish_friend_link(
+                "ready-accepted",
+                &own_root,
+                &peer.manifest.principal_commitment,
+            )?;
+
+            let _sibling = primary.enroll_sibling("own-ready-desktop", "desktop").await?;
+            // Simulate backfill completing while the stored own manifest still lacks desktop.
+            primary.client.account_db()?.persist_actor_state(
+                &format!("identity/manifest-root/{own_root}"),
+                &stale_manifest,
+            )?;
+            assert_eq!(primary.client.stage_contact_backfill_batch_at(100)?, 0);
+            assert_eq!(primary.client.stage_contact_backfill_batch_at(100)?, 1);
+            assert!(primary.client.contact_backfill_complete()?);
+            assert!(!primary.client.contact_backfill_local_work_ready(100)?);
+
+            // Once the stored own manifest lists desktop, stale completion must clear immediately.
+            primary.client.persist_identity_directory(&primary.manifest)?;
+            assert!(
+                !primary.client.contact_backfill_complete()?,
+                "stale roster_tag completion must not hide a newly reachable sibling"
+            );
+            assert!(
+                primary.client.contact_backfill_local_work_ready(100)?,
+                "roster_tag reset must be ready for immediate local staging"
+            );
+
+            // Pass 1 advances restrictions_done and leaves accepted links ready locally for Pass 2.
+            assert_eq!(primary.client.stage_contact_backfill_batch_at(100)?, 0);
+            assert!(primary.client.contact_backfill_local_work_ready(100)?);
+            // Pass 2 stages the accepted contact and finishes locally (no spin).
+            assert_eq!(primary.client.stage_contact_backfill_batch_at(100)?, 1);
+            assert!(primary.client.contact_backfill_complete()?);
+            assert!(!primary.client.contact_backfill_local_work_ready(100)?);
+
+            // Negative controls: missing manifest fetch wait and parked retry delay must not spin.
+            primary.client.establish_friend_link(
+                "ready-missing",
+                &own_root,
+                &missing_peer.manifest.principal_commitment,
+            )?;
+            let _third = primary.enroll_sibling("own-ready-tablet", "tablet").await?;
+            assert_eq!(primary.client.stage_contact_backfill_batch_at(200)?, 0);
+            assert_eq!(primary.client.stage_contact_backfill_batch_at(200)?, 1);
+            assert!(
+                !primary.client.contact_backfill_local_work_ready(200)?,
+                "waiting on a missing peer manifest fetch must not report local work ready"
+            );
+            for at in [200, 205, 215, 235, 275] {
+                assert_eq!(
+                    primary.client.claim_contact_backfill_refresh(at)?,
+                    Some(missing_peer.manifest.principal_commitment.clone())
+                );
+            }
+            assert!(
+                primary.client.contact_backfill_local_work_ready(275)?,
+                "exhausted missing manifest is ready to be parked locally"
+            );
+            assert_eq!(primary.client.stage_contact_backfill_batch_at(275)?, 0);
+            assert!(!primary.client.contact_backfill_complete()?);
+            assert!(
+                !primary.client.contact_backfill_local_work_ready(574)?,
+                "parked retry window must not spin before retry_at"
+            );
+            assert!(
+                primary.client.contact_backfill_local_work_ready(575)?,
+                "parked retry becomes locally ready once retry_at arrives"
             );
             Ok(())
         })
