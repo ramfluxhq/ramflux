@@ -24,7 +24,7 @@ struct Args {
 }
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match run().await {
+    match Box::pin(run()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("agent host stopped: {error}");
