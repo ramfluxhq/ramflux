@@ -82,8 +82,9 @@ fn scan_incoming_for_urgent(
     None
 }
 
-/// A demanded head Apply, then ready urgent work (deferred FIFO before incoming), then deferred
-/// background work, then the shared queue.
+/// A demanded head Apply, then—whenever paused work has parked items in `deferred`—any ready
+/// urgent work (`deferred` FIFO before `incoming`, including unblocking a full 2-slot channel),
+/// then `deferred` FIFO, and finally the shared queue in natural FIFO arrival order.
 ///
 /// Popping a queued item returns immediately, so a cancelled `select` cannot
 /// lose it: the pop and the `Ready` happen in the same poll, and any skipped
@@ -99,50 +100,40 @@ pub(super) async fn recv(
         Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => true,
         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => false,
     };
-    if let Some(work) = pop_first_urgent(deferred) {
-        return Some(work);
-    }
-    if let Some(work) = scan_incoming_for_urgent(deferred, incoming) {
-        return Some(work);
-    }
-    if !deferred.is_empty() && urgent_waiting.load(Ordering::Acquire) > 0 {
-        // Freeing channel slots above lets a sender blocked in `WorkSender::send` push its
-        // urgent item on the next poll; no popped item is held on this stack frame across await.
-        tokio::task::yield_now().await;
-        if !completion_closed && let Ok(work) = completion.try_recv() {
-            return Some(work);
-        }
+    if !deferred.is_empty() {
         if let Some(work) = pop_first_urgent(deferred) {
             return Some(work);
         }
         if let Some(work) = scan_incoming_for_urgent(deferred, incoming) {
             return Some(work);
         }
+        if urgent_waiting.load(Ordering::Acquire) > 0 {
+            // Freeing channel slots above lets a sender blocked in `WorkSender::send` push its
+            // urgent item on the next poll; no popped item is held on this stack frame across await.
+            tokio::task::yield_now().await;
+            if !completion_closed && let Ok(work) = completion.try_recv() {
+                return Some(work);
+            }
+            if let Some(work) = pop_first_urgent(deferred) {
+                return Some(work);
+            }
+            if let Some(work) = scan_incoming_for_urgent(deferred, incoming) {
+                return Some(work);
+            }
+        }
+        if let Some(work) = deferred.pop_front() {
+            return Some(work);
+        }
     }
-    if let Some(work) = deferred.pop_front() {
-        return Some(work);
-    }
-    let next = if completion_closed {
+    if completion_closed {
         incoming.recv().await
     } else {
         tokio::select! {
             biased;
-            work = completion.recv() => return work,
+            work = completion.recv() => work,
             work = incoming.recv() => work,
         }
-    };
-    let first = next?;
-    if first.is_urgent() || deferred.len() >= URGENT_DEFERRED_CAP {
-        return Some(first);
     }
-    if urgent_waiting.load(Ordering::Acquire) > 0 {
-        deferred.push_back(first);
-        if let Some(urgent) = scan_incoming_for_urgent(deferred, incoming) {
-            return Some(urgent);
-        }
-        return deferred.pop_front();
-    }
-    Some(first)
 }
 
 struct PreferGuard;
@@ -235,6 +226,7 @@ impl AccountRuntime {
             self.connection_sender.urgent_waiting(),
         )
         .await
+        .map(|work| work.take_stamp().0)
     }
 
     #[cfg(test)]
@@ -242,8 +234,15 @@ impl AccountRuntime {
         &mut self,
     ) -> Result<AccountWork, tokio::sync::mpsc::error::TryRecvError> {
         match self.head_rx.try_recv() {
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => self.connection_work.try_recv(),
-            other => other,
+            Ok(work) => Ok(work.take_stamp().0),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                if let Some(work) = self.deferred.pop_front() {
+                    Ok(work.take_stamp().0)
+                } else {
+                    self.connection_work.try_recv().map(|work| work.take_stamp().0)
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 

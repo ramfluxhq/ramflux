@@ -165,7 +165,7 @@ impl AccountSessionHarness {
             }
         });
         let (connection_sender, connection_work) =
-            crate::bus::connection_manager::WorkSender::channel(2);
+            crate::bus::connection_manager::WorkSender::channel_with_urgent(2);
         let (head_completion_sender, head_rx) =
             crate::bus::connection_manager::WorkSender::channel(1);
         let mut runtime = AccountRuntime {

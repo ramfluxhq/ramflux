@@ -446,6 +446,7 @@ async fn pass(
     call_timeout: std::time::Duration,
 ) -> Result<bool, SdkError> {
     let _work_span = crate::client::call::signal_trace::Work::start("receive_pass", None);
+    let _active_pass = handle.enter_receive_pass();
     let (active, _, backpressure) =
         Box::pin(catch_up(handle, work, generation, trigger, call_timeout, None)).await?;
     let (more, _) = rescan(handle, work, generation, call_timeout, backpressure).await?;
@@ -462,6 +463,7 @@ async fn pass_anchored(
     progress: Option<&progress::Progress>,
 ) -> Result<(bool, bool), SdkError> {
     let _work_span = crate::client::call::signal_trace::Work::start("receive_pass_anchored", None);
+    let _active_pass = handle.enter_receive_pass();
     let (active, paused, backpressure) =
         Box::pin(catch_up(handle, work, generation, trigger, call_timeout, progress)).await?;
     let (more, _) = rescan(handle, work, generation, call_timeout, backpressure).await?;

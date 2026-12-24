@@ -41,6 +41,12 @@ impl Drop for UrgentServiceGuard {
     }
 }
 
+enum LiveUnlock<'a> {
+    Ready(&'a mut LocalBusAccountState),
+    Deferred,
+    Gone,
+}
+
 pub(super) fn take_stop_wait() -> Duration {
     STOP_WAIT.with(|spent| spent.replace(Duration::ZERO))
 }
@@ -666,6 +672,19 @@ impl AccountRuntime {
         })
     }
 
+    fn live_unlock_session_account(&mut self, generation: u64, closed: bool) -> LiveUnlock<'_> {
+        let Some(account) = self.live_unlock_account(generation, closed) else {
+            return LiveUnlock::Gone;
+        };
+        if let Some(handle) = account.connection.as_ref()
+            && handle.is_receive_or_call_active()
+        {
+            handle.note_deferred_mls_unlock();
+            return LiveUnlock::Deferred;
+        }
+        LiveUnlock::Ready(account)
+    }
+
     async fn yield_unlock_commands(&mut self) -> Result<(), SdkError> {
         tokio::task::yield_now().await;
         self.service_waiting_commands().await?;
@@ -678,28 +697,19 @@ impl AccountRuntime {
             return Ok(());
         };
         self.prefer_demanded_head().await?;
-        for _ in 0..4_u8 {
-            let mut batch =
-                take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
-            if batch.is_empty() && self.connection_sender.urgent_waiting_count() > 0 {
-                // An urgent sender armed UrgentPermit in WorkSender::send while the 2-slot
-                // channel held background items; give it one poll turn to push into the freed slot.
-                tokio::task::yield_now().await;
-                batch = take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
-            }
-            if batch.is_empty() {
-                break;
-            }
-            while let Some(work) = batch.pop_front() {
-                if let Err(error) = Box::pin(self.finish_connection_work(work)).await {
-                    while let Some(unrun) = batch.pop_back() {
-                        self.deferred.push_front(unrun);
-                    }
-                    return Err(error);
+        let mut batch = take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
+        if batch.is_empty() && self.connection_sender.urgent_waiting_count() > 0 {
+            // An urgent sender armed UrgentPermit in WorkSender::send while the 2-slot
+            // channel held background items; give it one poll turn to push into the freed slot.
+            tokio::task::yield_now().await;
+            batch = take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
+        }
+        while let Some(work) = batch.pop_front() {
+            if let Err(error) = Box::pin(self.finish_connection_work(work)).await {
+                while let Some(unrun) = batch.pop_back() {
+                    self.deferred.push_front(unrun);
                 }
-            }
-            if self.connection_sender.urgent_waiting_count() == 0 {
-                break;
+                return Err(error);
             }
         }
         Ok(())
@@ -712,8 +722,13 @@ impl AccountRuntime {
     ) -> Result<(), SdkError> {
         use crate::bus::dispatch::conversation_security::unlock;
         let Some(daily) = ({
-            let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
-                return Ok(());
+            let account = match self.live_unlock_session_account(generation, reply.is_closed()) {
+                LiveUnlock::Ready(account) => account,
+                LiveUnlock::Deferred => {
+                    let _ = reply.send(Ok(()));
+                    return Ok(());
+                }
+                LiveUnlock::Gone => return Ok(()),
             };
             match unlock::prepare_step(account) {
                 Ok(true) => Some(unlock::is_daily_due(account)),
@@ -744,11 +759,10 @@ impl AccountRuntime {
         reply: &tokio::sync::oneshot::Sender<Result<(), SdkError>>,
     ) -> Result<Option<Result<(), SdkError>>, SdkError> {
         use crate::bus::dispatch::conversation_security::unlock;
-        let plan_step = {
-            let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
-                return Ok(None);
-            };
-            unlock::plan_top_up_step(account).await
+        let plan_step = match self.live_unlock_session_account(generation, reply.is_closed()) {
+            LiveUnlock::Ready(account) => unlock::plan_top_up_step(account).await,
+            LiveUnlock::Deferred => return Ok(Some(Ok(()))),
+            LiveUnlock::Gone => return Ok(None),
         };
         let mut plan = match plan_step {
             Ok(Some(plan)) => plan,
@@ -760,11 +774,12 @@ impl AccountRuntime {
             if plan.is_empty() {
                 break;
             }
-            let step = {
-                let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
-                    return Ok(None);
-                };
-                unlock::publish_top_up_chunk_step(account, &mut plan).await
+            let step = match self.live_unlock_session_account(generation, reply.is_closed()) {
+                LiveUnlock::Ready(account) => {
+                    unlock::publish_top_up_chunk_step(account, &mut plan).await
+                }
+                LiveUnlock::Deferred => return Ok(Some(Ok(()))),
+                LiveUnlock::Gone => return Ok(None),
             };
             let more = match step {
                 Ok(Some(more)) => more,
@@ -779,16 +794,15 @@ impl AccountRuntime {
         let (waiting, urgent) = self.cooperative_yield_counters();
         let yield_signal = CooperativeYield::new(&waiting, &urgent);
         for stage in 0..4_u8 {
-            let step = {
-                let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
-                    return Ok(None);
-                };
-                match stage {
+            let step = match self.live_unlock_session_account(generation, reply.is_closed()) {
+                LiveUnlock::Ready(account) => match stage {
                     0 => unlock::recover_marked_step(account, Some(yield_signal)).await,
                     1 => unlock::self_group_step(account, Some(yield_signal)).await,
                     2 => unlock::resume_and_drain_welcomes_step(account, Some(yield_signal)).await,
                     _ => unlock::tick_scopes_step(account, daily, Some(yield_signal)).await,
-                }
+                },
+                LiveUnlock::Deferred => return Ok(Some(Ok(()))),
+                LiveUnlock::Gone => return Ok(None),
             };
             match step {
                 Ok(true) => {}
@@ -797,11 +811,12 @@ impl AccountRuntime {
             }
             self.yield_unlock_commands().await?;
         }
-        let drained = {
-            let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
-                return Ok(None);
-            };
-            unlock::drain_pending_step(account, Some(yield_signal)).await
+        let drained = match self.live_unlock_session_account(generation, reply.is_closed()) {
+            LiveUnlock::Ready(account) => {
+                unlock::drain_pending_step(account, Some(yield_signal)).await
+            }
+            LiveUnlock::Deferred => return Ok(Some(Ok(()))),
+            LiveUnlock::Gone => return Ok(None),
         };
         self.yield_unlock_commands().await?;
         Ok(Some(drained))

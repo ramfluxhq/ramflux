@@ -184,6 +184,8 @@ struct Shared {
     reorder: std::sync::Mutex<crate::bus::push_receiver::reorder::ReorderBuffer>,
     active_receive_progress: std::sync::Mutex<Option<receive::Progress>>,
     committed_receive_cursor: std::sync::Mutex<Option<(u64, String, u64)>>,
+    receive_pass_active: std::sync::atomic::AtomicUsize,
+    deferred_mls_unlock: std::sync::atomic::AtomicBool,
     receive_origin: Instant,
     #[cfg(test)]
     live_waiters: std::sync::atomic::AtomicUsize,
@@ -282,6 +284,8 @@ fn new_shared(
         reorder: std::sync::Mutex::new(crate::bus::push_receiver::reorder::ReorderBuffer::new(0)),
         active_receive_progress: std::sync::Mutex::new(None),
         committed_receive_cursor: std::sync::Mutex::new(None),
+        receive_pass_active: std::sync::atomic::AtomicUsize::new(0),
+        deferred_mls_unlock: std::sync::atomic::AtomicBool::new(false),
         receive_origin: Instant::now(),
     })
 }
@@ -325,6 +329,17 @@ impl Drop for ActiveReceiveProgress {
     fn drop(&mut self) {
         *self.0.active_receive_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             None;
+    }
+}
+
+pub(crate) struct ActiveReceivePass(Arc<Shared>);
+
+impl Drop for ActiveReceivePass {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .receive_pass_active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     }
 }
 
@@ -409,6 +424,15 @@ impl SessionContext {
 
     pub(crate) fn stopping_receiver(&self) -> watch::Receiver<bool> {
         self.connection.stop.subscribe()
+    }
+
+    pub(crate) fn clear_deferred_mls_unlock(&self) {
+        self.connection.shared.deferred_mls_unlock.store(false, Ordering::Release);
+    }
+
+    #[must_use]
+    pub(crate) fn take_deferred_mls_unlock(&self) -> bool {
+        self.connection.shared.deferred_mls_unlock.swap(false, Ordering::AcqRel)
     }
 
     #[must_use]
@@ -729,6 +753,17 @@ impl ConnectionHandle {
     #[must_use]
     pub(crate) fn in_flight_calls(&self) -> usize {
         self.shared.in_flight.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn enter_receive_pass(&self) -> ActiveReceivePass {
+        self.shared.receive_pass_active.fetch_add(1, Ordering::AcqRel);
+        ActiveReceivePass(Arc::clone(&self.shared))
+    }
+    #[must_use]
+    pub(crate) fn is_receive_or_call_active(&self) -> bool {
+        self.in_flight_calls() > 0 || self.shared.receive_pass_active.load(Ordering::Acquire) > 0
+    }
+    pub(crate) fn note_deferred_mls_unlock(&self) {
+        self.shared.deferred_mls_unlock.store(true, Ordering::Release);
     }
     #[cfg(test)]
     pub(crate) fn bump_yield_witness() {

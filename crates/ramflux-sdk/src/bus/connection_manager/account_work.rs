@@ -263,16 +263,29 @@ pub(crate) struct WorkSender {
     sender: tokio::sync::mpsc::Sender<AccountWork>,
     label: Option<&'static str>,
     urgent_waiting: Arc<AtomicUsize>,
+    track_urgent: bool,
 }
 impl From<tokio::sync::mpsc::Sender<AccountWork>> for WorkSender {
     fn from(sender: tokio::sync::mpsc::Sender<AccountWork>) -> Self {
-        Self { sender, label: None, urgent_waiting: Arc::new(AtomicUsize::new(0)) }
+        Self {
+            sender,
+            label: None,
+            urgent_waiting: Arc::new(AtomicUsize::new(0)),
+            track_urgent: false,
+        }
     }
 }
 impl WorkSender {
     pub(crate) fn channel(capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<AccountWork>) {
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
         (sender.into(), receiver)
+    }
+    pub(crate) fn channel_with_urgent(
+        capacity: usize,
+    ) -> (Self, tokio::sync::mpsc::Receiver<AccountWork>) {
+        let (mut sender, receiver) = Self::channel(capacity);
+        sender.track_urgent = true;
+        (sender, receiver)
     }
     pub(crate) fn named(mut self, label: &'static str) -> Self {
         self.label = Some(label);
@@ -290,7 +303,8 @@ impl WorkSender {
         &self,
         work: AccountWork,
     ) -> Result<(), Box<tokio::sync::mpsc::error::SendError<AccountWork>>> {
-        let urgent = work.is_urgent().then(|| UrgentPermit::arm(&self.urgent_waiting));
+        let urgent = (self.track_urgent && work.is_urgent())
+            .then(|| UrgentPermit::arm(&self.urgent_waiting));
         let stamp = crate::client::call::signal_trace::Queued::new(
             self.label.unwrap_or_else(|| work.kind()),
         );
@@ -413,7 +427,22 @@ mod tests {
     async fn urgent_permit_tracks_queued_and_blocked_sends_without_leaking_on_cancel_or_close()
     -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let (sender, mut receiver) = WorkSender::channel(1);
+            let (plain_sender, mut plain_receiver) = WorkSender::channel(1);
+            plain_sender.send(urgent_prepare()).await.map_err(|_| "plain send failed")?;
+            assert_eq!(
+                plain_sender.urgent_waiting_count(),
+                0,
+                "standalone WorkSender::channel must leave urgent tracking disabled"
+            );
+            assert!(
+                matches!(
+                    plain_receiver.recv().await.ok_or("missing plain item")?,
+                    AccountWork::PrepareReceive { .. }
+                ),
+                "standalone WorkSender::channel must not wrap urgent AccountWork in Stamped"
+            );
+
+            let (sender, mut receiver) = WorkSender::channel_with_urgent(1);
             let commands = AtomicUsize::new(0);
             let signal = CooperativeYield::new(&commands, sender.urgent_waiting());
             assert!(!signal.requested(), "fresh channel must not request yield");
