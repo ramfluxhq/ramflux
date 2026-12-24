@@ -4,8 +4,8 @@
 //! Ordered own-copy network work with local ratchet and unchanged-row checkpoints.
 
 use super::{
-    GeneratedCopy, Target, Work, copy_id, finish_attempt, message_owner, pending_ordered,
-    persist_work, sealed, state,
+    GeneratedCopy, Target, Work, copy_id, finish_attempt, has_stage_headroom, is_capacity_exceeded,
+    message_owner, pending_ordered, persist_work, sealed, state,
 };
 use crate::bus::connection_manager::{AccountWork, SessionContext};
 use crate::client::{
@@ -331,10 +331,87 @@ fn finish(
         state(&account.client, work, status, false)
     })
 }
+fn reap_terminal_pending(
+    account: &LocalBusAccountState,
+    now: i64,
+) -> Result<Vec<(String, Work)>, SdkError> {
+    let mut live = Vec::new();
+    for (key, work) in pending_ordered(&account.client, now)? {
+        if work.intent.expiry() <= now
+            || (!sealed(&work) && work.attempts >= 10)
+            || copy_id(&account.client, &work.intent.id)? != work.intent.copy_id
+        {
+            finish(account, &key, &work, "failed")?;
+            continue;
+        }
+        if !work.held
+            && let Some(message) = message_owner(&work)
+            && account.client.account_db()?.message_is_deleted(message)?
+        {
+            finish(account, &key, &work, "failed")?;
+            continue;
+        }
+        if !work.held && !work.targets.is_empty() && work.targets.iter().all(Target::finished) {
+            let status =
+                if work.targets.iter().all(Target::acknowledged) { "submitted" } else { "failed" };
+            finish(account, &key, &work, status)?;
+            continue;
+        }
+        if !work.held
+            && !sealed(&work)
+            && work.local_manifest
+            && work.audience.is_none()
+            && !account.client.own_sent_has_siblings()?
+        {
+            finish(account, &key, &work, "not_needed")?;
+            continue;
+        }
+        live.push((key, work));
+    }
+    Ok(live)
+}
+
+fn flush_deferred_under_headroom(account: &LocalBusAccountState, now: i64) -> Result<(), SdkError> {
+    if has_stage_headroom(&account.client)? {
+        crate::mls::group::flush_deferred_read_sync(&account.client)?;
+    }
+    if has_stage_headroom(&account.client)? {
+        account.client.flush_deferred_read_through()?;
+    }
+    if has_stage_headroom(&account.client)? {
+        account.client.flush_deferred_block_sync(now)?;
+    }
+    if has_stage_headroom(&account.client)? {
+        account.client.flush_deferred_home_pins()?;
+    }
+    if has_stage_headroom(&account.client)? {
+        account.client.flush_deferred_own_contacts(now)?;
+    }
+    if has_stage_headroom(&account.client)?
+        && let Err(error) = account.client.ensure_fanout_background()
+    {
+        if is_capacity_exceeded(&error) {
+            tracing::debug!(
+                %error,
+                "background device label fanout deferred while own-device queue is full"
+            );
+        } else {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn prepare(account: &LocalBusAccountState) -> Result<Option<Plan>, SdkError> {
-    account.client.ensure_fanout()?;
     let now = now_unix_timestamp();
-    for (key, mut work) in pending_ordered(&account.client, now)? {
+    let mut live = reap_terminal_pending(account, now)?;
+    let before_rows = account.client.account_db()?.own_copy_actor_usage(super::PREFIX)?.0;
+    flush_deferred_under_headroom(account, now)?;
+    let after_rows = account.client.account_db()?.own_copy_actor_usage(super::PREFIX)?.0;
+    if live.is_empty() || after_rows > before_rows {
+        live = pending_ordered(&account.client, now)?;
+    }
+    for (key, mut work) in live {
         if work.intent.expiry() <= now
             || (!sealed(&work) && work.attempts >= 10)
             || copy_id(&account.client, &work.intent.id)? != work.intent.copy_id
@@ -1131,6 +1208,246 @@ mod budget_tests {
             })?;
         assert!(persisted.targets[0].acknowledged());
         assert!(!persisted.targets[1].acknowledged() && !persisted.targets[2].acknowledged());
+        drop(sibling);
+        drop(account);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepare_breaks_full_256_queue_deadlock_prunes_expired_rows_and_stages_pending_device_label()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::device_label::pairing_declaration;
+        use crate::client::native_test_support::{Fixture as Native, bus as native_bus};
+
+        let mut account = Native::with_device("deadlock-owner", "phone").await?.into_bus();
+        let sibling =
+            Box::pin(native_bus::sibling(&mut account, "deadlock-laptop", "laptop")).await?;
+        let now = now_unix_timestamp();
+
+        // Install a signed device label, then remove its initial send row & status so it is
+        // unstaged ("unknown") and waiting for background ensure_fanout when headroom opens.
+        let root = account.client.account_index()?.root().to_path_buf();
+        let local_account_id = account.client.account_db()?.local_account_id.clone();
+        let decl = pairing_declaration(
+            "device.pair.begin",
+            &serde_json::json!({"device_label": "Owner Mac", "platform": "macos"}),
+        )?
+        .ok_or("declaration parsed")?;
+        decl.persist(&root, &local_account_id)?;
+        account.client.accept_pairing_declaration(&root, &local_account_id, None)?;
+        let db = account.client.account_db()?;
+        let label_keys = db.actor_state_keys(super::super::PREFIX)?;
+        assert_eq!(label_keys.len(), 1, "initial label staged 1 row");
+        for key in label_keys {
+            if let Some(cid) = key.strip_prefix(super::super::PREFIX) {
+                db.remove_actor_state(&format!("own-device/status/{cid}"))?;
+            }
+            db.remove_actor_state(&key)?;
+        }
+        assert_eq!(db.own_copy_actor_usage(super::super::PREFIX)?.0, 0);
+
+        // Fill own-device/send/ to MAX_PENDING (256): 8 expired rows + 248 live due rows.
+        let ttl = i64::from(account.client.content_ttl()?);
+        for slot in 0..8_u32 {
+            super::super::stage(
+                &account.client,
+                OwnMessageInput {
+                    payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                    id: &format!("expired-{slot}"),
+                    created_at: now.saturating_sub(ttl).saturating_sub(60),
+                    conversation: "dm:deadlock-expired",
+                    body: b"expired-payload",
+                },
+                None,
+            )?;
+        }
+        for slot in 8..super::super::MAX_PENDING {
+            super::super::stage(
+                &account.client,
+                OwnMessageInput {
+                    payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                    id: &format!("live-{slot}"),
+                    created_at: now,
+                    conversation: "dm:deadlock-live",
+                    body: b"live-payload",
+                },
+                None,
+            )?;
+        }
+        assert_eq!(
+            db.own_copy_actor_usage(super::super::PREFIX)?.0,
+            u64::from(super::super::MAX_PENDING)
+        );
+
+        // Negative control: queue cap itself remains strictly enforced at 256.
+        let overflow = super::super::stage(
+            &account.client,
+            OwnMessageInput {
+                payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                id: "overflow-257",
+                created_at: now,
+                conversation: "dm:deadlock-live",
+                body: b"overflow",
+            },
+            None,
+        );
+        assert!(
+            overflow.as_ref().is_err_and(super::super::is_capacity_exceeded),
+            "257th stage must still fail with capacity exceeded"
+        );
+
+        // Positive control: OwnCopyWork::Prepare reaps the 8 expired rows (256 -> 248),
+        // best-effort stages the pending device_label (248 -> 249 < 256), and plans a live row
+        // without failing with `own-device retry capacity exceeded`.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        apply(&account, OwnCopyWork::Prepare { generation: 1, reply: reply_tx });
+        let planned = reply_rx.await??;
+        assert!(planned.is_some(), "prepare must return a live delivery plan");
+        let remaining_rows = db.own_copy_actor_usage(super::super::PREFIX)?.0;
+        assert_eq!(
+            remaining_rows, 249,
+            "8 expired rows reaped + 1 pending device label staged must bring queue to 249 (< 256)"
+        );
+        assert!(remaining_rows < u64::from(super::super::MAX_PENDING));
+
+        drop(sibling);
+        drop(account);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_failed_device_label_is_not_requeued_by_periodic_background_prepare_ticks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::device_label::pairing_declaration;
+        use crate::client::native_test_support::{Fixture as Native, bus as native_bus};
+
+        let mut account = Native::with_device("label-exhaust-owner", "phone").await?.into_bus();
+        let sibling =
+            Box::pin(native_bus::sibling(&mut account, "label-exhaust-laptop", "laptop")).await?;
+
+        let root = account.client.account_index()?.root().to_path_buf();
+        let local_account_id = account.client.account_db()?.local_account_id.clone();
+        let decl = pairing_declaration(
+            "device.pair.begin",
+            &serde_json::json!({"device_label": "Primary Phone", "platform": "ios"}),
+        )?
+        .ok_or("declaration parsed")?;
+        decl.persist(&root, &local_account_id)?;
+        account.client.accept_pairing_declaration(&root, &local_account_id, None)?;
+
+        let db = account.client.account_db()?;
+        let keys = db.actor_state_keys(super::super::PREFIX)?;
+        assert_eq!(keys.len(), 1);
+        let label_key = keys.first().ok_or("label send key")?.clone();
+        let mut work: Work = db.load_actor_state(&label_key)?.ok_or("label work")?;
+        let label_intent_id = work.intent.id.clone();
+        work.attempts = 10;
+        work.next_at = 0;
+        db.persist_actor_state(&label_key, &work)?;
+
+        // Tick 1: 10-attempt exhausted unsealed label transitions to terminal "failed" and leaves send/.
+        let plan_1 = prepare(&account)?;
+        assert!(plan_1.is_none());
+        assert_eq!(db.own_copy_actor_usage(super::super::PREFIX)?.0, 0);
+        assert_eq!(super::super::status(&account.client, &label_intent_id)?, "failed");
+
+        // Ticks 2..=4 (simulating repeated 6s background courier passes while sibling stays offline):
+        // must NOT clear "failed" or re-stuff the exhausted label back into own-device/send/.
+        for _ in 0..3_u8 {
+            let tick_plan = prepare(&account)?;
+            assert!(tick_plan.is_none(), "exhausted offline-sibling label must not re-plan");
+            assert_eq!(
+                db.own_copy_actor_usage(super::super::PREFIX)?.0,
+                0,
+                "periodic background prepare must never re-flood failed device_label rows"
+            );
+            assert_eq!(super::super::status(&account.client, &label_intent_id)?, "failed");
+        }
+
+        // Recovery control: an explicit user rename signs a fresh record and stages cleanly.
+        let local_device = account.client.owned_device_identity()?.device_id().to_owned();
+        account.client.rename_device(&local_device, "Renamed Phone")?;
+        assert_eq!(
+            db.own_copy_actor_usage(super::super::PREFIX)?.0,
+            1,
+            "explicit rename_device must stage the new signed label signature"
+        );
+
+        drop(sibling);
+        drop(account);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_block_and_contact_removal_flush_once_full_own_device_queue_opens_headroom()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::native_test_support::{Fixture as Native, bus as native_bus};
+        use crate::client::own_device_copy::OwnMessageInput;
+
+        let mut account = Native::with_device("contact-defer-owner", "phone").await?.into_bus();
+        let sibling =
+            Box::pin(native_bus::sibling(&mut account, "contact-defer-laptop", "laptop")).await?;
+        let blocked_peer = Native::with_device("contact-defer-peer", "peer-phone").await?;
+        let removed_peer = Native::with_device("contact-defer-peer2", "peer2-phone").await?;
+        let own_root = account.client.own_account_anchor()?;
+        let blocked_root = blocked_peer.client.own_account_anchor()?;
+        let removed_root = removed_peer.client.own_account_anchor()?;
+        account.client.establish_friend_link("link-block", &own_root, &blocked_root)?;
+        account.client.establish_friend_link("link-remove", &own_root, &removed_root)?;
+
+        let now = now_unix_timestamp();
+        let ttl = i64::from(account.client.content_ttl()?);
+        for slot in 0..4_u32 {
+            super::super::stage(
+                &account.client,
+                OwnMessageInput {
+                    payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                    id: &format!("exp-contact-{slot}"),
+                    created_at: now.saturating_sub(ttl).saturating_sub(60),
+                    conversation: "dm:exp-contact",
+                    body: b"expired",
+                },
+                None,
+            )?;
+        }
+        for slot in 4..super::super::MAX_PENDING {
+            super::super::stage_held(
+                &account.client,
+                OwnMessageInput {
+                    payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                    id: &format!("held-contact-{slot}"),
+                    created_at: now,
+                    conversation: "dm:held-contact",
+                    body: b"held",
+                },
+                &format!("held-msg-{slot}"),
+            )?;
+        }
+        let db = account.client.account_db()?;
+        assert_eq!(
+            db.own_copy_actor_usage(super::super::PREFIX)?.0,
+            u64::from(super::super::MAX_PENDING)
+        );
+
+        let blocked = account.client.block_friend_link("link-block")?;
+        assert!(blocked.blocked);
+        let removed = account.client.remove_friend_link("link-remove", "both")?;
+        assert_eq!(removed.state, "removed");
+        assert_eq!(db.load_actor_state::<bool>("own-device/deferred-block-sync")?, Some(true));
+        assert_eq!(db.load_actor_state::<bool>("own-device/deferred-contact-sync")?, Some(true));
+
+        // Prepare reaps 4 expired rows, flushes both deferred block-sync and contact tombstones,
+        // reloads `live` despite the remaining 252 rows being `held`, and plans a newly flushed row!
+        let planned = prepare(&account)?;
+        assert!(
+            planned.is_some(),
+            "prepare must reload live and plan newly flushed deferred sync rows even when existing live rows are held"
+        );
+        assert!(db.load_actor_state::<bool>("own-device/deferred-block-sync")?.is_none());
+        assert!(db.load_actor_state::<bool>("own-device/deferred-contact-sync")?.is_none());
+
+        drop(removed_peer);
+        drop(blocked_peer);
         drop(sibling);
         drop(account);
         Ok(())

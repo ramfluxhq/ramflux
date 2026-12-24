@@ -11,10 +11,87 @@ use super::{GroupEngine, Parts, commit, events, host, json_out, lifecycle, store
 use crate::{RamfluxClient, SdkError};
 
 pub(super) const POSITION: &str = "rf/lg/read-through";
+const DEFERRED_PREFIX: &str = "own-device/deferred-group-read/";
 
 pub(super) fn validate(packet: &g::OwnGroupReadThrough) -> Result<(), SdkError> {
     if packet.group_id.len() != 32 {
         return Err(host::fail("bad_request", "own group read position"));
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_deferred(client: &RamfluxClient, group: &[u8; 32]) -> Result<(), SdkError> {
+    let deferred_key = format!("{DEFERRED_PREFIX}{}", host::b64(group));
+    client.account_db()?.remove_actor_state(&deferred_key)?;
+    Ok(())
+}
+
+pub(super) fn stage_or_defer(
+    client: &RamfluxClient,
+    group: &[u8; 32],
+    position: u64,
+) -> Result<(), SdkError> {
+    let deferred_key = format!("{DEFERRED_PREFIX}{}", host::b64(group));
+    match stage(client, group, position) {
+        Ok(()) => {
+            client.account_db()?.remove_actor_state(&deferred_key)?;
+            Ok(())
+        }
+        Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+            let db = client.account_db()?;
+            let prev = db.load_actor_state::<u64>(&deferred_key)?.unwrap_or(0);
+            db.persist_actor_state(&deferred_key, &position.max(prev))?;
+            tracing::warn!(
+                %error,
+                log_seq = position,
+                "local group read cursor committed; sibling read_sync deferred under full own-device queue"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn flush_deferred(client: &RamfluxClient) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let store = Store::with_owner(db.mls_kv(), db.local_account_id.clone());
+    let keys = db.actor_state_keys(DEFERRED_PREFIX)?;
+    for key in keys {
+        if !crate::bus::own_device_copy::has_stage_headroom(client)? {
+            break;
+        }
+        let Some(encoded_group) = key.strip_prefix(DEFERRED_PREFIX) else {
+            continue;
+        };
+        let Ok(raw_group) = ramflux_protocol::decode_base64url(encoded_group) else {
+            db.remove_actor_state(&key)?;
+            continue;
+        };
+        let Ok(group_id): Result<[u8; 32], _> = raw_group.try_into() else {
+            db.remove_actor_state(&key)?;
+            continue;
+        };
+        let Some(position) = db.load_actor_state::<u64>(&key)? else {
+            continue;
+        };
+        let Some(group) = store.group(&group_id)? else {
+            db.remove_actor_state(&key)?;
+            continue;
+        };
+        if !group.member || group.removed || group.dissolved_seq.is_some() {
+            db.remove_actor_state(&key)?;
+            continue;
+        }
+        let target_position = group.read_log_seq.max(position);
+        match stage(client, &group_id, target_position) {
+            Ok(()) => {
+                db.remove_actor_state(&key)?;
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => break,
+            Err(error) => {
+                tracing::debug!(%error, "deferred group read_sync flush skipped");
+            }
+        }
     }
     Ok(())
 }
@@ -97,4 +174,160 @@ pub(super) fn receive(
             None,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::own_device_copy::{self, MAX_PENDING};
+    use crate::client::native_test_support::people::{
+        install_native_directories, native_person, native_sibling,
+    };
+    use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
+    use crate::mls::group::{
+        display,
+        store::{GroupRow, HistoryRow},
+    };
+
+    fn seed_qa_group_r4_with_unread(store: &Store, group_id: [u8; 32]) -> Result<(), SdkError> {
+        let row = GroupRow {
+            group_id,
+            name: "QA-Group-R4".to_owned(),
+            host_node_id: "node.test".to_owned(),
+            approval: false,
+            created_at_ms: 1_700_000_000_000,
+            joined_at_ms: 1_700_000_000_000,
+            owner_seed: [3_u8; 32],
+            owner_p: [4_u8; 32],
+            authority_hash: group_id,
+            ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+            dissolved_seq: None,
+            join_pk: vec![5_u8; 32],
+            join_sk: [6_u8; 32],
+            mention_key: [7_u8; 32],
+            epoch: 1,
+            log_seq: 87,
+            applied_seq: 87,
+            te: 1,
+            floor_seq: 1,
+            leaf_count: 2,
+            own_leaf: 0,
+            admin: true,
+            read_log_seq: 43,
+            genesis: Vec::new(),
+            token_root_pk: [8_u8; 32],
+            warnings: Vec::new(),
+            open_per_day: 0,
+            open_spent: 0,
+            member: true,
+            removed: false,
+            last_commit_ms: 0,
+        };
+        let mine_p = host::b64(&display::our_p(&row.owner_seed));
+        store.put_group(&row)?;
+        let post_1 = HistoryRow {
+            log_seq: Some(60),
+            appended_at: Some(1),
+            post_id: host::b64(&[60_u8; 16]),
+            kind: "text".to_owned(),
+            body: "unread plain".to_owned(),
+            author_p: String::new(),
+            author_anchor: "peer-a".to_owned(),
+            is_me: false,
+            state: "sent".to_owned(),
+            send: None,
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            reply_to: None,
+            revision: 1,
+            edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
+        };
+        let mut post_2 = post_1.clone();
+        post_2.log_seq = Some(87);
+        post_2.post_id = host::b64(&[87_u8; 16]);
+        post_2.body = "unread mention".to_owned();
+        post_2.mentions = vec![mine_p];
+        store.put_history(&group_id, &[post_1, post_2])
+    }
+
+    #[test]
+    fn group_mark_read_advances_local_cursor_and_clears_unread_under_full_256_own_device_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut phone = native_person("group-read-full-owner", "phone")?;
+        let desktop = native_sibling(&mut phone, "group-read-full-desk", "desktop")?;
+        install_native_directories(&[&phone, &desktop])?;
+
+        // Fill own-device/send/ to MAX_PENDING (256) with non-group rows so read_sync::stage
+        // cannot coalesce an existing row for this group and hits capacity backpressure.
+        for slot in 0..MAX_PENDING {
+            own_device_copy::stage(
+                &phone.client,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: &format!("filler-{slot}"),
+                    created_at: 1_760_000_000,
+                    conversation: "dm:filler-saturation",
+                    body: b"saturated",
+                },
+                None,
+            )?;
+        }
+        assert!(!own_device_copy::has_stage_headroom(&phone.client)?);
+
+        let group_id = [87_u8; 32];
+        let mut slot = None;
+        let runtime = phone.client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(&phone.client, runtime);
+        let store = engine.store_handle()?;
+        seed_qa_group_r4_with_unread(&store, group_id)?;
+
+        // Pre-check: 2 unread posts and 1 unread mention at read_log_seq = 43.
+        let before = engine.mark_read(&group_id, 43)?;
+        assert_eq!(before.unread, Some(2));
+        assert_eq!(before.unread_mentions, Some(1));
+
+        // Positive control: group.mark_read(87) succeeds under a 256-full own-device queue,
+        // durably commits read_log_seq = 87 & POSITION = 87, clears unread/mentions to 0,
+        // and records deferred sibling read_sync for automatic flush once headroom returns.
+        let after = engine.mark_read(&group_id, 87)?;
+        assert_eq!(after.read_log_seq, Some(87));
+        assert_eq!(after.unread, Some(0));
+        assert_eq!(after.unread_mentions, Some(0));
+        let persisted = store.group(&group_id)?.ok_or("persisted group row")?;
+        assert_eq!(persisted.read_log_seq, 87);
+        assert_eq!(store.read::<u64>(POSITION, &group_id)?, Some(87));
+        let deferred_key = format!("{DEFERRED_PREFIX}{}", host::b64(&group_id));
+        let db = phone.client.account_db()?;
+        assert_eq!(db.load_actor_state::<u64>(&deferred_key)?, Some(87));
+
+        // Free 1 slot (256 -> 255) and verify deferred read_sync flushes into own-device/send/.
+        let freed = own_device_copy::send_key(&phone.client, "filler-0")?;
+        db.remove_actor_state(&freed)?;
+        assert!(own_device_copy::has_stage_headroom(&phone.client)?);
+        flush_deferred(&phone.client)?;
+        assert!(db.load_actor_state::<u64>(&deferred_key)?.is_none());
+        assert!(!own_device_copy::has_stage_headroom(&phone.client)?);
+
+        // Negative control: departing/non-member group clears or skips deferred read_sync without staging.
+        db.persist_actor_state(&deferred_key, &88_u64)?;
+        let freed_2 = own_device_copy::send_key(&phone.client, "filler-1")?;
+        db.remove_actor_state(&freed_2)?;
+        let mut departed = store.group(&group_id)?.ok_or("departed row")?;
+        departed.member = false;
+        store.put_group(&departed)?;
+        flush_deferred(&phone.client)?;
+        assert!(
+            db.load_actor_state::<u64>(&deferred_key)?.is_none(),
+            "inactive/departed group must drop deferred read_sync without staging"
+        );
+        assert!(
+            own_device_copy::has_stage_headroom(&phone.client)?,
+            "departed group flush must not consume own-device queue slot"
+        );
+
+        drop(desktop);
+        drop(phone);
+        Ok(())
+    }
 }

@@ -70,6 +70,8 @@ pub mod protocol;
 mod publication_wait;
 pub(crate) mod read_model;
 mod readers;
+#[cfg(test)]
+pub(crate) use readers::test_account_reader_request_for;
 mod requests;
 pub(crate) mod secrets;
 pub(crate) mod session_event;

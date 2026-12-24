@@ -9,8 +9,19 @@ use serde_json::json;
 mod targets;
 use targets::Target;
 const PREFIX: &str = "own-device/send/";
-const MAX_PENDING: u32 = 256;
+pub(crate) const MAX_PENDING: u32 = 256;
 const MAX_PENDING_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const CAPACITY_EXCEEDED: &str = "own-device retry capacity exceeded";
+
+#[must_use]
+pub(crate) fn is_capacity_exceeded(error: &SdkError) -> bool {
+    matches!(error, SdkError::LocalBus(msg) if msg == CAPACITY_EXCEEDED)
+}
+
+pub(crate) fn has_stage_headroom(client: &RamfluxClient) -> Result<bool, SdkError> {
+    let (rows, bytes) = client.account_db()?.own_copy_actor_usage(PREFIX)?;
+    Ok(rows < u64::from(MAX_PENDING) && bytes < MAX_PENDING_BYTES)
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Intent {
     payload_kind: crate::client::own_device_copy::OwnPayloadKind,
@@ -119,6 +130,7 @@ pub(crate) fn stage_coalesced(
                 current = true;
                 continue;
             }
+            state(client, &work, "not_needed", false)?;
             db.remove_actor_state(key)?;
             db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
         }
@@ -128,6 +140,65 @@ pub(crate) fn stage_coalesced(
         return Ok(());
     }
     stage(client, input, owner_record)
+}
+
+/// Queues a `SelfSync` `ReadThrough` `RawInner` packet, replacing any older unsealed broadcast
+/// `ReadThrough` packet in the same conversation while leaving `Sent`, `Surface`, `Task`,
+/// `Control`, and non-`ReadThrough` `RawInner` packets untouched.
+/// # Errors
+/// Same as [`stage`].
+pub(crate) fn stage_coalesced_read_through(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+    owner_record: Option<(&str, &str)>,
+) -> Result<(), SdkError> {
+    let encoded = ramflux_protocol::encode_base64url(input.body);
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    let mut current = false;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            if work.held
+                || work.intent.conversation != input.conversation
+                || work.audience.is_some()
+                || sealed(&work)
+                || !matches!(
+                    work.intent.payload_kind,
+                    crate::client::own_device_copy::OwnPayloadKind::RawInner
+                )
+                || !is_read_through_body(&work.intent.body)
+            {
+                continue;
+            }
+            if work.intent.body == encoded {
+                current = true;
+                continue;
+            }
+            state(client, &work, "not_needed", false)?;
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })?;
+    if current {
+        return Ok(());
+    }
+    stage(client, input, owner_record)
+}
+
+fn is_read_through_body(encoded: &str) -> bool {
+    use ramflux_protocol::message::{self as g, self_sync::Operation};
+    let Ok(bytes) = ramflux_protocol::decode_base64url(encoded) else {
+        return false;
+    };
+    let Ok((_, content)) = RamfluxClient::decode_generated_inner(&bytes) else {
+        return false;
+    };
+    matches!(
+        content.value,
+        Some(g::content::Value::SelfSync(sync)) if sync.operation == Operation::ReadThrough as u32
+    )
 }
 
 /// Queues a control packet, replacing any older unsealed broadcast control packet in the same
@@ -177,6 +248,7 @@ pub(crate) fn stage_coalesced_control_prefix(
                 current = true;
                 continue;
             }
+            state(client, &work, "not_needed", false)?;
             db.remove_actor_state(key)?;
             db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
         }
@@ -229,6 +301,16 @@ pub(crate) fn stage_held(
 ) -> Result<(), SdkError> {
     stage_inner(client, input, Some(("message", message)), true, None)
 }
+#[cfg(test)]
+pub(crate) fn mark_key_sealed_for_test(client: &RamfluxClient, key: &str) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let Some(mut work) = db.load_actor_state::<Work>(key)? else {
+        return Err(SdkError::LocalBus("missing staged own-device work".into()));
+    };
+    work.generated = Some(Vec::new());
+    db.persist_actor_state(key, &work)?;
+    Ok(())
+}
 fn stage_inner(
     client: &RamfluxClient,
     input: OwnMessageInput<'_>,
@@ -274,7 +356,7 @@ fn stage_inner(
             || rows >= u64::from(MAX_PENDING)
             || bytes.saturating_add(work_bytes(&work)?) > MAX_PENDING_BYTES
         {
-            return Err(SdkError::LocalBus("own-device retry capacity exceeded".into()));
+            return Err(SdkError::LocalBus(CAPACITY_EXCEEDED.into()));
         }
         let sequence = db
             .load_actor_state::<u64>("own-device/sequence")?

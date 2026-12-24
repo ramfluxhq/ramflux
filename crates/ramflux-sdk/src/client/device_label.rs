@@ -233,6 +233,18 @@ impl RamfluxClient {
     /// # Errors
     /// Storage failures. A sibling that is not in the directory yet is retried later.
     pub(crate) fn ensure_fanout(&self) -> Result<(), SdkError> {
+        self.ensure_fanout_inner(true)
+    }
+
+    /// Best-effort periodic background label fanout: signs any pending declaration and stages
+    /// unstaged label rows without re-clearing terminal `"failed"` rows on every courier tick.
+    /// # Errors
+    /// Storage failures.
+    pub(crate) fn ensure_fanout_background(&self) -> Result<(), SdkError> {
+        self.ensure_fanout_inner(false)
+    }
+
+    fn ensure_fanout_inner(&self, retry_failed: bool) -> Result<(), SdkError> {
         let home = match (self.account_index(), self.account_db()) {
             (Ok(index), Ok(db)) => Some((index.root().to_path_buf(), db.local_account_id.clone())),
             _ => None,
@@ -242,10 +254,10 @@ impl RamfluxClient {
         } else {
             self.sign_checkpoint_only()?;
         }
-        self.fanout_records()
+        self.fanout_records(retry_failed)
     }
 
-    fn fanout_records(&self) -> Result<(), SdkError> {
+    fn fanout_records(&self, retry_failed: bool) -> Result<(), SdkError> {
         let Some(native) = self.born_v3_account.as_deref() else { return Ok(()) };
         let local = native.local_device_id()?.to_owned();
         let anchor = native.record().body.account_anchor.clone();
@@ -262,8 +274,16 @@ impl RamfluxClient {
             let Some(signed) = self.load_signed(&device_id)? else { continue };
             let bytes = canonical_record(&signed)?;
             for target in &targets {
-                match self.stage_label(&anchor, target, &signed.signature, &bytes) {
+                match self.stage_label(&anchor, target, &signed.signature, &bytes, retry_failed) {
                     Ok(()) | Err(SdkError::InboundPending(_) | SdkError::NetworkingPending) => {}
+                    Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                        tracing::debug!(
+                            %error,
+                            target,
+                            "device label fanout deferred while own-device queue is full"
+                        );
+                        return Ok(());
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -373,7 +393,7 @@ impl RamfluxClient {
                         let _ = std::fs::remove_dir(parent);
                     }
                 }
-                self.fanout_records()?;
+                self.fanout_records(false)?;
                 Ok(())
             }
             Err(SdkError::IdentityRootMissing | SdkError::NetworkingPending) => Ok(()),
@@ -545,6 +565,7 @@ impl RamfluxClient {
         target: &str,
         signature: &str,
         bytes: &[u8],
+        retry_failed: bool,
     ) -> Result<(), SdkError> {
         let device = self.device_identity_for_root(anchor, target)?;
         let id = ramflux_protocol::hash_base64url(
@@ -558,7 +579,9 @@ impl RamfluxClient {
         )?;
         let body = prost::Message::encode_to_vec(&control);
         let created_at = crate::time::now_unix_timestamp();
-        crate::bus::own_device_copy::clear_failed_status(self, &id)?;
+        if retry_failed {
+            crate::bus::own_device_copy::clear_failed_status(self, &id)?;
+        }
         crate::bus::own_device_copy::stage_to(
             self,
             crate::client::own_device_copy::OwnMessageInput {

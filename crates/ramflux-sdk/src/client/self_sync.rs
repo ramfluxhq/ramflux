@@ -22,6 +22,7 @@ mod retirement;
 
 pub const SELF_SYNC_MAX_PINS_PER_CONVERSATION: usize = 100;
 const SELF_SYNC_MAX_UNSEEN_CONVERSATIONS: usize = 4096;
+pub(super) const DEFERRED_READ_THROUGH_PREFIX: &str = "own-device/deferred-read-through/";
 
 /// Accepted state for one revision scope; includes the explicit clear operation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -687,14 +688,76 @@ impl RamfluxClient {
                 }
             }
         }
-        self.account_db()?.write_transaction(|| {
+        let (inner, id) = self.account_db()?.write_transaction(|| {
             let value = self.change_self_sync(conversation, scope)?;
             let inner = self.self_sync_publication_inner(conversation, &value)?;
             let (identity, _) = Self::decode_generated_inner(&inner)?;
-            let id = ramflux_protocol::encode_base64url(&identity.id);
-            // The read register and its durable fanout commit together. This is live
-            // read propagation, not the unavailable floor/erase bootstrap protocol.
-            crate::bus::own_device_copy::stage(
+            Ok::<_, SdkError>((inner, ramflux_protocol::encode_base64url(&identity.id)))
+        })?;
+        let deferred_key = format!("{DEFERRED_READ_THROUGH_PREFIX}{conversation}");
+        match crate::bus::own_device_copy::stage_coalesced_read_through(
+            self,
+            crate::client::own_device_copy::OwnMessageInput {
+                payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                id: &id,
+                created_at: crate::time::now_unix_timestamp(),
+                conversation,
+                body: &inner,
+            },
+            Some(("message", message_id)),
+        ) {
+            Ok(()) => {
+                self.account_db()?.remove_actor_state(&deferred_key)?;
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                self.account_db()?.persist_message_actor_state(
+                    message_id,
+                    &deferred_key,
+                    &message_id.to_owned(),
+                )?;
+                tracing::warn!(
+                    %error,
+                    conversation,
+                    message_id,
+                    "local DM read marker committed; sibling ReadThrough fanout deferred under full own-device queue"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn flush_deferred_read_through(&self) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let keys = db.actor_state_keys(DEFERRED_READ_THROUGH_PREFIX)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let own = self.owned_device_identity()?;
+        for key in keys {
+            if !crate::bus::own_device_copy::has_stage_headroom(self)? {
+                break;
+            }
+            let Some(conversation) = key.strip_prefix(DEFERRED_READ_THROUGH_PREFIX) else {
+                continue;
+            };
+            let Some(message_id) = db.load_actor_state::<String>(&key)? else {
+                continue;
+            };
+            if self.self_sync_conversation_erased(own.root_commitment(), conversation)?
+                || db.message_is_deleted(&message_id)?
+            {
+                db.remove_actor_state(&key)?;
+                continue;
+            }
+            let Some((inner, id, owner_msg_id)) =
+                self.rebuild_deferred_read_through_publication(conversation, &message_id)?
+            else {
+                db.remove_actor_state(&key)?;
+                continue;
+            };
+            match crate::bus::own_device_copy::stage_coalesced_read_through(
                 self,
                 crate::client::own_device_copy::OwnMessageInput {
                     payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
@@ -703,9 +766,57 @@ impl RamfluxClient {
                     conversation,
                     body: &inner,
                 },
-                Some(("message", message_id)),
-            )
-        })
+                Some(("message", owner_msg_id.as_str())),
+            ) {
+                Ok(()) => {
+                    db.remove_actor_state(&key)?;
+                }
+                Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => break,
+                Err(error) => {
+                    tracing::debug!(%error, conversation, "deferred ReadThrough flush skipped");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_deferred_read_through_publication(
+        &self,
+        conversation: &str,
+        message_id: &str,
+    ) -> Result<Option<(Vec<u8>, String, String)>, SdkError> {
+        let Some(reference) = self.read_through_reference(conversation, message_id)? else {
+            return Ok(None);
+        };
+        let probe = g::SelfSync {
+            operation: Operation::ReadThrough as u32,
+            read_through: Some(reference),
+            revision: 1,
+            ..Default::default()
+        };
+        let Some(state) = self.self_sync_state(conversation, &probe)? else {
+            return Ok(None);
+        };
+        let Some(marker) = state.read_marker.as_ref() else {
+            return Ok(None);
+        };
+        let owner_msg_id = ramflux_protocol::encode_base64url(&marker.id);
+        if self.account_db()?.message_is_deleted(&owner_msg_id)? {
+            return Ok(None);
+        }
+        let value = if state.value.operation == Operation::ReadThrough as u32
+            && state.value.read_through.as_ref() == Some(marker)
+        {
+            state.value.clone()
+        } else if let Some(body) = state.read_marker_body.as_ref() {
+            self_sync::decode_stored_body(&body.exact_body)
+                .map_err(|_| refused("invalid stored publication body"))?
+        } else {
+            return Ok(None);
+        };
+        let inner = self.self_sync_publication_inner(conversation, &value)?;
+        let (identity, _) = Self::decode_generated_inner(&inner)?;
+        Ok(Some((inner, ramflux_protocol::encode_base64url(&identity.id), owner_msg_id)))
     }
 
     fn read_through_reference(

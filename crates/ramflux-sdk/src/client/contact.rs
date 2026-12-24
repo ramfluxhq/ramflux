@@ -372,12 +372,22 @@ impl RamfluxClient {
             self.remove_principal_pairs(&link.requester_id)?;
             self.remove_principal_pairs(&link.target_id)?;
             self.append_contact_control_event("friend.removed", &link)?;
-            if matches!(link.remove_scope.as_deref(), Some("own_devices" | "both")) {
-                self.stage_own_contact_removal(&link)?;
-            }
             self.cascade_object_share_revocations(&link, "friend_removed", removed_at)?;
             Ok(link)
         })?;
+        if matches!(link.remove_scope.as_deref(), Some("own_devices" | "both"))
+            && let Err(error) = self.stage_own_contact_removal(&link)
+        {
+            if crate::bus::own_device_copy::is_capacity_exceeded(&error) {
+                self.mark_own_contact_backfill_dirty()?;
+                tracing::warn!(
+                    %error,
+                    "local contact removal committed; sibling own-contact tombstone durably deferred under full own-device queue"
+                );
+            } else {
+                return Err(error);
+            }
+        }
         self.finish_pair_retirement()?;
         Ok(link)
     }
@@ -402,7 +412,7 @@ impl RamfluxClient {
             Ok(link)
         })?;
         self.finish_pair_retirement()?;
-        self.stage_block_decisions(blocked_at)?;
+        self.stage_block_decisions_best_effort_on_full(blocked_at)?;
         Ok(link)
     }
 
@@ -411,14 +421,15 @@ impl RamfluxClient {
         link_id: &str,
     ) -> Result<FriendLinkRecord, SdkError> {
         let db = self.account_db()?;
-        db.write_transaction(|| -> Result<_, SdkError> {
-            let link = self.unblock_friend_link(link_id)?;
+        let link = db.write_transaction(|| -> Result<_, SdkError> {
+            let link = self.unblock_friend_link_in_tx(link_id, now_unix_timestamp())?;
             for root in [&link.requester_id, &link.target_id] {
                 db.clear_contact_request_fence(root, None)?;
             }
-            self.stage_block_decisions(now_unix_timestamp())?;
             Ok(link)
-        })
+        })?;
+        self.stage_block_decisions_best_effort_on_full(now_unix_timestamp())?;
+        Ok(link)
     }
 
     /// Updates the shared link without lifting local contact-request fences.
@@ -428,19 +439,65 @@ impl RamfluxClient {
         self.unblock_friend_link_at(link_id, now_unix_timestamp())
     }
 
+    fn unblock_friend_link_in_tx(
+        &self,
+        link_id: &str,
+        unblocked_at: i64,
+    ) -> Result<FriendLinkRecord, SdkError> {
+        let db = self.account_db()?;
+        let link = db.unblock_friend_link(link_id, unblocked_at)?;
+        self.append_contact_control_event("friend.unblocked", &link)?;
+        Ok(link)
+    }
+
     fn unblock_friend_link_at(
         &self,
         link_id: &str,
         unblocked_at: i64,
     ) -> Result<FriendLinkRecord, SdkError> {
         let db = self.account_db()?;
-        let link = db.write_transaction(|| -> Result<_, SdkError> {
-            let link = db.unblock_friend_link(link_id, unblocked_at)?;
-            self.append_contact_control_event("friend.unblocked", &link)?;
-            Ok(link)
-        })?;
-        self.stage_block_decisions(unblocked_at)?;
+        let link =
+            db.write_transaction(|| self.unblock_friend_link_in_tx(link_id, unblocked_at))?;
+        self.stage_block_decisions_best_effort_on_full(unblocked_at)?;
         Ok(link)
+    }
+
+    pub(crate) fn stage_block_decisions_best_effort_on_full(
+        &self,
+        now: i64,
+    ) -> Result<(), SdkError> {
+        const DEFERRED_BLOCK_SYNC_KEY: &str = "own-device/deferred-block-sync";
+        match self.stage_block_decisions(now) {
+            Ok(()) => {
+                self.account_db()?.remove_actor_state(DEFERRED_BLOCK_SYNC_KEY)?;
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                self.account_db()?.persist_actor_state(DEFERRED_BLOCK_SYNC_KEY, &true)?;
+                tracing::warn!(
+                    %error,
+                    "local block decision committed; sibling block-sync durably deferred under full own-device queue"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn flush_deferred_block_sync(&self, now: i64) -> Result<(), SdkError> {
+        const DEFERRED_BLOCK_SYNC_KEY: &str = "own-device/deferred-block-sync";
+        let db = self.account_db()?;
+        if !db.load_actor_state::<bool>(DEFERRED_BLOCK_SYNC_KEY)?.unwrap_or(false) {
+            return Ok(());
+        }
+        match self.stage_block_decisions(now) {
+            Ok(()) => {
+                db.remove_actor_state(DEFERRED_BLOCK_SYNC_KEY)?;
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Records an inbound friend request as a pending friend link awaiting the

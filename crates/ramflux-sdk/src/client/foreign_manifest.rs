@@ -176,7 +176,7 @@ impl RamfluxClient {
         )?;
         let _ = db.nudge_inbox_retries(now_unix_timestamp())?;
         if sync_siblings {
-            self.stage_own_contact_home_pin_for_root(root)?;
+            self.stage_own_contact_home_pin_or_defer(root)?;
         }
         Ok(())
     }

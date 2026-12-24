@@ -52,6 +52,9 @@ mod policy_snapshot;
 mod post;
 mod presentation;
 mod read_sync;
+pub(crate) use read_sync::{
+    clear_deferred as clear_deferred_read_sync, flush_deferred as flush_deferred_read_sync,
+};
 mod remove_refusal;
 mod revocation;
 pub(super) mod roster;
@@ -378,6 +381,7 @@ impl<'a> GroupEngine<'a> {
                 group_id,
             )?;
             crate::attachment_send::group_journal::fence_group(self.client, group_id)?;
+            read_sync::clear_deferred(self.client, group_id)?;
         } else if result.is_ok() && media::has_pending(&store, group_id)? {
             self.media_due.borrow_mut().insert(*group_id);
         }
@@ -408,9 +412,9 @@ impl<'a> GroupEngine<'a> {
                 if target_log_seq > previous {
                     store.write(read_sync::POSITION, group_id, &target_log_seq)?;
                 }
-                store.put_group_progress(&group)?;
-                read_sync::stage(self.client, group_id, target_log_seq)
+                store.put_group_progress(&group)
             })?;
+            read_sync::stage_or_defer(self.client, group_id, target_log_seq)?;
         }
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };

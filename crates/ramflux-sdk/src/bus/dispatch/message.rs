@@ -602,7 +602,7 @@ async fn dispatch_message_receipt_delivered(
     Ok(local_bus_ok(response))
 }
 
-async fn dispatch_message_receipt_read(
+pub(crate) async fn dispatch_message_receipt_read(
     request: &LocalBusFrame,
     account: &mut LocalBusAccountState,
 ) -> Result<LocalBusDispatchResult, SdkError> {

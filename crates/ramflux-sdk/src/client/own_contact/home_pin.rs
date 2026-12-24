@@ -171,21 +171,84 @@ impl RamfluxClient {
         if bytes.len() > MAX_SIGNED_RECORD_BYTES {
             return Err(refused("contact home pin record is too large"));
         }
+        self.fanout_home_pin_targets(&anchor, &targets, &bytes)
+    }
+
+    pub(crate) fn stage_own_contact_home_pin_or_defer(
+        &self,
+        peer_root: &str,
+    ) -> Result<(), SdkError> {
+        const DEFERRED_HOME_PIN_PREFIX: &str = "own-device/deferred-home-pin/";
+        let deferred_key = format!("{DEFERRED_HOME_PIN_PREFIX}{peer_root}");
+        match self.stage_own_contact_home_pin_for_root(peer_root) {
+            Ok(()) => {
+                if let Ok(db) = self.account_db() {
+                    db.remove_actor_state(&deferred_key)?;
+                }
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                if crate::client::foreign_manifest::is_valid_source_root(peer_root)
+                    && let Ok(db) = self.account_db()
+                {
+                    db.persist_actor_state(&deferred_key, &true)?;
+                }
+                tracing::warn!(
+                    %error,
+                    "local foreign contact home pin committed; sibling fanout deferred under full own-device queue"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn flush_deferred_home_pins(&self) -> Result<(), SdkError> {
+        const DEFERRED_HOME_PIN_PREFIX: &str = "own-device/deferred-home-pin/";
+        let db = self.account_db()?;
+        let keys = db.actor_state_keys(DEFERRED_HOME_PIN_PREFIX)?;
+        for key in keys {
+            if !crate::bus::own_device_copy::has_stage_headroom(self)? {
+                break;
+            }
+            let Some(peer_root) = key.strip_prefix(DEFERRED_HOME_PIN_PREFIX) else {
+                continue;
+            };
+            if !crate::client::foreign_manifest::is_valid_source_root(peer_root) {
+                db.remove_actor_state(&key)?;
+                continue;
+            }
+            match self.stage_own_contact_home_pin_for_root(peer_root) {
+                Ok(()) => db.remove_actor_state(&key)?,
+                Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => break,
+                Err(error) => {
+                    tracing::debug!(%error, "deferred contact home-pin flush skipped");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fanout_home_pin_targets(
+        &self,
+        anchor: &str,
+        targets: &[String],
+        bytes: &[u8],
+    ) -> Result<(), SdkError> {
         let control = crate::client::generated_control::control_from_payload(
             g::control::Payload::OwnDeviceLabel(g::OwnDeviceLabel {
-                signed_record_json: bytes.clone(),
+                signed_record_json: bytes.to_vec(),
             }),
         )?;
         let encoded = prost::Message::encode_to_vec(&control);
         let created_at = crate::time::now_unix_timestamp();
-
-        for target in &targets {
-            let Ok(device) = self.device_identity_for_root(&anchor, target) else {
+        for target in targets {
+            let Ok(device) = self.device_identity_for_root(anchor, target) else {
                 continue;
             };
             let id = ramflux_protocol::hash_base64url(
                 COPY_DOMAIN,
-                &ramflux_protocol::canonical_json_bytes(&(&bytes, target))?,
+                &ramflux_protocol::canonical_json_bytes(&(bytes, target))?,
             );
             match crate::bus::own_device_copy::stage_to(
                 self,

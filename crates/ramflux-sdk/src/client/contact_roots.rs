@@ -248,7 +248,7 @@ impl RamfluxClient {
                 self.remember_source_home_from_sibling(root, home, &fingerprint)?;
             }
             if sync_siblings {
-                self.stage_own_contact_home_pin_for_root(root)?;
+                self.stage_own_contact_home_pin_or_defer(root)?;
             }
         }
         if changed {

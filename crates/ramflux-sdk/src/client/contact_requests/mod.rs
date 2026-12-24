@@ -384,9 +384,6 @@ impl RamfluxClient {
                     state,
                     if state == "blocked" { 0 } else { now_unix_timestamp() },
                 )?;
-                if state == "blocked" {
-                    self.stage_block_decisions(now_unix_timestamp())?;
-                }
             }
             let own = self.owned_device_identity()?;
             if state == "accepted" {
@@ -434,6 +431,9 @@ impl RamfluxClient {
             }
             Ok(())
         })?;
+        if state == "blocked" {
+            self.stage_block_decisions_best_effort_on_full(now_unix_timestamp())?;
+        }
         if state == "accepted" {
             let _ = crate::bus::dispatch::conversation_security::replay_admitted_strangers(self);
         }
@@ -461,7 +461,7 @@ impl RamfluxClient {
                 request.contact_identity_commitment
             ))?
             .ok_or_else(|| invalid("verified accepted contact manifest is unavailable"))?;
-        self.stage_own_contact(&manifest, &request.link_id)
+        self.stage_own_contact_or_defer(&manifest, &request.link_id)
     }
     pub(crate) fn contact_requests_list(&self) -> Result<Value, SdkError> {
         self.with_profile_read_scope(|| self.contact_requests_list_inner())

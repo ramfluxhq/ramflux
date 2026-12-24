@@ -517,3 +517,231 @@ fn queue_local_repair(client: &RamfluxClient, value: &g::SelfSync) -> Result<(),
         .account_db()?
         .write_transaction(|| client.queue_self_sync_repair(&source, &scope, &state))
 }
+
+fn seed_dm_messages_for_read_test(
+    client: &RamfluxClient,
+    conv: &str,
+    principal: &str,
+) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    let m1_id = ramflux_protocol::encode_base64url(reference("m1").id);
+    let m2_id = ramflux_protocol::encode_base64url(reference("m2").id);
+    let m3_id = ramflux_protocol::encode_base64url(reference("m3").id);
+    let db = client.account_db()?;
+    db.persist_client_record(
+        "conversation",
+        conv,
+        &json!({"kind": "direct", "participants": [principal, "peer"]}),
+    )?;
+    for (tag, id_str, at) in [("m1", &m1_id, 1_i64), ("m2", &m2_id, 2), ("m3", &m3_id, 3)] {
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id: conv,
+            message_id: id_str,
+            sender_id: "peer",
+            encrypted_body: b"body",
+            metadata: &MessageMetadata::default(),
+            created_at: at,
+        })?;
+        db.persist_message_actor_state(
+            id_str,
+            &format!("routed/generated-identity/{id_str}"),
+            &fixture_identity(tag, u64::try_from(at)?),
+        )?;
+    }
+    Ok((m1_id, m2_id, m3_id))
+}
+
+async fn directory_unread_count(
+    client: &RamfluxClient,
+    conv: &str,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    use crate::LocalBusFrame;
+    let own = client.owned_device_identity()?;
+    let db = client.account_db()?;
+    let body = crate::bus::test_account_reader_request_for(
+        db,
+        Some(own),
+        LocalBusFrame::request(
+            "read-dir",
+            Some(db.local_account_id.clone()),
+            "conversation",
+            "conversation.directory",
+            json!({}),
+        ),
+    )
+    .await?;
+    let rows = body["conversations"].as_array().ok_or("conversations array")?;
+    let entry =
+        rows.iter().find(|row| row["id"].as_str() == Some(conv)).ok_or("conversation row")?;
+    Ok(entry["unread_count"].as_u64().ok_or("unread_count u64")?)
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_through_coalescing_settles_evicted_status_and_preserves_sealed_or_non_read_rows()
+-> TestResult {
+    use crate::bus::own_device_copy;
+    use crate::client::native_test_support::{Fixture as Native, bus as native_bus};
+    use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
+
+    let mut account = Native::with_device("dm-coalesce-owner", "phone").await?.into_bus();
+    let sibling =
+        Box::pin(native_bus::sibling(&mut account, "dm-coalesce-laptop", "laptop")).await?;
+    let conv = "c";
+    let (m1_id, m2_id, m3_id) =
+        seed_dm_messages_for_read_test(&account.client, conv, "dm-coalesce-owner")?;
+
+    // Stage a Sent row and a non-ReadThrough RawInner (Mute) row in the same conversation.
+    own_device_copy::stage(
+        &account.client,
+        OwnMessageInput {
+            payload_kind: OwnPayloadKind::Sent,
+            id: "unrelated-sent-copy",
+            created_at: 1_760_000_000,
+            conversation: conv,
+            body: b"sent-packet",
+        },
+        None,
+    )?;
+    let mute_inner = RamfluxClient::encode_generated_inner(
+        fixture_identity("mute-1", 10),
+        &g::Content {
+            value: Some(g::content::Value::SelfSync(g::SelfSync {
+                operation: Operation::MuteSet as u32,
+                mute: true,
+                revision: 1,
+                ..Default::default()
+            })),
+        },
+    )?;
+    own_device_copy::stage(
+        &account.client,
+        OwnMessageInput {
+            payload_kind: OwnPayloadKind::RawInner,
+            id: "non-read-mute-inner",
+            created_at: 1_760_000_000,
+            conversation: conv,
+            body: &mute_inner,
+        },
+        None,
+    )?;
+
+    // Positive control: m1 -> m2 ReadThrough coalesces unsealed m1 and settles m1 copy_state.
+    account.client.commit_read_through(conv, &m1_id)?;
+    account.client.commit_read_through(conv, &m2_id)?;
+    let db = account.client.account_db()?;
+    let m1_rec = db.client_record("message", &m1_id)?.ok_or("m1 record")?;
+    assert_eq!(
+        m1_rec["own_device_copy_state"],
+        json!("not_needed"),
+        "evicted unsealed ReadThrough row must settle its message own_device_copy_state"
+    );
+    let sent_key = own_device_copy::send_key(&account.client, "unrelated-sent-copy")?;
+    let mute_key = own_device_copy::send_key(&account.client, "non-read-mute-inner")?;
+    assert!(db.actor_state_exists(&sent_key)?, "negative control: Sent row must remain");
+    assert!(db.actor_state_exists(&mute_key)?, "negative control: non-ReadThrough RawInner stays");
+    assert_eq!(db.own_copy_actor_usage("own-device/send/")?.0, 3);
+
+    // Negative control: seal m2's ReadThrough row, then commit m3 -> sealed m2 row is preserved.
+    let m2_send_key = db
+        .actor_state_keys("own-device/send/")?
+        .into_iter()
+        .find(|k| k != &sent_key && k != &mute_key)
+        .ok_or("m2 ReadThrough send key")?;
+    own_device_copy::mark_key_sealed_for_test(&account.client, &m2_send_key)?;
+    account.client.commit_read_through(conv, &m3_id)?;
+    assert!(
+        db.actor_state_exists(&m2_send_key)?,
+        "negative control: sealed in-flight ReadThrough row must never be evicted"
+    );
+    assert_eq!(db.own_copy_actor_usage("own-device/send/")?.0, 4);
+
+    drop(sibling);
+    drop(account);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn message_receipt_read_clears_dm_unread_and_defers_fanout_when_own_device_queue_is_full()
+-> TestResult {
+    use crate::LocalBusFrame;
+    use crate::bus::own_device_copy::{self, MAX_PENDING};
+    use crate::client::native_test_support::{Fixture as Native, bus as native_bus};
+    use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
+
+    let mut account = Native::with_device("dm-read-full-owner", "phone").await?.into_bus();
+    let sibling =
+        Box::pin(native_bus::sibling(&mut account, "dm-read-full-laptop", "laptop")).await?;
+    let conv = "c";
+    let (m1_id, m2_id, m3_id) =
+        seed_dm_messages_for_read_test(&account.client, conv, "dm-read-full-owner")?;
+
+    for slot in 0..MAX_PENDING {
+        own_device_copy::stage(
+            &account.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::RawInner,
+                id: &format!("other-filler-{slot}"),
+                created_at: 1_760_000_000,
+                conversation: "dm:other-saturated",
+                body: b"filler",
+            },
+            None,
+        )?;
+    }
+    assert!(!own_device_copy::has_stage_headroom(&account.client)?);
+    assert_eq!(directory_unread_count(&account.client, conv).await?, 3);
+
+    let reader_id = account.client.owned_device_identity()?.device_id().to_owned();
+    let req = LocalBusFrame::request(
+        "req-read-m2",
+        None,
+        "message",
+        "message.receipt.read",
+        json!({"conversation_id": conv, "message_id": m2_id, "reader_id": reader_id}),
+    );
+    let dispatched =
+        crate::bus::dispatch::message::dispatch_message_receipt_read(&req, &mut account).await?;
+    assert_eq!(dispatched.response_body["read_through_message_id"], json!(m2_id));
+    assert_eq!(directory_unread_count(&account.client, conv).await?, 1);
+
+    // Erasure control 1: deleting the referenced DM message erases its deferred key via footprint.
+    let deferred_key = format!("{DEFERRED_READ_THROUGH_PREFIX}{conv}");
+    assert!(account.client.account_db()?.actor_state_exists(&deferred_key)?);
+    account.client.account_db()?.delete_direct_message(conv, &m2_id, "local_only", "tomb-m2")?;
+    assert!(
+        !account.client.account_db()?.actor_state_exists(&deferred_key)?,
+        "deleting referenced message must erase deferred ReadThrough state"
+    );
+
+    // Advance to m3 under full queue: unread drops to 0 and deferred key flushes once 1 slot opens.
+    let req_m3 = LocalBusFrame::request(
+        "req-read-m3",
+        None,
+        "message",
+        "message.receipt.read",
+        json!({"conversation_id": conv, "message_id": m3_id, "reader_id": reader_id}),
+    );
+    crate::bus::dispatch::message::dispatch_message_receipt_read(&req_m3, &mut account).await?;
+    assert_eq!(directory_unread_count(&account.client, conv).await?, 0);
+    assert_eq!(
+        account.client.self_sync_state(conv, &read("m3", 1))?.ok_or("state")?.read_marker,
+        Some(reference("m3"))
+    );
+    {
+        let db = account.client.account_db()?;
+        assert!(db.actor_state_exists(&deferred_key)?);
+        let freed = own_device_copy::send_key(&account.client, "other-filler-0")?;
+        db.remove_actor_state(&freed)?;
+        account.client.flush_deferred_read_through()?;
+        assert!(!db.actor_state_exists(&deferred_key)?);
+        assert!(!own_device_copy::has_stage_headroom(&account.client)?);
+    }
+
+    // Erasure control 2: conversation erase clears any deferred ReadThrough marker.
+    account.client.account_db()?.persist_message_actor_state(&m1_id, &deferred_key, &m1_id)?;
+    account.client.erase_self_sync_conversation(conv)?;
+    assert!(!account.client.account_db()?.actor_state_exists(&deferred_key)?);
+
+    drop(sibling);
+    drop(account);
+    Ok(())
+}

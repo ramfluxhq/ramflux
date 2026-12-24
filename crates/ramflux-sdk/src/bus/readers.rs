@@ -36,7 +36,16 @@ pub(crate) async fn test_account_reader_request(
     db: &AccountDb,
     request: LocalBusFrame,
 ) -> Result<serde_json::Value, SdkError> {
-    let readers = AccountReaders::start(db, None)?;
+    test_account_reader_request_for(db, None, request).await
+}
+
+#[cfg(test)]
+pub(crate) async fn test_account_reader_request_for(
+    db: &AccountDb,
+    identity: Option<RootQualifiedDeviceRef>,
+    request: LocalBusFrame,
+) -> Result<serde_json::Value, SdkError> {
+    let readers = AccountReaders::start(db, identity)?;
     let result = readers.request(request).await;
     readers.stop().await;
     result

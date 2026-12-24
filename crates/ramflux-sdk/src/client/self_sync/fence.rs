@@ -86,6 +86,10 @@ impl RamfluxClient {
                     }
                 }
             }
+            db.remove_actor_state(&format!(
+                "{}{conversation}",
+                super::DEFERRED_READ_THROUGH_PREFIX
+            ))?;
             db.persist_actor_state(
                 &fence_key(own.root_commitment(), conversation)?,
                 &Fence { conversation_id: conversation.into(), erased: true },

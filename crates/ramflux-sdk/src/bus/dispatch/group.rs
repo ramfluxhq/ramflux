@@ -163,6 +163,7 @@ async fn drive(
     {
         crate::attachment_send::fence_group(&group);
         crate::attachment_send::group_journal::fence_group(&account.client, &group)?;
+        crate::mls::group::clear_deferred_read_sync(&account.client, &group)?;
         if network && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
             tracing::warn!(%error, "group attachment cleanup deferred");
         }

@@ -61,6 +61,8 @@ pub(super) enum OwnContactReceiveOutcome {
     AlreadyPresent,
 }
 
+const DEFERRED_CONTACT_SYNC_KEY: &str = "own-device/deferred-contact-sync";
+
 impl RamfluxClient {
     pub(crate) fn stage_own_contact(
         &self,
@@ -79,6 +81,58 @@ impl RamfluxClient {
         let body = Contact { manifest: manifest.clone(), link }.bytes()?;
         self.stage_own_contact_body(&body)?;
         self.stage_own_contact_home_pin_for_root(&manifest.principal_commitment)
+    }
+
+    pub(crate) fn stage_own_contact_or_defer(
+        &self,
+        manifest: &SdkDeviceManifestResponse,
+        link: &str,
+    ) -> Result<(), SdkError> {
+        match self.stage_own_contact(manifest, link) {
+            Ok(()) => Ok(()),
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                self.mark_own_contact_backfill_dirty()?;
+                tracing::warn!(
+                    %error,
+                    "local contact committed; sibling own-contact sync durably deferred under full own-device queue"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn mark_own_contact_backfill_dirty(&self) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let mut progress =
+            db.load_actor_state::<Backfill>("own-contact/backfill")?.unwrap_or_default();
+        progress.complete = false;
+        progress.restrictions_done = false;
+        progress.cursor.clear();
+        db.persist_actor_state("own-contact/backfill", &progress)?;
+        db.persist_actor_state(DEFERRED_CONTACT_SYNC_KEY, &true)?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_deferred_own_contacts(&self, now: i64) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        if !db.load_actor_state::<bool>(DEFERRED_CONTACT_SYNC_KEY)?.unwrap_or(false) {
+            return Ok(());
+        }
+        for _ in 0..2 {
+            if !crate::bus::own_device_copy::has_stage_headroom(self)? {
+                break;
+            }
+            let _ = self.stage_contact_backfill_batch_at(now)?;
+            if self.contact_backfill_complete()? || self.pending_contact_backfill_root()?.is_some()
+            {
+                break;
+            }
+        }
+        if self.contact_backfill_complete()? {
+            db.remove_actor_state(DEFERRED_CONTACT_SYNC_KEY)?;
+        }
+        Ok(())
     }
     pub(crate) fn stage_exact_own_contact_inner(&self, body: &[u8]) -> Result<bool, SdkError> {
         let Some((_, active, _)) = self.own_contact_roster()? else {
@@ -335,8 +389,13 @@ impl RamfluxClient {
         for link in &links {
             if let Some(peer) = contact_peer(link, own.root_commitment()) {
                 if !progress.restrictions_done && tombstone::is_restricted(link) {
-                    self.stage_own_contact_body(&tombstone::encode(self, link)?)?;
-                    count += 1;
+                    match self.stage_own_contact_body(&tombstone::encode(self, link)?) {
+                        Ok(()) => count += 1,
+                        Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                            return Ok(count);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else if progress.restrictions_done
                     && link.state == "accepted"
                     && !tombstone::is_restricted(link)
@@ -345,37 +404,29 @@ impl RamfluxClient {
                         &format!("identity/manifest-root/{peer}"),
                     )?
                     else {
-                        if progress
-                            .missing
-                            .as_ref()
-                            .is_some_and(|m| m.link == link.link_id && m.attempts >= 5)
-                        {
-                            db.persist_actor_state(&backfill_retry::parked_key(&link.link_id), &serde_json::json!({"link_id":link.link_id,"peer_root":peer,"reason":"manifest_retry_exhausted","attempts":5,"parked_at":now}))?;
-                            progress.has_parked = true;
-                            tracing::warn!(
-                                attempts = 5,
-                                retry_after_secs = backfill_retry::PARKED_RETRY_SECS,
-                                "contact backfill parked: manifest retry exhausted"
-                            );
-                            progress.missing = None;
-                            progress.cursor.clone_from(&link.link_id);
-                            db.persist_actor_state("own-contact/backfill", &progress)?;
+                        if Self::park_or_track_missing_backfill_manifest(
+                            db,
+                            &mut progress,
+                            &link.link_id,
+                            peer,
+                            now,
+                        )? {
                             continue;
                         }
-                        if progress.missing.as_ref().is_none_or(|m| m.link != link.link_id) {
-                            progress.missing = Some(MissingManifest {
-                                link: link.link_id.clone(),
-                                attempts: 0,
-                                next_at: now,
-                            });
-                        }
-                        db.persist_actor_state("own-contact/backfill", &progress)?;
                         return Ok(count);
                     };
-                    progress.missing = None;
-                    self.stage_own_contact(&manifest, &link.link_id)?;
-                    super::contact_verification_cas::stage_stored_origin(self, peer)?;
-                    count += 1;
+                    match self.stage_own_contact(&manifest, &link.link_id).and_then(|()| {
+                        super::contact_verification_cas::stage_stored_origin(self, peer)
+                    }) {
+                        Ok(()) => {
+                            progress.missing = None;
+                            count += 1;
+                        }
+                        Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                            return Ok(count);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             db.remove_actor_state(&backfill_retry::parked_key(&link.link_id))?;
@@ -393,6 +444,43 @@ impl RamfluxClient {
             db.persist_actor_state("own-contact/backfill", &progress)?;
         }
         Ok(count)
+    }
+
+    fn park_or_track_missing_backfill_manifest(
+        db: &ramflux_storage::AccountDb,
+        progress: &mut Backfill,
+        link_id: &str,
+        peer: &str,
+        now: i64,
+    ) -> Result<bool, SdkError> {
+        if progress.missing.as_ref().is_some_and(|m| m.link == link_id && m.attempts >= 5) {
+            db.persist_actor_state(
+                &backfill_retry::parked_key(link_id),
+                &serde_json::json!({
+                    "link_id": link_id,
+                    "peer_root": peer,
+                    "reason": "manifest_retry_exhausted",
+                    "attempts": 5,
+                    "parked_at": now,
+                }),
+            )?;
+            progress.has_parked = true;
+            tracing::warn!(
+                attempts = 5,
+                retry_after_secs = backfill_retry::PARKED_RETRY_SECS,
+                "contact backfill parked: manifest retry exhausted"
+            );
+            progress.missing = None;
+            link_id.clone_into(&mut progress.cursor);
+            db.persist_actor_state("own-contact/backfill", progress)?;
+            return Ok(true);
+        }
+        if progress.missing.as_ref().is_none_or(|m| m.link != link_id) {
+            progress.missing =
+                Some(MissingManifest { link: link_id.to_owned(), attempts: 0, next_at: now });
+        }
+        db.persist_actor_state("own-contact/backfill", progress)?;
+        Ok(false)
     }
     pub(crate) fn pending_contact_backfill_root(&self) -> Result<Option<String>, SdkError> {
         let db = self.account_db()?;
