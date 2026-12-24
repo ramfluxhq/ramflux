@@ -217,24 +217,35 @@ impl RamfluxClient {
 
     /// True when local custody authority already lists an active message-capable sibling that is
     /// missing from the stored own manifest (`identity/manifest-root/<own>`).
+    #[cfg(test)]
     pub(crate) fn own_contact_has_unreachable_sibling(&self) -> Result<bool, SdkError> {
+        Ok(self.own_contact_unreachable_sibling_epoch()?.is_some())
+    }
+
+    /// Returns `Some(device_set_epoch)` when local custody authority lists an active
+    /// message-capable sibling missing from the stored own manifest (`identity/manifest-root/<own>`).
+    pub(crate) fn own_contact_unreachable_sibling_epoch(&self) -> Result<Option<u64>, SdkError> {
         let Some(own) = self.read_device_identity()? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(authority) =
             self.current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let principal = authority.envelope().body.principal_id.as_str();
         let Some(roster) = self.custody_message_roster(own.root_commitment(), principal)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if roster.devices.len() < 2 {
-            return Ok(false);
+            return Ok(None);
         }
         let reachable = self.own_copy_reachable_siblings(&own, &roster.devices)?;
-        Ok(reachable.len().saturating_add(1) < roster.devices.len())
+        if reachable.len().saturating_add(1) < roster.devices.len() {
+            Ok(Some(roster.authority.envelope().body.device_set_epoch))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Message-capable siblings that the stored own manifest lists, sorted.

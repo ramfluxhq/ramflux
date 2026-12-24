@@ -471,7 +471,17 @@ pub(crate) fn cancel_preseal_by_client_message_id(
                 && send_reconcile::client_message_id(&row.account_id, &row.operation)?
                     == client_message_id
             {
-                let resp = serde_json::from_str::<Value>(&row.response).ok();
+                let resp = match serde_json::from_str::<Value>(&row.response) {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        tracing::warn!(
+                            operation = %row.operation,
+                            %error,
+                            "stored queued send response did not decode during preseal cancel"
+                        );
+                        None
+                    }
+                };
                 matched = Some((row.operation.clone(), Vec::new(), resp));
                 break;
             }

@@ -79,6 +79,9 @@ impl RamfluxClient {
                 match self.stage_block_decisions_to(&target, timestamp) {
                     Ok(()) => {}
                     Err(SdkError::InboundPending(_)) => continue,
+                    Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                        return Ok(());
+                    }
                     Err(error) => return Err(error),
                 }
                 db.persist_actor_state(&marker, &true)?;

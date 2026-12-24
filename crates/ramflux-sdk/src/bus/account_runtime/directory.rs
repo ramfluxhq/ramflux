@@ -345,6 +345,28 @@ fn apply_safety(
 }
 
 const OWN_BACKFILL_REFRESH_SECS: i64 = 60;
+const LAST_REFRESH_KEY: &str = "own-contact/last-refresh";
+const LAST_UNREACHABLE_EPOCH_KEY: &str = "own-contact/last-unreachable-epoch";
+
+fn own_refresh_due(
+    client: &crate::RamfluxClient,
+    now: i64,
+) -> Result<(bool, Option<u64>), SdkError> {
+    let db = client.account_db()?;
+    let last = db.load_actor_state::<i64>(LAST_REFRESH_KEY)?.unwrap_or(0);
+    if last > now {
+        return Ok((false, None));
+    }
+    let unreachable_epoch = client.own_contact_unreachable_sibling_epoch()?;
+    if now.saturating_sub(last) >= OWN_BACKFILL_REFRESH_SECS {
+        return Ok((true, unreachable_epoch));
+    }
+    let Some(epoch) = unreachable_epoch else {
+        return Ok((false, None));
+    };
+    let probed_epoch = db.load_actor_state::<u64>(LAST_UNREACHABLE_EPOCH_KEY)?;
+    Ok((probed_epoch != Some(epoch), Some(epoch)))
+}
 
 fn prepare_backfill(
     account: &crate::bus::state::LocalBusAccountState,
@@ -352,11 +374,12 @@ fn prepare_backfill(
     let client = &account.client;
     let db = client.account_db()?;
     let now = now_unix_timestamp();
-    let last = db.load_actor_state::<i64>("own-contact/last-refresh")?.unwrap_or(0);
-    let own_refresh_due = now.saturating_sub(last) >= OWN_BACKFILL_REFRESH_SECS
-        || (last <= now && client.own_contact_has_unreachable_sibling()?);
-    let (kind, root) = if own_refresh_due {
-        db.persist_actor_state("own-contact/last-refresh", &now)?;
+    let (due, unreachable_epoch) = own_refresh_due(client, now)?;
+    let (kind, root) = if due {
+        db.persist_actor_state(LAST_REFRESH_KEY, &now)?;
+        if let Some(epoch) = unreachable_epoch {
+            db.persist_actor_state(LAST_UNREACHABLE_EPOCH_KEY, &epoch)?;
+        }
         (BackfillKind::Own, client.owned_device_identity()?.root_commitment().to_owned())
     } else if let Some(root) = client.claim_contact_backfill_refresh(now)? {
         (BackfillKind::Peer, root)
@@ -365,7 +388,7 @@ fn prepare_backfill(
         return Ok(BackfillPreparation::Staged(progress));
     };
     let checkpoint_key = match kind {
-        BackfillKind::Own => "own-contact/last-refresh",
+        BackfillKind::Own => LAST_REFRESH_KEY,
         BackfillKind::Peer => "own-contact/backfill",
     };
     let checkpoint = db
@@ -383,22 +406,24 @@ fn prepare_backfill(
 fn stage_backfill(
     account: &crate::bus::state::LocalBusAccountState,
 ) -> Result<BackfillProgress, SdkError> {
+    let db = account.client.account_db()?;
+    let before_backfill = db.load_actor_state::<serde_json::Value>("own-contact/backfill")?;
     let staged = account.client.stage_contact_backfill_batch()?;
+    let after_backfill = db.load_actor_state::<serde_json::Value>("own-contact/backfill")?;
+    let local_progress = staged > 0 || before_backfill != after_backfill;
     if staged > 0
         && let Some(connection) = &account.connection
     {
         connection.wake_courier("own-device-copy");
     }
     let now = now_unix_timestamp();
-    let last = account
-        .client
-        .account_db()?
-        .load_actor_state::<i64>("own-contact/last-refresh")?
-        .unwrap_or(0);
-    let needs_own_refresh = last <= now && account.client.own_contact_has_unreachable_sibling()?;
+    let (needs_own_refresh, _) = own_refresh_due(&account.client, now)?;
     if !needs_own_refresh && account.client.contact_backfill_complete()? {
         Ok(BackfillProgress::Idle)
-    } else if !needs_own_refresh && account.client.contact_backfill_local_work_ready(now)? {
+    } else if !needs_own_refresh
+        && local_progress
+        && account.client.contact_backfill_local_work_ready(now)?
+    {
         Ok(BackfillProgress::Active)
     } else {
         Ok(BackfillProgress::Pending)
@@ -425,4 +450,169 @@ fn prepare_safety(
             })
             .transpose()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::state::LocalBusAccountState;
+    use crate::client::native_test_support::Fixture;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unreachable_sibling_probes_once_per_epoch_and_obeys_refresh_cooldown_without_busy_spin()
+    -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+            let mut primary =
+                Fixture::named("dir-spin-owner", "dir-spin-owner", "primary").await?;
+            let stale_manifest = primary.manifest.clone();
+            primary.client.persist_identity_directory(&stale_manifest)?;
+            let own_root = primary.manifest.principal_commitment.clone();
+
+            let _offline_old = primary.enroll_sibling("dir-spin-old-1", "old-desk-1").await?;
+            primary
+                .client
+                .account_db()?
+                .persist_actor_state(&format!("identity/manifest-root/{own_root}"), &stale_manifest)?;
+            let now = now_unix_timestamp();
+            primary.client.account_db()?.persist_actor_state(LAST_REFRESH_KEY, &(now - 5))?;
+
+            let account = LocalBusAccountState::disconnected(
+                primary.client,
+                primary.config.clone(),
+                own_root.clone(),
+            );
+            assert!(account.client.own_contact_has_unreachable_sibling()?);
+            let epoch_1 = account
+                .client
+                .own_contact_unreachable_sibling_epoch()?
+                .ok_or("unreachable sibling epoch")?;
+
+            // Positive control: a newly enrolled sibling epoch triggers one immediate own-manifest fetch.
+            match prepare_backfill(&account)? {
+                BackfillPreparation::Fetch(plan) => {
+                    assert!(matches!(plan.kind, BackfillKind::Own));
+                    assert_eq!(plan.root, own_root);
+                }
+                BackfillPreparation::Staged(other) => {
+                    return Err(format!("expected one immediate Own fetch, got {other:?}").into());
+                }
+            }
+            assert_eq!(
+                account.client.account_db()?.load_actor_state::<u64>(LAST_UNREACHABLE_EPOCH_KEY)?,
+                Some(epoch_1)
+            );
+
+            // Negative control (anti-spin): when the historical sibling remains offline/absent in the
+            // same second and within OWN_BACKFILL_REFRESH_SECS, neither prepare_backfill nor
+            // stage_backfill may re-enter Fetch(Own) or loop indefinitely in Active.
+            let first_stage = stage_backfill(&account)?;
+            assert!(matches!(first_stage, BackfillProgress::Active | BackfillProgress::Idle));
+            let settled_stage = stage_backfill(&account)?;
+            assert_eq!(
+                settled_stage,
+                BackfillProgress::Idle,
+                "unreachable historical sibling after epoch probe must settle to Idle instead of spinning"
+            );
+            for _ in 0..3 {
+                match prepare_backfill(&account)? {
+                    BackfillPreparation::Staged(progress) => {
+                        assert_eq!(progress, BackfillProgress::Idle);
+                    }
+                    BackfillPreparation::Fetch(plan) => {
+                        return Err(format!(
+                            "historical unreachable sibling must not spin Fetch({:?}) inside cooldown",
+                            plan.kind
+                        )
+                        .into());
+                    }
+                }
+            }
+
+            // Sensitivity control: enrolling another sibling advances device_set_epoch and re-arms once.
+            primary.client = account.client;
+            let _offline_new = primary.enroll_sibling("dir-spin-old-2", "old-desk-2").await?;
+            primary
+                .client
+                .account_db()?
+                .persist_actor_state(&format!("identity/manifest-root/{own_root}"), &stale_manifest)?;
+            let account = LocalBusAccountState::disconnected(primary.client, primary.config, own_root);
+            let epoch_2 = account
+                .client
+                .own_contact_unreachable_sibling_epoch()?
+                .ok_or("second unreachable sibling epoch")?;
+            assert!(epoch_2 > epoch_1);
+            assert!(matches!(prepare_backfill(&account)?, BackfillPreparation::Fetch(_)));
+            assert!(matches!(prepare_backfill(&account)?, BackfillPreparation::Staged(_)));
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn full_own_device_queue_degrades_stage_backfill_to_pending_instead_of_active_spin()
+    -> TestResult {
+        crate::client::native_test_support::watchdog::within(async {
+            let mut primary =
+                Fixture::named("dir-cap-owner", "dir-cap-owner", "primary").await?;
+            let peer = Fixture::named("dir-cap-peer", "dir-cap-peer", "peer").await?;
+            let _sibling = primary.enroll_sibling("dir-cap-desk", "desktop").await?;
+            primary.client.persist_identity_directory(&primary.manifest)?;
+            primary.client.persist_identity_directory(&peer.manifest)?;
+            let own_root = primary.manifest.principal_commitment.clone();
+            primary.client.establish_friend_link(
+                "cap-accepted",
+                &own_root,
+                &peer.manifest.principal_commitment,
+            )?;
+
+            let now = now_unix_timestamp();
+            let db = primary.client.account_db()?;
+            db.persist_actor_state(LAST_REFRESH_KEY, &now)?;
+            for idx in 0..256_u16 {
+                db.persist_actor_state(
+                    &format!("own-device/send/fill-{idx:03}"),
+                    &serde_json::json!({"placeholder": idx}),
+                )?;
+            }
+
+            let account = LocalBusAccountState::disconnected(primary.client, primary.config, own_root);
+            // Pass 1 advances restrictions_done (0 restricted links); Pass 2 hits own-device capacity
+            // with staged == 0 and zero cursor progress, so it MUST return Pending (never Active spin).
+            let pass1 = stage_backfill(&account)?;
+            assert_eq!(pass1, BackfillProgress::Active, "empty restriction phase flips once");
+            let pass2 = stage_backfill(&account)?;
+            assert_eq!(
+                pass2,
+                BackfillProgress::Pending,
+                "zero-progress capacity backpressure must back off as Pending instead of 10ms Active spin"
+            );
+            assert!(
+                account.client.contact_backfill_local_work_ready(now)?,
+                "contact work remains logically ready while queue capacity blocks staging"
+            );
+            for _ in 0..3 {
+                match prepare_backfill(&account)? {
+                    BackfillPreparation::Staged(progress) => {
+                        assert_eq!(progress, BackfillProgress::Pending);
+                    }
+                    BackfillPreparation::Fetch(plan) => {
+                        return Err(format!("unexpected Fetch({:?}) while queue is full", plan.kind).into());
+                    }
+                }
+            }
+
+            // Positive control: once queue headroom opens, stage_backfill stages the contact and idles.
+            let db = account.client.account_db()?;
+            for idx in 0..16_u16 {
+                db.remove_actor_state(&format!("own-device/send/fill-{idx:03}"))?;
+            }
+            let recovered = stage_backfill(&account)?;
+            assert_eq!(recovered, BackfillProgress::Idle);
+            assert!(account.client.contact_backfill_complete()?);
+            Ok(())
+        })
+        .await?
+    }
 }

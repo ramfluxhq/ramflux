@@ -10,12 +10,31 @@ use super::actor::AccountActor;
 use super::supervisor::Supervisor;
 use crate::SdkError;
 use crate::custody::agent_creation::{AgentCreationStore, agent_account_id};
-use crate::custody::{CustodyConnection, CustodyNetworkConfig};
+use crate::custody::{CustodyConnection, CustodyNetworkConfig, PrimaryVault};
 use crate::gateway::GatewayQuicEndpointConfig;
 use crate::node::NodeProfile;
 use ramflux_protocol::custody::BindingMode;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use zeroize::Zeroizing;
+
+pub(super) struct AgentAdmissionGuard {
+    client: crate::RamfluxClient,
+    account_id: String,
+    had_device_wrap: bool,
+}
+
+impl Drop for AgentAdmissionGuard {
+    fn drop(&mut self) {
+        self.client.active_account_db = None;
+        if !self.had_device_wrap
+            && let Ok(index) = self.client.account_index()
+        {
+            let _ = index.clear_device_wrapped_db_key(&self.account_id);
+        }
+    }
+}
 
 pub(super) async fn prove_primary_retire(
     supervisor: &Supervisor,
@@ -53,16 +72,85 @@ pub(super) async fn prove_agent_delete(
     require_active_record(&root, human, agent_anchor)?;
     let agent_account = agent_account(&root, human, agent_anchor)?
         .ok_or(SdkError::AgentCreationRefused("agent_not_found"))?;
+    let vault = super::custody_setup::primary_provider(&supervisor.config);
+    let (admission_guard, admission) =
+        open_agent_admission(supervisor, &root, human, &agent_account, vault.as_ref())?;
     let now = super::custody_setup::now()?;
     let device = local_device_id(&root, &agent_account, now)?;
     let node = home_node(actor).await?;
     let profile = supervisor.node_profile(&node)?;
     let config =
-        proof_config(&root, &profile, &agent_account, &device, binding_mode(supervisor), None)
+        proof_config(&root, &profile, &agent_account, &device, binding_mode(supervisor), admission)
             .await?;
-    let vault = super::custody_setup::primary_provider(&supervisor.config);
-    Box::pin(CustodyConnection::prove_agent_retirement(config, vault, agent_anchor.to_owned()))
-        .await
+    let outcome =
+        Box::pin(CustodyConnection::prove_agent_retirement(config, vault, agent_anchor.to_owned()))
+            .await;
+    drop(admission_guard);
+    outcome
+}
+
+pub(super) fn open_agent_admission(
+    supervisor: &Supervisor,
+    root: &Path,
+    human: &str,
+    agent_account: &str,
+    vault: &dyn PrimaryVault,
+) -> Result<
+    (Option<AgentAdmissionGuard>, Option<Arc<ramflux_storage::PairingAdmissionReader>>),
+    SdkError,
+> {
+    let Some(reference) = agent_provisioning_reference(root, human, agent_account)? else {
+        return Ok((None, None));
+    };
+    let secret = vault.load_provisioning_secret(&reference)?;
+    let passphrase = Zeroizing::new(
+        std::str::from_utf8(&secret).map_err(|_| SdkError::CustodySetupInvalid)?.to_owned(),
+    );
+    let mut client = crate::RamfluxClient::new();
+    client.account_index = Some(supervisor.index.clone());
+    client.open_account_index(root)?;
+    let had_device_wrap =
+        client.account_index()?.load_device_wrapped_db_key(agent_account)?.is_some();
+    client.bind_device_unlock(
+        root,
+        vault,
+        agent_account,
+        crate::client::device_unlock::DeviceSecret::Load,
+    )?;
+    let mut guard =
+        AgentAdmissionGuard { client, account_id: agent_account.to_owned(), had_device_wrap };
+    guard.client.unlock_account(agent_account, passphrase.as_bytes())?;
+    drop(passphrase);
+    crate::bus::couriers::layer_publish::repair_on_unlock(
+        &mut guard.client,
+        root,
+        agent_account,
+        vault,
+    )?;
+    let reader = Arc::new(guard.client.account_db()?.pairing_admission_reader());
+    Ok((Some(guard), Some(reader)))
+}
+
+fn agent_provisioning_reference(
+    root: &Path,
+    human: &str,
+    agent_account: &str,
+) -> Result<Option<String>, SdkError> {
+    let directory = root.join("custody_accounts").join(human).join("agent_creation");
+    if !directory.is_dir() {
+        return Ok(None);
+    }
+    let store = AgentCreationStore::open(root.to_path_buf(), human)?;
+    Ok(store
+        .records()?
+        .into_iter()
+        .filter(|candidate| candidate.account_id.as_deref() == Some(agent_account))
+        .find_map(|candidate| {
+            candidate
+                .vault_refs
+                .into_iter()
+                .find(|reference| reference.starts_with("agent-provisioning:"))
+        }))
 }
 
 fn binding_mode(supervisor: &Supervisor) -> BindingMode {

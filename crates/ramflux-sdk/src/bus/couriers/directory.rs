@@ -64,6 +64,7 @@ pub(crate) enum DirectoryWork {
 }
 const ATTEMPT: Duration = Duration::from_secs(5);
 const ACTIVE_STEP: Duration = Duration::from_millis(10);
+const PENDING_WAKE_FLOOR: Duration = Duration::from_millis(250);
 const BACKFILL_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 thread_local! {
@@ -129,13 +130,22 @@ pub(crate) async fn backfill(
         let jitter_byte = ramflux_crypto::random_32()
             .map_or(0, |bytes| bytes.first().copied().unwrap_or_default());
         let (delay, failed) = next_backfill_delay(&result, &mut streak, jitter_byte);
+        let is_pending = matches!(result, Ok(BackfillProgress::Pending));
         if let Err(error) = result {
             tracing::debug!(%error,"own-contact backfill deferred");
         }
+        if is_pending {
+            tokio::select! {
+                biased;
+                _=cancel.changed()=>break,
+                ()=tokio::time::sleep(PENDING_WAKE_FLOOR.min(delay))=>{}
+            }
+        }
+        let remaining = if is_pending { delay.saturating_sub(PENDING_WAKE_FLOOR) } else { delay };
         let woke = tokio::select! {
             biased;
             _=cancel.changed()=>break,
-            ()=tokio::time::sleep(delay)=>false,
+            ()=tokio::time::sleep(remaining)=>false,
             ()=context.courier_wake("own-contact-backfill"),if !failed=>true,
         };
         if woke {

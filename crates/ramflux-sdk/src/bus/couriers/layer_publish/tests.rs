@@ -812,7 +812,81 @@ async fn hosted_headless_ai_agent_publishes_and_renews_layer_4_declaration_for_m
         let renewed = local_declaration(&agent_state).ok_or("test: renewed agent declaration")?;
         assert_eq!(renewed.declaration.max_layer, MAX_MESSAGE_LAYER);
         assert_eq!(renewed.declaration.declaration_sequence, 2);
-        Ok(())
+
+        // Simulate `close_agent_before_delete` locking the agent session and clearing its device wrap.
+        agent_state.client.active_account_db = None;
+        agent_state.client.account_index()?.clear_device_wrapped_db_key(&created.account_id)?;
+        drop(agent_state);
+
+        verify_agent_retirement_admission(
+            &human,
+            &human_id,
+            &created.account_id,
+            &created.device_id,
+            half,
+        )
     })
     .await
+}
+
+fn verify_agent_retirement_admission(
+    human: &Fixture,
+    human_id: &str,
+    agent_account_id: &str,
+    agent_device_id: &str,
+    at: u64,
+) -> TestResult {
+    let loaded = custody::load_account(&human.root.0, agent_account_id, at)?;
+    let mut retire_cfg = custody::CustodyNetworkConfig {
+        pairing_admission: None,
+        account_root: human.root.0.to_path_buf(),
+        account_id: agent_account_id.to_owned(),
+        device_id: agent_device_id.to_owned(),
+        gateway_address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        server_name: "home".into(),
+        ca_certificate: human.root.0.join("ca.pem"),
+        node_id: "home".into(),
+        node_public_key: String::new(),
+        audience: "home".into(),
+        binding_mode: ramflux_protocol::custody::BindingMode::HomeRelayReceipt,
+        allow_no_channel_binding: false,
+        timeout: std::time::Duration::from_secs(5),
+    };
+    let without_reader = custody::pairing::admission::require_network_admission(
+        &retire_cfg,
+        &loaded,
+        human.vault.as_ref(),
+        at,
+    );
+    assert!(
+        matches!(without_reader, Err(SdkError::PairingCode("PublicationPending"))),
+        "negative control: layer-published HeadlessAi retirement without reader must fail closed: {without_reader:?}"
+    );
+
+    let mut bus_cfg = crate::LocalBusConfig::new(human.root.0.join("retire.sock"), &human.root.0);
+    bus_cfg.custody_vault = Some(human.vault.clone());
+    let supervisor = crate::bus::supervisor::Supervisor::new(bus_cfg)?;
+    let (guard, reader) = crate::bus::agent_retire::open_agent_admission(
+        &supervisor,
+        &human.root.0,
+        human_id,
+        agent_account_id,
+        human.vault.as_ref(),
+    )?;
+    let reader_check = reader.clone().ok_or("test: agent pairing admission reader")?;
+    assert!(reader_check.is_open());
+    retire_cfg.pairing_admission = reader;
+    custody::pairing::admission::require_network_admission(
+        &retire_cfg,
+        &loaded,
+        human.vault.as_ref(),
+        at,
+    )?;
+    drop(guard);
+    assert!(!reader_check.is_open(), "dropping guard must release agent AccountDb handle");
+    assert!(
+        supervisor.index.load_device_wrapped_db_key(agent_account_id)?.is_none(),
+        "dropping guard must preserve locked device-wrap absence"
+    );
+    Ok(())
 }

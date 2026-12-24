@@ -85,6 +85,9 @@ impl RamfluxClient {
                 match self.bootstrap_self_sync(&sibling) {
                     Ok(()) => {}
                     Err(SdkError::InboundPending(_)) => continue,
+                    Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                        return Ok(());
+                    }
                     Err(error) => return Err(error),
                 }
                 if enrollment_only {
