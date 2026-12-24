@@ -189,6 +189,7 @@ pub(crate) struct OwnMessageInput<'a> {
 }
 pub(crate) struct OwnCopyDraft {
     pub(super) payload_kind: OwnPayloadKind,
+    pub(crate) broadcast: bool,
     pub(crate) packet: OwnDeviceMessage,
     pub(super) key: zeroize::Zeroizing<[u8; 32]>,
     pub(super) messages: Vec<GatewayDirectMessage>,
@@ -204,6 +205,7 @@ impl RamfluxClient {
         draft: &mut OwnCopyDraft,
         target: &ramflux_protocol::message::QualifiedDevice,
     ) -> Result<(), SdkError> {
+        draft.broadcast = false;
         draft.messages.retain(|message| {
             message.recipient_principal_commitment.as_deref()
                 == Some(target.account_anchor.as_str())
@@ -294,7 +296,8 @@ impl RamfluxClient {
             .ok_or_else(|| {
                 SdkError::InboundPending("own-device source prekey publication pending".into())
             })?;
-        if !self.retain_live_own_copy_siblings(&root, &source, &mut manifest, audience) {
+        let required = generated::required_input_layer_and_kind(input);
+        if !self.retain_live_own_copy_siblings(&root, &source, &mut manifest, audience, required)? {
             return Ok(None);
         }
         let _ = Self::candidate_target_plan(|| {
@@ -334,18 +337,53 @@ impl RamfluxClient {
             created_at: input.created_at,
             expires_at,
         };
+        let packet =
+            self.encrypt_own_copy_packet(&context, &source, input.id, &body, context_delivery)?;
+        let (messages, siblings) = self.own_copy_target_messages(
+            &context,
+            &packet.0,
+            &source,
+            &targets,
+            input.created_at,
+        )?;
+        if self.targeted_sibling_awaits_layer(&context.root, &source, audience, required)? {
+            return Ok(None);
+        }
+        Ok(Some(OwnCopyDraft {
+            payload_kind: input.payload_kind,
+            broadcast: audience.is_none(),
+            packet: packet.0,
+            key: packet.1,
+            messages,
+            source: generated::qualified(&context.root, &source, source_epoch),
+            siblings,
+            conversation: context.conversation.clone(),
+            created_at: input.created_at,
+            expires_at,
+        }))
+    }
+
+    fn encrypt_own_copy_packet(
+        &self,
+        context: &PrivateContext,
+        source: &str,
+        message_id: &str,
+        body: &[u8],
+        context_delivery: Option<super::surface::OwnContextDelivery>,
+    ) -> Result<(OwnDeviceMessage, zeroize::Zeroizing<[u8; 32]>), SdkError> {
+        let _ = self;
         let mut packet = OwnDeviceMessage {
             schema: DOMAIN.into(),
-            id: copy_id(&context.root, &source, input.id)?,
+            id: copy_id(&context.root, source, message_id)?,
             nonce: ramflux_protocol::encode_base64url(&ramflux_crypto::random_32()?[..12]),
             ciphertext: String::new(),
             slots: Vec::new(),
             signature: String::new(),
             context_delivery,
         };
-        let mut plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&context)?);
+        let mut plaintext = zeroize::Zeroizing::new(serde_json::to_vec(context)?);
         plaintext.push(b'\n');
-        plaintext.extend_from_slice(&body);
+        plaintext.extend_from_slice(body);
         let key = zeroize::Zeroizing::new(ramflux_crypto::random_32()?);
         let nonce = ramflux_protocol::decode_base64url(&packet.nonce)
             .map_err(|_| invalid("own-device nonce"))?;
@@ -359,19 +397,31 @@ impl RamfluxClient {
                 )
                 .map_err(|_| invalid("own-device encryption failed"))?,
         );
-        let (messages, siblings) =
-            self.own_copy_target_messages(&context, &packet, &source, &targets, input.created_at)?;
-        Ok(Some(OwnCopyDraft {
-            payload_kind: input.payload_kind,
-            packet,
-            key,
-            messages,
-            source: generated::qualified(&context.root, &source, source_epoch),
-            siblings,
-            conversation: context.conversation.clone(),
-            created_at: input.created_at,
-            expires_at,
-        }))
+        Ok((packet, key))
+    }
+
+    fn targeted_sibling_awaits_layer(
+        &self,
+        root: &str,
+        source: &str,
+        audience: Option<&ramflux_protocol::message::QualifiedDevice>,
+        required: Option<(u32, ramflux_protocol::message::KindId)>,
+    ) -> Result<bool, SdkError> {
+        let (Some(target), Some((required_layer, kind))) = (audience, required) else {
+            return Ok(false);
+        };
+        if required_layer <= ramflux_protocol::message::registry::PROFILE_FLOOR {
+            return Ok(false);
+        }
+        if self.own_sibling_supports_layer(root, source, &target.device_id, kind, required_layer)? {
+            return Ok(false);
+        }
+        tracing::debug!(
+            sibling = %target.device_id,
+            required_layer,
+            "deferring targeted own-device copy until sibling publishes required message layer"
+        );
+        Ok(true)
     }
 
     fn retain_live_own_copy_siblings(
@@ -380,23 +430,53 @@ impl RamfluxClient {
         source: &str,
         manifest: &mut SdkDeviceManifestResponse,
         audience: Option<&ramflux_protocol::message::QualifiedDevice>,
-    ) -> bool {
-        manifest.devices.retain(|device| {
+        required: Option<(u32, ramflux_protocol::message::KindId)>,
+    ) -> Result<bool, SdkError> {
+        let mut kept = Vec::with_capacity(manifest.devices.len());
+        for device in std::mem::take(&mut manifest.devices) {
             if device.device_id == source {
-                return true;
+                kept.push(device);
+                continue;
             }
             if let Some(target) = audience {
-                return target.account_anchor == root
+                if target.account_anchor == root
                     && device.device_id == target.device_id
-                    && device.device_epoch == target.device_epoch;
+                    && device.device_epoch == target.device_epoch
+                {
+                    kept.push(device);
+                }
+                continue;
             }
-            self.device_identity_for_root(root, &device.device_id)
+            let sync_ok = self
+                .device_identity_for_root(root, &device.device_id)
                 .and_then(|identity| {
                     self.require_native_operation(&identity, NativeOperation::Sync)
                 })
-                .is_ok()
-        });
-        manifest.devices.iter().any(|device| device.device_id != source)
+                .is_ok();
+            if !sync_ok {
+                continue;
+            }
+            if let Some((required_layer, kind)) = required
+                && required_layer > ramflux_protocol::message::registry::PROFILE_FLOOR
+                && !self.own_sibling_supports_layer(
+                    root,
+                    source,
+                    &device.device_id,
+                    kind,
+                    required_layer,
+                )?
+            {
+                tracing::debug!(
+                    sibling = %device.device_id,
+                    required_layer,
+                    "skipping own-device broadcast sibling without required verified message layer"
+                );
+                continue;
+            }
+            kept.push(device);
+        }
+        manifest.devices = kept;
+        Ok(manifest.devices.iter().any(|device| device.device_id != source))
     }
 
     fn own_copy_target_messages(

@@ -528,6 +528,11 @@ impl RamfluxClient {
             .write_transaction(|| self.seal_routed_with_route_in(message, body, route, pair, None))
     }
 
+    #[cfg(test)]
+    pub(crate) fn allows_invalid_header_fixture() -> bool {
+        report::allows_invalid_header_fixture()
+    }
+
     pub(crate) fn require_generated_send_layer(
         &self,
         message: &GatewayDirectMessage,

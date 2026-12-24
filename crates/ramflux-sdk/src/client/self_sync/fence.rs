@@ -49,7 +49,7 @@ impl RamfluxClient {
         )?;
         Ok(())
     }
-    pub(super) fn self_sync_conversation_erased(
+    pub(crate) fn self_sync_conversation_erased(
         &self,
         root: &str,
         conversation: &str,
@@ -90,6 +90,21 @@ impl RamfluxClient {
                 "{}{conversation}",
                 super::DEFERRED_READ_THROUGH_PREFIX
             ))?;
+            for key in
+                db.actor_state_keys(crate::client::agent_activity::DEFERRED_AGENT_ACTIVITY_PREFIX)?
+            {
+                let Some(state_kind) =
+                    key.strip_prefix(crate::client::agent_activity::DEFERRED_AGENT_ACTIVITY_PREFIX)
+                else {
+                    continue;
+                };
+                let belongs = db
+                    .load_actor_state::<serde_json::Value>(state_kind)?
+                    .is_none_or(|row| row["conversation_id"].as_str() == Some(conversation));
+                if belongs {
+                    db.remove_actor_state(&key)?;
+                }
+            }
             db.persist_actor_state(
                 &fence_key(own.root_commitment(), conversation)?,
                 &Fence { conversation_id: conversation.into(), erased: true },

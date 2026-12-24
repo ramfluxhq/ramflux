@@ -387,6 +387,9 @@ fn flush_deferred_under_headroom(account: &LocalBusAccountState, now: i64) -> Re
     if has_stage_headroom(&account.client)? {
         account.client.flush_deferred_own_contacts(now)?;
     }
+    if has_stage_headroom(&account.client)? {
+        crate::client::agent_activity::flush_deferred(&account.client)?;
+    }
     if has_stage_headroom(&account.client)?
         && let Err(error) = account.client.ensure_fanout_background()
     {
@@ -521,6 +524,12 @@ fn draft(
     } else {
         accept_own_copy_manifest(account, manifest, &plan.root)?
     };
+    if let Some(target) = plan.work.audience.as_ref()
+        && account.client.own_sibling_is_revoked(&plan.root, &target.device_id)?
+    {
+        finish(account, &plan.key, &plan.work, "failed")?;
+        return Ok(DraftOutcome::Skipped);
+    }
     let body = zeroize::Zeroizing::new(
         ramflux_protocol::decode_base64url(&plan.work.intent.body)
             .map_err(|_| SdkError::LocalBus("own-device intent encoding".into()))?,
@@ -545,6 +554,23 @@ fn draft(
         {
             finish(account, &plan.key, &plan.work, "failed")?;
             return Ok(DraftOutcome::Skipped);
+        }
+        Err(SdkError::LocalBusRefused { ref code, .. }) if code == "PeerUpgradeRequired" => {
+            tracing::debug!(
+                key = %plan.key,
+                "own-device copy awaiting sibling verified message layer"
+            );
+            return Ok(DraftOutcome::WaitingForSibling);
+        }
+        Err(SdkError::Crypto(ramflux_crypto::CryptoError::IdentityAuthority(ref detail)))
+            if plan.work.audience.is_some() =>
+        {
+            tracing::debug!(
+                key = %plan.key,
+                %detail,
+                "targeted own-device copy awaiting offline sibling lease renewal"
+            );
+            return Ok(DraftOutcome::WaitingForSibling);
         }
         result => result?,
     };
@@ -617,17 +643,26 @@ fn seal(
 fn seal_generated(
     account: &LocalBusAccountState,
     mut plan: Plan,
-    draft: crate::client::own_device_copy::OwnCopyDraft,
+    mut draft: crate::client::own_device_copy::OwnCopyDraft,
     materials: Result<Vec<SendMaterial>, SdkError>,
 ) -> Result<Option<SendPlan>, SdkError> {
+    let result = account.client.seal_own_copy_generated_mut(&plan.config, &mut draft, materials?);
     let context_delivery = draft.packet.context_delivery.clone();
-    let result = account.client.seal_own_copy_generated(&plan.config, draft, materials?);
     let generated = match result {
         Err(SdkError::InboundRejected(reason))
             if reason == crate::client::own_device_copy::TOO_LARGE =>
         {
             finish(account, &plan.key, &plan.work, "failed")?;
             return Ok(None);
+        }
+        Err(SdkError::LocalBusRefused { ref code, .. }) if code == "PeerUpgradeRequired" => {
+            tracing::debug!(
+                key = %plan.key,
+                "own-device seal deferred until sibling publishes required verified message layer"
+            );
+            return Err(SdkError::InboundPending(
+                "own-device sibling layer declaration pending".into(),
+            ));
         }
         result => result?,
     };

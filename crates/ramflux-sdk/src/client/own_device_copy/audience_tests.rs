@@ -294,3 +294,251 @@ fn newly_paired_source_without_prekey_and_lagged_manifest_return_inbound_pending
     );
     Ok(())
 }
+
+fn publish_fresh_layers_except(
+    holders: &mut [&mut LocalBusAccountState],
+    stale_device_id: &str,
+    now: u64,
+) -> TestResult<SdkDeviceManifestResponse> {
+    use ramflux_protocol::message::registry::COMPILED_LAYER;
+
+    let primary_material =
+        holders[0].client.native_bus_fixture.as_ref().ok_or("primary fixture material")?;
+    let mut native =
+        (**primary_material.manifest.custody.as_ref().ok_or("primary native custody")?).clone();
+    let vault = primary_material.vault.clone();
+    let primary = vault.primary_for_public_key(
+        &native.publication.record.body.master_certificate.body.self_signing_public_key,
+    )?;
+
+    for holder in holders.iter() {
+        let dev_id = holder.gateway_config.device_id.clone();
+        if dev_id == stale_device_id {
+            continue;
+        }
+        let branch = holder.client.device_branch.as_ref().ok_or("holder device branch")?;
+        let verified =
+            ramflux_crypto::custody::verify_record(&native.publication.record, now, None, None)?;
+        let entry = verified
+            .envelope()
+            .body
+            .devices
+            .iter()
+            .find(|row| row.device_id == dev_id)
+            .ok_or("layer device")?;
+        let cert_expiry =
+            entry.branch_certificate.as_ref().map_or(now + 600, |cert| cert.body.expires_at);
+        let sequence = entry
+            .message_layer
+            .as_ref()
+            .map_or(0, |layer| layer.declaration.declaration_sequence)
+            .checked_add(1)
+            .ok_or("layer sequence")?;
+        let signed = crate::custody::sign_layer_declaration(
+            branch,
+            ramflux_protocol::custody::DeviceRef {
+                account_anchor: verified.envelope().body.account_anchor.clone(),
+                device_id: entry.device_id.clone(),
+                device_epoch: entry.device_epoch,
+            },
+            COMPILED_LAYER,
+            sequence,
+            now,
+            cert_expiry.min(now + 600),
+        )?;
+        native.publication.record =
+            primary.endorse_device_layer(&verified, &dev_id, signed, now)?;
+    }
+
+    // Explicitly strip any layer declaration on `stale_device_id` so it models an old unreachable
+    // test sibling whose layer declaration is missing/expired (falling back to PROFILE_FLOOR = 1).
+    let current =
+        ramflux_crypto::custody::verify_record(&native.publication.record, now, None, None)?;
+    let mut body = current.envelope().body.clone();
+    let (range, revision) = ramflux_protocol::custody::decode_epoch(body.device_set_epoch)?;
+    body.device_set_epoch = ramflux_protocol::custody::encode_epoch(
+        range,
+        revision.checked_add(1).ok_or("revision overflow")?,
+    )?;
+    body.previous_record_hash = Some(ramflux_protocol::custody::object_hash(current.envelope())?);
+    body.issued_at = now;
+    for device in &mut body.devices {
+        if device.device_id == stale_device_id {
+            device.message_layer = None;
+        }
+    }
+    native.publication.record = primary.sign_record(body)?;
+    for device in &mut native.devices {
+        device.message_layer = native
+            .publication
+            .record
+            .body
+            .devices
+            .iter()
+            .find(|row| row.device_id == device.device_ref.device_id)
+            .and_then(|row| row.message_layer.clone());
+    }
+    let authority = ramflux_protocol::custody::CustodyAuthority {
+        publication: native.publication.clone(),
+        custodian_publication: native.custodian_publication.clone(),
+    };
+    let refreshed = crate::prekey::SdkDeviceManifestResponse::from_native(native)?;
+    for holder in holders.iter_mut() {
+        let holder_fixture = holder.client.native_bus_fixture.as_ref().ok_or("holder fixture")?;
+        let root = holder_fixture.root.0.to_path_buf();
+        let holder_vault = holder_fixture.vault.clone();
+        let account_id = holder.client.account_db()?.local_account_id.clone();
+        let dev_id = holder.gateway_config.device_id.clone();
+        crate::custody::accept_publication(&root, &account_id, &authority, now)?;
+        holder.client.initialize_born_v3_branch_for_fixture(&dev_id, holder_vault.as_ref())?;
+        holder.client.persist_observed_identity_directory_now(&refreshed)?;
+        if let Some(fixture) = holder.client.native_bus_fixture.as_mut() {
+            fixture.manifest = refreshed.clone();
+        }
+    }
+    Ok(refreshed)
+}
+
+fn encode_higher_and_floor_inners(
+    client: &RamfluxClient,
+    start: i64,
+) -> TestResult<(Vec<u8>, Vec<u8>)> {
+    use prost::Message as _;
+    use ramflux_protocol::message as g;
+
+    let identity = client.allocate_generated_identity(
+        "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4",
+        u64::try_from(start)?.saturating_mul(1000),
+        true,
+    )?;
+    let higher_layer = g::registry::COMPILED_LAYER;
+    assert!(higher_layer > g::registry::PROFILE_FLOOR);
+    let higher_inner = RamfluxClient::encode_generated_inner_at_layer(
+        identity,
+        &g::Content {
+            value: Some(g::content::Value::Message(g::Message {
+                text: "higher-layer copy".into(),
+                ..Default::default()
+            })),
+        },
+        higher_layer,
+    )?;
+    let floor_identity = client.allocate_generated_identity(
+        "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4",
+        u64::try_from(start + 1)?.saturating_mul(1000),
+        true,
+    )?;
+    let floor_inner = g::Inner {
+        layer: g::registry::PROFILE_FLOOR,
+        kind: 1,
+        identity: Some(floor_identity),
+        body: g::Message {
+            text: "floor copy".into(),
+            erasure_nonce: vec![7; 32],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    }
+    .encode_to_vec();
+    Ok((higher_inner, floor_inner))
+}
+
+#[test]
+fn stale_layer_sibling_is_pruned_from_higher_layer_broadcast_without_local_bus_refused()
+-> TestResult {
+    const START: i64 = 1_797_950_000;
+    const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+    let _clock = crate::time::FixedClock::set(START);
+    let mut phone = native_person("stale-layer-owner", "phone")?;
+    let mut healthy = native_sibling(&mut phone, "stale-layer-healthy", "healthy")?;
+    let mut stale = native_sibling(&mut phone, "stale-layer-old-test", "old-test")?;
+
+    let manifest = publish_fresh_layers_except(
+        &mut [&mut phone, &mut healthy, &mut stale],
+        "old-test",
+        u64::try_from(START)?,
+    )?;
+    let (higher_inner, floor_inner) = encode_higher_and_floor_inners(&phone.client, START)?;
+
+    let draft = phone
+        .client
+        .prepare_own_copy_draft_for(
+            &phone.gateway_config,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::RawInner,
+                id: "higher-layer-mixed",
+                created_at: START,
+                conversation: DM,
+                body: &higher_inner,
+            },
+            manifest.clone(),
+            START + 3600,
+            None,
+        )?
+        .ok_or("expected draft targeting healthy sibling")?;
+    let targets: Vec<_> = draft.siblings.iter().map(|s| s.device_id.as_str()).collect();
+    assert_eq!(targets, vec!["healthy"]);
+
+    let stale_target = generated::qualified(&phone.client.own_account_anchor()?, "old-test", 1);
+    assert!(
+        phone
+            .client
+            .prepare_own_copy_draft_for(
+                &phone.gateway_config,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: "higher-layer-targeted-stale",
+                    created_at: START,
+                    conversation: DM,
+                    body: &higher_inner,
+                },
+                manifest.clone(),
+                START + 3600,
+                Some(&stale_target),
+            )?
+            .is_none()
+    );
+
+    let mut only_stale_manifest = manifest.clone();
+    only_stale_manifest.devices.retain(|d| d.device_id != "healthy");
+    assert!(
+        phone
+            .client
+            .prepare_own_copy_draft_for(
+                &phone.gateway_config,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: "higher-layer-all-stale",
+                    created_at: START,
+                    conversation: DM,
+                    body: &higher_inner,
+                },
+                only_stale_manifest,
+                START + 3600,
+                None,
+            )?
+            .is_none()
+    );
+
+    let floor_draft = phone
+        .client
+        .prepare_own_copy_draft_for(
+            &phone.gateway_config,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::RawInner,
+                id: "floor-layer-all",
+                created_at: START,
+                conversation: DM,
+                body: &floor_inner,
+            },
+            manifest,
+            START + 3600,
+            None,
+        )?
+        .ok_or("expected floor-layer draft for both siblings")?;
+    let mut floor_targets: Vec<_> =
+        floor_draft.siblings.iter().map(|s| s.device_id.as_str()).collect();
+    floor_targets.sort_unstable();
+    assert_eq!(floor_targets, vec!["healthy", "old-test"]);
+    Ok(())
+}

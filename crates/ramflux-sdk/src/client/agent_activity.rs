@@ -94,6 +94,8 @@ pub(crate) fn commit(
     })
 }
 
+pub(crate) const DEFERRED_AGENT_ACTIVITY_PREFIX: &str = "own-device/deferred-agent-activity/";
+
 /// Stores one owner copy with the same journal fence as `commit`, then stages siblings.
 /// Sibling queue backpressure never fails an already committed local owner row.
 ///
@@ -107,20 +109,77 @@ pub(crate) fn store_owner_copy(
     let Some(stored) = commit(client, state_kind, record)? else {
         return Ok(());
     };
-    if let Err(error) = fan_out(client, state_kind, &stored) {
-        if state_kind.starts_with("agent-progress/")
-            && matches!(&error, SdkError::LocalBus(msg) if msg == "own-device retry capacity exceeded")
-        {
-            tracing::debug!(
-                %error,
-                "transient agent progress sibling fanout shed under full own-device queue"
-            );
-        } else {
+    let deferred_key = format!("{DEFERRED_AGENT_ACTIVITY_PREFIX}{state_kind}");
+    match fan_out(client, state_kind, &stored) {
+        Ok(()) => {
+            if !state_kind.starts_with("agent-progress/") {
+                client.account_db()?.remove_actor_state(&deferred_key)?;
+            }
+        }
+        Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+            if state_kind.starts_with("agent-progress/") {
+                tracing::debug!(
+                    %error,
+                    "transient agent progress sibling fanout shed under full own-device queue"
+                );
+            } else {
+                client.account_db()?.persist_actor_state(&deferred_key, &true)?;
+                tracing::debug!(
+                    %error,
+                    state_kind,
+                    "local agent activity committed; sibling fanout deferred under full own-device queue"
+                );
+            }
+        }
+        Err(error) => {
             tracing::warn!(
                 %error,
                 reason_code = "owner_fanout_failed",
                 "agent activity owner copy is stored; sibling delivery was not staged"
             );
+        }
+    }
+    Ok(())
+}
+
+/// Flushes deferred `agent-approval/*` and `agent-job-session/*` sibling copies once
+/// `own-device/send/` regains headroom.
+pub(crate) fn flush_deferred(client: &RamfluxClient) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(DEFERRED_AGENT_ACTIVITY_PREFIX)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let own = client.owned_device_identity().ok();
+    for key in keys {
+        if !crate::bus::own_device_copy::has_stage_headroom(client)? {
+            break;
+        }
+        let Some(state_kind) = key.strip_prefix(DEFERRED_AGENT_ACTIVITY_PREFIX) else {
+            continue;
+        };
+        let Some(record) = db.load_actor_state::<Value>(state_kind)? else {
+            db.remove_actor_state(&key)?;
+            continue;
+        };
+        if let (Some(own), Some(conversation)) = (own.as_ref(), text(&record, "conversation_id"))
+            && client.self_sync_conversation_erased(own.root_commitment(), &conversation)?
+        {
+            db.remove_actor_state(&key)?;
+            continue;
+        }
+        match fan_out(client, state_kind, &record) {
+            Ok(()) => {
+                db.remove_actor_state(&key)?;
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => break,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    state_kind,
+                    "deferred agent activity sibling fanout skipped"
+                );
+            }
         }
     }
     Ok(())
@@ -291,6 +350,7 @@ fn trim(db: &ramflux_storage::AccountDb, keep: &str) -> Result<(), SdkError> {
     let drop_key = keys.iter().find(|key| key.as_str() != keep && pending_key(db, key)).cloned();
     if let Some(drop_key) = drop_key.or_else(|| keys.into_iter().find(|key| key != keep)) {
         db.remove_actor_state(&drop_key)?;
+        db.remove_actor_state(&format!("{DEFERRED_AGENT_ACTIVITY_PREFIX}{drop_key}"))?;
     }
     Ok(())
 }
@@ -420,9 +480,29 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    fn remove_one_fill_slot(client: &RamfluxClient) -> TestResult {
+        let db = client.account_db()?;
+        let key = db
+            .actor_state_keys("own-device/send/")?
+            .into_iter()
+            .find(|k| {
+                db.load_actor_state::<serde_json::Value>(k)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| {
+                        v.pointer("/intent/id")
+                            .and_then(Value::as_str)
+                            .map(|s| s.starts_with("fill-"))
+                    })
+                    .unwrap_or(false)
+            })
+            .ok_or("expected fill send slot")?;
+        db.remove_actor_state(&key)?;
+        Ok(())
+    }
+
     #[test]
-    fn owner_copy_coalesces_progress_without_touching_approvals_or_failing_on_full_queue()
-    -> TestResult {
+    fn owner_copy_coalesces_progress_without_touching_approvals() -> TestResult {
         const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
         let mut phone = native_person("owner-human", "primary")?;
         let desktop = native_sibling(&mut phone, "owner-desktop", "desktop")?;
@@ -465,14 +545,23 @@ mod tests {
         }
 
         let db = phone.client.account_db()?;
-        let queued = db.actor_state_keys("own-device/send/")?;
         assert_eq!(
-            queued.len(),
+            db.actor_state_keys("own-device/send/")?.len(),
             3,
             "5 progress deltas must coalesce to 1 send slot while preserving chat + approval copies"
         );
+        assert!(store_owner_copy(&phone.client, "invalid/key", json!({"x": 1})).is_err());
+        Ok(())
+    }
 
-        for slot in queued.len()..256 {
+    #[test]
+    fn owner_copy_defers_saturated_approvals_until_flushed_and_keeps_non_capacity_warn()
+    -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut phone = native_person("owner-human-sat", "primary")?;
+        let desktop = native_sibling(&mut phone, "owner-desktop-sat", "desktop")?;
+        install_native_directories(&[&phone, &desktop])?;
+        for slot in 0..256 {
             crate::bus::own_device_copy::stage(
                 &phone.client,
                 OwnMessageInput {
@@ -485,9 +574,8 @@ mod tests {
                 None,
             )?;
         }
-        assert_eq!(db.actor_state_keys("own-device/send/")?.len(), 256);
+        assert_eq!(phone.client.account_db()?.actor_state_keys("own-device/send/")?.len(), 256);
 
-        // Positive control: queue saturation logs owner_fanout_failed without failing owner commit.
         store_owner_copy(
             &phone.client,
             "agent-approval/app-2",
@@ -498,13 +586,51 @@ mod tests {
                 "source": "prx"
             }),
         )?;
-        assert!(
-            db.load_actor_state::<Value>("agent-approval/app-2")?.is_some(),
-            "owner approval row must stay committed even when sibling queue is saturated"
-        );
+        {
+            let db = phone.client.account_db()?;
+            assert!(db.load_actor_state::<Value>("agent-approval/app-2")?.is_some());
+            assert_eq!(
+                db.load_actor_state::<bool>(
+                    "own-device/deferred-agent-activity/agent-approval/app-2"
+                )?,
+                Some(true),
+            );
+            remove_one_fill_slot(&phone.client)?;
+        }
+        flush_deferred(&phone.client)?;
+        {
+            let db = phone.client.account_db()?;
+            assert!(
+                db.load_actor_state::<bool>(
+                    "own-device/deferred-agent-activity/agent-approval/app-2"
+                )?
+                .is_none()
+            );
+            assert_eq!(db.actor_state_keys("own-device/send/")?.len(), 256);
+            remove_one_fill_slot(&phone.client)?;
+        }
 
-        // Negative control: invalid state_kind must still fail closed.
-        assert!(store_owner_copy(&phone.client, "invalid/key", json!({"x": 1})).is_err());
+        let saved_branch = phone.client.device_branch.take();
+        let saved_born = phone.client.born_v3_account.take();
+        store_owner_copy(
+            &phone.client,
+            "agent-approval/app-3",
+            json!({
+                "approval_id": "app-3",
+                "conversation_id": DM,
+                "status": "pending",
+                "source": "prx"
+            }),
+        )?;
+        phone.client.device_branch = saved_branch;
+        phone.client.born_v3_account = saved_born;
+        let db = phone.client.account_db()?;
+        assert!(db.load_actor_state::<Value>("agent-approval/app-3")?.is_some());
+        assert!(
+            db.load_actor_state::<bool>("own-device/deferred-agent-activity/agent-approval/app-3")?
+                .is_none(),
+            "non-capacity fan_out error must stay on owner_fanout_failed WARN without false deferral"
+        );
         Ok(())
     }
 

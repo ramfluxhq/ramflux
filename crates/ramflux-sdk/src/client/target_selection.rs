@@ -387,6 +387,54 @@ impl RamfluxClient {
         result
     }
 
+    /// Checks whether one same-root sibling has a fresh verified message-layer declaration at or
+    /// above `required_layer`, matching the per-target gate enforced during own-copy sealing.
+    pub(crate) fn own_sibling_supports_layer(
+        &self,
+        root: &str,
+        source_device_id: &str,
+        sibling_device_id: &str,
+        kind: KindId,
+        required_layer: u32,
+    ) -> Result<bool, SdkError> {
+        if required_layer <= PROFILE_FLOOR {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        if Self::allows_invalid_header_fixture() {
+            return Ok(true);
+        }
+        let plan = Self::candidate_target_plan(|| {
+            self.pair_selection_request(
+                FanoutScope::Dm,
+                kind,
+                "own-copy-layer-probe",
+                (root, source_device_id),
+                (root, sibling_device_id),
+            )
+        })?;
+        match require_layer(plan, required_layer) {
+            Ok(()) => Ok(true),
+            Err(SdkError::LocalBusRefused { ref code, .. }) if code == "PeerUpgradeRequired" => {
+                self.manifest_demand.request(root);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Returns `true` when `sibling_device_id` is explicitly revoked in the current custody record.
+    pub(crate) fn own_sibling_is_revoked(
+        &self,
+        root: &str,
+        sibling_device_id: &str,
+    ) -> Result<bool, SdkError> {
+        let now = unix_now()?;
+        Ok(self
+            .current_custody_authority(root, now)?
+            .is_some_and(|verified| verified.revoked_ids().contains(sibling_device_id)))
+    }
+
     pub(crate) fn dm_selection_request(
         &self,
         message: &crate::GatewayDirectMessage,
