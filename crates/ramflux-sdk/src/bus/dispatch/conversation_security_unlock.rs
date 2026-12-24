@@ -4,9 +4,10 @@
 //! Staged post-unlock MLS maintenance so queued actor commands run between Born-PQ mint/RPC steps.
 
 use super::{
-    daily_due, drain_welcomes, ensure_self_group, inflight, key_packages, now_u64,
+    daily_due, drain_welcomes_cooperative, ensure_self_group, inflight, key_packages, now_u64,
     now_unix_timestamp, order, recovery, replay_admitted_strangers, tick_scopes, welcome_wait,
 };
+use crate::bus::connection_manager::CooperativeYield;
 use crate::prelude::{LocalBusAccountState, SdkError};
 
 /// Unlock tick. `NotYetAvailable` does not fail the unlock. The caller logs anything else.
@@ -28,9 +29,9 @@ pub(crate) async fn on_unlock(account: &mut LocalBusAccountState) -> Result<(), 
             Err(error) if is_transient_unlock_wait(&error) => {}
             Err(error) => tracing::warn!(%error, "mls key package top-up"),
         }
-        Box::pin(recovery::recover_marked(account, &mut engine)).await?;
+        Box::pin(recovery::recover_marked(account, &mut engine, None)).await?;
         run_self_group(account, &mut engine, None).await;
-        resume_inflight_and_welcomes(&account.client, &mut engine).await?;
+        resume_inflight_and_welcomes(&account.client, &mut engine, None).await?;
         tick_scopes(account, &mut engine, daily, None).await
     }
     .await;
@@ -101,40 +102,42 @@ pub(crate) async fn publish_top_up_chunk_step(
 
 pub(crate) async fn recover_marked_step(
     account: &mut LocalBusAccountState,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
         Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let result = Box::pin(recovery::recover_marked(account, &mut engine)).await;
+    let result = Box::pin(recovery::recover_marked(account, &mut engine, yield_signal)).await;
     account.apply_session_metadata(engine);
     map_step(result)
 }
 
 pub(crate) async fn self_group_step(
     account: &mut LocalBusAccountState,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
         Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    run_self_group(account, &mut engine, command_waiting).await;
+    run_self_group(account, &mut engine, yield_signal).await;
     account.apply_session_metadata(engine);
     Ok(true)
 }
 
 pub(crate) async fn resume_and_drain_welcomes_step(
     account: &mut LocalBusAccountState,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
         Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let result = resume_inflight_and_welcomes(&account.client, &mut engine).await;
+    let result = resume_inflight_and_welcomes(&account.client, &mut engine, yield_signal).await;
     account.apply_session_metadata(engine);
     map_step(result)
 }
@@ -142,29 +145,29 @@ pub(crate) async fn resume_and_drain_welcomes_step(
 pub(crate) async fn tick_scopes_step(
     account: &mut LocalBusAccountState,
     daily: bool,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<bool, SdkError> {
     let mut engine = match account.session_client().await {
         Ok(engine) => engine,
         Err(error) if is_transient_unlock_wait(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let result = tick_scopes(account, &mut engine, daily, command_waiting).await;
+    let result = tick_scopes(account, &mut engine, daily, yield_signal).await;
     account.apply_session_metadata(engine);
     map_step(result)
 }
 
 pub(crate) async fn drain_pending_step(
     account: &mut LocalBusAccountState,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
-    Box::pin(super::super::conversation_pending::drain(account, command_waiting)).await
+    Box::pin(super::super::conversation_pending::drain(account, yield_signal)).await
 }
 
 async fn run_self_group(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) {
     if let Err(error) = ensure_self_group(account, engine).await
         && !welcome_wait::is_transient_self_group_wait(&error)
@@ -176,12 +179,13 @@ async fn run_self_group(
             "mls self group"
         );
     }
+    if yield_signal.is_some_and(CooperativeYield::requested) {
+        return;
+    }
     let peers = account.client.reconcile_accepted_custodian_agent_contacts().unwrap_or_default();
     let Ok(own) = account.client.own_account_anchor() else { return };
     for peer in peers {
-        if command_waiting
-            .is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
-        {
+        if yield_signal.is_some_and(CooperativeYield::requested) {
             break;
         }
         if let Ok(scope) = super::Scope::dm_homed(&account.client, &own, &peer) {
@@ -205,13 +209,14 @@ async fn run_self_group(
 async fn resume_inflight_and_welcomes(
     client: &crate::RamfluxClient,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     if let Err(error) = inflight::resume(client, engine).await
         && !order::is_not_yet_available(&error)
     {
         tracing::warn!(%error, "mls first commit resume");
     }
-    drain_welcomes(client, engine).await
+    drain_welcomes_cooperative(client, engine, yield_signal).await
 }
 
 fn is_transient_unlock_wait(error: &SdkError) -> bool {

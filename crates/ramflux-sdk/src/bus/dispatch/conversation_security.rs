@@ -30,7 +30,7 @@ mod welcome_outbox;
 pub(crate) use welcome_outbox::flush_welcomes_on_stop;
 #[cfg(test)]
 use welcome_outbox::{WelcomeSend, is_unsendable_oversize_welcome};
-use welcome_outbox::{drain_welcomes, fan_welcome, queue_welcome};
+use welcome_outbox::{drain_welcomes, drain_welcomes_cooperative, fan_welcome, queue_welcome};
 #[path = "conversation_security_welcome_wait.rs"]
 mod welcome_wait;
 pub(crate) use parked::parked_summary;

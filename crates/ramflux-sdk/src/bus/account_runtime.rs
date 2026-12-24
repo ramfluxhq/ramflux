@@ -725,7 +725,7 @@ impl AccountRuntime {
             () = std::future::ready(()), if !self.publications.is_empty() => { self.advance_publications()?; tokio::task::yield_now().await; return Ok(false); },
             () = send_flights::wait_until(intent_at), if intent_at.is_some() => return Box::pin(self.seal_next_intent()).await,
             checkpoint=self.transfers.receive.recv()=>{*checkpoints = checkpoints.saturating_add(1);if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
-            work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work) => {
+            work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work, self.connection_sender.urgent_waiting()) => {
                 *checkpoints = checkpoints.saturating_add(1);
                 if let Some(work)=work {
                     return Box::pin(self.drive_connection_work(work, checkpoints)).await;
@@ -949,8 +949,9 @@ async fn recv(
     deferred: &mut std::collections::VecDeque<super::connection_manager::AccountWork>,
     completion: &mut mpsc::Receiver<super::connection_manager::AccountWork>,
     incoming: &mut mpsc::Receiver<super::connection_manager::AccountWork>,
+    urgent_waiting: &AtomicUsize,
 ) -> Option<super::connection_manager::AccountWork> {
-    head_demand::recv(deferred, completion, incoming).await
+    head_demand::recv(deferred, completion, incoming, urgent_waiting).await
 }
 
 #[cfg(test)]

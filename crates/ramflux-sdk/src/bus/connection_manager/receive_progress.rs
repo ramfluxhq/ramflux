@@ -9,16 +9,17 @@ use tokio::{
     time::{Instant, error::Elapsed, timeout_at},
 };
 
-pub(super) struct Progress(watch::Sender<Instant>);
+#[derive(Clone)]
+pub(crate) struct Progress(watch::Sender<Instant>);
 
 impl Progress {
-    pub(super) fn start() -> (Self, watch::Receiver<Instant>) {
+    pub(crate) fn start() -> (Self, watch::Receiver<Instant>) {
         let (sent, observed) = watch::channel(Instant::now());
         (Self(sent), observed)
     }
 
     /// Only committed forward coverage renews the budget; reads and repeated rows do not.
-    pub(super) fn advanced(&self, before: u64, after: u64) {
+    pub(crate) fn advanced(&self, before: u64, after: u64) {
         if after > before {
             self.0.send_replace(Instant::now());
         }

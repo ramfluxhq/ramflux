@@ -3,6 +3,7 @@
 
 //! Private, expiring conversation sends held by MLS establishment; resumed on the account writer.
 use crate::attachment_send::send_journal;
+use crate::bus::connection_manager::CooperativeYield;
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -146,7 +147,7 @@ pub(super) fn complete(
 
 pub(super) async fn drain(
     account: &mut LocalBusAccountState,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     let now = now_unix_timestamp();
     let db = account.client.account_db()?;
@@ -157,9 +158,7 @@ pub(super) async fn drain(
     let selected: Vec<_> =
         keys.iter().skip(start).chain(keys.iter().take(start)).take(BATCH).cloned().collect();
     for key in selected {
-        if command_waiting
-            .is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
-        {
+        if yield_signal.is_some_and(CooperativeYield::requested) {
             break;
         }
         let db = account.client.account_db()?;

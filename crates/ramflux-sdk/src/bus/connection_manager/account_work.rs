@@ -8,7 +8,61 @@ use crate::{GatewaySessionConfig, SdkError};
 use ramflux_storage::{
     ReceiveAckApplyResult, ReceiveAckOutcome, ReceiveAckResult, ReceiveExpectation,
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::{sync::oneshot, time::Instant};
+
+/// Cooperative yield signal shared by background MLS/group passes: yields whenever either an
+/// external actor command (`commands > 0`) or an urgent connection/receive item (`urgent > 0`)
+/// is waiting for the account writer.
+#[derive(Clone, Copy)]
+pub(crate) struct CooperativeYield<'a> {
+    commands: &'a AtomicUsize,
+    urgent: Option<&'a AtomicUsize>,
+}
+
+impl<'a> CooperativeYield<'a> {
+    #[must_use]
+    pub(crate) const fn new(commands: &'a AtomicUsize, urgent: &'a AtomicUsize) -> Self {
+        Self { commands, urgent: Some(urgent) }
+    }
+
+    #[must_use]
+    pub(crate) const fn commands(commands: &'a AtomicUsize) -> Self {
+        Self { commands, urgent: None }
+    }
+
+    #[must_use]
+    pub(crate) fn requested(self) -> bool {
+        self.commands.load(Ordering::Acquire) > 0
+            || self.urgent.is_some_and(|urgent| urgent.load(Ordering::Acquire) > 0)
+    }
+}
+
+impl<'a> From<&'a AtomicUsize> for CooperativeYield<'a> {
+    fn from(commands: &'a AtomicUsize) -> Self {
+        Self::commands(commands)
+    }
+}
+
+/// RAII witness held while an urgent [`AccountWork`] item is in flight in `WorkSender::send`
+/// or queued in `connection_work` / `deferred` awaiting `apply_connection_work`.
+pub(crate) struct UrgentPermit(Arc<AtomicUsize>);
+
+impl UrgentPermit {
+    fn arm(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for UrgentPermit {
+    fn drop(&mut self) {
+        let _ = self.0.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+}
 
 /// Exact WA result set the actor applies after `push_point::ack_batch`.
 #[derive(Clone, Debug)]
@@ -72,7 +126,8 @@ impl ReceiveTurn {
 
 pub(crate) enum AccountWork {
     Stamped {
-        stamp: crate::client::call::signal_trace::Queued,
+        stamp: Option<crate::client::call::signal_trace::Queued>,
+        urgent: Option<UrgentPermit>,
         work: Box<AccountWork>,
     },
     GroupPoll {
@@ -207,10 +262,11 @@ pub(crate) enum AccountWork {
 pub(crate) struct WorkSender {
     sender: tokio::sync::mpsc::Sender<AccountWork>,
     label: Option<&'static str>,
+    urgent_waiting: Arc<AtomicUsize>,
 }
 impl From<tokio::sync::mpsc::Sender<AccountWork>> for WorkSender {
     fn from(sender: tokio::sync::mpsc::Sender<AccountWork>) -> Self {
-        Self { sender, label: None }
+        Self { sender, label: None, urgent_waiting: Arc::new(AtomicUsize::new(0)) }
     }
 }
 impl WorkSender {
@@ -222,14 +278,24 @@ impl WorkSender {
         self.label = Some(label);
         self
     }
+    #[must_use]
+    pub(crate) fn urgent_waiting(&self) -> &Arc<AtomicUsize> {
+        &self.urgent_waiting
+    }
+    #[must_use]
+    pub(crate) fn urgent_waiting_count(&self) -> usize {
+        self.urgent_waiting.load(Ordering::Acquire)
+    }
     pub(crate) async fn send(
         &self,
         work: AccountWork,
     ) -> Result<(), Box<tokio::sync::mpsc::error::SendError<AccountWork>>> {
-        let work = if let Some(stamp) = crate::client::call::signal_trace::Queued::new(
+        let urgent = work.is_urgent().then(|| UrgentPermit::arm(&self.urgent_waiting));
+        let stamp = crate::client::call::signal_trace::Queued::new(
             self.label.unwrap_or_else(|| work.kind()),
-        ) {
-            AccountWork::Stamped { stamp, work: Box::new(work) }
+        );
+        let work = if stamp.is_some() || urgent.is_some() {
+            AccountWork::Stamped { stamp, urgent, work: Box::new(work) }
         } else {
             work
         };
@@ -249,9 +315,33 @@ impl AccountWork {
             other => other,
         }
     }
+    #[must_use]
+    pub(crate) fn is_urgent(&self) -> bool {
+        matches!(
+            self.peek(),
+            Self::PrepareReceiveEpoch { .. }
+                | Self::ResetReceiveEpoch { .. }
+                | Self::PrepareReceive { .. }
+                | Self::ApplyPage { .. }
+                | Self::SettleRetained { .. }
+                | Self::ReceiveObservation { .. }
+                | Self::StageIntake { .. }
+                | Self::PrepareMlsReceive { .. }
+                | Self::AckPermit { .. }
+                | Self::AckResults { .. }
+                | Self::AckFlush { .. }
+                | Self::Courier(_)
+                | Self::Metadata { .. }
+                | Self::Prepare { .. }
+                | Self::Connected { .. }
+                | Self::Failed { .. }
+                | Self::Fatal { .. }
+                | Self::RemoteDeleted
+        )
+    }
     pub(crate) fn take_stamp(self) -> (Self, Option<crate::client::call::signal_trace::Queued>) {
         match self {
-            Self::Stamped { stamp, work } => (*work, Some(stamp)),
+            Self::Stamped { stamp, urgent: _urgent, work } => (*work, stamp),
             other => (other, None),
         }
     }
@@ -297,5 +387,98 @@ impl AccountWork {
             Self::RemoteDeleted => "RemoteDeleted",
             Self::Stamped { .. } => "Stamped",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    fn group_poll() -> AccountWork {
+        let (reply, _rx) = oneshot::channel();
+        AccountWork::GroupPoll { generation: 1, notices: Vec::new(), foreground: false, reply }
+    }
+
+    fn urgent_prepare() -> AccountWork {
+        let (reply, _rx) = oneshot::channel();
+        AccountWork::PrepareReceive {
+            generation: 1,
+            trigger: super::super::ReceiveTrigger::Connected,
+            reply,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn urgent_permit_tracks_queued_and_blocked_sends_without_leaking_on_cancel_or_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let (sender, mut receiver) = WorkSender::channel(1);
+            let commands = AtomicUsize::new(0);
+            let signal = CooperativeYield::new(&commands, sender.urgent_waiting());
+            assert!(!signal.requested(), "fresh channel must not request yield");
+
+            sender.send(group_poll()).await.map_err(|_| "send failed")?;
+            assert_eq!(
+                sender.urgent_waiting_count(),
+                0,
+                "non-urgent GroupPoll must not arm UrgentPermit"
+            );
+            assert!(!signal.requested(), "non-urgent GroupPoll must not request yield");
+
+            {
+                let mut blocked = Box::pin(sender.send(urgent_prepare()));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(
+                    matches!(blocked.as_mut().poll(&mut cx), Poll::Pending),
+                    "1-slot channel must block second send"
+                );
+                assert_eq!(
+                    sender.urgent_waiting_count(),
+                    1,
+                    "blocked urgent send must immediately increment urgent_waiting"
+                );
+                assert!(
+                    signal.requested(),
+                    "idle UI (commands == 0) must yield to blocked urgent work"
+                );
+            }
+            assert_eq!(
+                sender.urgent_waiting_count(),
+                0,
+                "cancelled send future must release UrgentPermit on drop"
+            );
+            assert!(!signal.requested(), "cancelled send must clear yield request");
+
+            let _ = receiver.recv().await.ok_or("missing group_poll")?.take_stamp();
+            sender.send(urgent_prepare()).await.map_err(|_| "send failed")?;
+            assert_eq!(
+                sender.urgent_waiting_count(),
+                1,
+                "queued urgent work must hold UrgentPermit"
+            );
+            assert!(signal.requested(), "queued urgent work must request yield");
+            let queued = receiver.recv().await.ok_or("missing urgent_prepare")?;
+            assert_eq!(
+                sender.urgent_waiting_count(),
+                1,
+                "still counted until actor unwraps take_stamp"
+            );
+            let _ = queued.take_stamp();
+            assert_eq!(sender.urgent_waiting_count(), 0, "take_stamp must release UrgentPermit");
+
+            drop(receiver);
+            assert!(
+                sender.send(urgent_prepare()).await.is_err(),
+                "send on closed receiver must fail"
+            );
+            assert_eq!(
+                sender.urgent_waiting_count(),
+                0,
+                "SendError on closed receiver must release UrgentPermit"
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await?
     }
 }

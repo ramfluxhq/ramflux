@@ -7,6 +7,7 @@ use super::{
     LocalBusAccountState, RamfluxClient, STRANGER_TTL, SdkError, Value, WELCOME_OUTBOX, inflight,
     later, now_u64, now_unix_timestamp, schedule_observed_devices, welcome_wait,
 };
+use crate::bus::connection_manager::CooperativeYield;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,9 +135,20 @@ pub(super) async fn drain_welcomes(
     client: &RamfluxClient,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
 ) -> Result<(), SdkError> {
+    drain_welcomes_cooperative(client, engine, None).await
+}
+
+pub(super) async fn drain_welcomes_cooperative(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    yield_signal: Option<CooperativeYield<'_>>,
+) -> Result<(), SdkError> {
     let db = client.account_db()?;
     db.expire_actor_states(WELCOME_OUTBOX, now_unix_timestamp())?;
     for key in db.actor_state_key_page(WELCOME_OUTBOX, 16)? {
+        if yield_signal.is_some_and(CooperativeYield::requested) {
+            break;
+        }
         if let Some(row) = db.load_actor_state::<WelcomeSend>(&key)? {
             match submit_welcome(client, engine, &row).await {
                 Ok(()) => db.remove_actor_state(&key)?,

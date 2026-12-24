@@ -234,6 +234,26 @@ pub(crate) fn verified_failure_policy(
     entry: &GatewayInboxEntry,
     at: i64,
 ) -> Result<VerifiedInboxFailure, SdkError> {
+    verified_failure_policy_for_kind(
+        client,
+        local,
+        entry,
+        at,
+        ramflux_storage::ReceiveFailureKind::Retryable,
+    )
+}
+
+/// Variant of [`verified_failure_policy`] parameterized by failure disposition: terminal
+/// (`Deterministic` / `Exhausted`) settlements never park a retry dependency, so skipping the
+/// redundant decrypt preview avoids re-verifying large Born-PQ custody chains and emitting a
+/// second `routed_mls` decrypt warning on entries already being settled.
+pub(crate) fn verified_failure_policy_for_kind(
+    client: &RamfluxClient,
+    local: &str,
+    entry: &GatewayInboxEntry,
+    at: i64,
+    kind: ramflux_storage::ReceiveFailureKind,
+) -> Result<VerifiedInboxFailure, SdkError> {
     // Candidate directory writes roll back when a joined sibling awaits consent metadata.
     // Its exact-envelope, authenticated MLS preview still identifies the source for the
     // existing related-peer hold budget; it never authorizes projection or a later retry.
@@ -244,7 +264,10 @@ pub(crate) fn verified_failure_policy(
         .or_else(|| admitted_source.clone());
     let authenticated = verified_source.is_some();
     // Policy discovery must not consume an MLS generation before W1 records its disposition.
-    let opened = if authenticated {
+    // Only retryable holds use `target_dependency` (`message_target`); deterministic/exhausted
+    // settlements discard dependency metadata immediately upon dead-lettering.
+    let opened = if authenticated && matches!(kind, ramflux_storage::ReceiveFailureKind::Retryable)
+    {
         client.preview_inbound_route(entry, local).ok().flatten()
     } else {
         None

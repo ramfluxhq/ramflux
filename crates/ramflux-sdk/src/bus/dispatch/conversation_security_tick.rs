@@ -10,11 +10,12 @@
 use super::{
     CommitOutcome, ConvStore, DEVICE_ADD_PREFIX, DeviceAdd, DeviceAdder, FetchOutcome,
     LocalBusAccountState, RamfluxClient, ReconcileOutcome, Scope, SdkError, UpdateContext,
-    clear_custody, custody_changed, doomed_old, drain_pin_sync, evict_forgotten, fan_welcome,
-    fetch_packages, hex, json, lifecycle, local_scope_lost, mark_daily, member_json, membership,
-    note_error, now_u64, now_unix_timestamp, open_kv, order, quiet, reestablish_known_scope,
-    scope_of_row, scopes, store_event, store_fork,
+    clear_custody, custody_changed, doomed_old, drain_pin_sync, drain_welcomes_cooperative,
+    evict_forgotten, fan_welcome, fetch_packages, hex, json, lifecycle, local_scope_lost,
+    mark_daily, member_json, membership, note_error, now_u64, now_unix_timestamp, open_kv, order,
+    quiet, reestablish_known_scope, scope_of_row, scopes, store_event, store_fork,
 };
+use crate::bus::connection_manager::CooperativeYield;
 
 use std::collections::BTreeMap;
 
@@ -112,15 +113,15 @@ impl TickThrottle {
     }
 }
 
-fn waiting_on_command(command_waiting: Option<&std::sync::atomic::AtomicUsize>) -> bool {
-    command_waiting.is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
+fn waiting_on_yield(yield_signal: Option<CooperativeYield<'_>>) -> bool {
+    yield_signal.is_some_and(CooperativeYield::requested)
 }
 
 pub(super) async fn tick_scopes(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     daily: bool,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     let now = now_u64();
     quiet::sweep(&account.client, now)?;
@@ -131,7 +132,13 @@ pub(super) async fn tick_scopes(
     let rows = scopes(&account.client)?;
     let mut skipped = false;
     if account.mls_tick.status_allowed(now) {
-        note_error(super::drain_welcomes(&account.client, engine).await, "mls welcome fan-out");
+        if waiting_on_yield(yield_signal) {
+            return Ok(());
+        }
+        note_error(
+            drain_welcomes_cooperative(&account.client, engine, yield_signal).await,
+            "mls welcome fan-out",
+        );
         let kv = open_kv(&account.client)?;
         let store = ConvStore::new(&kv);
         let any_lost = rows.iter().any(|row| {
@@ -150,11 +157,11 @@ pub(super) async fn tick_scopes(
             || any_uninitialized
             || account.mls_tick.scope_sweep_due(now, rows.len());
         if sweep_due && !rows.is_empty() {
-            let mut yielded_immediately = false;
-            for (idx, row) in rows.iter().enumerate() {
-                if waiting_on_command(command_waiting) {
+            let mut yielded_early = false;
+            for row in &rows {
+                if waiting_on_yield(yield_signal) {
                     skipped = true;
-                    yielded_immediately = idx == 0;
+                    yielded_early = true;
                     break;
                 }
                 let Some(scope) = scope_of_row(&account.client, row) else { continue };
@@ -183,17 +190,17 @@ pub(super) async fn tick_scopes(
                     }
                 }
             }
-            if !yielded_immediately {
+            if !yielded_early {
                 account.mls_tick.note_scope_sweep(now);
             }
         }
     } else {
         skipped = true;
     }
-    if waiting_on_command(command_waiting) {
+    if waiting_on_yield(yield_signal) {
         skipped = true;
     } else {
-        drain_device_adds(account, engine, command_waiting).await?;
+        drain_device_adds(account, engine, yield_signal).await?;
     }
     if context.custody_head_changed && !skipped {
         clear_custody(&account.client)?;
@@ -396,7 +403,7 @@ fn self_group_sole_member(client: &RamfluxClient, scope: &Scope) -> bool {
 async fn drain_device_adds(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     let now = now_u64();
     let mut scope_rows = scopes(&account.client)?;
@@ -427,12 +434,12 @@ async fn drain_device_adds(
         }
     }
     for (key, add) in due {
-        if waiting_on_command(command_waiting) {
+        if waiting_on_yield(yield_signal) {
             break;
         }
         let mut complete = true;
         for row in &scope_rows {
-            if waiting_on_command(command_waiting) {
+            if waiting_on_yield(yield_signal) {
                 complete = false;
                 break;
             }

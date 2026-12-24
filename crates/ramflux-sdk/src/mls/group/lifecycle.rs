@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{oneshot, watch};
 
 use super::{GroupEngine, JoinOutcome, Parts, events, host, join, session, store::Store};
-use crate::bus::connection_manager::AccountWork;
+use crate::bus::connection_manager::{AccountWork, CooperativeYield};
 use crate::bus::state::LocalBusAccountState;
 use crate::{RamfluxClient, SdkError};
 
@@ -198,7 +198,7 @@ pub(crate) async fn poll_account(
     account: &mut LocalBusAccountState,
     notices: Vec<[u8; 32]>,
     foreground: bool,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    command_waiting: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     Box::pin(super::pacing::background(poll_background(
         account,
@@ -209,15 +209,15 @@ pub(crate) async fn poll_account(
     .await
 }
 
-fn interactive_waiting(command_waiting: Option<&std::sync::atomic::AtomicUsize>) -> bool {
-    command_waiting.is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
+fn interactive_waiting(command_waiting: Option<CooperativeYield<'_>>) -> bool {
+    command_waiting.is_some_and(CooperativeYield::requested)
 }
 
 async fn poll_background(
     account: &mut LocalBusAccountState,
     notices: Vec<[u8; 32]>,
     foreground: bool,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    command_waiting: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     if let Err(error) = super::revocation::require_not_revoked(&account.client) {
         let db = account.client.account_db()?;
@@ -278,7 +278,7 @@ struct ReplayTurn<'a> {
     due: &'a [[u8; 32]],
     foreground: bool,
     now_ms: u64,
-    command_waiting: Option<&'a std::sync::atomic::AtomicUsize>,
+    command_waiting: Option<CooperativeYield<'a>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -348,7 +348,7 @@ impl GroupEngine<'_> {
         store: &Store,
         ids: &mut Vec<[u8; 32]>,
         now_ms: u64,
-        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         for row in store.pending()? {
             if interactive_waiting(command_waiting) {
@@ -403,7 +403,7 @@ impl GroupEngine<'_> {
         mut ids: Vec<[u8; 32]>,
         foreground: bool,
         now_ms: u64,
-        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         let caught_up_before = caught_up_groups(&store)?;
@@ -547,7 +547,7 @@ impl GroupEngine<'_> {
         store: &Store,
         ids: &[[u8; 32]],
         now_ms: u64,
-        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         for id in ids {
             if interactive_waiting(command_waiting) {
@@ -574,7 +574,7 @@ impl GroupEngine<'_> {
         store: &Store,
         caught_up_before: Vec<([u8; 32], u64)>,
         now_ms: u64,
-        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         // Admission is distinct from replay: it runs on any turn (timer, push or client-demanded),
         // but only on groups whose replay cursor was already at the head before this turn.
@@ -593,7 +593,7 @@ impl GroupEngine<'_> {
         store: &Store,
         caught_up_before: Vec<([u8; 32], u64)>,
         now_ms: u64,
-        command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         let active =
             session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
@@ -718,18 +718,32 @@ mod tests {
         store.put_group(&admin_group(gid))?;
         let now = 1_700_000_050_000_u64;
 
-        // Positive control: waiting interactive command (> 0) skips background request-desk RPC.
         let waiting = AtomicUsize::new(1);
-        engine.poll_request_desks(&store, &[gid], now, Some(&waiting)).await?;
+        let urgent = AtomicUsize::new(0);
+        engine
+            .poll_request_desks(&store, &[gid], now, Some(CooperativeYield::new(&waiting, &urgent)))
+            .await?;
         assert_eq!(
             store.read::<u64>("rf/lg/requests-polled-at", &gid)?,
             None,
             "background request-desk poll must yield before starting RPC when interactive command waits"
         );
 
-        // Negative control: when no interactive command waits (0), poll_request_desks enters poll_requests.
         waiting.store(0, Ordering::Release);
-        engine.poll_request_desks(&store, &[gid], now, Some(&waiting)).await?;
+        urgent.store(1, Ordering::Release);
+        engine
+            .poll_request_desks(&store, &[gid], now, Some(CooperativeYield::new(&waiting, &urgent)))
+            .await?;
+        assert_eq!(
+            store.read::<u64>("rf/lg/requests-polled-at", &gid)?,
+            None,
+            "background request-desk poll must yield when urgent receive work waits even with command_waiting == 0"
+        );
+
+        urgent.store(0, Ordering::Release);
+        engine
+            .poll_request_desks(&store, &[gid], now, Some(CooperativeYield::new(&waiting, &urgent)))
+            .await?;
         assert_eq!(
             store.read::<u64>("rf/lg/requests-polled-at", &gid)?,
             Some(now),

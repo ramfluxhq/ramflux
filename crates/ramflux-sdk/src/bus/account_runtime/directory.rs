@@ -36,6 +36,7 @@ impl AccountRuntime {
             work = saved;
             self.prefer_demanded_head().await?;
             self.service_waiting_commands().await?;
+            self.service_urgent_connection_work().await?;
             // The demanded head is applied above. Resume this backfill only
             // after the command that asked for the head has left the writer.
             if super::head_demand::demand_active() && !is_head_refresh(&work) {

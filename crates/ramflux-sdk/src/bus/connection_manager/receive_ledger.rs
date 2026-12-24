@@ -6,8 +6,8 @@
 use super::super::{ConnectionHandle, ReceiveTurn};
 use super::progress::Progress;
 use super::{
-    ReceiveEntry, ReceiveTrigger, apply_entry, bind_retry_turns, catch_up_yields, entry_id,
-    flush_acks,
+    ReceiveEntry, ReceiveTrigger, TrackedEntryApply, apply_entry_tracked, bind_retry_turns,
+    catch_up_yields, entry_id, flush_acks,
 };
 use crate::SdkError;
 use crate::bus::couriers::writer::Writer;
@@ -196,6 +196,7 @@ async fn drive_page(
     let mut paused = false;
     let mut highest_staged_seq = turn.cursor;
     let mut highest_preparing_seq = turn.cursor;
+    let mut highest_source_seq = turn.cursor;
     let records = page.entries.clone();
     loop {
         let before = turn.cursor;
@@ -215,6 +216,7 @@ async fn drive_page(
             Step::NeedStage { sequence, cursor: next } => {
                 note_preparing_seq(&mut highest_preparing_seq, sequence, progress);
                 turn.cursor = next;
+                let source_progress = progress.map(|p| (p, &mut highest_source_seq));
                 let (accepted, next_bp) = stage_page_entry(
                     handle,
                     work,
@@ -226,6 +228,7 @@ async fn drive_page(
                     retries,
                     call_timeout,
                     backpressure,
+                    source_progress,
                 )
                 .await?;
                 active |= accepted;
@@ -244,6 +247,7 @@ async fn drive_page(
             Step::NeedPoint { seq, cursor: next } => {
                 note_preparing_seq(&mut highest_preparing_seq, seq, progress);
                 turn.cursor = next;
+                let source_progress = progress.map(|p| (p, &mut highest_source_seq));
                 let (next_paused, next_bp) = fetch_apply_point(
                     handle,
                     work,
@@ -254,6 +258,7 @@ async fn drive_page(
                     retries,
                     call_timeout,
                     backpressure,
+                    source_progress,
                 )
                 .await?;
                 backpressure = next_bp;
@@ -303,14 +308,25 @@ async fn apply_leftover(
     leftover.sort_by_key(|entry| entry.entry.inbox_seq);
     bind_retry_turns(&mut leftover, Some(turn));
     let mut active = false;
+    let mut highest_source_seq = turn.cursor;
     for mut entry in leftover {
         let before = turn.cursor;
         entry.turn = Some(turn.clone());
-        let (accepted, next) =
-            apply_entry(handle, work, generation, entry, call_timeout, backpressure).await?;
+        let source_progress = progress.map(|p| (p, &mut highest_source_seq));
+        let (accepted, next) = apply_entry_tracked(TrackedEntryApply {
+            handle,
+            work,
+            generation,
+            entry,
+            call_timeout,
+            backpressure,
+            source_progress,
+        })
+        .await?;
         active |= accepted;
         backpressure = next;
-        turn.cursor = refresh_turn_cursor(writer, &turn.target).await?;
+        turn.cursor =
+            take_or_refresh_cursor(handle, writer, generation, &turn.target, turn.cursor).await?;
         if let Some(progress) = progress {
             progress.advanced(before, turn.cursor);
         }
@@ -334,6 +350,7 @@ async fn stage_page_entry(
     retries: &mut std::collections::BTreeMap<(String, u64, String), ReceiveEntry>,
     call_timeout: std::time::Duration,
     backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
+    source_progress: Option<(&Progress, &mut u64)>,
 ) -> Result<(bool, Box<crate::bus::contact_backpressure::Backpressure>), SdkError> {
     let mut input = if let Some(record) = records.iter().find(|row| row.entry.inbox_seq == sequence)
     {
@@ -351,9 +368,18 @@ async fn stage_page_entry(
         input
     };
     input.turn = Some(turn.clone());
-    let (accepted, next) =
-        apply_entry(handle, work, generation, input, call_timeout, backpressure).await?;
-    turn.cursor = refresh_turn_cursor(writer, &turn.target).await?;
+    let (accepted, next) = apply_entry_tracked(TrackedEntryApply {
+        handle,
+        work,
+        generation,
+        entry: input,
+        call_timeout,
+        backpressure,
+        source_progress,
+    })
+    .await?;
+    turn.cursor =
+        take_or_refresh_cursor(handle, writer, generation, &turn.target, turn.cursor).await?;
     sync_reorder_cursor(handle, turn.cursor)?;
     Ok((accepted, next))
 }
@@ -657,6 +683,7 @@ async fn fetch_apply_point(
     retries: &mut std::collections::BTreeMap<(String, u64, String), ReceiveEntry>,
     call_timeout: std::time::Duration,
     backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
+    source_progress: Option<(&Progress, &mut u64)>,
 ) -> Result<(bool, Box<crate::bus::contact_backpressure::Backpressure>), SdkError> {
     handle.receive_observations().fetch();
     let reply = handle
@@ -670,11 +697,25 @@ async fn fetch_apply_point(
                 EntryPoint::Stage => {
                     let mut input = select_resume_input(record.entry, retries);
                     input.turn = Some(turn.clone());
-                    let (accepted, next) =
-                        apply_entry(handle, work, generation, input, call_timeout, backpressure)
-                            .await?;
+                    let (accepted, next) = apply_entry_tracked(TrackedEntryApply {
+                        handle,
+                        work,
+                        generation,
+                        entry: input,
+                        call_timeout,
+                        backpressure,
+                        source_progress,
+                    })
+                    .await?;
                     let _ = accepted;
-                    turn.cursor = refresh_turn_cursor(writer, &turn.target).await?;
+                    turn.cursor = take_or_refresh_cursor(
+                        handle,
+                        writer,
+                        generation,
+                        &turn.target,
+                        turn.cursor,
+                    )
+                    .await?;
                     Ok((false, next))
                 }
                 EntryPoint::Paused => Ok((true, backpressure)),
@@ -852,6 +893,19 @@ fn finish_point(turn: &mut ReceiveTurn, seq: u64, outcome: ApplyOutcome) -> Resu
     }
 }
 
+async fn take_or_refresh_cursor(
+    handle: &ConnectionHandle,
+    writer: &Writer,
+    generation: u64,
+    target: &str,
+    min_cursor: u64,
+) -> Result<u64, SdkError> {
+    if let Some(cursor) = handle.take_committed_receive_cursor(generation, target, min_cursor) {
+        return Ok(cursor);
+    }
+    refresh_turn_cursor(writer, target).await
+}
+
 async fn refresh_turn_cursor(writer: &Writer, target: &str) -> Result<u64, SdkError> {
     let target = target.to_owned();
     writer.apply(move |account| apply_w1::read_cursor(account.client.account_db()?, &target)).await
@@ -910,29 +964,103 @@ mod entry_point_tests {
     #[tokio::test(start_paused = true)]
     async fn preparing_sequence_renews_watchdog_once_per_new_sequence_and_stalls_on_repeat()
     -> Result<(), Box<dyn std::error::Error>> {
-        let budget = std::time::Duration::from_secs(20);
-        let (progress, observed) = Progress::start();
-        let started = tokio::time::Instant::now();
-        let outcome = super::super::progress::until_stalled(budget, observed, async {
-            let mut highest_preparing_seq = 38_u64;
-            // Simulate a 19.75 s post-connect writer wait inside apply_resume before NeedStage(39).
-            tokio::time::sleep(std::time::Duration::from_millis(19_753)).await;
-            assert!(note_preparing_seq(&mut highest_preparing_seq, 39, Some(&progress)));
-            // Positive control: stage_page_entry(39) now has a renewed 20 s budget instead of 247 ms.
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            // Negative control: repeating seq 39 or lower never renews the stalled watchdog.
-            assert!(!note_preparing_seq(&mut highest_preparing_seq, 39, Some(&progress)));
-            assert!(!note_preparing_seq(&mut highest_preparing_seq, 38, Some(&progress)));
-            std::future::pending::<()>().await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let budget = std::time::Duration::from_secs(20);
+            let (progress, observed) = Progress::start();
+            let started = tokio::time::Instant::now();
+            let outcome = super::super::progress::until_stalled(budget, observed, async {
+                let mut highest_preparing_seq = 38_u64;
+                tokio::time::sleep(std::time::Duration::from_millis(19_753)).await;
+                assert!(
+                    note_preparing_seq(&mut highest_preparing_seq, 39, Some(&progress)),
+                    "new higher sequence must renew watchdog once"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                assert!(
+                    !note_preparing_seq(&mut highest_preparing_seq, 39, Some(&progress)),
+                    "repeating the same sequence must not renew watchdog"
+                );
+                assert!(
+                    !note_preparing_seq(&mut highest_preparing_seq, 38, Some(&progress)),
+                    "regressing below highest_preparing_seq must not renew watchdog"
+                );
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(outcome.is_err(), "a genuinely stalled sequence must still time out");
+            assert_eq!(
+                started.elapsed(),
+                std::time::Duration::from_millis(19_753) + budget,
+                "NeedStage(39) renewed once at 19.753 s and stalled 20 s later without repeat renewal"
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
         })
-        .await;
-        assert!(outcome.is_err(), "a genuinely stalled sequence must still time out");
-        assert_eq!(
-            started.elapsed(),
-            std::time::Duration::from_millis(19_753) + budget,
-            "NeedStage(39) renewed once at 19.753 s and stalled 20 s later without repeat renewal"
-        );
-        Ok(())
+        .await?
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn committed_cursor_renews_watchdog_before_post_commit_publish_and_avoids_repeat_stall()
+    -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let budget = std::time::Duration::from_secs(20);
+            let config = super::super::super::tests::config()?;
+            let timeouts = crate::bus::runtime_limits::RuntimeTimeouts::default();
+            let shared = super::super::super::new_shared(&config, &timeouts, 2, None, None);
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let (calls_tx, _calls_rx) = tokio::sync::mpsc::channel(1);
+            let (child_tx, _child_rx) = tokio::sync::mpsc::channel(1);
+            let (safety_tx, _safety_rx) = tokio::sync::mpsc::channel(1);
+            let (task_delivery, _task_rx) =
+                crate::bus::task_courier_apply::background::Queue::new();
+            let handle = ConnectionHandle {
+                shared,
+                calls: calls_tx,
+                places: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                priority_places: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                children: child_tx,
+                safety_refresh: safety_tx,
+                task_delivery,
+                stop: stop_tx,
+                finished: stop_rx,
+            };
+
+            let (progress, observed) = Progress::start();
+            let _bound = handle.bind_receive_progress(progress);
+            let outcome = super::super::progress::until_stalled(budget, observed, async {
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                handle.note_committed_receive_cursor(2, "t-39", 38, 39);
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                handle.take_committed_receive_cursor(2, "t-39", 38)
+            })
+            .await?;
+            assert_eq!(outcome, Some(39), "committed cursor must be handed off without regression");
+            assert_eq!(
+                handle.take_committed_receive_cursor(2, "t-39", 38),
+                None,
+                "cursor slot must be consumed once"
+            );
+
+            handle.note_committed_receive_cursor(2, "t-39", 38, 38);
+            assert_eq!(
+                handle.take_committed_receive_cursor(2, "t-39", 39),
+                None,
+                "regressed cached cursor below turn.cursor must be refused"
+            );
+
+            let (progress2, observed2) = Progress::start();
+            let _bound2 = handle.bind_receive_progress(progress2);
+            let stalled_at = tokio::time::Instant::now();
+            let stalled = super::super::progress::until_stalled(budget, observed2, async {
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                handle.note_committed_receive_cursor(2, "t-39", 39, 39);
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+            })
+            .await;
+            assert!(stalled.is_err(), "non-advancing cursor must still time out");
+            assert_eq!(stalled_at.elapsed(), budget, "non-advancing cursor keeps initial budget");
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await?
     }
 }
 

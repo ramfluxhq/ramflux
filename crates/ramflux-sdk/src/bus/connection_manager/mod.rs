@@ -19,7 +19,7 @@ mod metadata_child;
 )]
 pub(crate) use account_work::ReceiveTurn;
 pub(crate) use account_work::{
-    AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan, WorkSender,
+    AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan, CooperativeYield, WorkSender,
 };
 mod client;
 pub(crate) use client::SessionClient;
@@ -182,6 +182,8 @@ struct Shared {
     retirement_changed: Notify,
     read_clock: Arc<crate::gateway::host_frames::ReadClock>,
     reorder: std::sync::Mutex<crate::bus::push_receiver::reorder::ReorderBuffer>,
+    active_receive_progress: std::sync::Mutex<Option<receive::Progress>>,
+    committed_receive_cursor: std::sync::Mutex<Option<(u64, String, u64)>>,
     receive_origin: Instant,
     #[cfg(test)]
     live_waiters: std::sync::atomic::AtomicUsize,
@@ -278,6 +280,8 @@ fn new_shared(
         retirement_changed: Notify::new(),
         read_clock: crate::gateway::host_frames::ReadClock::new(),
         reorder: std::sync::Mutex::new(crate::bus::push_receiver::reorder::ReorderBuffer::new(0)),
+        active_receive_progress: std::sync::Mutex::new(None),
+        committed_receive_cursor: std::sync::Mutex::new(None),
         receive_origin: Instant::now(),
     })
 }
@@ -314,6 +318,15 @@ struct Call {
 }
 
 struct InFlight(Arc<Shared>);
+
+pub(crate) struct ActiveReceiveProgress(Arc<Shared>);
+
+impl Drop for ActiveReceiveProgress {
+    fn drop(&mut self) {
+        *self.0.active_receive_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            None;
+    }
+}
 
 impl InFlight {
     fn new(shared: &Arc<Shared>) -> Self {
@@ -752,6 +765,79 @@ impl ConnectionHandle {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::bus::push_receiver::reorder::ReorderBuffer> {
         self.shared.reorder.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn bind_receive_progress(
+        &self,
+        progress: receive::Progress,
+    ) -> ActiveReceiveProgress {
+        *self
+            .shared
+            .active_receive_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(progress);
+        ActiveReceiveProgress(Arc::clone(&self.shared))
+    }
+
+    pub(crate) fn clear_committed_receive_cursor(&self) {
+        *self
+            .shared
+            .committed_receive_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(crate) fn note_committed_receive_cursor(
+        &self,
+        generation: u64,
+        target: &str,
+        before: u64,
+        cursor: u64,
+    ) {
+        *self
+            .shared
+            .committed_receive_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((generation, target.to_owned(), cursor));
+        if let Some(progress) = self
+            .shared
+            .active_receive_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+        {
+            progress.advanced(before, cursor);
+        }
+    }
+
+    pub(crate) fn take_committed_receive_cursor(
+        &self,
+        generation: u64,
+        target: &str,
+        min_cursor: u64,
+    ) -> Option<u64> {
+        let mut slot = self
+            .shared
+            .committed_receive_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            Some((stamped_gen, stamped_target, cursor))
+                if *stamped_gen == generation
+                    && stamped_target == target
+                    && *cursor >= min_cursor =>
+            {
+                let cursor = *cursor;
+                *slot = None;
+                Some(cursor)
+            }
+            _ => {
+                *slot = None;
+                None
+            }
+        }
     }
 
     #[must_use]

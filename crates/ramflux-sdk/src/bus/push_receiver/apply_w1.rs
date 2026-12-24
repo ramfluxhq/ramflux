@@ -15,7 +15,8 @@ use crate::bus::sync_driver::source::failure::SourceFailure;
 use crate::client::application_outbox::{Admit, AdmitRequest, ApplicationOutbox};
 use crate::client::inbox_failure::{
     MlsDisposition, SENDER_LEASE_EXPIRED, deterministic, expired_lease_policy,
-    is_sender_lease_expired, is_sender_withdrawn, verified_failure_policy, wire_signature_error,
+    is_sender_lease_expired, is_sender_withdrawn, verified_failure_policy_for_kind,
+    wire_signature_error,
 };
 use crate::client::reply_outbox::{MARKER, ReplyOutbox};
 use crate::prelude::*;
@@ -811,11 +812,10 @@ fn admit_failure(
         None
     };
     let upgrade = lease_hold.is_some();
+    let device_id = &account.gateway_config.device_id;
     let policy = match lease_hold {
         Some(policy) => policy,
-        None => {
-            verified_failure_policy(&account.client, &account.gateway_config.device_id, entry, at)?
-        }
+        None => verified_failure_policy_for_kind(&account.client, device_id, entry, at, kind)?,
     };
     // A trusted source's parked entry waits up to the envelope's own expiry, as a history page
     // does; an untrusted source keeps the generic bound.

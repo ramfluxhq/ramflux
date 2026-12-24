@@ -5,6 +5,7 @@
 
 #[path = "receive_progress.rs"]
 mod progress;
+pub(crate) use progress::Progress;
 #[path = "receive_ledger.rs"]
 mod receive_ledger;
 
@@ -339,6 +340,7 @@ async fn run_one_anchored(
         .push((trigger, false));
     let epoch = handle.resync_epoch();
     let (progress, observed) = progress::Progress::start();
+    let _active_progress = handle.bind_receive_progress(progress.clone());
     let pass = progress::until_stalled(
         limits.sync,
         observed,
@@ -360,6 +362,16 @@ async fn run_one_anchored(
         }
         result = pass => result
     };
+    Some(record_anchored_pass_outcome(handle, generation, trigger, epoch, result))
+}
+
+fn record_anchored_pass_outcome(
+    handle: &ConnectionHandle,
+    generation: u64,
+    trigger: ReceiveTrigger,
+    epoch: u64,
+    result: Result<Result<(bool, bool), SdkError>, tokio::time::error::Elapsed>,
+) -> (bool, bool) {
     let (ok, paused) = match &result {
         Ok(Ok((_, paused))) => (true, *paused),
         _ => (false, false),
@@ -423,7 +435,7 @@ async fn run_one_anchored(
     if ok && !paused {
         handle.note_initial_receive_complete(generation);
     }
-    Some((ok, paused))
+    (ok, paused)
 }
 
 async fn pass(
@@ -482,7 +494,8 @@ async fn catch_up(
             Ok(())
         })
         .await?;
-    let result = catch_up_inner(handle, work, generation, trigger, call_timeout, progress).await;
+    let result =
+        Box::pin(catch_up_inner(handle, work, generation, trigger, call_timeout, progress)).await;
     let mut empty = false;
     if result.as_ref().is_ok_and(|(_, paused, _)| !paused) {
         let cursor = writer
@@ -700,6 +713,16 @@ pub(crate) fn entry_id(entry: &crate::GatewayInboxEntry) -> (String, u64, String
     (entry.envelope.envelope_id.clone(), entry.inbox_seq, entry.envelope.payload_hash.clone())
 }
 
+pub(crate) struct TrackedEntryApply<'a> {
+    pub handle: &'a ConnectionHandle,
+    pub work: &'a crate::bus::connection_manager::WorkSender,
+    pub generation: u64,
+    pub entry: ReceiveEntry,
+    pub call_timeout: std::time::Duration,
+    pub backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
+    pub source_progress: Option<(&'a progress::Progress, &'a mut u64)>,
+}
+
 pub(crate) async fn apply_entry(
     handle: &ConnectionHandle,
     work: &crate::bus::connection_manager::WorkSender,
@@ -708,7 +731,32 @@ pub(crate) async fn apply_entry(
     call_timeout: std::time::Duration,
     backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
 ) -> Result<ReceiveAcked, SdkError> {
+    apply_entry_tracked(TrackedEntryApply {
+        handle,
+        work,
+        generation,
+        entry,
+        call_timeout,
+        backpressure,
+        source_progress: None,
+    })
+    .await
+}
+
+pub(crate) async fn apply_entry_tracked(
+    job: TrackedEntryApply<'_>,
+) -> Result<ReceiveAcked, SdkError> {
+    let TrackedEntryApply {
+        handle,
+        work,
+        generation,
+        entry,
+        call_timeout,
+        backpressure,
+        source_progress,
+    } = job;
     let _work_span = crate::client::call::signal_trace::Work::start("receive_apply_entry", None);
+    let sequence = entry.entry.inbox_seq;
     let writer = crate::bus::couriers::writer::Writer::new(work.clone(), generation);
     #[cfg(test)]
     let source_started = {
@@ -719,7 +767,14 @@ pub(crate) async fn apply_entry(
         crate::bus::sync_driver::source::prepare(&writer, entry, backpressure).await?;
     #[cfg(test)]
     handle.test_record_receive("source", source_started.elapsed());
+    if let Some((progress, highest_source_seq)) = source_progress
+        && sequence > *highest_source_seq
+    {
+        progress.advanced(*highest_source_seq, sequence);
+        *highest_source_seq = sequence;
+    }
     let ledger = entry.turn.is_some();
+    handle.clear_committed_receive_cursor();
     let (reply, response) = oneshot::channel();
     work.send(AccountWork::ApplyPage {
         generation,

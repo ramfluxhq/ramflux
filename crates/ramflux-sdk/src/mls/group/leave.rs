@@ -12,6 +12,7 @@ use super::host::{b64, fail};
 use super::session::{ident_call, reply_bytes};
 use super::store::{RosterEntry, Store};
 use super::{GroupEngine, Parts, admin, commit, routes};
+use crate::bus::connection_manager::CooperativeYield;
 use crate::{RamfluxClient, SdkError};
 
 pub(super) const INTENT: &str = "rf/lg/leave-intent";
@@ -58,12 +59,10 @@ pub(super) async fn poll(
     engine: &GroupEngine<'_>,
     store: &Store,
     now_ms: u64,
-    command_waiting: Option<&std::sync::atomic::AtomicUsize>,
+    command_waiting: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     for id in store.index_ids()? {
-        if command_waiting
-            .is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire) > 0)
-        {
+        if command_waiting.is_some_and(CooperativeYield::requested) {
             break;
         }
         let Some(intent) = store.read::<Intent>(INTENT, &id)? else { continue };

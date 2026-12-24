@@ -4,7 +4,7 @@
 //! Account-writer preparation and conditional application of connection outcomes.
 
 use super::AccountRuntime;
-use crate::bus::connection_manager::{AccountWork, ReceiveTurn, SessionMetadata};
+use crate::bus::connection_manager::{AccountWork, CooperativeYield, ReceiveTurn, SessionMetadata};
 use crate::bus::state::LocalBusAccountState;
 #[cfg(test)]
 use crate::bus::{actor::AccountCommand, mutation_intent::MutationIntent};
@@ -20,6 +20,25 @@ const STOP_EXCHANGE_POLL: Duration = Duration::from_millis(2);
 thread_local! {
     /// Time this actor spent in that wait. The Welcome flush that follows gets that much less.
     static STOP_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    static URGENT_SERVICE_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+struct UrgentServiceGuard;
+
+impl UrgentServiceGuard {
+    fn enter() -> Option<Self> {
+        if URGENT_SERVICE_DEPTH.with(std::cell::Cell::get) > 0 {
+            return None;
+        }
+        URGENT_SERVICE_DEPTH.with(|cell| cell.set(1));
+        Some(Self)
+    }
+}
+
+impl Drop for UrgentServiceGuard {
+    fn drop(&mut self) {
+        URGENT_SERVICE_DEPTH.with(|cell| cell.set(0));
+    }
 }
 
 pub(super) fn take_stop_wait() -> Duration {
@@ -453,7 +472,7 @@ impl AccountRuntime {
         // yield cannot hold the account borrow the other arms use.
         let work = match work {
             AccountWork::GroupPoll { generation, notices, foreground, reply } => {
-                return Ok(self.apply_group_poll(generation, notices, foreground, reply).await);
+                return self.apply_group_poll(generation, notices, foreground, reply).await;
             }
             AccountWork::Directory(work) => {
                 self.apply_directory_pausing(*work).await?;
@@ -572,35 +591,50 @@ impl AccountRuntime {
         Ok(true)
     }
 
+    fn cooperative_yield_counters(
+        &self,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        (
+            std::sync::Arc::clone(&self.command_waiting),
+            std::sync::Arc::clone(self.connection_sender.urgent_waiting()),
+        )
+    }
+
     async fn apply_group_poll(
         &mut self,
         generation: u64,
         notices: Vec<[u8; 32]>,
         foreground: bool,
         reply: tokio::sync::oneshot::Sender<()>,
-    ) -> bool {
-        let _ = self.service_waiting_commands().await;
+    ) -> Result<bool, SdkError> {
+        self.service_waiting_commands().await?;
+        self.service_urgent_connection_work().await?;
         let current = self.groups.as_ref().is_some_and(|groups| groups.generation == generation)
             && !reply.is_closed();
         if current && !self.ready_commands.is_empty() {
             let _ = reply.send(());
-            return true;
+            return Ok(true);
         }
-        let waiting = std::sync::Arc::clone(&self.command_waiting);
+        let (waiting, urgent) = self.cooperative_yield_counters();
+        let yield_signal = CooperativeYield::new(&waiting, &urgent);
         if current
             && let Some(account) = self.state.accounts.get_mut(&self.id)
             && let Err(error) = Box::pin(crate::mls::group::poll_account(
                 account,
                 notices,
                 foreground,
-                Some(&waiting),
+                Some(yield_signal),
             ))
             .await
         {
             tracing::debug!(%error, "group lifecycle deferred");
         }
+        self.service_urgent_connection_work().await?;
         let _ = reply.send(());
-        current
+        Ok(current)
     }
 
     async fn apply_prepare_work(
@@ -639,11 +673,34 @@ impl AccountRuntime {
         self.service_waiting_commands().await
     }
 
-    async fn service_urgent_connection_work(&mut self) -> Result<(), SdkError> {
+    pub(super) async fn service_urgent_connection_work(&mut self) -> Result<(), SdkError> {
+        let Some(_guard) = UrgentServiceGuard::enter() else {
+            return Ok(());
+        };
         self.prefer_demanded_head().await?;
-        let batch = take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
-        for work in batch {
-            Box::pin(self.finish_connection_work(work)).await?;
+        for _ in 0..4_u8 {
+            let mut batch =
+                take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
+            if batch.is_empty() && self.connection_sender.urgent_waiting_count() > 0 {
+                // An urgent sender armed UrgentPermit in WorkSender::send while the 2-slot
+                // channel held background items; give it one poll turn to push into the freed slot.
+                tokio::task::yield_now().await;
+                batch = take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
+            }
+            if batch.is_empty() {
+                break;
+            }
+            while let Some(work) = batch.pop_front() {
+                if let Err(error) = Box::pin(self.finish_connection_work(work)).await {
+                    while let Some(unrun) = batch.pop_back() {
+                        self.deferred.push_front(unrun);
+                    }
+                    return Err(error);
+                }
+            }
+            if self.connection_sender.urgent_waiting_count() == 0 {
+                break;
+            }
         }
         Ok(())
     }
@@ -719,17 +776,18 @@ impl AccountRuntime {
                 break;
             }
         }
-        let waiting = std::sync::Arc::clone(&self.command_waiting);
+        let (waiting, urgent) = self.cooperative_yield_counters();
+        let yield_signal = CooperativeYield::new(&waiting, &urgent);
         for stage in 0..4_u8 {
             let step = {
                 let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
                     return Ok(None);
                 };
                 match stage {
-                    0 => unlock::recover_marked_step(account).await,
-                    1 => unlock::self_group_step(account, Some(&waiting)).await,
-                    2 => unlock::resume_and_drain_welcomes_step(account).await,
-                    _ => unlock::tick_scopes_step(account, daily, Some(&waiting)).await,
+                    0 => unlock::recover_marked_step(account, Some(yield_signal)).await,
+                    1 => unlock::self_group_step(account, Some(yield_signal)).await,
+                    2 => unlock::resume_and_drain_welcomes_step(account, Some(yield_signal)).await,
+                    _ => unlock::tick_scopes_step(account, daily, Some(yield_signal)).await,
                 }
             };
             match step {
@@ -739,10 +797,14 @@ impl AccountRuntime {
             }
             self.yield_unlock_commands().await?;
         }
-        let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
-            return Ok(None);
+        let drained = {
+            let Some(account) = self.live_unlock_account(generation, reply.is_closed()) else {
+                return Ok(None);
+            };
+            unlock::drain_pending_step(account, Some(yield_signal)).await
         };
-        Ok(Some(unlock::drain_pending_step(account, Some(&waiting)).await))
+        self.yield_unlock_commands().await?;
+        Ok(Some(drained))
     }
 
     async fn apply_mls_prepare(
@@ -1009,14 +1071,10 @@ impl AccountRuntime {
         >,
         started: std::time::Instant,
     ) -> Result<bool, SdkError> {
-        // The cursor note is test-and-vault only. Production still receives the handles.
-        #[cfg(not(any(test, feature = "itest-memory-vault")))]
-        let _ = (handle, turn);
         let Some(account) = self.state.accounts.get_mut(&self.id) else {
             let _ = reply.send(result);
             return Ok(false);
         };
-        #[cfg(any(test, feature = "itest-memory-vault"))]
         if result.is_ok() {
             note_committed_cursor(account, handle, turn.cursor, &turn.target);
         }
@@ -1250,18 +1308,18 @@ impl AccountRuntime {
 }
 
 /// Drains urgent connection items in strict FIFO order (`deferred` before `incoming`) while
-/// keeping non-urgent background items parked in `deferred` up to `CONNECTION_WORK_QUEUE + 1`.
+/// keeping non-urgent background items parked in `deferred` up to `URGENT_DEFERRED_CAP`.
 fn take_urgent_connection_batch(
     deferred: &mut std::collections::VecDeque<AccountWork>,
     incoming: &mut tokio::sync::mpsc::Receiver<AccountWork>,
-) -> Vec<AccountWork> {
+) -> std::collections::VecDeque<AccountWork> {
     const MAX_URGENT_BATCH: usize = 8;
-    let deferred_cap = super::CONNECTION_WORK_QUEUE + 1;
-    let mut urgent = Vec::new();
+    let deferred_cap = super::head_demand::URGENT_DEFERRED_CAP;
+    let mut urgent = std::collections::VecDeque::new();
     let mut kept = std::collections::VecDeque::with_capacity(deferred.len());
     while let Some(work) = deferred.pop_front() {
-        if urgent.len() < MAX_URGENT_BATCH && is_urgent_connection_work(work.peek()) {
-            urgent.push(work);
+        if urgent.len() < MAX_URGENT_BATCH && work.is_urgent() {
+            urgent.push_back(work);
         } else {
             kept.push_back(work);
         }
@@ -1271,37 +1329,13 @@ fn take_urgent_connection_batch(
         let Ok(work) = incoming.try_recv() else {
             break;
         };
-        if is_urgent_connection_work(work.peek()) {
-            urgent.push(work);
+        if work.is_urgent() {
+            urgent.push_back(work);
         } else {
             deferred.push_back(work);
         }
     }
     urgent
-}
-
-fn is_urgent_connection_work(work: &AccountWork) -> bool {
-    matches!(
-        work,
-        AccountWork::PrepareReceiveEpoch { .. }
-            | AccountWork::ResetReceiveEpoch { .. }
-            | AccountWork::PrepareReceive { .. }
-            | AccountWork::ApplyPage { .. }
-            | AccountWork::SettleRetained { .. }
-            | AccountWork::ReceiveObservation { .. }
-            | AccountWork::StageIntake { .. }
-            | AccountWork::PrepareMlsReceive { .. }
-            | AccountWork::AckPermit { .. }
-            | AccountWork::AckResults { .. }
-            | AccountWork::AckFlush { .. }
-            | AccountWork::Courier(_)
-            | AccountWork::Metadata { .. }
-            | AccountWork::Prepare { .. }
-            | AccountWork::Connected { .. }
-            | AccountWork::Failed { .. }
-            | AccountWork::Fatal { .. }
-            | AccountWork::RemoteDeleted
-    )
 }
 
 /// Waits until `session` has no exchange in flight or is no longer live, at most
@@ -1351,8 +1385,9 @@ fn page_turn(
     Ok(turn)
 }
 
-/// The itest cursor probe is an observation. A storage miss must not stop the actor.
-#[cfg(any(test, feature = "itest-memory-vault"))]
+/// Records the committed durable receive cursor on `handle` immediately after W1/W2 apply so
+/// the stalled-pass watchdog renews before outbox publication and `stage_page_entry` avoids an
+/// extra writer round-trip just to read the cursor back.
 fn note_committed_cursor(
     account: &LocalBusAccountState,
     handle: &crate::bus::connection_manager::ConnectionHandle,
@@ -1364,8 +1399,13 @@ fn note_committed_cursor(
         .account_db()
         .and_then(|db| super::super::push_receiver::apply_w1::read_cursor(db, target))
     {
-        Ok(cursor) => handle.receive_observations().committed(before, cursor),
+        Ok(cursor) => {
+            handle.note_committed_receive_cursor(handle.generation(), target, before, cursor);
+            #[cfg(any(test, feature = "itest-memory-vault"))]
+            handle.receive_observations().committed(before, cursor);
+        }
         Err(error) => {
+            handle.clear_committed_receive_cursor();
             tracing::warn!(%error, "receive cursor observation deferred");
         }
     }
@@ -1692,41 +1732,5 @@ pub(crate) fn settle_retained(
 }
 
 #[cfg(test)]
-mod urgent_batch_tests {
-    use super::*;
-
-    fn urgent_failed(generation: u64) -> AccountWork {
-        AccountWork::Failed { generation, error: SdkError::NetworkingPending }
-    }
-
-    fn group_poll(generation: u64) -> AccountWork {
-        let (reply, _rx) = tokio::sync::oneshot::channel();
-        AccountWork::GroupPoll { generation, notices: Vec::new(), foreground: false, reply }
-    }
-
-    fn failed_generation(work: &AccountWork) -> Option<u64> {
-        match work.peek() {
-            AccountWork::Failed { generation, .. } => Some(*generation),
-            _ => None,
-        }
-    }
-
-    #[tokio::test]
-    async fn urgent_batch_preserves_deferred_fifo_skips_non_urgent_and_caps_deferred_growth()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (sender, mut receiver) = crate::bus::connection_manager::WorkSender::channel(8);
-        let mut deferred = std::collections::VecDeque::from([group_poll(10), urgent_failed(1)]);
-        sender.send(group_poll(20)).await.map_err(|_| "send failed")?;
-        sender.send(urgent_failed(2)).await.map_err(|_| "send failed")?;
-        sender.send(group_poll(30)).await.map_err(|_| "send failed")?;
-        sender.send(urgent_failed(3)).await.map_err(|_| "send failed")?;
-
-        let batch = take_urgent_connection_batch(&mut deferred, &mut receiver);
-        let generations: Vec<Option<u64>> = batch.iter().map(failed_generation).collect();
-        assert_eq!(generations, vec![Some(1), Some(2)]);
-        assert_eq!(deferred.len(), super::super::CONNECTION_WORK_QUEUE + 1);
-        let remaining = receiver.try_recv().ok();
-        assert_eq!(remaining.as_ref().and_then(failed_generation), Some(3));
-        Ok(())
-    }
-}
+#[path = "urgent_work_tests.rs"]
+mod urgent_batch_tests;
