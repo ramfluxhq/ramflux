@@ -204,14 +204,47 @@ impl Flights {
         if let Some(lane) = self.lanes.get_mut(&conversation) {
             lane.flying = None;
         }
-        let landed = result.ok();
-        if landed.is_none() {
-            // A task that stopped without an outcome leaves its row durable for the next resume.
-            self.held.remove(&operation);
-            self.tidy(&conversation);
-            self.resumed = false;
+        match result {
+            Ok(landed) => Some(landed),
+            Err(join_error) => {
+                tracing::warn!(
+                    %join_error,
+                    operation = %operation,
+                    cancelled = join_error.is_cancelled(),
+                    panicked = join_error.is_panic(),
+                    "conversation send flight task stopped without landing"
+                );
+                self.held.remove(&operation);
+                if self.landing_failed(&operation) {
+                    tracing::warn!(operation = %operation, "conversation send flight task exhausted retries");
+                }
+                if let Some(lane) = self.lanes.get_mut(&conversation) {
+                    lane.held_until = Some(Instant::now() + LAND_RETRY);
+                }
+                self.tidy(&conversation);
+                self.resumed = false;
+                None
+            }
         }
-        landed
+    }
+
+    /// Aborts in-flight submit tasks during account lock, sign-out, or C-ABI suspend so durable
+    /// `Outbox` rows stay intact in SQLite for post-resume/unlock adoption rather than landing
+    /// interrupted sockets as permanent send failures.
+    pub(super) fn abort_for_lifecycle(&mut self) {
+        for (conversation, operation, task) in self.running.drain(..) {
+            task.abort();
+            self.held.remove(&operation);
+            if let Some(lane) = self.lanes.get_mut(&conversation) {
+                lane.flying = None;
+            }
+        }
+        for lane in self.lanes.values_mut() {
+            lane.outbox.clear();
+            lane.flying = None;
+        }
+        self.held.clear();
+        self.resumed = false;
     }
 
     /// A landed send is complete: it leaves its lane's bookkeeping.
@@ -250,6 +283,17 @@ impl Flights {
         self.lanes.get(conversation).is_some_and(|lane| {
             lane.operations().any(|operation| {
                 self.numbers.get(operation).is_some_and(|number| *number <= through)
+            })
+        })
+    }
+
+    /// Whether `conversation` still has an accepted-but-unsealed text intent numbered `through`
+    /// or earlier (`Lane::intents`). Mutations (`reply`/`edit`/`react`/`delete`) wait for
+    /// earlier unsealed accepts so they never overtake a fast-accepted send's `device_sequence`.
+    fn intents_busy_through(&self, conversation: &str, through: u64) -> bool {
+        self.lanes.get(conversation).is_some_and(|lane| {
+            lane.intents.iter().any(|queued| {
+                self.numbers.get(&queued.operation).is_some_and(|number| *number <= through)
             })
         })
     }
@@ -382,10 +426,16 @@ impl AccountRuntime {
                 .get("prepares")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|prepares| !prepares.is_empty());
+        let ordered_mutation = matches!(
+            request.method.as_str(),
+            "conversation.reply" | "conversation.edit" | "conversation.react"
+        );
         let conversation = body.get("conversation_id").and_then(serde_json::Value::as_str);
-        let operation = request.operation_id.clone().unwrap_or_default();
+        let operation =
+            request.operation_id.clone().unwrap_or_else(|| format!("req:{}", request.request_id));
         let deadline = command.admission.as_ref().map(|admission| admission.command_deadline);
-        let (Some(conversation), Some(deadline), true) = (conversation, deadline, attachment)
+        let (Some(conversation), Some(deadline), true) =
+            (conversation, deadline, attachment || ordered_mutation)
         else {
             return Some((command, reply));
         };
@@ -394,7 +444,12 @@ impl AccountRuntime {
             .barriers
             .get(&operation)
             .map_or(flights.last_number, |(_, through, _)| *through);
-        if !flights.busy_through(conversation, through)
+        let busy = if attachment {
+            flights.busy_through(conversation, through)
+        } else {
+            flights.intents_busy_through(conversation, through)
+        };
+        if !busy
             || self.attachment_sends.contains(&operation)
             || self.attachment_sends.resuming(&operation)
         {
@@ -653,7 +708,14 @@ impl AccountRuntime {
         if let Some(Landed { outbox, peers, engines }) = landed {
             if let Some(account) = self.state.accounts.get_mut(&self.id) {
                 match flight::land(account, &outbox, peers, engines) {
-                    Ok(()) => self.send_flights.finish(&outbox),
+                    Ok(flight::LandOutcome::Completed) => self.send_flights.finish(&outbox),
+                    Ok(flight::LandOutcome::RetryNetworking) => {
+                        tracing::debug!(
+                            operation = %outbox.operation,
+                            "conversation send flight hit transient NetworkingPending; keeping outbox for retry"
+                        );
+                        self.send_flights.unland(outbox);
+                    }
                     Err(error) if self.send_flights.landing_failed(&outbox.operation) => {
                         tracing::warn!(%error, "conversation send outcome unrecorded; failed");
                         match flight::fail_landing(&account.client, &outbox) {
@@ -788,6 +850,7 @@ mod tests {
                     operation: "op-1".to_owned(),
                     conversation_id: "dm:conv-1".to_owned(),
                     body: "{}".to_owned(),
+                    accept_seq: 1,
                     accepted_at: 1,
                     expires_at: 999_999,
                     response: "{}".to_owned(),

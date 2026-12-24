@@ -83,6 +83,7 @@ pub(super) fn quarantine(
             &format!("task/courier_dead/{id}"),
             &json!({"id":key,"reason":reason}),
         )?;
+        db.delete_task_state(&super::task_courier_apply::background::delivered_key(key))?;
         db.delete_task_state(key)?;
         db.persist_actor_state("task/courier_dead_count", &count.saturating_add(1))?;
         db.prune_task_diagnostics("task/courier_dead/", 128)?;

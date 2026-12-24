@@ -88,9 +88,25 @@ async fn prepare(
         attachments: false,
     };
     let mut deliveries = Vec::new();
+    let mut first_error = None;
     for target in targets {
         diagnostic(account, "seal begin");
-        deliveries.push(seal(account, engine, &target, conversation, body, route.clone()).await?);
+        match seal(account, engine, &target, conversation, body, route.clone()).await {
+            Ok(delivery) => deliveries.push(delivery),
+            Err(error) => {
+                tracing::debug!(
+                    device = %target.device,
+                    %error,
+                    "task approval skipped unreachable target during synchronous test prepare"
+                );
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if deliveries.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
     }
     diagnostic(account, "seal complete");
     Ok(deliveries)

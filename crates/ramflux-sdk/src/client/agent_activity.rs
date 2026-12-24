@@ -71,6 +71,9 @@ pub(crate) fn commit(
         if state_kind.starts_with("agent-approval/") && !accept_approval(db, state_kind, &record)? {
             return Ok(None);
         }
+        if state_kind.starts_with("agent-progress/") && !accept_progress(db, &record)? {
+            return Ok(None);
+        }
         trim(db, state_kind)?;
         let source = source_key(state_kind, &record);
         record["source_key"] = json!(source);
@@ -192,7 +195,6 @@ pub(crate) fn fan_out(
     state_kind: &str,
     record: &Value,
 ) -> Result<(), SdkError> {
-    const PROGRESS_ID_PREFIX: &str = "agent-progress:";
     let Some(conversation) = text(record, "conversation_id") else {
         return Ok(());
     };
@@ -234,18 +236,7 @@ pub(crate) fn fan_out(
     .encode_to_vec();
     let digest = ramflux_protocol::hash_base64url(DOMAIN, &body);
     if state_kind.starts_with("agent-progress/") {
-        let id = format!("{PROGRESS_ID_PREFIX}{digest}");
-        return crate::bus::own_device_copy::stage_coalesced_control_prefix(
-            client,
-            OwnMessageInput {
-                payload_kind: OwnPayloadKind::Control,
-                id: &id,
-                created_at: crate::time::now_unix_timestamp(),
-                conversation: &conversation,
-                body: &body,
-            },
-            PROGRESS_ID_PREFIX,
-        );
+        return stage_progress_copy(client, &conversation, record, &digest, &body);
     }
     if let Some(run_id) =
         state_kind.strip_prefix("agent-job-session/").filter(|run_id| !run_id.is_empty())
@@ -277,11 +268,91 @@ pub(crate) fn fan_out(
     )
 }
 
+fn stage_progress_copy(
+    client: &RamfluxClient,
+    conversation: &str,
+    record: &Value,
+    digest: &str,
+    body: &[u8],
+) -> Result<(), SdkError> {
+    let run_id = text(record, "run_id").unwrap_or_default();
+    let prefix = if is_turn_terminal(record) {
+        let live_prefix = format!("agent-progress:live:{run_id}:");
+        crate::bus::own_device_copy::drop_unsealed_control_prefix(
+            client,
+            conversation,
+            &live_prefix,
+        )?;
+        format!("agent-progress:final:{run_id}:")
+    } else {
+        format!("agent-progress:live:{run_id}:")
+    };
+    let id = format!("{prefix}{digest}");
+    crate::bus::own_device_copy::stage_coalesced_control_prefix(
+        client,
+        OwnMessageInput {
+            payload_kind: OwnPayloadKind::Control,
+            id: &id,
+            created_at: crate::time::now_unix_timestamp(),
+            conversation,
+            body,
+        },
+        &prefix,
+    )
+}
+
 /// `Some(true)` when `expires_at` is a UTC timestamp at or before `now`.
 /// `None` means the local clock check is skipped.
 #[must_use]
 pub(crate) fn approval_expired(expires_at: &str, now: i64) -> Option<bool> {
     rfc3339_unix(expires_at).map(|expires| expires <= now)
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct ProgressOrder {
+    has_idx: bool,
+    max_idx: u64,
+    terminal: bool,
+}
+
+fn is_turn_terminal(record: &Value) -> bool {
+    let kind = record.get("kind").and_then(Value::as_str);
+    let state = record.get("state").and_then(Value::as_str);
+    kind == Some("final")
+        || (kind == Some("typing") && matches!(state, Some("cancelled" | "interrupted")))
+}
+
+fn accept_progress(db: &ramflux_storage::AccountDb, incoming: &Value) -> Result<bool, SdkError> {
+    let Some(run_id) = text(incoming, "run_id").filter(|id| !id.is_empty()) else {
+        return Ok(true);
+    };
+    let order_key = format!("agent-progress-order/{run_id}");
+    let mut order = db.load_actor_state::<ProgressOrder>(&order_key)?.unwrap_or_default();
+    let terminal = is_turn_terminal(incoming);
+    if order.terminal {
+        return Ok(false);
+    }
+    if terminal {
+        order.terminal = true;
+    } else if incoming.get("child_run_id").is_none()
+        && let Some(idx) = incoming.get("idx").and_then(Value::as_u64)
+    {
+        if order.has_idx && idx < order.max_idx {
+            return Ok(false);
+        }
+        order.has_idx = true;
+        order.max_idx = order.max_idx.max(idx);
+    }
+    if !db.actor_state_exists(&order_key)? {
+        let keys = db.actor_state_keys("agent-progress-order/")?;
+        if keys.len() >= MAX_PROGRESS
+            && let Some(stale) = keys.into_iter().next()
+        {
+            db.remove_actor_state(&stale)?;
+        }
+    }
+    db.persist_actor_state(&order_key, &order)?;
+    Ok(true)
 }
 
 fn accept_approval(
@@ -714,6 +785,90 @@ mod tests {
             256,
             "new progress row must evict stale cross-conversation progress row at 256 capacity"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_turn_progress_enforces_monotonic_run_order_and_blocks_post_final_resurrection()
+    -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let primary = native_person("owner-mt-order", "primary")?;
+        store_owner_copy(
+            &primary.client,
+            "agent-progress/run-1/delta/5",
+            json!({"conversation_id": DM, "run_id": "run-1", "idx": 5, "kind": "delta", "text": "p5", "source": "prx"}),
+        )?;
+        assert!(
+            commit(
+                &primary.client,
+                "agent-progress/run-1/delta/3",
+                json!({"conversation_id": DM, "run_id": "run-1", "idx": 3, "kind": "delta", "text": "stale", "source": "prx"}),
+            )?
+            .is_none(),
+            "out-of-order lower idx delta must be rejected"
+        );
+        assert!(
+            commit(
+                &primary.client,
+                "agent-progress/run-1/delta/6",
+                json!({"conversation_id": DM, "run_id": "run-1", "idx": 6, "kind": "delta", "text": "p6", "source": "prx"}),
+            )?
+            .is_some(),
+            "negative control: higher idx delta must be accepted"
+        );
+        store_owner_copy(
+            &primary.client,
+            "agent-progress/run-1/final/2",
+            json!({"conversation_id": DM, "run_id": "run-1", "idx": 2, "kind": "final", "text": "done", "source": "prx"}),
+        )?;
+        assert!(
+            commit(
+                &primary.client,
+                "agent-progress/run-1/typing/99",
+                json!({"conversation_id": DM, "run_id": "run-1", "idx": 99, "kind": "typing", "state": "thinking", "source": "prx"}),
+            )?
+            .is_none(),
+            "late sibling typing packet must not resurrect a finished turn after final"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_turn_progress_preserves_previous_turn_final_in_own_device_queue() -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut primary = native_person("owner-mt-primary", "primary")?;
+        let sibling = native_sibling(&mut primary, "owner-mt-sibling", "desktop")?;
+        install_native_directories(&[&primary, &sibling])?;
+        store_owner_copy(
+            &primary.client,
+            "agent-progress/run-1/typing/0",
+            json!({"conversation_id": DM, "run_id": "run-1", "idx": 0, "kind": "typing", "state": "thinking", "source": "prx"}),
+        )?;
+        store_owner_copy(
+            &primary.client,
+            "agent-progress/run-1/final/2",
+            json!({"conversation_id": DM, "run_id": "run-1", "idx": 2, "kind": "final", "text": "turn-1 final", "source": "prx"}),
+        )?;
+        for (kind, idx) in [("typing", 0_u64), ("delta", 1_u64)] {
+            store_owner_copy(
+                &primary.client,
+                &format!("agent-progress/run-2/{kind}/{idx}"),
+                json!({"conversation_id": DM, "run_id": "run-2", "idx": idx, "kind": kind, "text": "turn-2 live", "source": "prx"}),
+            )?;
+        }
+        let db = primary.client.account_db()?;
+        let send_ids: Vec<String> = db
+            .actor_state_keys("own-device/send/")?
+            .into_iter()
+            .filter_map(|key| {
+                db.load_actor_state::<Value>(&key).ok().flatten().and_then(|val| {
+                    val.pointer("/intent/id").and_then(Value::as_str).map(str::to_owned)
+                })
+            })
+            .collect();
+        assert_eq!(send_ids.len(), 2, "Turn 1 final + Turn 2 live slot must both exist");
+        assert!(send_ids.iter().any(|id| id.starts_with("agent-progress:final:run-1:")));
+        assert!(send_ids.iter().any(|id| id.starts_with("agent-progress:live:run-2:")));
         Ok(())
     }
 }

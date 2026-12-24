@@ -25,6 +25,7 @@ pub(crate) const ROSTER: &str = "rf/lg/roster";
 pub(crate) const ROUTE: &str = "rf/lg/route";
 pub(crate) const PUSH: &str = "rf/lg/push";
 pub(crate) const FAN: &str = "rf/lg/fan";
+pub(crate) const SEND_OP: &str = "rf/lg/send_op";
 
 const UPSERT: &str = "INSERT INTO mls_kv(label,key,value) VALUES(?1,?2,?3) \
     ON CONFLICT(label,key) DO UPDATE SET value=excluded.value";
@@ -461,6 +462,8 @@ impl Store {
             });
             self.remove(super::presentation::HOST_UNUSUAL_AT, &row.group_id)?;
             self.remove(super::unconfirmed::REFUSALS_LABEL, &row.group_id)?;
+            self.remove(SEND_OP, &row.group_id)?;
+            self.remove("rf/lg/tree-anchors", &row.group_id)?;
         }
         if let Some(fresh) = self.group(&row.group_id)? {
             if fresh.dissolved_seq.is_some() && row.dissolved_seq != fresh.dissolved_seq {
@@ -732,6 +735,33 @@ impl Store {
 
     pub(crate) fn put_fan(&self, group: &[u8; 32], row: &FanStamp) -> Result<(), SdkError> {
         self.write(FAN, group, row)
+    }
+
+    pub(crate) fn lookup_or_bind_send_op(
+        &self,
+        group: &[u8; 32],
+        op_hash: &str,
+        fingerprint: &str,
+        draw: impl FnOnce() -> Result<[u8; 16], SdkError>,
+    ) -> Result<[u8; 16], SdkError> {
+        const MAX_SEND_OPS: usize = 128;
+        let mut rows: Vec<(String, [u8; 16], String)> =
+            self.read(SEND_OP, group)?.unwrap_or_default();
+        if let Some((_, post_id, saved_fp)) = rows.iter().find(|(k, _, _)| k == op_hash) {
+            if saved_fp != fingerprint {
+                return Err(SdkError::OperationReconciliationRequired(
+                    "group.send operation_id reused with different request".into(),
+                ));
+            }
+            return Ok(*post_id);
+        }
+        let drawn = draw()?;
+        if rows.len() >= MAX_SEND_OPS {
+            rows.drain(..rows.len().saturating_sub(MAX_SEND_OPS - 1));
+        }
+        rows.push((op_hash.to_owned(), drawn, fingerprint.to_owned()));
+        self.write(SEND_OP, group, &rows)?;
+        Ok(drawn)
     }
 
     pub(super) fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {

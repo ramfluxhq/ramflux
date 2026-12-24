@@ -597,6 +597,7 @@ impl GroupEngine<'_> {
         &self,
         group_id: &[u8; 32],
         body: &Value,
+        operation_id: Option<&str>,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
         self.push_events(self.apply(group_id, now_ms).await?);
@@ -609,10 +610,63 @@ impl GroupEngine<'_> {
         let reply_to = body.get("reply_to").and_then(Value::as_str).map(str::to_owned);
         open_parts!(self, store, parts);
         let keys = mention_keys(&parts, group_id, &mentions)?;
-        let tracked = post::send_tracked(
+        let fixed_post_id = if let Some(op) = operation_id.filter(|op| !op.is_empty())
+            && !matches!(&outbound, Outbound::Native(_))
+        {
+            let canonical = ramflux_protocol::canonical_json_bytes(&(group_id, body))?;
+            let fingerprint =
+                ramflux_crypto::blake3_256_base64url("ramflux.group.send.op.v1", &canonical);
+            let op_hash = ramflux_crypto::blake3_256_base64url(
+                "ramflux.group.send.op.key.v1",
+                format!("{}:{op}", b64(group_id)).as_bytes(),
+            );
+            let post_id = store.lookup_or_bind_send_op(
+                group_id,
+                &op_hash,
+                &fingerprint,
+                super::host::random_bytes,
+            )?;
+            let post_b64 = b64(&post_id);
+            if let Some(existing) =
+                store.history(group_id)?.into_iter().find(|row| row.post_id == post_b64)
+            {
+                if let Some(log_seq) = existing.log_seq {
+                    return Ok(json!({
+                        "post_id": post_b64,
+                        "state": "sent",
+                        "params": { "log_seq": log_seq },
+                    }));
+                }
+                let group = super::commit::load_group(&store, group_id)?;
+                let mut flush_events = Vec::new();
+                post::flush_delayed(&parts, &group, now_ms, &mut flush_events).await?;
+                self.push_events(flush_events);
+                if let Some(after) =
+                    store.history(group_id)?.into_iter().find(|row| row.post_id == post_b64)
+                {
+                    if let Some(log_seq) = after.log_seq {
+                        return Ok(json!({
+                            "post_id": post_b64,
+                            "state": "sent",
+                            "params": { "log_seq": log_seq },
+                        }));
+                    }
+                    return Ok(json!({
+                        "post_id": post_b64,
+                        "state": after.state,
+                        "params": after.send.unwrap_or_else(|| json!({})),
+                    }));
+                }
+            }
+            Some(post_id)
+        } else {
+            None
+        };
+        let tracked = post::send_tracked_with_id(
             &parts,
             group_id,
             outbound,
+            fixed_post_id,
             &keys,
             &mentions,
             reply_to.as_deref(),
@@ -1477,14 +1531,14 @@ pub(super) fn unread_counts(
         .unwrap_or(mine_anchor);
     let mine_posts: Vec<&str> = history
         .iter()
-        .filter(|row| own_post(row, mine_anchor))
+        .filter(|row| own_post(row, anchor))
         .map(|row| row.post_id.as_str())
         .collect();
     let mut unread = 0u64;
     let mut mentions = 0u64;
     for row in &history {
         let Some(seq) = row.log_seq else { continue };
-        if own_post(row, mine_anchor)
+        if own_post(row, anchor)
             || seq <= group.read_log_seq
             || history_state(&row.state) != "visible"
         {
@@ -1801,6 +1855,78 @@ mod tests {
         store.write(super::super::read_sync::POSITION, &group_id, &58_u64)?;
         store.put_group_progress(&departed)?;
         assert_eq!(store.group(&group_id)?.expect("test: departed row").read_log_seq, 50);
+        drop(fixture);
+        Ok(())
+    }
+
+    #[test]
+    fn pre_snapshot_sibling_posts_use_account_anchor_fallback_and_exclude_from_unread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::client::native_test_support::account::blocking(
+            "group-pre-snapshot-sibling-unread",
+            "local",
+        )?;
+        let client = &fixture.client;
+        let own_anchor = client.own_account_anchor()?;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [45_u8; 32];
+        let row = seeded_group_row(group_id, 20, 10);
+        let mine_p = b64(&display::our_p(&row.owner_seed));
+        store.put_group(&row)?;
+
+        // No roster snapshot is written yet (`mine_anchor` from roster::snapshot is empty),
+        // simulating a freshly joined group before its first roster snapshot refresh.
+        let mut sibling_post = post_by("sibling-pseudonym", false);
+        sibling_post.post_id = b64(&[11_u8; 16]);
+        sibling_post.log_seq = Some(11);
+        sibling_post.author_anchor = own_anchor;
+        sibling_post.mentions = vec![mine_p.clone()];
+
+        let mut peer_post = post_by("foreign-peer", false);
+        peer_post.post_id = b64(&[12_u8; 16]);
+        peer_post.log_seq = Some(12);
+        peer_post.author_anchor = "foreign-root-anchor".to_owned();
+        peer_post.mentions = vec![mine_p];
+
+        store.put_history(&group_id, &[sibling_post.clone(), peer_post.clone()])?;
+        let counts = engine.mark_read(&group_id, 10)?;
+        assert_eq!(
+            counts.unread,
+            Some(1),
+            "pre-snapshot sibling-device post sharing own_account_anchor must not increment unread"
+        );
+        assert_eq!(
+            counts.unread_mentions,
+            Some(1),
+            "pre-snapshot sibling-device post must not self-increment unread_mentions"
+        );
+
+        // Negative control: changing author_anchor to another peer's anchor increments both to 2.
+        sibling_post.author_anchor = "second-foreign-anchor".to_owned();
+        store.put_history(&group_id, &[sibling_post, peer_post])?;
+        let foreign_counts = engine.mark_read(&group_id, 10)?;
+        assert_eq!(
+            foreign_counts.unread,
+            Some(2),
+            "negative control: distinct peer anchor must count as unread"
+        );
+        assert_eq!(foreign_counts.unread_mentions, Some(2));
+
+        // Verify send_op binding in mls_kv replays identical post_id and rejects payload mutation.
+        let p1 = store.lookup_or_bind_send_op(&group_id, "op-1", "fp-a", || Ok([9_u8; 16]))?;
+        let p2 = store.lookup_or_bind_send_op(&group_id, "op-1", "fp-a", || Ok([8_u8; 16]))?;
+        assert_eq!(p1, [9_u8; 16]);
+        assert_eq!(p2, p1, "same (group_id, operation_id, fingerprint) must replay exact post_id");
+        assert!(
+            matches!(
+                store.lookup_or_bind_send_op(&group_id, "op-1", "fp-mutated", || Ok([7_u8; 16])),
+                Err(SdkError::OperationReconciliationRequired(_))
+            ),
+            "negative control: mutated payload under same operation_id must fail OperationReconciliationRequired"
+        );
         drop(fixture);
         Ok(())
     }

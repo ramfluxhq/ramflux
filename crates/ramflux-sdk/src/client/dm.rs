@@ -237,6 +237,7 @@ impl RamfluxClient {
             )),
         };
         message.ttl = self.content_ttl()?;
+        let client_message_id = message.message_id.clone();
         self.resolve_message_recipient(engine.config(), &mut message).await?;
         let prepared = self.prepare_authored_content(&mut message, &content)?;
         let sealed = self.seal_open_message(engine, &message, &prepared.wire).await?;
@@ -247,6 +248,19 @@ impl RamfluxClient {
             sealed,
             None,
         )?;
+        if !client_message_id.is_empty() && client_message_id != message.message_id {
+            let db = self.account_db()?;
+            db.write_transaction(|| {
+                if !db.message_is_deleted(&message.message_id)? {
+                    db.persist_message_actor_state(
+                        &message.message_id,
+                        &format!("routed/client-message-id/{}", message.message_id),
+                        &client_message_id,
+                    )?;
+                }
+                Ok::<_, SdkError>(())
+            })?;
+        }
         self.project_authored_message(&message, &prepared.wire, &message.encrypted_body)?;
         Ok((message, envelope))
     }

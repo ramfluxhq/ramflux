@@ -97,6 +97,9 @@ pub(crate) struct Queued {
     pub(crate) conversation_id: String,
     /// The request body, as JSON text.
     pub(crate) body: String,
+    /// Strictly monotonic per-account accept sequence: tie-breaker and NTP-skew-immune order.
+    #[serde(default)]
+    pub(crate) accept_seq: u64,
     /// Wall clock of the acceptance, in microseconds: the seal order.
     pub(crate) accepted_at: i64,
     /// The send receipt's expiry; the store prunes the row with it.
@@ -138,6 +141,30 @@ pub(crate) struct Landed {
     pub(crate) outbox: Outbox,
     pub(crate) peers: Vec<Result<(), SdkError>>,
     pub(crate) engines: Vec<SessionClient>,
+}
+
+pub(crate) enum LandOutcome {
+    Completed,
+    RetryNetworking,
+}
+
+fn next_accept_seq(db: &ramflux_storage::AccountDb) -> Result<u64, SdkError> {
+    const SEQ_KEY: &str = "conversation-intent-accept-seq";
+    let next = db.load_actor_state::<u64>(SEQ_KEY)?.unwrap_or(0).saturating_add(1);
+    db.persist_actor_state(SEQ_KEY, &next)?;
+    Ok(next)
+}
+
+fn is_outbox_deleted(db: &ramflux_storage::AccountDb, outbox: &Outbox) -> Result<bool, SdkError> {
+    if db.message_is_deleted(&outbox.client_message_id)? {
+        return Ok(true);
+    }
+    for copy in &outbox.copies {
+        if db.message_is_deleted(&copy.message_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn key(operation: &str) -> String {
@@ -193,22 +220,32 @@ pub(super) fn accept(
     let client = &account.client;
     let db = client.account_db()?;
     let accepted = db.write_transaction(|| {
+        if db.message_is_deleted(client_message_id)? {
+            return Err(crate::bindings::AdapterError::new(
+                crate::bindings::GeneratedErrorCode::TargetDeleted,
+                "pending conversation send was deleted",
+            )
+            .into());
+        }
         if let Some(replayed) = admit()? {
             return Ok::<_, SdkError>(Err(replayed));
         }
         let receipt = db
             .load_actor_state::<send_journal::SendRecord>(&send_journal::key(operation))?
             .ok_or(SdkError::ReplayMismatch)?;
+        let accept_seq = next_accept_seq(db)?;
         let row = Queued {
             account_id,
             operation: operation.to_owned(),
             conversation_id: conversation_id.to_owned(),
             body: body.to_string(),
+            accept_seq,
             accepted_at: sealed_now(),
             expires_at: receipt.expires_at,
             response: response.to_string(),
         };
         super::conversation_journal::capacity(client, "conversation-intent/")?;
+        db.bind_message_container_reference(client_message_id, &queued_key(operation))?;
         db.persist_actor_state(&queued_key(operation), &row)?;
         super::conversation_send::record_phase(
             client,
@@ -317,15 +354,19 @@ pub(crate) fn expire(client: &RamfluxClient, now: i64) -> Result<(), SdkError> {
 fn settle(client: &RamfluxClient, key: &str, code: &str) -> Result<(), SdkError> {
     let db = client.account_db()?;
     db.write_transaction(|| {
-        if let Some(Expiring { operation, response }) =
-            db.load_actor_state::<Expiring>(key).ok().flatten()
-        {
+        let loaded = match db.load_actor_state::<Expiring>(key) {
+            Ok(row) => row,
+            Err(ramflux_storage::StorageError::Serde(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(Expiring { operation, response }) = loaded {
             let response = match response {
                 Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
                 other => other,
             };
             let body = failed(response, code);
             complete_or_drop_corrupt_receipt(client, db, &operation, &body)?;
+            db.complete_operation(&operation, &body)?;
             publish(db, &operation, body)?;
         }
         db.remove_actor_state(key)?;
@@ -366,7 +407,9 @@ fn publish(db: &ramflux_storage::AccountDb, operation: &str, body: Value) -> Res
         .or_else(|| body.get("error_code"))
         .and_then(Value::as_str)
         .unwrap_or("none");
-    let source = format!("conversation-send-changed/{}/{state}/{detail}", key(operation));
+    let bound =
+        if body.get("message_id").is_some_and(|id| !id.is_null()) { "sealed" } else { "queued" };
+    let source = format!("conversation-send-changed/{}/{state}/{detail}/{bound}", key(operation));
     let mut event = body;
     if let Some(object) = event.as_object_mut() {
         object.insert("operation_id".into(), json!(operation));
@@ -407,8 +450,95 @@ pub(crate) fn stored_queued(client: &RamfluxClient) -> Result<Vec<Queued>, SdkEr
             rows.push(row);
         }
     }
-    rows.sort_by_key(|row| row.accepted_at);
+    rows.sort_by_key(|row| (row.accept_seq, row.accepted_at));
     Ok(rows)
+}
+
+/// Cancels and tombstones an unsealed fast-accepted or MLS-held send matching
+/// `(conversation_id, client_message_id)` so local/everyone delete before `seal` prevents
+/// sealing and wire transmission.
+pub(crate) fn cancel_preseal_by_client_message_id(
+    client: &RamfluxClient,
+    conversation_id: &str,
+    client_message_id: &str,
+) -> Result<Option<(String, Vec<String>)>, SdkError> {
+    let db = client.account_db()?;
+    db.write_transaction(|| {
+        let mut matched: Option<(String, Vec<String>, Option<Value>)> = None;
+        for queued_k in every_key(db, QUEUED)? {
+            let Some(row) = load_or_settle::<Queued>(client, &queued_k)? else { continue };
+            if row.conversation_id == conversation_id
+                && send_reconcile::client_message_id(&row.account_id, &row.operation)?
+                    == client_message_id
+            {
+                let resp = serde_json::from_str::<Value>(&row.response).ok();
+                matched = Some((row.operation.clone(), Vec::new(), resp));
+                break;
+            }
+        }
+        if matched.is_none() {
+            for send_k in every_key(db, "conversation-send/")? {
+                let Some(record) = db.load_actor_state::<send_journal::SendRecord>(&send_k)? else {
+                    continue;
+                };
+                if record.conversation_id == conversation_id
+                    && record.client_message_id == client_message_id
+                    && !record.completed
+                    && record.message_id.is_none()
+                {
+                    if let Some(op) = record.operation_id.clone() {
+                        matched = Some((op, record.prepare_ids, record.response));
+                        break;
+                    }
+                    for pending_k in every_key(db, "conversation-intent/send/")? {
+                        if let Some(raw) = db.load_actor_state::<Value>(&pending_k)?
+                            && raw.get("conversation").and_then(Value::as_str)
+                                == Some(conversation_id)
+                            && raw.get("message").and_then(Value::as_str) == Some(client_message_id)
+                            && let Some(op) = raw.get("operation").and_then(Value::as_str)
+                        {
+                            matched = Some((op.to_owned(), record.prepare_ids, record.response));
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        let Some((operation, prepares, prior_response)) = matched else {
+            return Ok(None);
+        };
+        db.mark_pending_message_deleted(client_message_id)?;
+        crate::attachment_send::fence_deleted(
+            db,
+            client_message_id,
+            crate::attachment_send::unix_now()?,
+        )?;
+        db.remove_actor_state(&queued_key(&operation))?;
+        super::conversation_pending::complete(client, &operation, conversation_id)?;
+        let base = prior_response.unwrap_or_else(|| {
+            json!({
+                "message_id": Value::Null,
+                "client_message_id": client_message_id,
+                "conversation_id": conversation_id,
+                "delivery_state": "pending",
+                "deliveries": []
+            })
+        });
+        let body = failed(base, "TargetDeleted");
+        let receipt_k = send_journal::key(&operation);
+        if let Some(mut record) = db.load_actor_state::<send_journal::SendRecord>(&receipt_k)? {
+            record.cancelled = true;
+            record.completed = true;
+            record.completed_at = Some(now_unix_timestamp());
+            record.response = Some(body.clone());
+            send_journal::wipe_intent(&mut record);
+            db.persist_actor_state(&receipt_k, &record)?;
+        }
+        db.complete_operation(&operation, &body)?;
+        publish(db, &operation, body)?;
+        Ok(Some((operation, prepares)))
+    })
 }
 
 /// What became of one queued send the account runtime sealed.
@@ -490,6 +620,10 @@ pub(crate) fn submittable(client: &RamfluxClient, outbox: &mut Outbox) -> Result
     if !db.actor_state_exists(&key(&outbox.operation))? {
         return Ok(false);
     }
+    if is_outbox_deleted(db, outbox)? {
+        db.remove_actor_state(&key(&outbox.operation))?;
+        return Ok(false);
+    }
     if outbox.first_submit_at.is_some() {
         return Ok(true);
     }
@@ -563,16 +697,24 @@ pub(super) fn sealed_now() -> i64 {
         .map_or(0, |elapsed| i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
 }
 
-/// Stores `outbox` durably, with the expiry of its send receipt; the caller stages it for the
-/// account runtime ([`Slot::staged`]) once the transaction commits.
-pub(super) fn stage(client: &RamfluxClient, outbox: &mut Outbox) -> Result<(), SdkError> {
+/// Stores `outbox` durably, with the expiry of its send receipt, and immediately publishes
+/// its `client_message_id -> message_id` binding event; returns `false` if deleted mid-seal.
+pub(super) fn stage(client: &RamfluxClient, outbox: &mut Outbox) -> Result<bool, SdkError> {
     let db = client.account_db()?;
     db.write_transaction(|| {
+        if is_outbox_deleted(db, outbox)? {
+            db.remove_actor_state(&queued_key(&outbox.operation))?;
+            return Ok(false);
+        }
         let receipt = db
             .load_actor_state::<send_journal::SendRecord>(&send_journal::key(&outbox.operation))?
             .ok_or(SdkError::ReplayMismatch)?;
         outbox.expires_at = receipt.expires_at;
         super::conversation_journal::capacity(client, "conversation-intent/")?;
+        db.bind_message_container_reference(&outbox.client_message_id, &key(&outbox.operation))?;
+        for copy in &outbox.copies {
+            db.bind_message_container_reference(&copy.message_id, &key(&outbox.operation))?;
+        }
         db.persist_actor_state(&key(&outbox.operation), &*outbox)?;
         // The sealed copies replace the accepted request: a resume never seals it again.
         db.remove_actor_state(&queued_key(&outbox.operation))?;
@@ -582,7 +724,8 @@ pub(super) fn stage(client: &RamfluxClient, outbox: &mut Outbox) -> Result<(), S
             &outbox.operation,
             send_journal::SendPhase::Delivering,
         )?;
-        Ok::<_, SdkError>(())
+        publish(db, &outbox.operation, outbox.response.clone())?;
+        Ok::<_, SdkError>(true)
     })
 }
 
@@ -753,7 +896,7 @@ pub(crate) fn land(
     outbox: &Outbox,
     peers: Vec<Result<(), SdkError>>,
     engines: Vec<SessionClient>,
-) -> Result<(), SdkError> {
+) -> Result<LandOutcome, SdkError> {
     for engine in engines {
         account.apply_session_metadata(engine);
     }
@@ -762,9 +905,26 @@ pub(crate) fn land(
     // Outcomes, completion, receipt and event: one transaction per landed send.
     db.write_transaction(|| {
         if !db.actor_state_exists(&key(&outbox.operation))? {
-            // Expired while in flight: its expiry already completed it and published the event.
+            // Expired or erased while in flight: already settled.
             tracing::debug!(step = "send_landed_after_expiry", "conversation send outcome dropped");
-            return Ok(());
+            return Ok(LandOutcome::Completed);
+        }
+        if is_outbox_deleted(db, outbox)? {
+            db.remove_actor_state(&key(&outbox.operation))?;
+            return Ok(LandOutcome::Completed);
+        }
+        let all_transient_net = !outbox.copies.is_empty()
+            && now_unix_timestamp() < outbox.expires_at
+            && !outbox.rows.iter().any(|row| row.get("state") == Some(&json!("submitted")))
+            && peers.iter().all(|outcome| {
+                matches!(
+                    outcome,
+                    Err(error)
+                        if crate::bus::io::local_bus_error_code(error) == "NetworkingPending"
+                )
+            });
+        if all_transient_net {
+            return Ok(LandOutcome::RetryNetworking);
         }
         let mut rows = outbox.rows.clone();
         for (copy, outcome) in outbox.copies.iter().zip(peers) {
@@ -798,7 +958,8 @@ pub(crate) fn land(
         };
         let body = super::conversation_send::finish_body(client, &finish, &rows)?;
         db.remove_actor_state(&key(&outbox.operation))?;
-        publish(db, &outbox.operation, body)
+        publish(db, &outbox.operation, body)?;
+        Ok(LandOutcome::Completed)
     })
 }
 

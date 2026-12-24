@@ -248,7 +248,19 @@ pub(super) async fn decide_bound(
             Some("expired"),
         ));
     }
-    let native = binding.requester_id(client)?;
+    let native = match binding.requester_id(client) {
+        Ok(native) => native,
+        Err(SdkError::InboundPending(reason)) => {
+            if advance_proposed_bridge_task(request, state, account, &binding, decision, record)
+                .await?
+            {
+                return Ok(true);
+            }
+            return Err(SdkError::InboundPending(reason));
+        }
+        Err(other) => return Err(other),
+    };
+    let client = &local_bus_account(state, account)?.client;
     client
         .account_db()?
         .write_transaction(|| {
@@ -281,6 +293,66 @@ pub(super) async fn decide_bound(
     // A human choice precedes the one terminal peer outcome.
     record["status"] = json!("pending");
     Ok(true)
+}
+
+async fn advance_proposed_bridge_task(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+    account: &str,
+    binding: &Binding,
+    decision: &str,
+    record: &mut Value,
+) -> Result<bool, SdkError> {
+    let client = &local_bus_account(state, account)?.client;
+    let Ok(task) = client.task_get(Some(&binding.conversation_id), &binding.task_id) else {
+        return Ok(false);
+    };
+    if task.get("state").and_then(Value::as_str) != Some("proposed")
+        || task.get("version").and_then(Value::as_u64) != Some(1)
+    {
+        return Ok(false);
+    }
+    if decision == "approved" {
+        super::notification_class::verify_approved_proof_present(
+            client,
+            account,
+            &binding.approval_id,
+            &request.body,
+        )?;
+    }
+    let hash = ramflux_protocol::hash_base64url(
+        "ramflux.agent.bridge.task.proposal.v1",
+        &ramflux_protocol::canonical_json_bytes(&(
+            &binding.approval_id,
+            &binding.task_id,
+            decision == "approved",
+        ))?,
+    );
+    let mut frame = request.clone();
+    frame.sdk_api = "task".into();
+    if decision == "denied" {
+        frame.method = "task.decline".into();
+        frame.body = json!({
+            "conversation_id": binding.conversation_id,
+            "task_id": binding.task_id,
+            "message_id": format!("bridge-decline-{hash}"),
+            "version": 2,
+        });
+        super::task::dispatch_task(&frame, state).await?;
+        record["decision"] = json!("denied");
+        record["source"] = json!("owner");
+        record["status"] = json!("pending");
+        return Ok(true);
+    }
+    frame.method = "task.accept".into();
+    frame.body = json!({
+        "conversation_id": binding.conversation_id,
+        "task_id": binding.task_id,
+        "message_id": format!("bridge-accept-{hash}"),
+        "version": 2,
+    });
+    super::task::dispatch_task(&frame, state).await?;
+    Ok(false)
 }
 
 async fn resolve_native(

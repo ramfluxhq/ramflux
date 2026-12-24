@@ -1442,9 +1442,28 @@ fn store_received(
     let post_id = b64(&entry.envelope.header.post_id);
     let roster = parts.store.roster(&group.group_id)?;
     let author = roster.iter().find(|row| row.leaf == Some(sender_leaf));
+    let cached_members: Vec<(u32, Option<[u8; 32]>, Option<String>)> =
+        parts.store.read("rf/lg/tree-anchors", &group.group_id)?.unwrap_or_default();
+    let own_anchor = cached_members
+        .iter()
+        .find(|(leaf, _, _)| *leaf == group.own_leaf)
+        .and_then(|(_, _, root)| root.clone())
+        .unwrap_or_default();
+    let tree_member = if author.is_none() {
+        cached_members.into_iter().find(|(leaf, _, _)| *leaf == sender_leaf)
+    } else {
+        None
+    };
     let mine = display::our_p(&group.owner_seed);
-    let is_me = author.is_some_and(|row| row.p == mine);
-    let author_p = author.map_or_default(|row| b64(&row.p));
+    let resolved_p =
+        author.map(|row| row.p).or_else(|| tree_member.as_ref().and_then(|(_, p, _)| *p));
+    let resolved_anchor = author
+        .map(|row| row.anchor.clone())
+        .or_else(|| tree_member.and_then(|(_, _, root)| root))
+        .unwrap_or_default();
+    let is_me = resolved_p.is_some_and(|p| p == mine)
+        || (!own_anchor.is_empty() && resolved_anchor == own_anchor);
+    let author_p = resolved_p.map_or_default(|p| b64(&p));
     let (body, attachments) = if frame.kind == "attachment" {
         (String::new(), {
             if !frame.refs.is_empty() {
@@ -1470,7 +1489,7 @@ fn store_received(
         kind: frame.kind.to_owned(),
         body: body.clone(),
         author_p,
-        author_anchor: author.map_or_default(|row| row.anchor.clone()),
+        author_anchor: resolved_anchor,
         is_me,
         state: "sent".to_owned(),
         send: Some(json!({ "state": "sent" })),

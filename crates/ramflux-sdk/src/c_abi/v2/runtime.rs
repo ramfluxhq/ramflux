@@ -640,9 +640,9 @@ fn handle_event(
         return Ok(());
     }
     let app_lock = method == Some("account.app_lock.changed");
-    let terminal = method == Some("stream.lagged")
-        && frame["body"]["terminal"] == true
-        && frame["body"]["reason"] == "app_locked";
+    let lagged = method == Some("stream.lagged");
+    let terminal =
+        lagged && frame["body"]["terminal"] == true && frame["body"]["reason"] == "app_locked";
     let generation = generation
         .ok_or_else(|| SdkError::LocalBus("event missing subscription generation".into()))?;
     super::native_error::frame(frame);
@@ -654,6 +654,22 @@ fn handle_event(
         shared.push_subscription_close(bytes, generation)?;
     } else {
         shared.push_event(bytes, generation);
+        if lagged {
+            let mut sub = shared
+                .subscription
+                .lock()
+                .map_err(|_| SdkError::LocalBus("subscription lock poisoned".into()))?;
+            let events = shared
+                .events
+                .lock()
+                .map_err(|_| SdkError::LocalBus("event queue lock poisoned".into()))?;
+            let release = events.generation == generation && sub.take().is_some();
+            drop(events);
+            drop(sub);
+            if release {
+                shared.close_bus_subscription();
+            }
+        }
     }
     Ok(())
 }

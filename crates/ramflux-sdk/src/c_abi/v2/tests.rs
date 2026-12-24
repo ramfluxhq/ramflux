@@ -1168,6 +1168,111 @@ fn device_limit_reached_projects_to_pairing_refused_across_bus_and_c_abi() {
     assert_eq!(completion["response"]["error"]["details"]["pairing"], "DeviceLimitReached");
 }
 
+#[test]
+fn resync_event_overflow_and_event_reset_release_subscription_credit_and_map_domain_refusals() {
+    let fixture = Fixture::open();
+    let body = json!({"topics": ["account.backup.job.changed"], "attended_frontend": true});
+    let first = fixture.submit_body("bus.subscribe", &body, deadline());
+    let first_reply = fixture.result(first);
+    assert_eq!(first_reply["code"], 0, "initial bus.subscribe must succeed");
+    let gen1 = first_reply["subscription_generation"]
+        .as_str()
+        .expect("test: gen1 string")
+        .parse::<u64>()
+        .expect("test: gen1 u64");
+
+    // Negative control: while gen1 is healthy and active, a second bus.subscribe is RateLimited.
+    let dup_request = serde_json::to_vec(&json!({
+        "sdk_api": "backup",
+        "method": "bus.subscribe",
+        "body": body,
+        "deadline_ms": deadline(),
+    }))
+    .expect("test: encode duplicate subscribe");
+    let mut dup_op = 0;
+    assert_eq!(
+        ramflux_v2_execute(
+            fixture.handle,
+            dup_request.as_ptr(),
+            dup_request.len(),
+            &raw mut dup_op
+        ),
+        crate::c_abi::RamfluxErrorCode::RateLimited as i32,
+        "negative control: healthy active subscription must reject duplicate bus.subscribe"
+    );
+
+    // Overflow MAX_EVENTS (64) so push_event latches events.resync = true.
+    let shared = super::exports::test_shared(fixture.handle);
+    for idx in 0..=super::state::MAX_EVENTS {
+        shared.push_event(format!(r#"{{"seq":{idx}}}"#).into_bytes(), gen1);
+    }
+    let mut out = std::ptr::null_mut();
+    assert_eq!(
+        ramflux_v2_event_poll(fixture.handle, &raw mut out),
+        RamfluxV2Status::ResyncRequired as i32,
+        "overflowed queue must signal ResyncRequired=27"
+    );
+    assert_eq!(take_buffer(out)["method"], "stream.lagged");
+
+    // Host follows documented recovery: ramflux_v2_event_reset(gen1) -> immediate bus.subscribe!
+    assert_eq!(
+        ramflux_v2_event_reset(fixture.handle, gen1),
+        0,
+        "event_reset for gen1 must succeed"
+    );
+    let mut reopened = 0;
+    assert_eq!(
+        ramflux_v2_execute(
+            fixture.handle,
+            dup_request.as_ptr(),
+            dup_request.len(),
+            &raw mut reopened,
+        ),
+        0,
+        "bus.subscribe after resync + event_reset must not wedge with RateLimited"
+    );
+    let second_reply = fixture.result(reopened);
+    assert_eq!(second_reply["code"], 0, "reopened bus.subscribe must complete ok");
+    let gen2 = second_reply["subscription_generation"]
+        .as_str()
+        .expect("test: gen2 string")
+        .parse::<u64>()
+        .expect("test: gen2 u64");
+    assert!(gen2 > gen1, "reopened stream must advance generation ({gen1} -> {gen2})");
+
+    // Verify domain refusal code mappings & nested /details/retry_after_ms extraction.
+    assert_eq!(
+        error_code("agent_turn_stop_refused"),
+        crate::c_abi::RamfluxErrorCode::PermissionDenied as i32
+    );
+    assert_eq!(
+        error_code("InboundPending"),
+        crate::c_abi::RamfluxErrorCode::TransportUnavailable as i32
+    );
+    assert_eq!(error_code("queued"), crate::c_abi::RamfluxErrorCode::RateLimited as i32);
+    assert_eq!(
+        error_code("TaskVersionConflict"),
+        crate::c_abi::RamfluxErrorCode::InvalidArgument as i32
+    );
+    let mut nested_retry = json!({
+        "code": error_code("queued"),
+        "response": {
+            "kind": "error",
+            "error": {
+                "code": "queued",
+                "reason_code": "queued",
+                "details": {"retry_after_ms": 2500}
+            }
+        }
+    });
+    super::native_error::completion(&mut nested_retry);
+    assert_eq!(nested_retry["retry_after_ms"], 2500, "nested details.retry_after_ms must surface");
+    assert_eq!(
+        nested_retry["response"]["error"]["retry_after_ms"], 2500,
+        "projected response.error.retry_after_ms must surface"
+    );
+}
+
 /// Test data roots must be private (0700) whatever the runner's umask; the
 /// C ABI refuses group/other-accessible roots (`data_root.rs`).
 pub(super) fn private_tempdir() -> tempfile::TempDir {

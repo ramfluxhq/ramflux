@@ -44,11 +44,17 @@ impl TaskHistory {
         let mut controls = 0;
         for accepted in &self.events {
             let event = accepted.carrier.verify(&accepted.public_key)?;
-            if matches!(event.event(), TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_))
-                && state
-                    .task()
-                    .is_some_and(|t| t.requester.as_deref() == Some(&accepted.carrier.principal_id))
-            {
+            let requester_control =
+                matches!(event.event(), TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_))
+                    && state.task().is_some_and(|t| {
+                        t.requester.as_deref() == Some(&accepted.carrier.principal_id)
+                            || (matches!(event.event(), TaskEventBody::Cancel(_))
+                                && t.state == ramflux_protocol::TaskStatus::Proposed
+                                && t.requester.is_none()
+                                && t.proposer.as_deref() != Some(&accepted.carrier.principal_id)
+                                && t.assignee != accepted.carrier.principal_id)
+                    });
+            if requester_control {
                 controls += 1;
             } else {
                 regular += 1;

@@ -242,7 +242,7 @@ impl<E: EngineProvider> AgentHost<E> {
             "approval_id":bridge.decision_id,"conversation_id":bridge.task_conversation(),
             "session":bridge.conversation_id,
             "source":"prx","status":"pending","tool":bridge.pending_tool,
-            "preview":format!("Approval requested for {}", bridge.pending_tool),
+            "preview":bridge.pending_tool,
             "bridge_binding":{"native_approval_id":bridge.approval_id,"task_id":bridge.task_id,"step_id":bridge.step_id}
         }), Some(&task_operation(bridge, "card-pending"))).await?;
         Ok(())
@@ -266,10 +266,10 @@ impl<E: EngineProvider> AgentHost<E> {
                 "task_id":bridge.task_id,
                 "message_id":format!("prx-propose-{operation}"),
                 "assignee":self.state.principal_id,
-                "title":"Approve PRX tool request",
+                "title":bridge.pending_tool,
                 "steps":[{
                     "id":bridge.step_id,
-                    "title":format!("Approve {}",bridge.pending_tool),
+                    "title":bridge.pending_tool,
                     "state":"proposed"
                 }]
             }),
@@ -535,7 +535,7 @@ impl<E: EngineProvider> AgentHost<E> {
                 Err(error) => return Err(error),
             }
         } else {
-            self.retire_terminal_approval(bridge, view, now_ms, events).await?;
+            self.retire_terminal_approval(bus, bridge, view, now_ms, events).await?;
         }
         Ok(())
     }
@@ -622,6 +622,7 @@ impl<E: EngineProvider> AgentHost<E> {
 
     async fn retire_terminal_approval(
         &mut self,
+        bus: &mut impl AgentBus,
         bridge: &ApprovalBridge,
         view: &Value,
         now_ms: u64,
@@ -629,6 +630,15 @@ impl<E: EngineProvider> AgentHost<E> {
     ) -> Result<()> {
         let denied = decision(view, bridge).is_ok_and(|approved| !approved);
         self.decline_bridge(bridge, now_ms).await?;
+        if !denied {
+            if self.engine.signed_bridge_approvals() {
+                self.publish_bridge_closure(bus, bridge, false, now_ms).await?;
+            } else if let Err(error) = self.engine.cancel(&bridge.conversation_id).await
+                && error.stops_host()
+            {
+                return Err(error);
+            }
+        }
         self.state.approvals.remove(&bridge.conversation_id);
         self.save_state()?;
         if denied {
@@ -686,7 +696,14 @@ impl<E: EngineProvider> AgentHost<E> {
         }
         bus.request(
             "task.update",
-            task_update(bridge, 3, "needs_me", "needs_me", Some(&bridge.grant_id)),
+            task_update(
+                bridge,
+                3,
+                "needs_me",
+                "needs_me",
+                Some(&bridge.grant_id),
+                existing_step_title(view, &bridge.step_id).as_deref(),
+            ),
             Some(&task_operation(bridge, "needs-me")),
         )
         .await?;
@@ -811,10 +828,10 @@ impl<E: EngineProvider> AgentHost<E> {
             return Err(Error::Unauthorized);
         }
         let summary = match outcome {
-            crate::EngineApprovalOutcome::Approved => "Tool request approved.",
-            crate::EngineApprovalOutcome::Denied => "Tool request denied.",
-            crate::EngineApprovalOutcome::Expired => "Tool request expired.",
-            crate::EngineApprovalOutcome::Cancelled => "Tool request cancelled.",
+            crate::EngineApprovalOutcome::Approved => "approved",
+            crate::EngineApprovalOutcome::Denied => "denied",
+            crate::EngineApprovalOutcome::Expired => "expired",
+            crate::EngineApprovalOutcome::Cancelled => "cancelled",
         };
         let operation = ramflux_protocol::hash_base64url(
             "ramflux.agent.bridge.approval.outcome.v1",
@@ -937,13 +954,7 @@ impl<E: EngineProvider> AgentHost<E> {
             &bridge,
             &view,
             if succeeded { "done" } else { "failed" },
-            if !succeeded {
-                "PRX turn failed"
-            } else if self.engine.signed_bridge_approvals() {
-                "PRX tool approval accepted"
-            } else {
-                "PRX turn completed"
-            },
+            if succeeded { "done" } else { "failed" },
         )
         .await?;
         self.state.approvals.remove(conversation_id);
@@ -963,6 +974,8 @@ impl<E: EngineProvider> AgentHost<E> {
         }
         let version =
             view["version"].as_u64().ok_or(Error::State)?.checked_add(1).ok_or(Error::Limit)?;
+        let step_title = existing_step_title(view, &bridge.step_id)
+            .unwrap_or_else(|| bridge.pending_tool.clone());
         let operation = task_operation(bridge, state);
         bus.request(
             "task.update",
@@ -972,7 +985,7 @@ impl<E: EngineProvider> AgentHost<E> {
                 "message_id":format!("prx-update-{operation}"),
                 "version":version,
                 "state":state,
-                "steps":[{"id":bridge.step_id,"title":format!("Approve {}",bridge.pending_tool),"state":state}],
+                "steps":[{"id":bridge.step_id,"title":step_title,"state":state}],
                 "result_summary":summary
             }),
             Some(&operation),
@@ -1087,16 +1100,28 @@ fn terminal(view: &Value) -> bool {
     matches!(view["state"].as_str(), Some("done" | "failed" | "cancelled"))
 }
 
+fn existing_step_title(view: &Value, step_id: &str) -> Option<String> {
+    view["steps"]
+        .as_array()?
+        .iter()
+        .find(|step| step["id"].as_str() == Some(step_id))?
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+}
+
 fn task_update(
     bridge: &ApprovalBridge,
     version: u64,
     state: &str,
     step_state: &str,
     grant_id: Option<&str>,
+    title_override: Option<&str>,
 ) -> Value {
     let mut step = json!({
         "id":bridge.step_id,
-        "title":format!("Approve {}",bridge.pending_tool),
+        "title":title_override.unwrap_or(bridge.pending_tool.as_str()),
         "state":step_state
     });
     if let Some(grant_id) = grant_id {
@@ -1125,7 +1150,7 @@ fn safe_tool_label(value: &str) -> String {
         .filter(|character| character.is_ascii_alphanumeric() || "._:/ -".contains(*character))
         .take(96)
         .collect::<String>();
-    if label.is_empty() { "PRX tool request".into() } else { label }
+    if label.is_empty() { "prx.tool".into() } else { label }
 }
 
 fn field<'a>(value: &'a Value, name: &'static str) -> Result<&'a str> {
@@ -1479,7 +1504,7 @@ mod tests {
             .await?;
         let events = host.engine.poll(2).await?;
         host.handle_engine_events(bus, events, 1, 2).await?;
-        assert_eq!(bus.task["steps"][0]["title"], "Approve filesystem.write");
+        assert_eq!(bus.task["steps"][0]["title"], "filesystem.write");
         let request = bus
             .requests
             .iter()
@@ -2303,6 +2328,114 @@ mod tests {
         let count_before = bus.updates.len();
         host.drive_approvals(&mut bus, 30_000).await?;
         assert_eq!(bus.updates.len(), count_before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_needs_me_task_closes_card_and_unblocks_subsequent_turns_with_structured_labels()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (_root, mut host) = host()?;
+        host.engine.signed_bridge = true;
+        let mut bus = TestBus::default();
+        let started = host
+            .start_approval(
+                &mut bus,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-turn-1".into(),
+                    decision_id: "decision-cancel-1".into(),
+                    approval: approval("shell.exec"),
+                    now_ms: 100,
+                },
+            )
+            .await?;
+        assert!(started);
+
+        // Structured tool identifiers without hardcoded English sentence prefixes.
+        let propose = bus
+            .requests
+            .iter()
+            .find(|(method, _)| method == "task.propose")
+            .ok_or("missing task.propose")?;
+        assert_eq!(propose.1["title"], json!("shell.exec"));
+        assert_eq!(propose.1["steps"][0]["title"], json!("shell.exec"));
+        let pending_card = bus
+            .requests
+            .iter()
+            .find(|(method, body)| {
+                method == "agent.approval.publish" && body["status"] == json!("pending")
+            })
+            .ok_or("missing pending card publish")?;
+        assert_eq!(pending_card.1["preview"], json!("shell.exec"));
+
+        // Advance task to NeedsMe (version 3).
+        bus.task["version"] = json!(2);
+        bus.task["state"] = json!("running");
+        host.drive_approvals(&mut bus, 110).await?;
+        assert_eq!(bus.task["state"], json!("needs_me"));
+        assert_eq!(bus.task["steps"][0]["title"], json!("shell.exec"));
+
+        // Negative control: while NeedsMe is still open, a second distinct turn approval in the
+        // same conversation is blocked by the open approval slot.
+        let blocked = host
+            .start_approval(
+                &mut bus,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-turn-2".into(),
+                    decision_id: "decision-turn-2".into(),
+                    approval: approval("filesystem.read"),
+                    now_ms: 120,
+                },
+            )
+            .await;
+        assert!(
+            matches!(blocked, Err(Error::Limit)),
+            "negative control: open uncancelled NeedsMe must hold the conversation slot"
+        );
+
+        // Positive proof: requester explicitly cancels the open NeedsMe task.
+        bus.task["version"] = json!(4);
+        bus.task["state"] = json!("cancelled");
+        bus.task["steps"][0]["state"] = json!("cancelled");
+        bus.task["steps"][0]["needs_me"] = Value::Null;
+        host.drive_approvals(&mut bus, 130).await?;
+
+        assert!(
+            host.state.approvals.is_empty(),
+            "explicit task.cancel on NeedsMe must immediately retire the approval bridge"
+        );
+        assert_eq!(
+            host.engine.decisions,
+            vec![("conversation".into(), "decision-cancel-1".into(), false)],
+            "retiring cancelled NeedsMe must cancel the engine approval turn"
+        );
+        let cancelled_card = bus
+            .requests
+            .iter()
+            .rfind(|(method, body)| {
+                method == "agent.approval.publish" && body["status"] == json!("decided")
+            })
+            .ok_or("missing cancelled card closure")?;
+        assert_eq!(cancelled_card.1["outcome"], json!("cancelled"));
+        assert_eq!(cancelled_card.1["error_code"], json!("cancelled"));
+        assert_eq!(cancelled_card.1["preview"], json!("cancelled"));
+
+        // Subsequent turn in the same conversation immediately succeeds without waiting for timeout.
+        bus.task = Value::Null;
+        let next_turn = host
+            .start_approval(
+                &mut bus,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-turn-2".into(),
+                    decision_id: "decision-turn-2".into(),
+                    approval: approval("filesystem.read"),
+                    now_ms: 140,
+                },
+            )
+            .await?;
+        assert!(next_turn, "multi-turn conversation must unblock immediately after NeedsMe cancel");
         Ok(())
     }
 }

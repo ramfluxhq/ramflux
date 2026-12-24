@@ -267,6 +267,10 @@ impl<E: EngineProvider> AgentHost<E> {
         if event.method == "surface.changed" {
             self.surface_action(bus, event, seq).await?;
         }
+        if event.method == "task.changed" && !self.state.approvals.is_empty() {
+            let approval_events = self.drive_approvals(bus, now_ms).await?;
+            self.handle_engine_events(bus, approval_events, seq, now_ms).await?;
+        }
         if event.method == "agent.turn.stop"
             && event.body.get("report").and_then(|value| value.as_str()) != Some("no_running_turn")
         {
@@ -302,6 +306,10 @@ impl<E: EngineProvider> AgentHost<E> {
         let message_id = participant::field(metadata, "message_id")?;
         if metadata["deleted"] == true {
             return self.forget_message(bus, conversation_id, message_id, now_ms).await;
+        }
+        if self.state.approvals.contains_key(conversation_id) {
+            let approval_events = self.drive_approvals(bus, now_ms).await?;
+            self.handle_engine_events(bus, approval_events, seq, now_ms).await?;
         }
         participant::identity(bus, &mut self.state, &self.config.account_id).await?;
         let Some(conversation) =

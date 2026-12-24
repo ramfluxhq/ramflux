@@ -109,6 +109,9 @@ fn enrich_message_origin(
     ] {
         row[field] = origin[field].clone();
     }
+    if let Some(cid) = origin.get("client_message_id").and_then(Value::as_str) {
+        row["client_message_id"] = json!(cid);
+    }
     if let Some(task) = client.task_message_metadata(conversation, message)? {
         for field in ["content_type", "task_id", "actor_kind_verified"] {
             row[field] = task[field].clone();

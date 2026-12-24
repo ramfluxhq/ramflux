@@ -65,8 +65,11 @@ fn verify_keys_and_record(
     {
         return Err(SdkError::PairingCode("VaultUnavailable"));
     }
+    let hosted_agent = body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+        && authority.custodian_publication.is_some();
     if let Some(reference) = &install.primary_vault_ref {
-        if body.master_certificate.body.primary_device_ref != install.recipient_ref
+        if (!hosted_agent
+            && body.master_certificate.body.primary_device_ref != install.recipient_ref)
             || vault.load_primary(reference)?.public_key()
                 != body.master_certificate.body.self_signing_public_key
         {

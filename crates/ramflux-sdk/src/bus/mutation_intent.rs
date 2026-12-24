@@ -31,7 +31,7 @@ pub(crate) struct MutationIntent<'a> {
     method: &'a str,
     body: &'a Value,
     identity_operation: Option<&'a str>,
-    resumes: bool,
+    pub(crate) resumes: bool,
 }
 
 impl<'a> MutationIntent<'a> {
@@ -67,7 +67,12 @@ impl<'a> MutationIntent<'a> {
             },
             resumes: matches!(
                 request.method.as_str(),
-                "conversation.send" | "group.message.delete"
+                "conversation.send"
+                    | "group.send"
+                    | "group.message.edit"
+                    | "group.message.react"
+                    | "group.message.delete"
+                    | "agent.approval.publish"
             ) || super::publication_wait::carries_group_media(request),
         })
     }
@@ -120,7 +125,9 @@ impl<'a> MutationIntent<'a> {
             && body.get("deliveries").and_then(Value::as_array).is_some_and(Vec::is_empty)
             && matches!(
                 body.get("reason").and_then(Value::as_str),
-                Some("creating" | "orderer_unreachable" | "awaiting_welcome")
+                Some(
+                    "creating" | "orderer_unreachable" | "awaiting_welcome" | "awaiting_device_add"
+                )
             )
     }
 

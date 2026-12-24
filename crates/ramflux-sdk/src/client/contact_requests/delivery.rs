@@ -54,12 +54,23 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
     let db = client.account_db()?;
     let now = now_unix_timestamp();
     let signer = client.signs_contact_consent_locally()?;
+    let native_non_signer = client.born_v3_account.is_some() && !signer;
     let mut retained = Vec::new();
     for intent in db.list_actor_states::<Intent>(PREFIX)? {
-        if intent.kind != Decision::Request && !signer {
+        if (intent.kind != Decision::Request && !signer)
+            || (native_non_signer && intent.native_approval.is_none())
+        {
             // A sibling cannot sign consent (PrimaryRequired); the primary sends it.
-            tracing::warn!("dropping queued contact consent control on a non-signing device");
+            tracing::debug!(
+                peer_root = %intent.peer_root,
+                "dropping queued unsigned contact consent control on a non-signing device"
+            );
             db.remove_actor_state(&key(&intent))?;
+            if intent.kind == Decision::Request
+                && client.secondary_outbound_has_primary_consent(&intent.peer_root)?
+            {
+                client.settle_secondary_outbound_request(&intent.peer_root, now)?;
+            }
             continue;
         }
         let closed = if intent.kind == Decision::Request {
@@ -197,7 +208,7 @@ impl RamfluxClient {
             request_id: request.request_id.clone(),
             requester_root: self.owned_device_identity()?.root_commitment().into(),
             target_root: root.clone(),
-            peer_root: root,
+            peer_root: root.clone(),
             note: metadata.note,
             issued_at: metadata.issued_at,
             nonce: metadata.nonce,
@@ -230,12 +241,36 @@ impl RamfluxClient {
             &request.request_id,
             &recipient,
             &material,
-        )? {
+        )? && !self.any_verified_peer_device_received_request(&root, &request.request_id)?
+        {
             return Err(SdkError::InboundPending(
                 "contact request must be submitted before its first message".into(),
             ));
         }
         Ok(())
+    }
+    fn any_verified_peer_device_received_request(
+        &self,
+        peer_root: &str,
+        request_id: &str,
+    ) -> Result<bool, SdkError> {
+        let Some(roster) = self.cached_roster(peer_root)? else {
+            return Ok(false);
+        };
+        let now = crate::custody::network_now()?;
+        for media_dev in roster.media_devices(now) {
+            let Ok(identity) = self.device_identity_for_root(peer_root, &media_dev.device_id)
+            else {
+                continue;
+            };
+            let Ok(material) = material_hash(self, &identity) else {
+                continue;
+            };
+            if self.account_db()?.contact_request_delivered(request_id, &identity, &material)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub(crate) fn stage_contact_request(
         &self,
@@ -597,7 +632,10 @@ pub(in crate::client) async fn deliver(
     }
     let mut sent = 0;
     let mut complete = !peer.devices.is_empty();
+    let mut undelivered_active_devices = 0usize;
     let mut needs_open_cost = false;
+    let net_now = crate::custody::network_now().ok();
+    let verified_roster = client.cached_roster(&intent.peer_root).ok().flatten();
     for device in &peer.devices {
         let recipient = (intent.peer_root.clone(), device.device_id.clone());
         if intent.delivered.contains(&recipient) {
@@ -616,13 +654,12 @@ pub(in crate::client) async fn deliver(
         }
         let result = send_one(client, engine, intent, device, &bytes, home.as_deref()).await;
         if let Err(error) = result {
-            complete = false;
-            if matches!(&error, SdkError::GatewaySessionRejected(code) if code == "send_cost_required")
-                || matches!(
-                    error.custody_refusal(),
-                    Some(ramflux_protocol::custody::CustodyRefusal::SendCostRequired)
-                )
+            if device_has_active_message_lease(verified_roster.as_ref(), net_now, &device.device_id)
             {
+                complete = false;
+                undelivered_active_devices += 1;
+            }
+            if requires_open_cost(&error) {
                 needs_open_cost = true;
             } else if is_terminal_control_refusal(&error) {
                 return Err(error);
@@ -644,22 +681,57 @@ pub(in crate::client) async fn deliver(
             sent += 1;
         }
     }
+    if sent == 0 && intent.delivered.is_empty() && !peer.devices.is_empty() {
+        complete = false;
+    } else if undelivered_active_devices == 0 && (!intent.delivered.is_empty() || sent > 0) {
+        complete = true;
+    }
     if needs_open_cost {
-        crate::bus::username_directory::open_messages::enqueue_control(
-            client,
-            crate::bus::username_directory::open_messages::ControlSend {
-                source_key: key(intent),
-                request_id: intent.request_id.clone(),
-                request: intent.kind == Decision::Request,
-                peer_root: intent.peer_root.clone(),
-                principal_id: peer.principal_id,
-                conversation_id: conversation(&intent.requester_root, &intent.target_root)?,
-                body: bytes.to_vec(),
-                expires_at: intent.expires_at,
-            },
-        )?;
+        enqueue_open_cost_control(client, intent, peer.principal_id, bytes.to_vec())?;
     }
     Ok((sent, complete))
+}
+
+fn device_has_active_message_lease(
+    roster: Option<&crate::client::identity_authority::VerifiedLayerRoster>,
+    now: Option<u64>,
+    device_id: &str,
+) -> bool {
+    match (roster, now) {
+        (Some(roster), Some(at)) => {
+            roster.media_devices(at).iter().any(|d| d.device_id == device_id)
+        }
+        _ => true,
+    }
+}
+
+fn requires_open_cost(error: &SdkError) -> bool {
+    matches!(error, SdkError::GatewaySessionRejected(code) if code == "send_cost_required")
+        || matches!(
+            error.custody_refusal(),
+            Some(ramflux_protocol::custody::CustodyRefusal::SendCostRequired)
+        )
+}
+
+fn enqueue_open_cost_control(
+    client: &RamfluxClient,
+    intent: &Intent,
+    principal_id: String,
+    body: Vec<u8>,
+) -> Result<(), SdkError> {
+    crate::bus::username_directory::open_messages::enqueue_control(
+        client,
+        crate::bus::username_directory::open_messages::ControlSend {
+            source_key: key(intent),
+            request_id: intent.request_id.clone(),
+            request: intent.kind == Decision::Request,
+            peer_root: intent.peer_root.clone(),
+            principal_id,
+            conversation_id: conversation(&intent.requester_root, &intent.target_root)?,
+            body,
+            expires_at: intent.expires_at,
+        },
+    )
 }
 
 fn log_recipient_delivery_deferral(peer_root: &str, error: &SdkError) {
@@ -683,7 +755,11 @@ fn is_unapprovable_secondary_human_intent(
     intent: &Intent,
     error: &SdkError,
 ) -> bool {
-    if !matches!(error, SdkError::CustodyVaultUnavailable) || intent.native_approval.is_some() {
+    if !matches!(
+        error,
+        SdkError::CustodyVaultUnavailable | SdkError::PairingCode("PrimaryRequired")
+    ) || intent.native_approval.is_some()
+    {
         return false;
     }
     let Some(account) = client.born_v3_account.as_ref() else {
@@ -1052,6 +1128,151 @@ mod secondary_human_tests {
             drop(stranger);
             drop(secondary);
             drop(primary);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn secondary_device_drops_primary_required_intents_and_refuses_stranger_add()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::client::native_test_support::watchdog::within(async {
+            let mut alice =
+                Box::pin(crate::client::native_test_support::Fixture::new("alice-primary")).await?;
+            let alice_secondary =
+                Box::pin(alice.enroll_sibling("alice-secondary", "secondary")).await?;
+            let bob =
+                Box::pin(crate::client::native_test_support::Fixture::new("bob-primary")).await?;
+            let alice_root = alice.client.own_account_anchor()?;
+            let bob_root = bob.manifest.principal_commitment.clone();
+
+            let unsigned_intent = Intent {
+                kind: Decision::Request,
+                request_id: "req-primary-req".into(),
+                requester_root: alice_root.clone(),
+                target_root: bob_root.clone(),
+                peer_root: bob_root,
+                note: None,
+                expires_at: 9_999_999_999,
+                issued_at: 1,
+                nonce: "nonce-13a".into(),
+                attempts: 1,
+                next_at: 1,
+                delivered: BTreeSet::new(),
+                native_approval: None,
+            };
+            let primary_req_err = SdkError::PairingCode("PrimaryRequired");
+            assert!(is_unapprovable_secondary_human_intent(
+                &alice_secondary.client,
+                &unsigned_intent,
+                &primary_req_err
+            ));
+            assert!(!is_unapprovable_secondary_human_intent(
+                &alice.client,
+                &unsigned_intent,
+                &primary_req_err
+            ));
+            let intent_key = key(&unsigned_intent);
+            alice_secondary
+                .client
+                .account_db()?
+                .persist_actor_state(&intent_key, &unsigned_intent)?;
+            let retained = queue(&alice_secondary.client)?;
+            assert!(
+                retained.is_empty()
+                    && !alice_secondary.client.account_db()?.actor_state_exists(&intent_key)?
+            );
+
+            let sec_root = alice_secondary.root.0.clone();
+            let mut sec_state = LocalBusDaemonState {
+                config: LocalBusConfig::new(sec_root.join("bus.sock"), &sec_root),
+                account_index: None,
+                nodes: crate::node::NodeStore::default(),
+                accounts: BTreeMap::from([(
+                    "alice-secondary".into(),
+                    LocalBusAccountState::disconnected(
+                        alice_secondary.client,
+                        alice_secondary.config,
+                        alice_root,
+                    ),
+                )]),
+                active_account_id: Some("alice-secondary".into()),
+                attended_accounts: BTreeSet::new(),
+                subscribers: BTreeMap::new(),
+            };
+            let add_req = LocalBusFrame::request(
+                "sec-add",
+                Some("alice-secondary".into()),
+                "contact",
+                "contact.add",
+                serde_json::json!({ "principal_id": bob.manifest.principal_id }),
+            );
+            let Err(add_err) = crate::bus::dispatch::contact::dispatch_contact_bus_request(
+                &add_req,
+                &mut sec_state,
+            )
+            .await
+            else {
+                return Err(
+                    "secondary human device must refuse unsigned stranger contact.add".into()
+                );
+            };
+            assert!(matches!(add_err, SdkError::PairingCode("PrimaryRequired")));
+            drop(sec_state);
+            drop(bob);
+            drop(alice);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn multi_device_peer_offline_secondary_unblocks_dm_after_primary_delivery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::client::native_test_support::watchdog::within(async {
+            let alice =
+                Box::pin(crate::client::native_test_support::Fixture::new("alice-dm-13b")).await?;
+            let mut bob =
+                Box::pin(crate::client::native_test_support::Fixture::new("bob-dm-13b")).await?;
+            let bob_offline_secondary =
+                Box::pin(bob.enroll_sibling("bob-secondary-13b", "offline-tablet")).await?;
+            let bob_root = bob.manifest.principal_commitment.clone();
+
+            alice.client.persist_observed_identity_directory_now(&bob.manifest)?;
+            assert_eq!(bob.manifest.devices.len(), 2);
+            let now = now_unix_timestamp();
+            alice.client.account_db()?.persist_contact_request(&ContactRequestRecord {
+                contact_identity_commitment: bob_root.clone(),
+                direction: "outbound".into(),
+                request_id: "req-13b".into(),
+                principal_id: bob.manifest.principal_id.clone(),
+                link_id: "link-13b".into(),
+                state: "pending".into(),
+                request_json: "{}".into(),
+                expires_at: now + 3600,
+                updated_at: now,
+            })?;
+            assert!(
+                !alice.client.any_verified_peer_device_received_request(&bob_root, "req-13b")?,
+                "zero delivered peer devices must fail closed"
+            );
+            let bob_primary_id = alice.client.device_identity_for_root(&bob_root, "primary")?;
+            let bob_primary_mat = material_hash(&alice.client, &bob_primary_id)?;
+            alice.client.account_db()?.mark_contact_request_delivered(
+                "req-13b",
+                &bob_primary_id,
+                &bob_primary_mat,
+                now,
+            )?;
+            assert!(alice.client.any_verified_peer_device_received_request(&bob_root, "req-13b")?);
+            assert!(
+                !alice
+                    .client
+                    .any_verified_peer_device_received_request(&bob_root, "req-different")?
+            );
+            drop(bob_offline_secondary);
+            drop(bob);
+            drop(alice);
             Ok::<(), Box<dyn std::error::Error>>(())
         })
         .await?

@@ -197,7 +197,9 @@ async fn decide(
         if stored_decision == Some(decision) {
             return Ok(local_bus_ok(existing));
         }
-        if existing.get("outcome").and_then(Value::as_str) == Some("expired") {
+        if existing.get("outcome").or_else(|| existing.get("cause")).and_then(Value::as_str)
+            == Some("expired")
+        {
             return Err(refused("approval_expired", id, stored_decision, Some("expired")));
         }
         return Err(refused(
@@ -210,6 +212,14 @@ async fn decide(
     if let Some(expires_at) = existing.get("expires_at").and_then(Value::as_str)
         && approval_expired(expires_at, crate::time::now_unix_timestamp()) == Some(true)
     {
+        if existing.get("bridge_binding").is_none() {
+            let mut expired = existing.clone();
+            expired["status"] = json!("decided");
+            expired["decision"] = json!("denied");
+            expired["cause"] = json!("expired");
+            expired["source"] = json!("device");
+            commit_one(state, &account_id, &state_kind, expired)?;
+        }
         return Err(refused(
             "approval_expired",
             id,
@@ -251,6 +261,10 @@ fn list(
         None => false,
         Some(value) => value.as_bool().ok_or_else(|| field_invalid("include_decided"))?,
     };
+    let unix_secs = crate::time::now_unix_timestamp();
+    let epoch_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
     let mut approvals = Vec::new();
     for key in client.account_db()?.actor_state_keys("agent-approval/")? {
         if approvals.len() >= 256 {
@@ -259,11 +273,52 @@ fn list(
         let Some(row) = client.account_db()?.load_actor_state::<Value>(&key)? else {
             continue;
         };
-        if include_decided || row.get("status").and_then(Value::as_str) == Some("pending") {
+        let is_pending = row.get("status").and_then(Value::as_str) == Some("pending");
+        let expired = row
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .is_some_and(|at| approval_expired(at, unix_secs) == Some(true))
+            || row
+                .get("expires_at_ms")
+                .and_then(Value::as_u64)
+                .is_some_and(|deadline| epoch_millis >= deadline);
+        if include_decided || (is_pending && !expired) {
             approvals.push(row);
         }
     }
     Ok(local_bus_ok(json!({"approvals": approvals})))
+}
+
+pub(in crate::bus) fn replayed_owner_copy(
+    state: &LocalBusDaemonState,
+    account_id: &str,
+    request: &LocalBusFrame,
+) -> Result<Option<Box<super::super::actor::OwnerActivity>>, SdkError> {
+    let state_kind = match request.method.as_str() {
+        "agent.approval.publish" => {
+            let Some(id) = optional(&request.body, "approval_id") else { return Ok(None) };
+            format!("agent-approval/{id}")
+        }
+        "agent.progress" => {
+            let Some(run_id) = optional(&request.body, "run_id") else { return Ok(None) };
+            let Some(kind) = optional(&request.body, "kind") else { return Ok(None) };
+            let Some(idx) = request.body.get("idx").and_then(Value::as_u64) else {
+                return Ok(None);
+            };
+            let slot = idx % u64::from(MAX_SLOTS);
+            format!("agent-progress/{run_id}/{kind}/{slot}")
+        }
+        _ => return Ok(None),
+    };
+    let Some(owner) = owner_id(state, account_id)? else {
+        return Ok(None);
+    };
+    let Some(record) =
+        local_bus_account(state, account_id)?.client.account_db()?.load_actor_state(&state_kind)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Box::new(owner_activity(state, account_id, &owner, &state_kind, record)?)))
 }
 
 fn finish(
@@ -538,3 +593,196 @@ pub(crate) fn refused(
 }
 
 const MAX_SLOTS: u16 = 128;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::native_test_support::people::native_person;
+
+    #[test]
+    fn expired_approvals_hide_from_pending_list_and_return_approval_expired_on_decide()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let human = native_person("approval-owner", "primary")?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async move {
+            let root = ramflux_test_support::TestPath::new()
+                .expect("test: allocate fixture directory")
+                .child(format!("agent-approval-expiry-{}", std::process::id()));
+            let config = LocalBusConfig::new(root.join("bus.sock"), &root);
+            let mut state = LocalBusDaemonState {
+                account_index: None,
+                nodes: crate::node::NodeStore::default(),
+                config,
+                accounts: BTreeMap::new(),
+                active_account_id: None,
+                attended_accounts: BTreeSet::new(),
+                subscribers: BTreeMap::new(),
+            };
+            state.accounts.insert("approval-owner".to_owned(), human);
+            let dm = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+
+            for (id, expires_at) in
+                [("app-expired", "2020-01-01T00:00:00Z"), ("app-live", "2099-01-01T00:00:00Z")]
+            {
+                let pub_req = LocalBusFrame::request(
+                    id,
+                    Some("approval-owner".into()),
+                    "agent",
+                    "agent.approval.publish",
+                    json!({
+                        "source": "prx",
+                        "status": "pending",
+                        "approval_id": id,
+                        "conversation_id": dm,
+                        "tool": "shell.exec",
+                        "preview": "ls",
+                        "expires_at": expires_at,
+                    }),
+                );
+                dispatch(&pub_req, &mut state).await?;
+            }
+
+            let pending_only = dispatch(
+                &LocalBusFrame::request(
+                    "list-pending",
+                    Some("approval-owner".into()),
+                    "agent",
+                    "agent.approval.list",
+                    json!({"include_decided": false}),
+                ),
+                &mut state,
+            )
+            .await?
+            .response_body;
+            let ids: Vec<&str> = pending_only["approvals"]
+                .as_array()
+                .expect("test: approvals array")
+                .iter()
+                .filter_map(|row| row["approval_id"].as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                vec!["app-live"],
+                "expired pending cards must not appear as active pending"
+            );
+
+            // Negative control: include_decided=true still returns both historical and live rows.
+            let all = dispatch(
+                &LocalBusFrame::request(
+                    "list-all",
+                    Some("approval-owner".into()),
+                    "agent",
+                    "agent.approval.list",
+                    json!({"include_decided": true}),
+                ),
+                &mut state,
+            )
+            .await?
+            .response_body;
+            assert_eq!(
+                all["approvals"].as_array().expect("test: all approvals").len(),
+                2,
+                "negative control: include_decided=true must return both rows"
+            );
+
+            // Deciding the expired row must return approval_expired on both first and repeated conflicting taps.
+            for choice in ["approved", "approved"] {
+                let Err(err) = dispatch(
+                    &LocalBusFrame::request(
+                        "decide-exp",
+                        Some("approval-owner".into()),
+                        "agent",
+                        "agent.approval.decide",
+                        json!({"approval_id": "app-expired", "decision": choice}),
+                    ),
+                    &mut state,
+                )
+                .await
+                else {
+                    panic!("test: expired card must refuse approval");
+                };
+                assert!(
+                    matches!(&err, SdkError::LocalBusRefused { code, .. } if code == "approval_expired"),
+                    "expected approval_expired on repeated tap, got {err:?}"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn verify_approved_proof_present_prechecks_without_burning_single_use_note()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let human = native_person("approval-owner-proof", "primary")?;
+        let root = ramflux_test_support::TestPath::new()
+            .expect("test: allocate fixture directory")
+            .child(format!("agent-approval-proof-{}", std::process::id()));
+        let config = LocalBusConfig::new(root.join("bus.sock"), &root);
+        let mut state = LocalBusDaemonState {
+            account_index: None,
+            nodes: crate::node::NodeStore::default(),
+            config,
+            accounts: BTreeMap::new(),
+            active_account_id: None,
+            attended_accounts: BTreeSet::new(),
+            subscribers: BTreeMap::new(),
+        };
+        state.accounts.insert("approval-owner-proof".to_owned(), human);
+        let minted = super::super::notification_class::dispatch(
+            &LocalBusFrame::request(
+                "mint-1",
+                Some("approval-owner-proof".into()),
+                "account",
+                "account.presence.note",
+                json!({"reference": "app-live"}),
+            ),
+            &state,
+        )?
+        .response_body;
+        let proof = minted["presence_proof"].as_str().expect("test: minted proof");
+        let owner_client = &state.accounts.get("approval-owner-proof").expect("test: owner").client;
+        assert!(
+            super::super::notification_class::verify_approved_proof_present(
+                owner_client,
+                "approval-owner-proof",
+                "app-live",
+                &json!({}),
+            )
+            .is_err(),
+            "negative control: missing presence_proof must fail precheck"
+        );
+        assert!(
+            super::super::notification_class::verify_approved_proof_present(
+                owner_client,
+                "approval-owner-proof",
+                "other-ref",
+                &json!({"presence_proof": proof}),
+            )
+            .is_err(),
+            "negative control: wrong reference must fail precheck"
+        );
+        super::super::notification_class::verify_approved_proof_present(
+            owner_client,
+            "approval-owner-proof",
+            "app-live",
+            &json!({"presence_proof": proof}),
+        )?;
+        super::super::notification_class::require_approved_proof(
+            owner_client,
+            "approval-owner-proof",
+            "app-live",
+            &json!({"presence_proof": proof}),
+        )?;
+        assert!(
+            super::super::notification_class::verify_approved_proof_present(
+                owner_client,
+                "approval-owner-proof",
+                "app-live",
+                &json!({"presence_proof": proof}),
+            )
+            .is_err(),
+            "consumed single-use note must fail subsequent precheck"
+        );
+        Ok(())
+    }
+}

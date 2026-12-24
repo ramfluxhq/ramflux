@@ -62,6 +62,26 @@ async fn dispatch_task_inner(
         .as_str()
         .map_or_else(crate::new_surface_message_id, |id| Ok(id.to_owned()))?;
     object.insert("task_id".into(), json!(task_id));
+    if request.method == "task.cancel" {
+        let observed = account
+            .client
+            .task_get(Some(&conversation), &task_id)
+            .ok()
+            .and_then(|view| view["version"].as_u64());
+        if let Some(object) = body.as_object_mut() {
+            if !object.contains_key("base_revision") && !object.contains_key("version") {
+                if let Some(version) = observed {
+                    object.insert("base_revision".into(), json!(version));
+                }
+            } else if !object.contains_key("base_revision")
+                && let Some(passed) = object.get("version").and_then(Value::as_u64)
+                && let Some(version) = observed
+                && passed == version.saturating_add(1)
+            {
+                object.insert("version".into(), json!(version));
+            }
+        }
+    }
     if request.method == "task.resolve" {
         let decision = account.client.canonical_task_approval_decision(
             required(&body, "decision_id")?,

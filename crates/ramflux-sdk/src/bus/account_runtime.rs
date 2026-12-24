@@ -838,6 +838,18 @@ impl AccountRuntime {
 
     async fn sync_pass(&mut self) -> Result<bool, SdkError> {
         let _work = crate::client::call::signal_trace::Work::start("sync_pass", None);
+        if self
+            .state
+            .accounts
+            .get(&self.id)
+            .is_some_and(|account| account.connection.is_some() || account.engine.is_some())
+        {
+            let _ = crate::bus::dispatch::contact_resolution::ensure_fresh_account_home(
+                &mut self.state,
+                &self.id,
+            )
+            .await;
+        }
         self.refresh_networking_expiry().await;
         self.service_waiting_commands().await?;
         {

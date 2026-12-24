@@ -22,7 +22,7 @@ pub(in crate::bus) async fn add_username(
     account_id: &str,
     resolved: &crate::username_directory::ResolvedUsername,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let home = account_home(state, account_id)?;
+    let home = ensure_fresh_account_home(state, account_id).await?;
     if home.node_id != resolved.node {
         return Err(SdkError::LocalBusRefused {
             code: "contact_home_node_unsupported".into(),
@@ -49,6 +49,15 @@ pub(in crate::bus) async fn add_username(
         }
         pin_username_home(&account.client, &resolved.principal_id, &home)?;
         return Ok(local_bus_ok(contact_response(account, &contact, None)?));
+    }
+    if account.client.born_v3_account.is_some()
+        && !account.client.signs_contact_consent_locally()?
+        && !account.client.verified_custodian_or_own_agent(
+            &resolved.root_commitment,
+            crate::custody::network_now()?,
+        )?
+    {
+        return Err(SdkError::PairingCode("PrimaryRequired"));
     }
     let mut engine = account.live_session_client().map_err(lookup_failure)?;
     let link =
@@ -154,11 +163,37 @@ pub(super) async fn add(
     {
         return Ok(done);
     }
+    {
+        let account = local_bus_account(state, account_id)?;
+        if account.client.born_v3_account.is_some()
+            && !account.client.signs_contact_consent_locally()?
+        {
+            let net_now = crate::custody::network_now()?;
+            let target_root = card.as_ref().map(|c| c.root_commitment.clone()).or_else(|| {
+                account
+                    .client
+                    .account_db()
+                    .ok()
+                    .and_then(|db| db.client_record("identity", &selector).ok().flatten())
+                    .and_then(|r| r["contact_identity_commitment"].as_str().map(str::to_owned))
+            });
+            let primary_approved = target_root.as_deref().is_some_and(|root| {
+                account.client.secondary_outbound_has_primary_consent(root).unwrap_or(false)
+                    || account
+                        .client
+                        .verified_custodian_or_own_agent(root, net_now)
+                        .unwrap_or(false)
+            });
+            if !primary_approved {
+                return Err(SdkError::PairingCode("PrimaryRequired"));
+            }
+        }
+    }
     let mut verified_home = None;
     let mut directory_base = None;
     let gateway = match card.as_ref() {
         Some(card) => {
-            let profile = account_home(state, account_id)?;
+            let profile = ensure_fresh_account_home(state, account_id).await?;
             let verified = card_gateway(card, &own, &state.config.data_root, &profile).await?;
             // The signed client record names the home. A foreign node keeps this session
             // and is reached through `target_node` after the pin below.
@@ -261,7 +296,7 @@ async fn pin_accepted_card(
     if recorded_home.is_some() && recorded_fingerprint.is_some() {
         return Err(ContactReason::AlreadyContact.into());
     }
-    let home = account_home(state, account_id)?;
+    let home = ensure_fresh_account_home(state, account_id).await?;
     let own = local_bus_account(state, account_id)?.gateway_config.clone();
     let root = state.config.data_root.clone();
     let verified = card_gateway(card, &own, &root, &home).await?;
@@ -413,11 +448,11 @@ async fn same_home_gateway(
 }
 
 pub(super) async fn export(
-    state: &LocalBusDaemonState,
+    state: &mut LocalBusDaemonState,
     id: &str,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    let profile = ensure_fresh_account_home(state, id).await?;
     let account = local_bus_account(state, id)?;
-    let profile = account_home(state, id)?;
     let agent_retired = account.connection.as_ref().is_some_and(|connection| {
         connection
             .snapshot()
@@ -625,6 +660,81 @@ fn username_directory_selector(selector: &str) -> Result<(), SdkError> {
     Ok(())
 }
 
+const HOME_PROFILE_RENEW_LEAD_SECONDS: u64 = 900;
+
+pub(in crate::bus) async fn ensure_fresh_account_home(
+    state: &mut LocalBusDaemonState,
+    id: &str,
+) -> Result<crate::NodeProfile, SdkError> {
+    let now = now_unix_timestamp().unsigned_abs();
+    let node_id = {
+        let account = local_bus_account(state, id)?;
+        let _born =
+            account.client.born_v3_account.as_ref().ok_or(SdkError::CustodyModeDowngrade)?;
+        account
+            .client
+            .account_db()?
+            .load_actor_state::<String>("account/node-id")?
+            .ok_or(ContactReason::HomeProfileMissing)?
+    };
+    if state
+        .nodes
+        .profiles
+        .get(&node_id)
+        .is_none_or(|p| p.expires_at <= now.saturating_add(HOME_PROFILE_RENEW_LEAD_SECONDS))
+        && let Ok(on_disk) =
+            crate::node::NodeStore::load(&state.config.data_root, &state.config.builtin_nodes)
+        && let Some(disk_profile) = on_disk.profiles.get(&node_id)
+        && state
+            .nodes
+            .profiles
+            .get(&node_id)
+            .is_none_or(|mem| disk_profile.expires_at > mem.expires_at)
+    {
+        state.nodes.profiles.insert(node_id.clone(), disk_profile.clone());
+    }
+    let Some(current) = state.nodes.profiles.get(&node_id).cloned() else {
+        return Err(ContactReason::HomeProfileMissing.into());
+    };
+    if current.enabled
+        && !current.safety_warnings.contains("key_changed")
+        && current.expires_at <= now.saturating_add(HOME_PROFILE_RENEW_LEAD_SECONDS)
+    {
+        let url = if current.discovery_url.is_empty() {
+            current.node_id.clone()
+        } else {
+            current.discovery_url.clone()
+        };
+        if let Ok(record) = crate::node::fetch_client_record(&url).await
+            && record.node_id == node_id
+        {
+            if record.node_public_key != current.node_public_key {
+                let rotation = if current.builtin
+                    && !state.nodes.shipped_builtin_key_matches(&node_id, &record.node_public_key)
+                {
+                    crate::node::fetch_builtin_key_rotation(&url).await
+                } else {
+                    None
+                };
+                if state.nodes.apply_presented_key(&record, rotation.as_ref(), now)
+                    && let Err(error) = state.nodes.save(&state.config.data_root)
+                {
+                    tracing::warn!(%error, "home node key rotation write-back failed");
+                }
+            }
+            if let Ok(Some(fresh)) = state.nodes.refresh_verified_profile(record, now) {
+                if let Err(error) = fresh.write_ca(&state.config.data_root) {
+                    tracing::warn!(%error, "home node CA refresh write-back failed");
+                }
+                if let Err(error) = state.nodes.save(&state.config.data_root) {
+                    tracing::warn!(%error, "home node profile refresh write-back failed");
+                }
+            }
+        }
+    }
+    account_home(state, id)
+}
+
 pub(in crate::bus) fn account_home(
     state: &LocalBusDaemonState,
     id: &str,
@@ -633,15 +743,25 @@ pub(in crate::bus) fn account_home(
     let _born = account.client.born_v3_account.as_ref().ok_or(SdkError::CustodyModeDowngrade)?;
     let node = account.client.account_db()?.load_actor_state::<String>("account/node-id")?;
     let node = node.as_deref().ok_or(ContactReason::HomeProfileMissing)?;
-    let profile = state.nodes.profiles.get(node).ok_or(ContactReason::HomeProfileMissing)?;
+    let now = now_unix_timestamp().unsigned_abs();
+    let mut profile = state.nodes.profiles.get(node).cloned();
+    if profile.as_ref().is_none_or(|p| p.expires_at <= now)
+        && let Ok(on_disk) =
+            crate::node::NodeStore::load(&state.config.data_root, &state.config.builtin_nodes)
+        && let Some(disk_profile) = on_disk.profiles.get(node)
+        && profile.as_ref().is_none_or(|mem| disk_profile.expires_at > mem.expires_at)
+    {
+        profile = Some(disk_profile.clone());
+    }
+    let profile = profile.ok_or(ContactReason::HomeProfileMissing)?;
     if !profile.enabled
-        || profile.expires_at <= now_unix_timestamp().unsigned_abs()
+        || profile.expires_at <= now
         || profile.safety_warnings.contains("key_changed")
         || crate::contact_node_fingerprint(&profile.node_public_key).is_err()
     {
         return Err(ContactReason::HomeProfileStale.into());
     }
-    Ok(profile.clone())
+    Ok(profile)
 }
 
 #[cfg(test)]

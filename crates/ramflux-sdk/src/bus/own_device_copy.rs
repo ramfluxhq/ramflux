@@ -213,7 +213,7 @@ pub(crate) fn stage_coalesced_control_prefix(
     input: OwnMessageInput<'_>,
     id_prefix: &str,
 ) -> Result<(), SdkError> {
-    const EPHEMERAL_PROGRESS_PREFIX: &str = "agent-progress:";
+    const EPHEMERAL_PROGRESS_PREFIX: &str = "agent-progress:live:";
     let encoded = ramflux_protocol::encode_base64url(input.body);
     let db = client.account_db()?;
     let keys = db.actor_state_keys(PREFIX)?;
@@ -229,10 +229,12 @@ pub(crate) fn stage_coalesced_control_prefix(
                     work.intent.payload_kind,
                     crate::client::own_device_copy::OwnPayloadKind::Control
                 );
-            if id_prefix == EPHEMERAL_PROGRESS_PREFIX
+            if (id_prefix.starts_with(EPHEMERAL_PROGRESS_PREFIX)
+                || id_prefix.starts_with("agent-progress:final:"))
                 && is_unsealed_broadcast_control
                 && work.intent.id.starts_with(EPHEMERAL_PROGRESS_PREFIX)
-                && work.intent.conversation != input.conversation
+                && (work.intent.conversation != input.conversation
+                    || !work.intent.id.starts_with(id_prefix))
                 && oldest_ephemeral.as_ref().is_none_or(|(seq, _, _)| work.intent.sequence < *seq)
             {
                 oldest_ephemeral =
@@ -265,6 +267,37 @@ pub(crate) fn stage_coalesced_control_prefix(
         return Ok(());
     }
     stage(client, input, None)
+}
+
+pub(crate) fn drop_unsealed_control_prefix(
+    client: &RamfluxClient,
+    conversation: &str,
+    id_prefix: &str,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            let is_unsealed_broadcast_control = !work.held
+                && work.audience.is_none()
+                && !sealed(&work)
+                && matches!(
+                    work.intent.payload_kind,
+                    crate::client::own_device_copy::OwnPayloadKind::Control
+                );
+            if work.intent.conversation != conversation
+                || !is_unsealed_broadcast_control
+                || !work.intent.id.starts_with(id_prefix)
+            {
+                continue;
+            }
+            state(client, &work, "not_needed", false)?;
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })
 }
 pub(crate) fn stage_to(
     client: &RamfluxClient,

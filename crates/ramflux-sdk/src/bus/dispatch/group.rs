@@ -255,7 +255,9 @@ async fn invoke(
         "group.requests.decline" | "group.join.cancel" => {
             private_join(engine, request, now_ms).await?
         }
-        "group.send" => engine.send_json(&gid(body)?, body, now_ms).await?,
+        "group.send" => {
+            engine.send_json(&gid(body)?, body, request.operation_id.as_deref(), now_ms).await?
+        }
         "group.history" => engine.history_json(
             &gid(body)?,
             opt_u64(body, "after_log_seq"),

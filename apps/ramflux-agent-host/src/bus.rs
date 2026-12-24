@@ -130,6 +130,11 @@ impl AgentBus for RfdBus {
                 | "NetworkingPending"
                 | "NoNodeSelected"
                 | "InboundPending"
+                | "OperationReconciliationRequired"
+                | "stale"
+                | "queued"
+                | "catch_up"
+                | "catch_up_running"
                 | "host_unreachable"
                 | "upload_parked"
                 | "account_command_backpressure" => Error::Bus,

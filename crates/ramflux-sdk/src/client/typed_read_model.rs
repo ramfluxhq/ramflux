@@ -128,6 +128,10 @@ impl RamfluxClient {
 pub struct MessageView {
     /// Base64url of the 32-byte original event identifier.
     pub id: String,
+    /// Deterministic local `client_message_id` returned by fast-accept `conversation.send` or
+    /// `conversation.start` when this message was authored on the local device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
     pub conversation_id: String,
     pub author: Option<AuthorView>,
     /// Mention anchors resolved from the signed message, each with its verified class.
@@ -521,8 +525,15 @@ impl RamfluxClient {
             .identity
             .ok_or_else(|| SdkError::InboundRejected("generated update identity missing".into()))?;
         let id = ramflux_protocol::encode_base64url(&identity.id);
+        let client_message_id = if message.is_own && !message.deleted {
+            self.account_db()?
+                .load_actor_state::<String>(&format!("routed/client-message-id/{id}"))?
+        } else {
+            None
+        };
         let mut view = MessageView {
             id: id.clone(),
+            client_message_id,
             conversation_id: identity.conversation_id,
             author: identity.author.map(|author| self.verified_author_view(author)).transpose()?,
             mentions: Vec::new(),

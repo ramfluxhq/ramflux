@@ -156,15 +156,15 @@ fn check<'a>(
 pub(in crate::bus) struct Acceptable<'a>(Checked<'a>);
 
 /// The send `request` when the account runtime seals it later: it passes the send path's checks,
-/// has no prepared attachments and is not the runtime's own seal. `None` otherwise, including
-/// a refused check: the ordinary path then refuses it as before.
+/// has no prepared attachments and is not the runtime's own seal. Validation and storage errors
+/// fail closed immediately so invalid requests never reserve a dangling pending operation.
 pub(in crate::bus) fn acceptable<'a>(
     request: &'a LocalBusFrame,
     account: &LocalBusAccountState,
-) -> Option<Acceptable<'a>> {
-    let checked = check(request, account).ok()?;
-    super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty())
-        .then_some(Acceptable(checked))
+) -> Result<Option<Acceptable<'a>>, SdkError> {
+    let checked = check(request, account)?;
+    Ok(super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty())
+        .then_some(Acceptable(checked)))
 }
 
 /// The writes of one accept: the send receipt and the queued row, in the caller's writer
@@ -294,8 +294,11 @@ fn finish_and_stage(
             Some(mut outbox) => {
                 sending.operation.clone_into(&mut outbox.operation);
                 outbox.response = result.response_body.clone();
-                super::conversation_flight::stage(client, &mut outbox)?;
-                Some(outbox)
+                if super::conversation_flight::stage(client, &mut outbox)? {
+                    Some(outbox)
+                } else {
+                    None
+                }
             }
             None => None,
         };
@@ -474,7 +477,7 @@ pub(super) fn finish_body(
         }
         body["progress"] = json!(progress);
     }
-    if !pending && !in_flight {
+    if !pending && !in_flight && (submitted || finish.prepares.is_empty()) {
         send_reconcile::complete(client, operation, &body)?;
     }
     Ok(body)
@@ -800,6 +803,17 @@ async fn send_direct(
             }
             Err(error) => {
                 account.client.forget_device_manifest_on_refusal(root, &error);
+                let retryable_pre_submit = sealed.is_empty()
+                    && !deliveries.iter().any(|row| row.get("state") == Some(&json!("submitted")))
+                    && (matches!(
+                        error,
+                        SdkError::WriterPause
+                            | SdkError::FreshHeadRequired { .. }
+                            | SdkError::SenderManifestRequired { .. }
+                    ) || super::super::io::local_bus_error_code(&error) == "NetworkingPending");
+                if retryable_pre_submit {
+                    return Err(error);
+                }
                 deliveries.push(delivery(&device.device_id, Err(error)));
             }
         }

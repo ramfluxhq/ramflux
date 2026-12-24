@@ -307,7 +307,7 @@ fn journal_entry(
         projected.push(("group.event".to_owned(), body.clone(), None));
         live_mls = Some(("group.event".to_owned(), body));
     }
-    db.journal_outbox(entry.sequence, &projected, now_unix_timestamp())?;
+    let stored_events = db.journal_outbox(entry.sequence, &projected, now_unix_timestamp())?;
     // Expiry retries keep runtime correlation without changing command acknowledgements.
     let attribution = if let Some((_, expiry)) =
         networking_expiry.filter(|(sequence, _)| *sequence == entry.sequence)
@@ -318,10 +318,17 @@ fn journal_entry(
     };
     if let Some((topic, body)) = &live_mls
         && topic == "group.event"
-        && let Some(stored) = db.latest_journal_event(topic)?
-        && &stored.body == body
     {
-        return Ok(super::journal::frame(attribution, account_id, stored));
+        if let Some(stored) =
+            stored_events.into_iter().find(|event| &event.topic == topic && &event.body == body)
+        {
+            return Ok(super::journal::frame(attribution, account_id, stored));
+        }
+        if let Some(stored) = db.latest_journal_event(topic)?
+            && &stored.body == body
+        {
+            return Ok(super::journal::frame(attribution, account_id, stored));
+        }
     }
     let mut frame = local_bus_event(
         attribution,

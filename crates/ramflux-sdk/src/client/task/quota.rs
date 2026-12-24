@@ -127,7 +127,10 @@ fn history_requester(history: &TaskHistory) -> Result<Option<String>, SdkError> 
     for accepted in &history.events {
         if matches!(
             accepted.carrier.event()?.event(),
-            TaskEventBody::Start(_) | TaskEventBody::Accept(_)
+            TaskEventBody::Start(_)
+                | TaskEventBody::Accept(_)
+                | TaskEventBody::Decline(_)
+                | TaskEventBody::Cancel(_)
         ) {
             return Ok(Some(accepted.carrier.principal_id.clone()));
         }
@@ -151,11 +154,18 @@ impl RamfluxClient {
         c: &Carrier,
         history: &TaskHistory,
     ) -> Result<bool, SdkError> {
-        Ok(matches!(c.event()?.event(), TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_))
-            && history
-                .state()?
-                .task()
-                .is_some_and(|t| t.requester.as_deref() == Some(&c.principal_id)))
+        let event = c.event()?;
+        if !matches!(event.event(), TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_)) {
+            return Ok(false);
+        }
+        Ok(history.state()?.task().is_some_and(|t| {
+            t.requester.as_deref() == Some(&c.principal_id)
+                || (matches!(event.event(), TaskEventBody::Cancel(_))
+                    && t.state == ramflux_protocol::TaskStatus::Proposed
+                    && t.requester.is_none()
+                    && t.proposer.as_deref() != Some(&c.principal_id)
+                    && t.assignee != c.principal_id)
+        }))
     }
     pub(super) fn check_task_capacity(
         &self,
@@ -185,7 +195,8 @@ impl RamfluxClient {
         if !history.events.iter().any(|e| {
             e.carrier.message_id == c.message_id && e.carrier.principal_id == c.principal_id
         }) {
-            let requester = history_requester(history)?;
+            let requester =
+                history_requester(history)?.or_else(|| control.then(|| c.principal_id.clone()));
             usage.entry(c.principal_id.clone()).or_default().charge(
                 c,
                 u64::try_from(c.bytes()?.len()).unwrap_or(u64::MAX),

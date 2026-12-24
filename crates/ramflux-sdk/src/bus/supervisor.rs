@@ -634,6 +634,9 @@ impl Supervisor {
             "agent.group.join" | "agent.group.leave" => {
                 return self.agent_group_change(request, connection).await;
             }
+            "agent.turn.stop" => {
+                return self.agent_turn_stop(request, connection).await;
+            }
             "account.list" => {
                 return self.account_list(request.account_id.as_deref()).await;
             }
@@ -905,6 +908,9 @@ impl Supervisor {
         let signing_out = method == "account.sign_out";
         let response = match response {
             Ok(mut response) => {
+                if let Some(nodes) = response.nodes.take() {
+                    *self.nodes.borrow_mut() = nodes;
+                }
                 if let Some(activity) = response.owner_copy.take() {
                     self.deliver_owner_copy(*activity).await?;
                 }

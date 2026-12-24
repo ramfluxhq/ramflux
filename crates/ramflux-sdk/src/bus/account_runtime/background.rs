@@ -109,6 +109,7 @@ impl AccountRuntime {
         }
         let account = self.state.accounts.get(&self.id);
         let drained = self.attachment_sends.suspend(&self.id, account).await;
+        self.send_flights.abort_for_lifecycle();
         self.close_readers().await;
         drained?;
         self.stop_connection().await;

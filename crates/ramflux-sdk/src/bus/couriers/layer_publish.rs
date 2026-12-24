@@ -286,13 +286,12 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
     let Some(config) = account.gateway_config.custody.clone() else { return Ok(None) };
     let Some(born) = account.client.born_v3_account.as_deref() else { return Ok(None) };
     let local = born.local_device_id()?.to_owned();
-    let is_primary =
-        born.record().body.master_certificate.body.primary_device_ref.device_id == local;
+    let signs_locally = born.signs_own_layer_locally()?;
     if account.layer_publish.backing_off() {
         return Ok(None);
     }
     let now = custody::network_now()?;
-    if !is_primary {
+    if !signs_locally {
         // Secondary send half: sign and stage the renewal; the own-device outbox delivers it.
         account.client.stage_own_layer_renewal(now)?;
         // While an issued renewal awaits its endorsement, refresh the own directory head so the
@@ -329,8 +328,13 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
         .ok_or(SdkError::NetworkingPending)?;
     let certificate_expiry =
         device.branch_certificate.as_ref().ok_or(SdkError::NetworkingPending)?.body.expires_at;
+    let hosted_agent = record.body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi;
     if !renewal_due(device.message_layer.as_ref(), now) {
-        return secondary::prepare_next(account, &config, now);
+        return if hosted_agent {
+            Ok(None)
+        } else {
+            secondary::prepare_next(account, &config, now)
+        };
     }
     let issued_at = now.max(record.body.issued_at.saturating_add(1));
     let expires_at = issued_at.saturating_add(DECLARATION_VALIDITY_SECONDS).min(certificate_expiry);
@@ -338,7 +342,11 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
         tracing::warn!("layer declaration renewal blocked: branch certificate too close to expiry");
         record_error(account, Some("LayerRenewalBlocked"));
         // A blocked own renewal must not starve secondary endorsements behind it.
-        return secondary::prepare_next(account, &config, now);
+        return if hosted_agent {
+            Ok(None)
+        } else {
+            secondary::prepare_next(account, &config, now)
+        };
     }
     if record
         .body
@@ -366,7 +374,7 @@ fn layer_write(
     validity: DeclarationValidity,
 ) -> Result<HeadWrite, SdkError> {
     let born = account.client.born_v3_account.as_deref().ok_or(SdkError::NetworkingPending)?;
-    let local = born.record().body.master_certificate.body.primary_device_ref.clone();
+    let local = born.local_layer_publisher_ref()?;
     Ok(HeadWrite {
         account_id: config.account_id.clone(),
         operation_id,
@@ -481,10 +489,10 @@ pub(crate) fn repair_on_unlock(
         && head.state == "acknowledged"
     {
         let publication = custody::pairing::publication::decode_head_candidate(&head.candidate)?;
-        let authority = ramflux_protocol::custody::CustodyAuthority {
-            publication,
-            custodian_publication: None,
-        };
+        let custodian_publication =
+            custody::load_data_account(root, account_id, now)?.custodian_publication(root, now)?;
+        let authority =
+            ramflux_protocol::custody::CustodyAuthority { publication, custodian_publication };
         custody::pairing::refresh_owner::refresh_after_drain(
             root, db, vault, &authority, now, &drained,
         )?;

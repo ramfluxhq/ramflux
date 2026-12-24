@@ -550,7 +550,7 @@ pub extern "C" fn ramflux_v2_execute(
         }
         let mut subscribed = client.shared.subscription.lock().map_err(|_| internal())?;
         if subscription && subscribed.is_some() {
-            return Err(busy());
+            release_stale_subscription_or_busy(&client, &mut subscribed)?;
         }
         operations.insert(id, Arc::clone(&operation));
         if let Err(error) = send_command(
@@ -576,6 +576,31 @@ pub extern "C" fn ramflux_v2_execute(
         RamfluxV2Status::Closed as i32
     } else {
         status
+    }
+}
+
+fn release_stale_subscription_or_busy(
+    client: &super::runtime::Client,
+    subscribed: &mut Option<u64>,
+) -> Result<(), CAbiError> {
+    let stale = {
+        let mut events = client.shared.events.lock().map_err(|_| internal())?;
+        if events.resync || !events.active {
+            events.active = false;
+            events.queue.clear();
+            events.bytes = 0;
+            events.resync = false;
+            true
+        } else {
+            false
+        }
+    };
+    if stale {
+        *subscribed = None;
+        client.shared.close_bus_subscription();
+        Ok(())
+    } else {
+        Err(busy())
     }
 }
 
@@ -828,7 +853,37 @@ fn agent_approval_status(name: &str) -> Option<i32> {
         | "approval_unknown"
         | "approval_not_found"
         | "approval_expired"
-        | "approval_run_mismatch" => Some(E::InvalidArgument as i32),
+        | "approval_run_mismatch"
+        | "agent_unknown"
+        | "agent_retired"
+        | "access_policy_invalid"
+        | "owner_missing"
+        | "owner_scope_unavailable"
+        | "TaskInvalid"
+        | "TaskStateConflict"
+        | "TaskVersionConflict"
+        | "TaskNotFound"
+        | "TaskDecisionConsumed"
+        | "TaskDuplicateProposal"
+        | "TaskTerminal"
+        | "SurfaceInvalid"
+        | "SurfaceUnknown"
+        | "SurfaceStale"
+        | "SurfaceLimitReached"
+        | "operation_conflict"
+        | "stale" => Some(E::InvalidArgument as i32),
+        "owner_required"
+        | "group_invite_forbidden"
+        | "presence_required"
+        | "agent_turn_stop_refused"
+        | "TaskNotAuthorized"
+        | "SurfaceNotPermitted"
+        | "NotPermitted" => Some(E::PermissionDenied as i32),
+        "InboundPending" | "owner_not_open" | "owner_copy_failed" | "host_unreachable"
+        | "upload_parked" => Some(E::TransportUnavailable as i32),
+        "account_command_backpressure" | "queued" | "catch_up" | "catch_up_running" => {
+            Some(E::RateLimited as i32)
+        }
         _ => None,
     }
 }
@@ -979,13 +1034,24 @@ pub extern "C" fn ramflux_v2_buffer_free(buffer: *mut RamfluxBuffer) {
 pub extern "C" fn ramflux_v2_event_reset(handle: u64, subscription_generation: u64) -> i32 {
     call(|| {
         let client = client(handle)?;
+        let mut subscribed = client.shared.subscription.lock().map_err(|_| internal())?;
         let mut events = client.shared.events.lock().map_err(|_| internal())?;
         if events.generation != subscription_generation {
             return Err(invalid("stale subscription generation"));
         }
+        let was_resync = events.resync;
         events.queue.clear();
         events.bytes = 0;
         events.resync = false;
+        if was_resync {
+            events.active = false;
+            let released = subscribed.take().is_some();
+            drop(events);
+            drop(subscribed);
+            if released {
+                client.shared.close_bus_subscription();
+            }
+        }
         Ok(())
     })
 }

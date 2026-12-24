@@ -82,6 +82,7 @@ impl AccountRuntime {
         self.attachment_sends
             .drain(&self.id, account, scope, super::attachment_sends::shutdown_draining)
             .await?;
+        self.send_flights.abort_for_lifecycle();
         self.username.stop().await;
         self.pairing.stop().await;
         self.transfers.stop().await;

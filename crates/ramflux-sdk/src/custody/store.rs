@@ -465,6 +465,39 @@ impl BornAccount {
     ) -> Result<super::PrimarySigningLease, SdkError> {
         self.primary_lease(vault, false)
     }
+    /// Own-layer declaration signer: human primary or the local host of a `HeadlessAi` agent.
+    pub(crate) fn layer_primary(
+        &self,
+        vault: &dyn PrimaryVault,
+    ) -> Result<super::PrimarySigningLease, SdkError> {
+        self.primary_lease(vault, self.hosts_agent_locally()?)
+    }
+    /// Whether this device signs and publishes its own `SignedLayerDeclaration` directly.
+    pub(crate) fn signs_own_layer_locally(&self) -> Result<bool, SdkError> {
+        self.signs_contact_consent_locally()
+    }
+    /// Publisher `DeviceRef` for own-layer `HeadKind::Layer`: human `primary_device_ref` or the
+    /// hosted agent's own active device entry.
+    pub(crate) fn local_layer_publisher_ref(
+        &self,
+    ) -> Result<ramflux_protocol::custody::DeviceRef, SdkError> {
+        let local = self.local_device_id()?;
+        if self.hosts_agent_locally()? {
+            let body = &self.record().body;
+            let device =
+                body.devices.iter().find(|entry| entry.device_id == local).ok_or_else(invalid)?;
+            return Ok(ramflux_protocol::custody::DeviceRef {
+                account_anchor: body.account_anchor.clone(),
+                device_id: device.device_id.clone(),
+                device_epoch: device.device_epoch,
+            });
+        }
+        let primary = &self.record().body.master_certificate.body.primary_device_ref;
+        if primary.device_id != local {
+            return Err(SdkError::PairingCode("PrimaryRequired"));
+        }
+        Ok(primary.clone())
+    }
     fn verified_layer_custodian(
         &self,
         root: &Path,

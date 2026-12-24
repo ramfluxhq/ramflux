@@ -23,7 +23,7 @@ pub(super) async fn dispatch(
     request: &LocalBusFrame,
     account: &mut LocalBusAccountState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let body: LocalBusMessageDeleteRequest = serde_json::from_value(request.body.clone())?;
+    let mut body: LocalBusMessageDeleteRequest = serde_json::from_value(request.body.clone())?;
     if body.tombstone_id.is_some() {
         return Err(refused(
             "caller-selected tombstones are retired; use operation_id for retries",
@@ -32,10 +32,31 @@ pub(super) async fn dispatch(
     if body.operation_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 256) {
         return Err(refused("operation_id must be 1..256 bytes"));
     }
-    match body.delete_scope.as_str() {
-        "local" => return local(account, &body),
-        "everyone" => {}
-        _ => return Err(refused("scope must be local or everyone")),
+    if !matches!(body.delete_scope.as_str(), "local" | "everyone") {
+        return Err(refused("scope must be local or everyone"));
+    }
+    let caller_message_id = body.message_id.clone();
+    body.message_id =
+        account.client.resolve_authored_message_id(&body.conversation_id, &body.message_id)?;
+    if account.client.direct_message_by_id(&body.message_id)?.is_none()
+        && let Some((_op, _prepares)) =
+            super::conversation_flight::cancel_preseal_by_client_message_id(
+                &account.client,
+                &body.conversation_id,
+                &caller_message_id,
+            )?
+    {
+        let tombstone_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
+        return Ok(local_bus_ok(json!({
+            "conversation_id": body.conversation_id,
+            "message_id": caller_message_id,
+            "delete_scope": body.delete_scope,
+            "tombstone_id": tombstone_id,
+            "submitted_recipients": 0,
+        })));
+    }
+    if body.delete_scope == "local" {
+        return local(account, &body);
     }
     let draft = account.client.authored_delete_draft(
         &body.conversation_id,
@@ -76,6 +97,11 @@ fn local(
                 &ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
             )?
         };
+        crate::attachment_send::fence_deleted(
+            db,
+            &body.message_id,
+            crate::attachment_send::unix_now()?,
+        )?;
         let (erased, bytes) = super::object_erasure::confirm(db, &preview)?;
         Ok::<_, SdkError>((tombstone, erased, bytes))
     })?;

@@ -1111,6 +1111,8 @@ impl AccountRuntime {
         if let Some(connection) = &account.connection {
             connection.wake_couriers();
         }
+        self.send_flights.wake_retries();
+        self.start_courier();
         let request = crate::LocalBusFrame::request(
             "receive",
             Some(self.id.clone()),

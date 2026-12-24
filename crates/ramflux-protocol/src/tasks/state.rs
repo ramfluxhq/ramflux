@@ -104,7 +104,16 @@ impl TaskState {
                 }
             }
             TaskEventBody::Cancel(_) => {
-                requester(task, signer)?;
+                if task.state == TaskStatus::Proposed && task.requester.is_none() {
+                    if task.proposer.as_deref() == Some(signer.principal_id)
+                        || task.assignee == signer.principal_id
+                    {
+                        return Err(TaskReject::WrongSigner);
+                    }
+                    task.requester = Some(signer.principal_id.to_owned());
+                } else {
+                    requester(task, signer)?;
+                }
                 task.state = TaskStatus::Cancelled;
                 cancel_unfinished(&mut task.steps);
             }
@@ -556,6 +565,174 @@ mod tests {
             }),
         )?;
         assert!(matches!(state.apply(&late_resolve, &human), Err(TaskReject::Terminal)));
+        Ok(())
+    }
+
+    #[test]
+    fn peer_can_cancel_proposed_task_while_proposer_cannot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let human_key = SigningKey::from_bytes(&[7; 32]);
+        let human_pub = encode_base64url(human_key.verifying_key().to_bytes());
+        let human = TaskSigner {
+            principal_id: "human",
+            actor_type: ActorType::Human,
+            signing_key_id: "human-key",
+            public_key_base64url: &human_pub,
+        };
+        let agent_key = SigningKey::from_bytes(&[8; 32]);
+        let agent_pub = encode_base64url(agent_key.verifying_key().to_bytes());
+        let agent = TaskSigner {
+            principal_id: "agent",
+            actor_type: ActorType::Bot,
+            signing_key_id: "agent-key",
+            public_key_base64url: &agent_pub,
+        };
+        let proposal = sign_task_event(
+            &agent_key,
+            "agent-key",
+            "dm:chat",
+            TaskEventBody::Proposal(super::super::TaskProposal {
+                task_id: "prx-prop-1".into(),
+                conversation_id: "dm:chat".into(),
+                proposer: "agent".into(),
+                assignee: "agent".into(),
+                title: "shell.exec".into(),
+                steps: vec![TaskStep {
+                    id: "approval".into(),
+                    title: "shell.exec".into(),
+                    state: TaskStatus::Proposed,
+                    needs_me: None,
+                }],
+            }),
+        )?;
+        let mut proposed_state = TaskState::default();
+        proposed_state.apply(&proposal, &agent)?;
+        let self_cancel = sign_task_event(
+            &agent_key,
+            "agent-key",
+            "dm:chat",
+            TaskEventBody::Cancel(super::super::TaskCancel {
+                task_id: "prx-prop-1".into(),
+                base_revision: 1,
+            }),
+        )?;
+        assert!(
+            matches!(proposed_state.apply(&self_cancel, &agent), Err(TaskReject::WrongSigner)),
+            "negative control: proposer/assignee must not cancel its own unaccepted proposal"
+        );
+        let peer_cancel = sign_task_event(
+            &human_key,
+            "human-key",
+            "dm:chat",
+            TaskEventBody::Cancel(super::super::TaskCancel {
+                task_id: "prx-prop-1".into(),
+                base_revision: 1,
+            }),
+        )?;
+        let cancelled_prop = proposed_state.apply(&peer_cancel, &human)?;
+        assert_eq!(cancelled_prop.state, TaskStatus::Cancelled);
+        assert_eq!(cancelled_prop.requester.as_deref(), Some("human"));
+        assert_eq!(cancelled_prop.steps[0].state, TaskStatus::Cancelled);
+        Ok(())
+    }
+
+    fn make_signer<'a>(
+        principal_id: &'a str,
+        actor_type: ActorType,
+        signing_key_id: &'a str,
+        public_key_base64url: &'a str,
+    ) -> TaskSigner<'a> {
+        TaskSigner { principal_id, actor_type, signing_key_id, public_key_base64url }
+    }
+
+    #[test]
+    fn requester_can_cancel_open_needs_me_while_non_requester_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let human_key = SigningKey::from_bytes(&[7; 32]);
+        let human_pub = encode_base64url(human_key.verifying_key().to_bytes());
+        let human = make_signer("human", ActorType::Human, "human-key", &human_pub);
+        let agent_key = SigningKey::from_bytes(&[8; 32]);
+        let agent_pub = encode_base64url(agent_key.verifying_key().to_bytes());
+        let agent = make_signer("agent", ActorType::Bot, "agent-key", &agent_pub);
+        let intruder_key = SigningKey::from_bytes(&[9; 32]);
+        let intruder_pub = encode_base64url(intruder_key.verifying_key().to_bytes());
+        let intruder = make_signer("intruder", ActorType::Human, "intruder-key", &intruder_pub);
+        let proposal = sign_task_event(
+            &agent_key,
+            "agent-key",
+            "dm:chat",
+            TaskEventBody::Proposal(super::super::TaskProposal {
+                task_id: "prx-prop-1".into(),
+                conversation_id: "dm:chat".into(),
+                proposer: "agent".into(),
+                assignee: "agent".into(),
+                title: "shell.exec".into(),
+                steps: vec![TaskStep {
+                    id: "approval".into(),
+                    title: "shell.exec".into(),
+                    state: TaskStatus::Proposed,
+                    needs_me: None,
+                }],
+            }),
+        )?;
+        let mut needs_me_state = TaskState::default();
+        needs_me_state.apply(&proposal, &agent)?;
+        let accept = sign_task_event(
+            &human_key,
+            "human-key",
+            "dm:chat",
+            TaskEventBody::Accept(super::super::TaskAccept {
+                task_id: "prx-prop-1".into(),
+                version: 2,
+            }),
+        )?;
+        needs_me_state.apply(&accept, &human)?;
+        let open_nm = sign_task_event(
+            &agent_key,
+            "agent-key",
+            "dm:chat",
+            TaskEventBody::Update(super::super::TaskUpdate {
+                task_id: "prx-prop-1".into(),
+                version: 3,
+                state: TaskStatus::NeedsMe,
+                steps: vec![TaskStep {
+                    id: "approval".into(),
+                    title: "shell.exec".into(),
+                    state: TaskStatus::NeedsMe,
+                    needs_me: Some(NeedsMe::Approval { grant_id: "grant-nm".into() }),
+                }],
+                result_ref: None,
+                result_summary: None,
+            }),
+        )?;
+        needs_me_state.apply(&open_nm, &agent)?;
+        let wrong_cancel = sign_task_event(
+            &intruder_key,
+            "intruder-key",
+            "dm:chat",
+            TaskEventBody::Cancel(super::super::TaskCancel {
+                task_id: "prx-prop-1".into(),
+                base_revision: 3,
+            }),
+        )?;
+        assert!(
+            matches!(needs_me_state.apply(&wrong_cancel, &intruder), Err(TaskReject::WrongSigner)),
+            "negative control: non-requester must not cancel an open NeedsMe task"
+        );
+        let requester_cancel = sign_task_event(
+            &human_key,
+            "human-key",
+            "dm:chat",
+            TaskEventBody::Cancel(super::super::TaskCancel {
+                task_id: "prx-prop-1".into(),
+                base_revision: 3,
+            }),
+        )?;
+        let cancelled_nm = needs_me_state.apply(&requester_cancel, &human)?;
+        assert_eq!(cancelled_nm.state, TaskStatus::Cancelled);
+        assert_eq!(cancelled_nm.version, 4);
+        assert_eq!(cancelled_nm.steps[0].state, TaskStatus::Cancelled);
+        assert_eq!(cancelled_nm.steps[0].needs_me, None);
         Ok(())
     }
 }

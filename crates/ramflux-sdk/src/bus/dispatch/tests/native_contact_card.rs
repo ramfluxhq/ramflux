@@ -21,7 +21,7 @@ async fn native_ordinary_card_export_and_import_selector_keep_the_master_anchor(
     config.custody_vault = Some(native.vault.clone());
     let mut nodes = crate::node::NodeStore::default();
     nodes.profiles.insert("home".into(), profile);
-    let state = LocalBusDaemonState {
+    let mut state = LocalBusDaemonState {
         config,
         account_index: None,
         nodes,
@@ -33,7 +33,7 @@ async fn native_ordinary_card_export_and_import_selector_keep_the_master_anchor(
         attended_accounts: BTreeSet::new(),
         subscribers: BTreeMap::new(),
     };
-    let response = export(&state, "native-card").await?.response_body;
+    let response = export(&mut state, "native-card").await?.response_body;
     let text = response["card"].as_str().ok_or("card")?;
     let link = response["link"].as_str().ok_or("link")?;
     let qr_card = response["qr_card"].as_str().ok_or("qr_card")?;

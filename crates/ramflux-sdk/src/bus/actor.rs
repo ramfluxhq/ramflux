@@ -706,6 +706,10 @@ impl AccountActor {
         self.readers.lock().is_ok_and(|readers| readers.is_some())
     }
 
+    pub(super) fn readers_clone(&self) -> Option<AccountReaders> {
+        self.readers.lock().ok().and_then(|readers| readers.clone())
+    }
+
     pub(in crate::bus) fn networking_snapshot(
         &self,
     ) -> Option<super::connection_manager::NetworkingSnapshot> {

@@ -625,11 +625,22 @@ impl AccountSessionHarness {
             .ok_or(SdkError::AccountDbNotUnlocked)?
             .client
             .account_db()?;
-        db.persist_actor_state(
-            "own-contact/last-refresh",
-            &(crate::time::now_unix_timestamp() + 600),
-        )?;
-        Ok(())
+        db.write_transaction(|| {
+            db.persist_actor_state(
+                "own-contact/last-refresh",
+                &(crate::time::now_unix_timestamp() + 600),
+            )?;
+            for entry in db.pending_outbox(256)? {
+                if entry.table_name == "runtime_actor_state"
+                    && entry.keys.get("state_kind").and_then(serde_json::Value::as_str)
+                        == Some("own-contact/last-refresh")
+                {
+                    db.mark_outbox_published(entry.sequence)?;
+                }
+            }
+            db.drop_published_outbox()?;
+            Ok::<_, SdkError>(())
+        })
     }
 
     /// Snapshot the actual owned account's durable journal/outbox/actor state.

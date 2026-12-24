@@ -138,12 +138,17 @@ fn copy_attempt_counts(frame: &mut Value) {
     }
 }
 fn retry_ms(value: &Value) -> Option<u64> {
-    value.get("retry_after_ms").and_then(Value::as_u64).or_else(|| {
-        value
-            .get("retry_after_secs")
-            .and_then(Value::as_i64)
-            .map(|secs| u64::try_from(secs).map_or(0, |wait| wait.saturating_mul(1_000)))
-    })
+    value
+        .get("retry_after_ms")
+        .or_else(|| value.pointer("/details/retry_after_ms"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value
+                .get("retry_after_secs")
+                .or_else(|| value.pointer("/details/retry_after_secs"))
+                .and_then(Value::as_i64)
+                .map(|secs| u64::try_from(secs).map_or(0, |wait| wait.saturating_mul(1_000)))
+        })
 }
 fn project(value: &mut Value) {
     let code = value
@@ -278,9 +283,13 @@ pub(super) fn completion(value: &mut Value) {
                 .or_else(|| map.get("reason_code").and_then(token))
                 .or_else(|| map.get("reason").and_then(token))
                 .unwrap_or_else(|| default_reason(&name));
+            let retry = nested.and_then(|e| e.get("retry_after_ms")).and_then(Value::as_u64);
             map.insert("name".into(), Value::String(name));
             map.insert("reason".into(), Value::String(reason.clone()));
             map.insert("reason_code".into(), Value::String(reason));
+            if let Some(ms) = retry {
+                map.insert("retry_after_ms".into(), Value::from(ms));
+            }
         }
     }
 }

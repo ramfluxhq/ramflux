@@ -62,6 +62,7 @@ impl Queue {
 }
 struct Plan {
     item: Item,
+    payload_digest: String,
     routing: serde_json::Value,
     conversation: String,
     drafts: Vec<Draft>,
@@ -141,6 +142,42 @@ async fn pass(
         })
         .await
 }
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+pub(super) struct DeliveredTargets {
+    pub(super) payload_digest: String,
+    pub(super) targets: BTreeSet<String>,
+}
+
+pub(in crate::bus) fn delivered_key(item_key: &str) -> String {
+    format!(
+        "task/courier_delivered/{}",
+        ramflux_protocol::hash_base64url("ramflux.task.courier.delivered.v1", item_key.as_bytes())
+    )
+}
+
+pub(super) fn payload_digest_bytes(bytes: &[u8]) -> String {
+    ramflux_protocol::hash_base64url("ramflux.task.courier.payload.v1", bytes)
+}
+
+fn target_key(target: &crate::bus::dispatch::task_transport::Target) -> String {
+    format!("{}:{}", target.identity.root_commitment(), target.device)
+}
+
+pub(super) fn load_delivered_targets(
+    account: &LocalBusAccountState,
+    item_key: &str,
+    payload_digest: &str,
+) -> Result<BTreeSet<String>, SdkError> {
+    let Some(stored) = account
+        .client
+        .account_db()?
+        .load_actor_state::<DeliveredTargets>(&delivered_key(item_key))?
+    else {
+        return Ok(BTreeSet::new());
+    };
+    if stored.payload_digest == payload_digest { Ok(stored.targets) } else { Ok(BTreeSet::new()) }
+}
+
 /// How the sends of one plan ended, apart from errors.
 enum Sent {
     Done,
@@ -201,81 +238,183 @@ fn prepare(
             account.task_prepared_manifests.insert(manifest.principal_commitment.clone(), manifest);
         }
         let Some((job, _)) = queue::load(account, &item.key)? else { return Ok(None) };
-        let (conversation, drafts, approval) = match job {
-            JobRow::Approval(job) => {
-                let conversation = job.packet.request().binding.conversation_id.clone();
-                let drafts = task_approval_transport::prepared_drafts(
-                    account,
-                    &conversation,
-                    job.packet.recipient(),
-                    &job.packet.bytes()?,
-                )?;
-                (conversation, drafts, true)
-            }
-            JobRow::Ack(job) => {
-                let carrier = job.ack.original()?;
-                let thread = account
-                    .client
-                    .account_db()?
-                    .client_record("conversation", &carrier.conversation_id)?
-                    .ok_or_else(|| SdkError::InboundRejected("task conversation missing".into()))?;
-                let drafts = task_transport::prepared::controls(
-                    account,
-                    &carrier,
-                    &thread,
-                    task_transport::Mode::Ack(&job.ack),
-                )?;
-                (carrier.conversation_id, drafts, false)
-            }
-            JobRow::Forward(job) => {
-                let history = account.client.task_history(&job.conversation_id, &job.task_id)?;
-                let Some(last) = history.events.last() else {
-                    account.client.account_db()?.delete_task_state(&item.key)?;
-                    return Ok(None);
-                };
-                let thread = account
-                    .client
-                    .account_db()?
-                    .client_record("conversation", &job.conversation_id)?
-                    .ok_or_else(|| SdkError::InboundRejected("task conversation missing".into()))?;
-                let drafts = task_transport::prepared::controls(
-                    account,
-                    &last.carrier,
-                    &thread,
-                    task_transport::Mode::Own,
-                )?;
-                (job.conversation_id, drafts, false)
-            }
+        let Some(JobDrafts { conversation, drafts, approval, payload_digest }) =
+            build_job_drafts(account, &item.key, job)?
+        else {
+            return Ok(None);
         };
-        Ok(Some(Plan {
-            routing: routing_fingerprint(account, &conversation)?,
+        let routing = routing_fingerprint(account, &conversation)?;
+        let already_delivered = load_delivered_targets(account, &item.key, &payload_digest)?;
+        let mut remaining_drafts = drafts;
+        if !already_delivered.is_empty() {
+            remaining_drafts
+                .retain(|draft| !already_delivered.contains(&target_key(&draft.target)));
+        }
+        let plan = Plan {
+            payload_digest,
+            routing,
             conversation,
             item,
             config: account.gateway_config.clone(),
-            drafts,
+            drafts: remaining_drafts,
             approval,
-        }))
+        };
+        if plan.drafts.is_empty() {
+            complete(account, &plan)?;
+            return Ok(None);
+        }
+        Ok(Some(plan))
     })();
     account.task_prepared_manifests.clear();
     account.task_prepared_only = false;
     result
 }
+
+struct JobDrafts {
+    conversation: String,
+    drafts: Vec<Draft>,
+    approval: bool,
+    payload_digest: String,
+}
+
+fn build_job_drafts(
+    account: &mut LocalBusAccountState,
+    item_key: &str,
+    job: JobRow,
+) -> Result<Option<JobDrafts>, SdkError> {
+    match job {
+        JobRow::Approval(job) => {
+            let conversation = job.packet.request().binding.conversation_id.clone();
+            let bytes = job.packet.bytes()?;
+            let payload_digest = payload_digest_bytes(&bytes);
+            let drafts = task_approval_transport::prepared_drafts(
+                account,
+                &conversation,
+                job.packet.recipient(),
+                &bytes,
+            )?;
+            Ok(Some(JobDrafts { conversation, drafts, approval: true, payload_digest }))
+        }
+        JobRow::Ack(job) => {
+            let carrier = job.ack.original()?;
+            let payload_digest = payload_digest_bytes(
+                crate::client::task::certificate::carrier_hash(&carrier)?.as_bytes(),
+            );
+            let thread = account
+                .client
+                .account_db()?
+                .client_record("conversation", &carrier.conversation_id)?
+                .ok_or_else(|| SdkError::InboundRejected("task conversation missing".into()))?;
+            let drafts = task_transport::prepared::controls(
+                account,
+                &carrier,
+                &thread,
+                task_transport::Mode::Ack(&job.ack),
+            )?;
+            Ok(Some(JobDrafts {
+                conversation: carrier.conversation_id,
+                drafts,
+                approval: false,
+                payload_digest,
+            }))
+        }
+        JobRow::Forward(job) => {
+            let history = account.client.task_history(&job.conversation_id, &job.task_id)?;
+            let Some(last) = history.events.last() else {
+                let db = account.client.account_db()?;
+                db.delete_task_state(&delivered_key(item_key))?;
+                db.delete_task_state(item_key)?;
+                return Ok(None);
+            };
+            let payload_digest = payload_digest_bytes(&last.carrier.bytes()?);
+            let thread = account
+                .client
+                .account_db()?
+                .client_record("conversation", &job.conversation_id)?
+                .ok_or_else(|| SdkError::InboundRejected("task conversation missing".into()))?;
+            let drafts = task_transport::prepared::controls(
+                account,
+                &last.carrier,
+                &thread,
+                task_transport::Mode::Own,
+            )?;
+            Ok(Some(JobDrafts {
+                conversation: job.conversation_id,
+                drafts,
+                approval: false,
+                payload_digest,
+            }))
+        }
+    }
+}
+
+struct SealedTarget {
+    target_id: String,
+    target_is_peer: bool,
+    envelope: ramflux_protocol::Envelope,
+    route: Option<LocalBusFederationRoute>,
+    commitment: String,
+}
+
 async fn send(context: &SessionContext, writer: &Writer, mut plan: Plan) -> Result<Sent, SdkError> {
-    // Share one network budget across targets. Actor-owned sealing is outside
-    // that budget: waiting for a writer checkpoint must not charge a ready item
-    // when another item's network timer expires.
-    let mut preparation_remaining = context.network_wait();
+    let drafts = std::mem::take(&mut plan.drafts);
+    let mut first_deferred: Option<SdkError> = None;
+    let Some(sealed) =
+        seal_reachable_drafts(context, writer, &plan, drafts, &mut first_deferred).await?
+    else {
+        return Ok(Sent::Done);
+    };
+    let (outcome, delivered_now, delivered_peer) =
+        submit_sealed_targets(context, writer, &plan, sealed, &mut first_deferred).await?;
+    if matches!(outcome, Sent::Conflict) {
+        return Ok(Sent::Conflict);
+    }
+    if let Some(deferred) = first_deferred {
+        if !delivered_now.is_empty() {
+            writer
+                .apply(move |account| {
+                    record_partial_delivery(account, &plan, &delivered_now, delivered_peer)
+                })
+                .await?;
+        }
+        return Err(deferred);
+    }
+    writer.apply(move |account| complete(account, &plan)).await?;
+    Ok(Sent::Done)
+}
+
+async fn seal_reachable_drafts(
+    context: &SessionContext,
+    writer: &Writer,
+    plan: &Plan,
+    drafts: Vec<Draft>,
+    first_deferred: &mut Option<SdkError>,
+) -> Result<Option<Vec<SealedTarget>>, SdkError> {
+    let total_budget = context.network_wait();
+    let started_all = tokio::time::Instant::now();
     let mut sealed = Vec::new();
-    for mut draft in std::mem::take(&mut plan.drafts) {
+    let total_targets = drafts.len().max(1);
+    for (idx, mut draft) in drafts.into_iter().enumerate() {
+        let remaining_total = total_budget.saturating_sub(started_all.elapsed());
+        if remaining_total.is_zero() {
+            first_deferred.get_or_insert_with(|| {
+                SdkError::InboundPending("task courier preparation deferred".into())
+            });
+            break;
+        }
+        let left = u32::try_from(total_targets.saturating_sub(idx).max(1)).unwrap_or(1);
+        let fair_slice =
+            (remaining_total / left).max(Duration::from_millis(750)).min(remaining_total);
+        let target_id = target_key(&draft.target);
+        let target_is_peer = !draft.target.own;
         let request = std::mem::replace(
             &mut draft.request,
             crate::client::routed::SendMaterialRequest { root: None, prekey: None, dm: None },
         );
         let route = draft.target.federation.clone();
         let commitment = draft.target.identity.root_commitment().to_owned();
-        let started = tokio::time::Instant::now();
-        let material = tokio::time::timeout(
-            preparation_remaining,
+        let material = match tokio::time::timeout(
+            fair_slice,
             federation::material_for_route(
                 context,
                 &plan.config,
@@ -285,46 +424,147 @@ async fn send(context: &SessionContext, writer: &Writer, mut plan: Plan) -> Resu
             ),
         )
         .await
-        .map_err(|_| SdkError::InboundPending("task courier preparation deferred".into()))??;
-        preparation_remaining = preparation_remaining.saturating_sub(started.elapsed());
+        {
+            Ok(Ok(material)) => material,
+            Ok(Err(error)) if stop_class(&error) => return Err(error),
+            Ok(Err(error)) => {
+                tracing::debug!(target = %target_id, %error, "task courier skipped unreachable target");
+                first_deferred.get_or_insert(error);
+                continue;
+            }
+            Err(_) => {
+                tracing::debug!(target = %target_id, "task courier target preparation timed out");
+                first_deferred.get_or_insert_with(|| {
+                    SdkError::InboundPending("task courier preparation deferred".into())
+                });
+                continue;
+            }
+        };
         let item = plan.item.clone();
         let conversation = plan.conversation.clone();
         let routing = plan.routing.clone();
-        let envelope = writer
+        match writer
             .apply(move |account| {
                 if !valid(account, &item, &conversation, &routing)? {
                     return Ok(None);
                 }
                 draft.seal(account, material).map(Some)
             })
-            .await?;
-        let Some(envelope) = envelope else { return Ok(Sent::Done) };
-        sealed.push((envelope, route, commitment));
-    }
-    let deadline = context.task_deadline(plan.approval);
-    for (envelope, route, commitment) in sealed {
-        let route = federation::pinned_submit_route(writer, &commitment, route).await?;
-        match federation::submit_classified_until(context, envelope, route, deadline, false).await?
+            .await
         {
-            Ok(()) => {}
-            Err(SubmitRefusal::Conflict) => return Ok(Sent::Conflict),
-            // Retry-safe and capacity refusals keep today's charged retry (its first backoff
-            // is 2 s, above the gateway's 1000 ms floor).
-            Err(refusal) => {
-                return Err(SdkError::GatewaySessionRejected(refusal.reason().to_owned()));
+            Ok(Some(envelope)) => {
+                sealed.push(SealedTarget {
+                    target_id,
+                    target_is_peer,
+                    envelope,
+                    route,
+                    commitment,
+                });
+            }
+            Ok(None) => return Ok(None),
+            Err(error) if stop_class(&error) => return Err(error),
+            Err(error) => {
+                tracing::debug!(target = %target_id, %error, "task courier skipped target during seal");
+                first_deferred.get_or_insert(error);
             }
         }
     }
-    writer.apply(move |account| complete(account, &plan)).await?;
-    Ok(Sent::Done)
+    Ok(Some(sealed))
+}
+
+async fn submit_sealed_targets(
+    context: &SessionContext,
+    writer: &Writer,
+    plan: &Plan,
+    sealed: Vec<SealedTarget>,
+    first_deferred: &mut Option<SdkError>,
+) -> Result<(Sent, BTreeSet<String>, bool), SdkError> {
+    let deadline = context.task_deadline(plan.approval);
+    let mut delivered_now = BTreeSet::new();
+    let mut delivered_peer = false;
+    for target in sealed {
+        let route =
+            match federation::pinned_submit_route(writer, &target.commitment, target.route).await {
+                Ok(route) => route,
+                Err(error) if stop_class(&error) => return Err(error),
+                Err(error) => {
+                    first_deferred.get_or_insert(error);
+                    continue;
+                }
+            };
+        match federation::submit_classified_until(context, target.envelope, route, deadline, false)
+            .await
+        {
+            Ok(Ok(())) => {
+                delivered_now.insert(target.target_id);
+                delivered_peer |= target.target_is_peer;
+            }
+            Ok(Err(SubmitRefusal::Conflict)) => {
+                return Ok((Sent::Conflict, delivered_now, delivered_peer));
+            }
+            Ok(Err(refusal)) => {
+                tracing::debug!(
+                    target = %target.target_id,
+                    reason = refusal.reason(),
+                    "task courier target refused submit; continuing remaining targets"
+                );
+                first_deferred.get_or_insert_with(|| {
+                    SdkError::GatewaySessionRejected(refusal.reason().to_owned())
+                });
+            }
+            Err(error) if stop_class(&error) => return Err(error),
+            Err(error) => {
+                tracing::debug!(
+                    target = %target.target_id,
+                    %error,
+                    "task courier target submit deferred; continuing remaining targets"
+                );
+                first_deferred.get_or_insert(error);
+            }
+        }
+    }
+    Ok((Sent::Done, delivered_now, delivered_peer))
+}
+fn record_partial_delivery(
+    account: &LocalBusAccountState,
+    plan: &Plan,
+    delivered_now: &BTreeSet<String>,
+    delivered_peer: bool,
+) -> Result<(), SdkError> {
+    if !valid(account, &plan.item, &plan.conversation, &plan.routing)? {
+        return Ok(());
+    }
+    let db = account.client.account_db()?;
+    let mut cumulative = load_delivered_targets(account, &plan.item.key, &plan.payload_digest)?;
+    cumulative.extend(delivered_now.iter().cloned());
+    db.persist_actor_state(
+        &delivered_key(&plan.item.key),
+        &DeliveredTargets { payload_digest: plan.payload_digest.clone(), targets: cumulative },
+    )?;
+    db.prune_task_diagnostics("task/courier_delivered/", 256)?;
+    if delivered_peer
+        && let Some((JobRow::Approval(job), _)) = queue::load(account, &plan.item.key)?
+        && matches!(job.packet.payload, crate::client::task::approval::Payload::Decision { .. })
+    {
+        account.client.record_task_approval_delivery(
+            &job.packet,
+            crate::client::task::approval_retention::DeliveryState::Submitted,
+            None,
+        )?;
+    }
+    Ok(())
 }
 fn complete(account: &LocalBusAccountState, plan: &Plan) -> Result<(), SdkError> {
     if !valid(account, &plan.item, &plan.conversation, &plan.routing)? {
         return Ok(());
     }
-    let Some((mut job, _)) = queue::load(account, &plan.item.key)? else { return Ok(()) };
+    let Some((mut job, _)) = queue::load(account, &plan.item.key)? else {
+        account.client.account_db()?.delete_task_state(&delivered_key(&plan.item.key))?;
+        return Ok(());
+    };
     let now = now_unix_timestamp();
     let db = account.client.account_db()?;
+    db.delete_task_state(&delivered_key(&plan.item.key))?;
     match &mut job {
         JobRow::Approval(job) => {
             task_approval::record_delivery(account, &plan.item.key, job, true, now)

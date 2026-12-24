@@ -249,9 +249,36 @@ impl RamfluxClient {
         conversation_id: &str,
         client_message_id: &str,
     ) -> Result<Option<String>, SdkError> {
+        let db = self.account_db()?;
+        let alias_key = format!(
+            "message-send/client-alias/{}",
+            ramflux_crypto::blake3_256_base64url(
+                "ramflux.sdk.message-send.client-alias.v1",
+                &ramflux_protocol::canonical_json_bytes(&(conversation_id, client_message_id))?,
+            )
+        );
+        if let Some(id) = db.load_actor_state::<String>(&alias_key)? {
+            return Ok(Some(id));
+        }
         let own = self.owned_device_identity()?;
         let operation = self.authored_operation_key(conversation_id, client_message_id, &own)?;
-        Ok(self.account_db()?.load_actor_state(&operation)?)
+        Ok(db.load_actor_state(&operation)?)
+    }
+
+    /// Resolves either a canonical message id or a fast-accepted `client_message_id` that has
+    /// already allocated its authored message id in `conversation_id`.
+    pub(crate) fn resolve_authored_message_id(
+        &self,
+        conversation_id: &str,
+        message_or_client_id: &str,
+    ) -> Result<String, SdkError> {
+        if self.direct_message_by_id(message_or_client_id)?.is_some() {
+            return Ok(message_or_client_id.to_owned());
+        }
+        if let Some(allocated) = self.allocated_message_id(conversation_id, message_or_client_id)? {
+            return Ok(allocated);
+        }
+        Ok(message_or_client_id.to_owned())
     }
 
     pub(crate) fn ensure_authored_direct_context(
@@ -528,9 +555,12 @@ impl RamfluxClient {
                 return Err(refused("message was erased"));
             }
             if let Some(previous) = db.direct_message_by_id(&message.message_id)? {
+                let edited =
+                    db.actor_state_exists(&format!("routed/edit-revision/{}", message.message_id))?;
                 if previous.conversation_id != message.conversation_id
                     || previous.sender_id != message.sender_id
-                    || db.message_content(&message.message_id)?.as_deref() != Some(exact)
+                    || (!edited
+                        && db.message_content(&message.message_id)?.as_deref() != Some(exact))
                 {
                     return Err(SdkError::ReplayMismatch);
                 }
@@ -563,22 +593,54 @@ impl RamfluxClient {
                 &identity,
             )?;
             db.mark_generated_message_owned(&message.message_id, &own)?;
-            db.persist_message_actor_state(
-                &message.message_id,
-                &super::delivery_receipts::origin_key(
-                    &message.conversation_id,
-                    &message.message_id,
-                )?,
-                &serde_json::json!({
-                    "direction": "outgoing", "sender_device_id": own.device_id(),
-                    "sender_root_commitment": own.root_commitment(),
-                    "sender_device_display": own.storage_key(), "envelope_id": message.envelope_id,
-                }),
-            )?;
+            self.persist_authored_origin(db, message, &own)?;
             self.clear_self_sync_draft_after_send(&message.conversation_id)?;
             self.journal_generated_receive_updates(exact)?;
             self.bind_local_media_owners(&message.message_id, exact)
         })
+    }
+
+    fn persist_authored_origin(
+        &self,
+        db: &ramflux_storage::AccountDb,
+        message: &GatewayDirectMessage,
+        own: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<(), SdkError> {
+        let origin_actor_key =
+            super::delivery_receipts::origin_key(&message.conversation_id, &message.message_id)?;
+        let client_msg_id =
+            match crate::attachment_send::send_reconcile::current_client_message_id(self) {
+                Some(cid) => Some(cid.to_owned()),
+                None => db.load_actor_state::<String>(&format!(
+                    "routed/client-message-id/{}",
+                    message.message_id
+                ))?,
+            };
+        let mut origin_record = serde_json::json!({
+            "direction": "outgoing",
+            "sender_device_id": own.device_id(),
+            "sender_root_commitment": own.root_commitment(),
+            "sender_device_display": own.storage_key(),
+            "envelope_id": message.envelope_id,
+        });
+        if let Some(cid) = client_msg_id.as_deref() {
+            origin_record["client_message_id"] = serde_json::json!(cid);
+            db.persist_message_actor_state(
+                &message.message_id,
+                &format!("routed/client-message-id/{}", message.message_id),
+                &cid,
+            )?;
+            let alias_key = format!(
+                "message-send/client-alias/{}",
+                ramflux_crypto::blake3_256_base64url(
+                    "ramflux.sdk.message-send.client-alias.v1",
+                    &ramflux_protocol::canonical_json_bytes(&(&message.conversation_id, cid,))?,
+                )
+            );
+            db.persist_actor_state(&alias_key, &message.message_id)?;
+        }
+        db.persist_message_actor_state(&message.message_id, &origin_actor_key, &origin_record)?;
+        Ok(())
     }
 
     /// Bind a locally stored object whose id matches a sent media reference.
