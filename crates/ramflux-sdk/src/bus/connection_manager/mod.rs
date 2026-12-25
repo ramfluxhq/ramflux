@@ -463,6 +463,10 @@ impl SessionContext {
                 self.connection.shared.timeouts.task_submit
             }
     }
+    #[must_use]
+    pub(crate) fn task_approval_target_timeout(&self) -> std::time::Duration {
+        self.connection.shared.timeouts.task_approval
+    }
     pub(crate) fn subscribe(
         &self,
         kinds: impl IntoIterator<Item = FrameKind>,

@@ -69,7 +69,7 @@ fn unclassified(outcome: Result<Result<(), SubmitRefusal>, SdkError>) -> Result<
     }
 }
 
-/// The unclassified form, kept for tests; production sites use [`submit_classified_until`].
+/// The unclassified form, kept for tests; production sites use [`submit_task_classified_until`].
 #[cfg(test)]
 pub(crate) async fn submit(
     context: &SessionContext,
@@ -120,6 +120,7 @@ pub(crate) async fn submit_until(
 }
 
 /// Submit with a deadline and a certain gateway refusal in the inner `Err`.
+#[cfg(test)]
 pub(crate) async fn submit_classified_until(
     context: &SessionContext,
     envelope: ramflux_protocol::Envelope,
@@ -128,6 +129,17 @@ pub(crate) async fn submit_classified_until(
     priority: bool,
 ) -> Result<Result<(), SubmitRefusal>, SdkError> {
     submit_inner(context, envelope, route, deadline, priority, !priority).await
+}
+
+/// Submit one task-courier envelope in `CallClass::Priority` (best-effort session isolation)
+/// while enforcing the federated task-forward capacity limiter and `TaskDeliveryTimeout`.
+pub(crate) async fn submit_task_classified_until(
+    context: &SessionContext,
+    envelope: ramflux_protocol::Envelope,
+    route: Option<LocalBusFederationRoute>,
+    deadline: tokio::time::Instant,
+) -> Result<Result<(), SubmitRefusal>, SdkError> {
+    submit_inner(context, envelope, route, deadline, true, true).await
 }
 
 #[cfg(test)]
@@ -142,14 +154,14 @@ async fn submit_inner(
     task_forward: bool,
 ) -> Result<Result<(), SubmitRefusal>, SdkError> {
     let deadline_error = || if task_forward { SdkError::TaskDeliveryTimeout } else { stopped() };
+    if deadline <= tokio::time::Instant::now() {
+        return Err(deadline_error());
+    }
     // Producers that hold the account replace a caller target with the pinned home
     // before this point. A stored non-empty id is still the submit target.
     if let Some(target) =
         route.as_ref().map(|route| route.target_node_id.clone()).filter(|id| !id.is_empty())
     {
-        if deadline <= tokio::time::Instant::now() {
-            return Err(deadline_error());
-        }
         #[cfg(test)]
         let local_limiter = TEST_LIMITER.try_with(std::sync::Arc::clone).ok();
         let slots = crate::client::federation::forward_slots();
@@ -161,6 +173,9 @@ async fn submit_inner(
             None
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(deadline_error());
+        }
         if priority {
             context
                 .priority_call(
@@ -191,6 +206,10 @@ async fn submit_inner(
                 .await
         }
     } else if priority {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(deadline_error());
+        }
         context
             .priority_call(
                 move |engine| {
@@ -198,7 +217,7 @@ async fn submit_inner(
                         engine.submit_envelope_classified(envelope).await.map(|r| r.map(|_| ()))
                     })
                 },
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                remaining,
             )
             .await
     } else {

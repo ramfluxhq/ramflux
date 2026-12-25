@@ -189,6 +189,10 @@ async fn rescan_progress_and_foreground_fairness_case() -> Case {
                     // `queued_command` -> `apply`) and verify `admission.response(reply_rx)`!
                     let prepared = Box::pin(runtime.prepare_until_command()).await?;
                     assert!(prepared.is_some(), "AccountRuntime prepare_until_command must stay open");
+                    assert!(
+                        runtime.transient.generation.is_none(),
+                        "prepare_until_command must defer refresh_transient_host while a foreground command is waiting"
+                    );
                     let taken = runtime
                         .queued_command(&mut checkpoints)
                         .ok_or("waiting foreground command must bypass 8-checkpoint gate")?;
@@ -214,6 +218,12 @@ async fn rescan_progress_and_foreground_fairness_case() -> Case {
                         runtime.command_waiting.load(Ordering::Acquire),
                         0,
                         "note_command_taken must decrement command_waiting back to 0"
+                    );
+                    let idle_prepared = Box::pin(runtime.prepare_until_command()).await?;
+                    assert!(idle_prepared.is_some(), "idle prepare_until_command must stay open");
+                    assert!(
+                        runtime.transient.generation.is_some(),
+                        "next idle prepare_until_command must refresh transient host generation once foreground queue drains"
                     );
                     foreground_served += 1;
                 } else {

@@ -287,12 +287,14 @@ fn build_job_drafts(
 ) -> Result<Option<JobDrafts>, SdkError> {
     match job {
         JobRow::Approval(job) => {
-            let conversation = job.packet.request().binding.conversation_id.clone();
+            let binding = &job.packet.request().binding;
+            let conversation = binding.conversation_id.clone();
             let bytes = job.packet.bytes()?;
             let payload_digest = payload_digest_bytes(&bytes);
-            let drafts = task_approval_transport::prepared_drafts(
+            let drafts = task_approval_transport::prepared_drafts_for_task(
                 account,
                 &conversation,
+                Some(&binding.task_id),
                 job.packet.recipient(),
                 &bytes,
             )?;
@@ -430,8 +432,9 @@ async fn seal_reachable_drafts(
             break;
         }
         let left = u32::try_from(total_targets.saturating_sub(idx).max(1)).unwrap_or(1);
-        let fair_slice =
-            (remaining_total / left).max(Duration::from_millis(750)).min(remaining_total);
+        let fair_slice = (remaining_total / left)
+            .clamp(Duration::from_millis(750), Duration::from_secs(3))
+            .min(remaining_total);
         let target_id = target_key(&draft.target);
         let target_is_peer = !draft.target.own;
         let request = std::mem::replace(
@@ -446,7 +449,7 @@ async fn seal_reachable_drafts(
                 context,
                 &plan.config,
                 request,
-                crate::bus::connection_manager::CallClass::Bulk,
+                crate::bus::connection_manager::CallClass::Priority,
                 federation::HomeLookup { writer, commitment: &commitment, route: route.as_ref() },
             ),
         )
@@ -506,10 +509,19 @@ async fn submit_sealed_targets(
     sealed: Vec<SealedTarget>,
     first_deferred: &mut Option<SdkError>,
 ) -> Result<(Sent, BTreeSet<String>, bool), SdkError> {
-    let deadline = context.task_deadline(plan.approval);
+    let overall_deadline = context.task_deadline(false);
+    let total_targets = sealed.len().max(1);
+    let approval_target_slice = context
+        .task_approval_target_timeout()
+        .clamp(Duration::from_millis(200), Duration::from_secs(3));
     let mut delivered_now = BTreeSet::new();
     let mut delivered_peer = false;
-    for target in sealed {
+    for (idx, target) in sealed.into_iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        if now >= overall_deadline {
+            first_deferred.get_or_insert(SdkError::TaskDeliveryTimeout);
+            break;
+        }
         let route =
             match federation::pinned_submit_route(writer, &target.commitment, target.route).await {
                 Ok(route) => route,
@@ -519,9 +531,37 @@ async fn submit_sealed_targets(
                     continue;
                 }
             };
-        match federation::submit_classified_until(context, target.envelope, route, deadline, false)
-            .await
+        let now = tokio::time::Instant::now();
+        let remaining_overall = overall_deadline.saturating_duration_since(now);
+        if remaining_overall.is_zero() {
+            first_deferred.get_or_insert(SdkError::TaskDeliveryTimeout);
+            break;
+        }
+        let target_deadline = if plan.approval {
+            now + approval_target_slice.min(remaining_overall)
+        } else {
+            crate::bus::task_delivery::per_target_deadline(
+                now,
+                overall_deadline,
+                total_targets.saturating_sub(idx).max(1),
+            )
+        };
+        let backstop = target_deadline + Duration::from_millis(250);
+        let outcome = match tokio::time::timeout_at(
+            backstop,
+            federation::submit_task_classified_until(
+                context,
+                target.envelope,
+                route,
+                target_deadline,
+            ),
+        )
+        .await
         {
+            Ok(outcome) => outcome,
+            Err(_) => Err(SdkError::TaskDeliveryTimeout),
+        };
+        match outcome {
             Ok(Ok(())) => {
                 delivered_now.insert(target.target_id);
                 delivered_peer |= target.target_is_peer;
@@ -623,7 +663,7 @@ fn complete(account: &LocalBusAccountState, plan: &Plan) -> Result<(), SdkError>
 }
 
 #[cfg(test)]
-pub(in crate::bus) fn test_prepare_item_drafts(
+pub(crate) fn test_prepare_item_drafts(
     account: &mut LocalBusAccountState,
     key: &str,
     now: i64,
@@ -638,6 +678,16 @@ pub(in crate::bus) fn test_prepare_item_drafts(
         Preparation::Ready { manifests, fetched_after: std::time::Instant::now() },
     )?;
     Ok(plan.map(|p| p.drafts))
+}
+
+#[cfg(test)]
+pub(crate) async fn test_run_single_pass(
+    context: &SessionContext,
+    writer: &Writer,
+    item: Item,
+    preparation: Preparation,
+) -> Result<bool, SdkError> {
+    pass(context, writer, item, preparation).await
 }
 
 fn rotate_drafts_by_key<T>(

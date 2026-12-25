@@ -580,7 +580,7 @@ impl AccountRuntime {
             super::media::reconcile(account);
         }
         self.refresh_media_active();
-        {
+        if !self.has_waiting_foreground_command() {
             let _work =
                 crate::client::call::signal_trace::Work::start("prepare_transient_host", None);
             self.refresh_transient_host().await;

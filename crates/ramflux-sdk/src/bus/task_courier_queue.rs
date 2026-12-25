@@ -162,7 +162,7 @@ pub(super) fn manifest_requests(account: &mut LocalBusAccountState) -> Result<Ve
     Ok(items)
 }
 
-pub(super) fn item(
+pub(crate) fn item(
     account: &LocalBusAccountState,
     key: &str,
     now: i64,

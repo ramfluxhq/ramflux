@@ -146,7 +146,7 @@ pub(super) async fn drive_at(
     drive_queued_at(account, now).await
 }
 
-pub(in crate::bus) fn prepare_queue(account: &mut LocalBusAccountState) {
+pub(crate) fn prepare_queue(account: &mut LocalBusAccountState) {
     if let Err(error) = apply_decisions(account) {
         tracing::warn!(%error,"task approval decision scan deferred");
     }
@@ -205,9 +205,10 @@ async fn drive_queued_at(account: &mut LocalBusAccountState, now: i64) -> Result
         }
         started += 1;
         let request = job.packet.request();
-        let result = super::task_approval_transport::send(
+        let result = super::task_approval_transport::send_for_task(
             account,
             &request.binding.conversation_id,
+            Some(&request.binding.task_id),
             job.packet.recipient(),
             &bytes,
         )

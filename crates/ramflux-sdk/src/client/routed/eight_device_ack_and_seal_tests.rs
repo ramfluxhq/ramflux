@@ -100,10 +100,12 @@ enum ScheduledReply {
 /// call budget so `CallClass::Priority` drains the reply with 0 `CallTimeout` disconnects).
 struct DelayedOfflineSiblingGateway {
     captured_online: Arc<Mutex<Vec<GatewayInboxEntry>>>,
+    stalled_submits: Arc<std::sync::atomic::AtomicUsize>,
     records: Vec<crate::prekey::SdkDeviceManifestResponse>,
     online_target: String,
     slow_devices: BTreeSet<String>,
     slow_targets: BTreeSet<String>,
+    hold_slow_submits: bool,
     release_slow: Arc<tokio::sync::Notify>,
     next_seq: u64,
     responses: VecDeque<ScheduledReply>,
@@ -136,6 +138,34 @@ impl DelayedOfflineSiblingGateway {
                 },
             },
         ))
+    }
+
+    fn handle_submit(&mut self, envelope: ramflux_protocol::Envelope) {
+        let target = envelope.target_delivery_id.clone();
+        self.next_seq = self.next_seq.saturating_add(1);
+        let entry = GatewayInboxEntry {
+            forwarded: false,
+            inbox_seq: self.next_seq,
+            target_delivery_id: target.clone(),
+            envelope,
+        };
+        if target == self.online_target
+            && let Ok(mut captured) = self.captured_online.lock()
+        {
+            captured.push(entry.clone());
+        }
+        let slow = self.slow_targets.contains(&target);
+        let reply = if slow {
+            GatewayServerFrame::Nack { reason: "target_offline".into() }
+        } else {
+            GatewayServerFrame::Deliver { entry }
+        };
+        if slow && self.hold_slow_submits {
+            self.stalled_submits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.responses.push_back(ScheduledReply::Held(Arc::clone(&self.release_slow), reply));
+        } else {
+            self.responses.push_back(ScheduledReply::Immediate(reply));
+        }
     }
 }
 
@@ -207,26 +237,7 @@ impl GatewaySessionFrameSink for DelayedOfflineSiblingGateway {
                     }
                 }
                 GatewayClientFrame::Submit { submit } => {
-                    let target = submit.envelope.target_delivery_id.clone();
-                    self.next_seq = self.next_seq.saturating_add(1);
-                    let entry = GatewayInboxEntry {
-                        forwarded: false,
-                        inbox_seq: self.next_seq,
-                        target_delivery_id: target.clone(),
-                        envelope: submit.envelope,
-                    };
-                    if target == self.online_target
-                        && let Ok(mut captured) = self.captured_online.lock()
-                    {
-                        captured.push(entry.clone());
-                    }
-                    let slow = self.slow_targets.contains(&target);
-                    let reply = if slow {
-                        GatewayServerFrame::Nack { reason: "target_offline".into() }
-                    } else {
-                        GatewayServerFrame::Deliver { entry }
-                    };
-                    self.responses.push_back(ScheduledReply::Immediate(reply));
+                    self.handle_submit(submit.envelope);
                 }
                 other => {
                     return Err(TransportError::Quic(format!(
@@ -805,10 +816,12 @@ async fn eight_device_ack_and_seal_closeout_body() -> Result<(), SdkError> {
             bob_account.gateway_config.clone(),
             Box::new(DelayedOfflineSiblingGateway {
                 captured_online: Arc::clone(&captured_online),
+                stalled_submits: Arc::default(),
                 records: vec![alice_manifest.clone(), bob_manifest.clone()],
                 online_target: alice_online_target.clone(),
                 slow_devices,
                 slow_targets,
+                hold_slow_submits: false,
                 release_slow: Arc::clone(&release_slow),
                 next_seq: 100,
                 responses: VecDeque::new(),
@@ -1060,10 +1073,12 @@ async fn eight_device_ack_and_seal_closeout_body() -> Result<(), SdkError> {
             bob_account.gateway_config.clone(),
             Box::new(DelayedOfflineSiblingGateway {
                 captured_online: Arc::new(Mutex::new(Vec::new())),
+                stalled_submits: Arc::default(),
                 records: vec![alice_manifest.clone(), bob_manifest.clone()],
                 online_target: String::new(),
                 slow_devices: BTreeSet::new(),
                 slow_targets: all_targets,
+                hold_slow_submits: false,
                 release_slow: Arc::new(tokio::sync::Notify::new()),
                 next_seq: 900,
                 responses: VecDeque::new(),
@@ -1093,5 +1108,562 @@ async fn eight_device_ack_and_seal_closeout_body() -> Result<(), SdkError> {
     );
 
     state.accounts["bob"].connection.as_ref().ok_or_else(|| invalid("bob conn"))?.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn eight_device_job_row_approval_isolates_offline_sibling_timeouts_without_calltimeout_disconnect()
+-> Result<(), SdkError> {
+    crate::client::native_test_support::watchdog::within(Box::pin(
+        eight_device_approval_courier_closeout_body(),
+    ))
+    .await
+    .map_err(|_| invalid("test: eight-device approval courier closeout exceeded watchdog"))?
+}
+
+#[allow(clippy::too_many_lines)]
+async fn eight_device_approval_courier_closeout_body() -> Result<(), SdkError> {
+    use crate::bus::connection_manager::{AccountWork, ConnectionEvent};
+
+    let mut alice_primary = native_with_device("alice", "00_offline_prefix_1", "alice").await?;
+    let mut bob = Box::pin(Fixture::native_named("bob", 227)).await?;
+    let bob_manifest = bob.manifest()?;
+    let mut offline_siblings = Vec::new();
+    offline_siblings.push(
+        enroll_routed_sibling(&mut alice_primary, "alice_off_2", "00_offline_prefix_2").await?,
+    );
+    let alice_epoch2_manifest = offline_siblings[0].manifest()?;
+    for client in [&alice_primary.client, &offline_siblings[0].client] {
+        client.persist_observed_identity_directory_now(&alice_epoch2_manifest)?;
+        client.persist_observed_identity_directory_now(&bob_manifest)?;
+    }
+    bob.client.persist_observed_identity_directory_now(&alice_epoch2_manifest)?;
+    bob.client.persist_observed_identity_directory_now(&bob_manifest)?;
+    crate::client::native_test_support::mls::ensure_dm_cohort(
+        &bob.client,
+        &[&alice_primary.client, &offline_siblings[0].client],
+    )?;
+    for idx in 3..=7 {
+        offline_siblings.push(
+            enroll_routed_sibling(
+                &mut alice_primary,
+                &format!("alice_off_{idx}"),
+                &format!("00_offline_prefix_{idx}"),
+            )
+            .await?,
+        );
+    }
+    let mut alice_online =
+        enroll_routed_sibling(&mut alice_primary, "alice", "zz_online_desktop_8").await?;
+    let alice_manifest = alice_online.manifest()?;
+    assert_eq!(alice_manifest.devices.len(), 8, "alice must have 8 signed devices");
+
+    let directory = Directory::new(&alice_online, &bob).await?;
+    let human_root = alice_manifest.principal_commitment.clone();
+    let agent_root = bob_manifest.principal_commitment.clone();
+    let dm = ramflux_protocol::message::dm_scope::derive(&human_root, &agent_root)
+        .map_err(|error| invalid(&error.to_string()))?;
+
+    for client in std::iter::once(&alice_primary.client)
+        .chain(offline_siblings.iter().map(|s| &s.client))
+        .chain(std::iter::once(&alice_online.client))
+    {
+        client.persist_observed_identity_directory_now(&alice_manifest)?;
+        client.persist_observed_identity_directory_now(&bob_manifest)?;
+        client.establish_friend_link("link:alice-bob", &human_root, &agent_root)?;
+        client.account_db()?.persist_client_record(
+            "identity",
+            "bob",
+            &json!({
+                "principal_id": "bob",
+                "contact_identity_commitment": agent_root,
+                "kind": "headless_ai"
+            }),
+        )?;
+        client.account_db()?.persist_client_record(
+            "conversation",
+            &dm,
+            &json!({
+                "id": dm,
+                "kind": "direct",
+                "group_id": null,
+                "participants": ["alice", "bob"],
+                "participant_roots": [human_root, agent_root],
+            }),
+        )?;
+    }
+    {
+        let bob_client = &bob.client;
+        bob_client.persist_observed_identity_directory_now(&alice_manifest)?;
+        bob_client.persist_observed_identity_directory_now(&bob_manifest)?;
+        bob_client.establish_friend_link("link:alice-bob", &agent_root, &human_root)?;
+        bob_client.account_db()?.persist_client_record(
+            "identity",
+            "alice",
+            &json!({
+                "principal_id": "alice",
+                "contact_identity_commitment": human_root,
+                "kind": "human"
+            }),
+        )?;
+        bob_client.account_db()?.persist_client_record(
+            "conversation",
+            &dm,
+            &json!({
+                "id": dm,
+                "kind": "direct",
+                "group_id": null,
+                "participants": ["bob", "alice"],
+                "participant_roots": [agent_root, human_root],
+            }),
+        )?;
+    }
+    {
+        let mut late_joiners = Vec::with_capacity(6);
+        for sib in &offline_siblings[1..] {
+            late_joiners.push(&sib.client);
+        }
+        late_joiners.push(&alice_online.client);
+        crate::client::native_test_support::mls::add_dm_cohort(
+            &alice_primary.client,
+            &[&bob.client],
+            &late_joiners,
+        )?;
+    }
+
+    let mut state = super::state(&mut alice_online, &mut bob, &directory)?;
+    let alice_online_target = state.accounts["alice"].gateway_config.target_delivery_id.clone();
+    let bob_target = state.accounts["bob"].gateway_config.target_delivery_id.clone();
+
+    let decision_id = "dec-8dev-approval-courier-1";
+    let task_hash = ramflux_protocol::hash_base64url(
+        "ramflux.agent.prx.task.v1",
+        &ramflux_protocol::canonical_json_bytes(&(&dm, decision_id))?,
+    );
+    let task_id = format!("prx-{task_hash}");
+    let args_hash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let (outbound, _outbound_rx) = tokio::sync::mpsc::channel(16);
+    let mut conn = crate::bus::state::LocalBusConnectionState::new(1, outbound);
+    let _ = crate::bus::dispatch::grant_mcp::dispatch_mcp_bus_request(
+        &super::request(
+            "bob",
+            "mcp.server.add",
+            json!({
+                "server_id": "ramflux-prx-bridge",
+                "command": "prx-http-approval-bridge",
+                "tool_name": "prx_pending_approval",
+                "capability": "external_tool_invoke",
+                "tool_scope": "prx_pending_approval",
+                "risk_level": "high"
+            }),
+        ),
+        &mut state,
+        &mut conn,
+    )?;
+    let started = crate::bus::dispatch::grant_mcp::dispatch_mcp_bus_request(
+        &super::request(
+            "bob",
+            "mcp.tool.started",
+            json!({
+                "server_id": "ramflux-prx-bridge",
+                "tool_name": "prx_pending_approval",
+                "arguments": {
+                    "decision_id": decision_id,
+                    "pending_tool": "shell.exec",
+                    "arguments_summary": {
+                        "account_id": "bob",
+                        "conversation_id": dm,
+                        "message_id": "msg-8dev-appr-1",
+                        "turn_id": "turn-8dev-appr-1",
+                        "approval_id": decision_id,
+                        "pending_tool": "shell.exec",
+                        "arguments_summary": {"cmd": "pwd"},
+                        "args_hash": args_hash,
+                        "risk": "high",
+                        "deadline_ms": null
+                    },
+                    "effect": "high",
+                    "call_digest": args_hash,
+                    "deadline_ms": null
+                },
+                "operation_origin": "ai_mcp"
+            }),
+        ),
+        &mut state,
+        &mut conn,
+    )?
+    .response_body;
+    let native_approval_id = started["approval"]["approval_id"]
+        .as_str()
+        .ok_or_else(|| invalid("approval_id"))?
+        .to_owned();
+    let grant_id = started["approval"]["details"]["requested_grant_id"]
+        .as_str()
+        .map_or_else(|| format!("grant_{native_approval_id}"), str::to_owned);
+
+    directory.reinstall_session(&mut state, "bob")?;
+    crate::bus::dispatch::task::dispatch_task(
+        &super::request(
+            "bob",
+            "task.propose",
+            json!({
+                "conversation_id": dm,
+                "task_id": task_id,
+                "message_id": "prop-appr-8dev-v1",
+                "assignee": "bob",
+                "title": "shell.exec",
+                "steps": [{"id": "approval", "title": "shell.exec", "state": "proposed"}]
+            }),
+        ),
+        &mut state,
+    )
+    .await?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == alice_online_target {
+            super::deliver(&mut state, "alice", &frame).await?;
+        }
+    }
+    directory.reinstall_session(&mut state, "alice")?;
+    let accept_proof = mint_presence_proof(&mut state, "alice", &task_id)?;
+    crate::bus::dispatch::task::dispatch_task(
+        &super::request(
+            "alice",
+            "task.accept",
+            json!({
+                "conversation_id": dm,
+                "task_id": task_id,
+                "version": 2,
+                "presence_proof": accept_proof
+            }),
+        ),
+        &mut state,
+    )
+    .await?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == bob_target {
+            super::deliver(&mut state, "bob", &frame).await?;
+        }
+    }
+    directory.reinstall_session(&mut state, "bob")?;
+    crate::bus::dispatch::task::dispatch_task(
+        &super::request(
+            "bob",
+            "task.update",
+            json!({
+                "conversation_id": dm,
+                "task_id": task_id,
+                "message_id": "needs-me-appr-8dev-v3",
+                "version": 3,
+                "state": "needs_me",
+                "steps": [{
+                    "id": "approval",
+                    "title": "shell.exec",
+                    "state": "needs_me",
+                    "needs_me": {
+                        "kind": "approval",
+                        "grant_id": grant_id
+                    }
+                }]
+            }),
+        ),
+        &mut state,
+    )
+    .await?;
+    directory.reinstall_session(&mut state, "alice")?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == alice_online_target {
+            super::deliver(&mut state, "alice", &frame).await?;
+        }
+    }
+    assert_eq!(
+        super::account(&state, "alice")?.task_get(Some(&dm), &task_id)?["version"],
+        json!(3),
+        "Alice must observe v3 needs_me before JobRow::Approval arrives"
+    );
+    {
+        let bob_account = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+        crate::bus::dispatch::task_approval::prepare_queue(bob_account);
+    }
+
+    let approval_keys =
+        state.accounts["bob"].client.account_db()?.actor_state_key_page("task/approval_out/", 8)?;
+    assert_eq!(approval_keys.len(), 1, "one JobRow::Approval must be queued in task/approval_out/");
+    let approval_key = approval_keys[0].clone();
+
+    // 1. Active-peer priority proof: `zz_online_desktop_8` (which sent `task.accept` v2) must be
+    //    ranked at `drafts[0]` ahead of all 7 `00_offline_prefix_1..=7` siblings!
+    let now_unix = crate::time::now_unix_timestamp();
+    {
+        let bob_account = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+        let drafts = crate::bus::task_courier_apply::background::test_prepare_item_drafts(
+            bob_account,
+            &approval_key,
+            now_unix,
+            vec![alice_manifest.clone(), bob_manifest.clone()],
+        )?
+        .ok_or_else(|| invalid("expected JobRow::Approval drafts"))?;
+        assert!(drafts.len() >= 8, "expected >= 8 approval fanout drafts, got {}", drafts.len());
+        assert_eq!(
+            drafts[0].target.device, "zz_online_desktop_8",
+            "active online peer device must be prioritized at drafts[0] for JobRow::Approval"
+        );
+    }
+
+    // 2. Pass 1: 7 offline siblings stall on `Submit` past `timeouts.task_approval` (`250ms`
+    //    per-target budget, 7 * 250ms = 1.75s >> 250ms!). Verify `submit_sealed_targets` +
+    //    `seal_reachable_drafts` delivers to `zz_online_desktop_8`, persists partial delivery,
+    //    and triggers ZERO `CallTimeout` or `CallerCancelled` disconnects on `SessionClient`!
+    let slow_devices: BTreeSet<String> =
+        (1..=7).map(|i| format!("00_offline_prefix_{i}")).collect();
+    let slow_targets: BTreeSet<String> = alice_manifest
+        .devices
+        .iter()
+        .filter(|d| slow_devices.contains(&d.device_id))
+        .map(|d| d.target_delivery_id.clone())
+        .collect();
+    let captured_online = Arc::new(Mutex::new(Vec::new()));
+    let stalled_submits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let (handle, mut session_events, _drain_bridge, initial_gen) = {
+        let bob_account = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+        if let Some(old) = bob_account.connection.take() {
+            old.stop().await;
+        }
+        bob_account.timeouts.task_approval = Duration::from_millis(250);
+        bob_account.install_test_session(GatewaySessionEngine::with_test_transport(
+            bob_account.gateway_config.clone(),
+            Box::new(DelayedOfflineSiblingGateway {
+                captured_online: Arc::clone(&captured_online),
+                stalled_submits: Arc::clone(&stalled_submits),
+                records: vec![alice_manifest.clone(), bob_manifest.clone()],
+                online_target: alice_online_target.clone(),
+                slow_devices: BTreeSet::new(),
+                slow_targets,
+                hold_slow_submits: true,
+                release_slow: Arc::clone(&release_slow),
+                next_seq: 500,
+                responses: VecDeque::new(),
+            }),
+        ));
+        bob_account.ensure_gateway_live().await?;
+        let handle = bob_account
+            .connection
+            .as_ref()
+            .ok_or_else(|| invalid("bob connection handle"))?
+            .clone();
+        let gen0 = handle.generation();
+        let draining = handle.test_best_effort_draining();
+        let relay = Arc::clone(&release_slow);
+        let bridge = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                draining.notified().await;
+                relay.notify_one();
+            }
+        }));
+        (handle.clone(), handle.events(), bridge, gen0)
+    };
+    while session_events.try_recv().is_ok() {}
+
+    {
+        let item =
+            crate::bus::task_courier_queue::item(&state.accounts["bob"], &approval_key, now_unix)?
+                .ok_or_else(|| invalid("queued JobRow::Approval item"))?;
+        let (work_tx, mut work_rx) = tokio::sync::mpsc::channel(16);
+        let context = handle.test_context_with_work(work_tx.clone());
+        let writer = crate::bus::couriers::writer::Writer::new(work_tx, context.generation);
+        let manifests = vec![alice_manifest.clone(), bob_manifest.clone()];
+        let pass_fut = async {
+            let res = crate::bus::task_courier_apply::background::test_run_single_pass(
+                &context,
+                &writer,
+                item,
+                crate::bus::task_courier::Preparation::Ready {
+                    manifests,
+                    fetched_after: std::time::Instant::now(),
+                },
+            )
+            .await;
+            drop(writer);
+            drop(context);
+            res
+        };
+        let writer_fut = async {
+            let bob_account = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+            while let Some(work) = work_rx.recv().await {
+                match work {
+                    AccountWork::Courier(step) => step.apply(bob_account),
+                    AccountWork::EnsureDm { class, reply, .. } => {
+                        assert!(
+                            class == crate::bus::connection_manager::CallClass::Priority,
+                            "JobRow::Approval material fetch must run in CallClass::Priority"
+                        );
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, SdkError>(())
+        };
+        let (pass_res, writer_res) = tokio::join!(pass_fut, writer_fut);
+        writer_res?;
+        assert!(
+            !pass_res?,
+            "partial 1/8 approval delivery must charge retry for 7 stalling offline siblings"
+        );
+    }
+
+    while let Ok(ev) = session_events.try_recv() {
+        assert!(
+            !matches!(ev, ConnectionEvent::Disconnected { .. }),
+            "offline sibling JobRow::Approval timeouts must NEVER trigger SessionClient CallTimeout disconnect, saw {ev:?}"
+        );
+    }
+    assert_eq!(
+        handle.generation(),
+        initial_gen,
+        "shared SessionClient generation must remain unbroken across 7 stalling offline siblings"
+    );
+
+    assert_eq!(
+        stalled_submits.load(std::sync::atomic::Ordering::SeqCst),
+        7,
+        "all 7 offline siblings must actually stall and be isolated per-target on Pass 1"
+    );
+    assert!(
+        super::account(&state, "alice")?.task_remote_approvals()?.is_empty(),
+        "negative control: Alice must have 0 remote approvals before Pass 1 envelope is delivered"
+    );
+    let pass1_online =
+        captured_online.lock().map_err(|_| invalid("captured_online poisoned"))?.clone();
+    assert_eq!(
+        pass1_online.len(),
+        1,
+        "active online peer zz_online_desktop_8 must receive JobRow::Approval on Pass 1"
+    );
+    super::deliver(&mut state, "alice", &pass1_online[0]).await?;
+    let remote_approvals = super::account(&state, "alice")?.task_remote_approvals()?;
+    assert_eq!(
+        remote_approvals.len(),
+        1,
+        "zz_online_desktop_8 must surface the verified task_approval_<id> row immediately"
+    );
+    assert_eq!(
+        state.accounts["bob"]
+            .client
+            .account_db()?
+            .actor_state_key_page("task/courier_delivered/", 8)?
+            .len(),
+        1,
+        "DeliveredTargets must persist zz_online_desktop_8 after partial approval delivery"
+    );
+
+    // 3. Pass 2 (Background Backfill): offline siblings come online; verify remaining 7 siblings
+    //    backfill cleanly with 0 duplicate re-delivery to `zz_online_desktop_8` and 0 remaining queue rows!
+    let handle2 = {
+        let bob_account = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+        if let Some(old) = bob_account.connection.take() {
+            old.stop().await;
+        }
+        bob_account.install_test_session(GatewaySessionEngine::with_test_transport(
+            bob_account.gateway_config.clone(),
+            Box::new(DelayedOfflineSiblingGateway {
+                captured_online: Arc::clone(&captured_online),
+                stalled_submits: Arc::default(),
+                records: vec![alice_manifest.clone(), bob_manifest.clone()],
+                online_target: alice_online_target.clone(),
+                slow_devices: BTreeSet::new(),
+                slow_targets: BTreeSet::new(),
+                hold_slow_submits: false,
+                release_slow: Arc::new(tokio::sync::Notify::new()),
+                next_seq: 600,
+                responses: VecDeque::new(),
+            }),
+        ));
+        bob_account.ensure_gateway_live().await?;
+        bob_account.connection.as_ref().ok_or_else(|| invalid("bob connection handle 2"))?.clone()
+    };
+    {
+        let db = state.accounts["bob"].client.account_db()?;
+        let mut row = db
+            .load_actor_state::<serde_json::Value>(&approval_key)?
+            .ok_or_else(|| invalid("persisted approval job after Pass 1"))?;
+        assert_eq!(row["attempts"], json!(1), "Pass 1 partial failure must charge attempts = 1");
+        assert!(
+            row["next_at"].as_i64().unwrap_or(0) >= now_unix + 2,
+            "Pass 1 partial failure must schedule exponential retry backoff"
+        );
+        row["next_at"] = json!(0);
+        db.persist_actor_state(&approval_key, &row)?;
+    }
+    {
+        let item2 =
+            crate::bus::task_courier_queue::item(&state.accounts["bob"], &approval_key, now_unix)?
+                .ok_or_else(|| invalid("queued JobRow::Approval item for pass 2"))?;
+        let (work_tx, mut work_rx) = tokio::sync::mpsc::channel(16);
+        let context = handle2.test_context_with_work(work_tx.clone());
+        let writer = crate::bus::couriers::writer::Writer::new(work_tx, context.generation);
+        let manifests = vec![alice_manifest, bob_manifest];
+        let pass_fut = async {
+            let res = crate::bus::task_courier_apply::background::test_run_single_pass(
+                &context,
+                &writer,
+                item2,
+                crate::bus::task_courier::Preparation::Ready {
+                    manifests,
+                    fetched_after: std::time::Instant::now(),
+                },
+            )
+            .await;
+            drop(writer);
+            drop(context);
+            res
+        };
+        let writer_fut = async {
+            let bob_account = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+            while let Some(work) = work_rx.recv().await {
+                match work {
+                    AccountWork::Courier(step) => step.apply(bob_account),
+                    AccountWork::EnsureDm { class, reply, .. } => {
+                        assert!(
+                            class == crate::bus::connection_manager::CallClass::Priority,
+                            "JobRow::Approval material fetch must run in CallClass::Priority"
+                        );
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, SdkError>(())
+        };
+        let (pass_res, writer_res) = tokio::join!(pass_fut, writer_fut);
+        writer_res?;
+        assert!(pass_res?, "Pass 2 backfill of remaining 7 siblings must complete cleanly");
+    }
+    let pass2_online_count =
+        captured_online.lock().map_err(|_| invalid("captured_online poisoned"))?.len();
+    assert_eq!(
+        pass2_online_count, 1,
+        "Pass 2 background backfill must NOT re-send duplicate approval envelope to zz_online_desktop_8"
+    );
+    assert_eq!(
+        state.accounts["bob"]
+            .client
+            .account_db()?
+            .actor_state_key_page("task/approval_out/", 8)?
+            .len(),
+        0,
+        "completed JobRow::Approval must be removed from task/approval_out/"
+    );
+    assert_eq!(
+        state.accounts["bob"]
+            .client
+            .account_db()?
+            .actor_state_key_page("task/courier_delivered/", 8)?
+            .len(),
+        0,
+        "completed JobRow::Approval must clean up auxiliary task/courier_delivered/ state"
+    );
+
+    handle2.stop().await;
     Ok(())
 }

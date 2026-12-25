@@ -20,7 +20,7 @@ fn wall_ms() -> u64 {
 
 #[derive(Default)]
 pub(in crate::bus) struct TransientHost {
-    generation: Option<u64>,
+    pub(in crate::bus) generation: Option<u64>,
     consumer: Option<EphemeralConsumer>,
 }
 
@@ -57,8 +57,6 @@ impl TransientHost {
     }
 }
 
-const TRANSIENT_CONSUMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
-
 impl AccountRuntime {
     pub(super) async fn refresh_transient_host(&mut self) {
         let session = self
@@ -71,38 +69,24 @@ impl AccountRuntime {
         if generation == self.transient.generation {
             return;
         }
-        if self.has_waiting_foreground_command() {
-            return;
-        }
         self.clear_transient_host();
         if let Some(account) = self.state.accounts.get(&self.id) {
             account.client.reset_transient_content();
         }
-        let Some(session) = session else {
+        if let Some(mut session) = session {
+            if session.ephemeral_negotiated() {
+                if let Ok(consumer) = session.take_ephemeral_consumer().await {
+                    self.transient = TransientHost { generation, consumer };
+                } else {
+                    // Leave generation unrecorded so the next idle turn retries without blocking
+                    // queued foreground commands behind a busy session exchange.
+                    self.transient = TransientHost { generation: None, consumer: None };
+                }
+            } else {
+                self.transient = TransientHost { generation, consumer: None };
+            }
+        } else {
             self.transient = TransientHost { generation: None, consumer: None };
-            return;
-        };
-        if !session.ephemeral_negotiated() {
-            self.transient = TransientHost { generation, consumer: None };
-            return;
-        }
-        let call_deadline = tokio::time::Instant::now() + TRANSIENT_CONSUMER_BUDGET;
-        let backstop = call_deadline + std::time::Duration::from_millis(250);
-        let mut session = session
-            .with_class(crate::bus::connection_manager::CallClass::Priority)
-            .with_deadline(call_deadline);
-        match tokio::time::timeout_at(backstop, session.take_ephemeral_consumer()).await {
-            Ok(Ok(consumer)) => {
-                self.transient = TransientHost {
-                    generation,
-                    consumer: consumer.map(crate::EphemeralConsumer::adopt),
-                };
-            }
-            Ok(Err(_)) | Err(_) => {
-                // Leave generation unrecorded so the next idle turn retries without blocking
-                // queued foreground commands behind a busy session exchange.
-                self.transient = TransientHost { generation: None, consumer: None };
-            }
         }
     }
 

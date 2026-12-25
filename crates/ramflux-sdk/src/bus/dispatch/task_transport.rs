@@ -23,7 +23,7 @@ const INTERACTIVE_ACTOR_HANDOFF_BUDGET: Duration = Duration::from_millis(1_500);
 #[cfg(test)]
 const DRAIN_TURN_BUDGET: Duration = Duration::from_millis(1_500);
 
-async fn priority_task_session_client(
+pub(super) async fn priority_task_session_client(
     account: &mut LocalBusAccountState,
 ) -> Result<crate::bus::connection_manager::SessionClient, SdkError> {
     let call_budget = tokio::time::Instant::now() + account.timeouts.call;
@@ -497,18 +497,27 @@ pub(in crate::bus) fn prioritize_active_event_peers(
     carrier: &Carrier,
     peers: &mut [Target],
 ) {
+    let task_id = carrier.event().ok().map(|event| event.event().task_id().to_owned());
+    prioritize_active_task_peers(client, &carrier.conversation_id, task_id.as_deref(), peers);
+}
+
+pub(in crate::bus) fn prioritize_active_task_peers(
+    client: &RamfluxClient,
+    conversation_id: &str,
+    task_id: Option<&str>,
+    peers: &mut [Target],
+) {
     if peers.len() <= 1 {
         return;
     }
     let local_principal = client.device_branch.as_ref().map(|d| d.principal_id.as_str());
     let local_device = client.device_branch.as_ref().map(|d| d.device_id.as_str());
-    let conversation_id = carrier.conversation_id.as_str();
     let mut preferred = Vec::new();
-    if let Ok(event) = carrier.event() {
+    if let Some(tid) = task_id {
         collect_history_peer_devices(
             client,
             conversation_id,
-            event.event().task_id(),
+            tid,
             local_principal,
             local_device,
             &mut preferred,

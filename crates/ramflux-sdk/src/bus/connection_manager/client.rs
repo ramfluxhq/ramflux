@@ -274,11 +274,28 @@ impl GatewaySessionAccess for SessionClient {
     fn take_ephemeral_consumer(
         &mut self,
     ) -> GatewayCallFuture<'_, Option<crate::ephemeral::EphemeralConsumer>> {
-        Box::pin(self.call_generation(
-            move |engine| Box::pin(async move { Ok(engine.take_ephemeral_consumer()) }),
-            self.deadline,
-            self.generation,
-        ))
+        const EPHEMERAL_CONSUMER_BUDGET: std::time::Duration =
+            std::time::Duration::from_millis(500);
+        const EPHEMERAL_CONSUMER_BACKSTOP: std::time::Duration =
+            std::time::Duration::from_millis(250);
+        let call_deadline = (Instant::now() + EPHEMERAL_CONSUMER_BUDGET).min(self.deadline);
+        let backstop = call_deadline + EPHEMERAL_CONSUMER_BACKSTOP;
+        let generation = self.generation;
+        let handle = self.handle.clone();
+        Box::pin(async move {
+            let call = handle.call_class_generation(
+                move |engine| Box::pin(async move { Ok(engine.take_ephemeral_consumer()) }),
+                call_deadline,
+                generation,
+                CallClass::Priority,
+                None,
+            );
+            match tokio::time::timeout_at(backstop, call).await {
+                Ok(Ok(consumer)) => Ok(consumer.map(crate::EphemeralConsumer::adopt)),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(SdkError::NetworkingPending),
+            }
+        })
     }
     fn own_device_fanout(
         &mut self,

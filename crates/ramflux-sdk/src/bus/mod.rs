@@ -100,9 +100,9 @@ pub(crate) mod runtime_tests;
 #[cfg(test)]
 pub(crate) mod test_gateway;
 
-mod task_courier;
-mod task_courier_apply;
-mod task_courier_queue;
+pub(crate) mod task_courier;
+pub(crate) mod task_courier_apply;
+pub(crate) mod task_courier_queue;
 mod task_delivery;
 
 #[cfg(test)]
