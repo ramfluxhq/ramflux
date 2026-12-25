@@ -736,6 +736,8 @@ async fn contact02_accepting_a_received_lookup_request_keeps_stable_lookup_prove
     Ok(())
 }
 
+#[path = "eight_device_ack_and_seal_tests.rs"]
+mod eight_device_ack_and_seal;
 #[path = "contact_followup_tests.rs"]
 mod followups;
 #[path = "inline_grant_resolve_tests.rs"]

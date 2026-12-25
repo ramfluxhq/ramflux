@@ -428,12 +428,15 @@ impl AccountRuntime {
         Ok(())
     }
 
+    pub(super) fn has_waiting_foreground_command(&self) -> bool {
+        self.command_waiting.load(Ordering::Acquire) > 0 || !self.ready_commands.is_empty()
+    }
+
     fn queued_command(&mut self, checkpoints: &mut u8) -> Option<AccountCommand> {
         // A mailbox command is claimed before a parked publication wait. The
         // parked command is not in this mailbox, and it must not delay one that is.
         // A claimed entry must run without requiring another mailbox arrival.
-        let waiting =
-            self.command_waiting.load(Ordering::Acquire) > 0 || !self.ready_commands.is_empty();
+        let waiting = self.has_waiting_foreground_command();
         if waiting && let Some(command) = self.try_mailbox() {
             return Some(command);
         }

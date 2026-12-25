@@ -175,6 +175,8 @@ struct Shared {
     #[cfg(test)]
     receive_completed: Arc<Notify>,
     #[cfg(test)]
+    best_effort_draining: Arc<Notify>,
+    #[cfg(test)]
     receive_profile: std::sync::Mutex<resync::ReceiveProfile>,
     #[cfg(test)]
     buffer_stats: Arc<std::sync::Mutex<crate::gateway::host_frames::BufferStats>>,
@@ -272,6 +274,8 @@ fn new_shared(
         receive_last_error: std::sync::Mutex::new(None),
         #[cfg(test)]
         receive_completed: Arc::default(),
+        #[cfg(test)]
+        best_effort_draining: Arc::default(),
         #[cfg(test)]
         receive_profile: std::sync::Mutex::new(resync::ReceiveProfile::default()),
         #[cfg(test)]
@@ -1136,6 +1140,10 @@ impl ConnectionHandle {
         *self.shared.stop_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(reason);
         self.stop.send_replace(true);
+    }
+    #[cfg(test)]
+    pub(crate) fn test_best_effort_draining(&self) -> Arc<Notify> {
+        Arc::clone(&self.shared.best_effort_draining)
     }
     pub(crate) async fn stop(&self) {
         self.stop_with_reason(DisconnectReason::Stop).await;

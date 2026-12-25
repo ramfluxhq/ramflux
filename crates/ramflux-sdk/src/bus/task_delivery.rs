@@ -5,6 +5,7 @@
 use crate::gateway::access::ClassifiedSubmit;
 use crate::prelude::*;
 pub(super) const SUBMIT_ALLOWANCE: Duration = Duration::from_secs(15);
+pub(super) const INTERACTIVE_SUBMIT_HANDOFF_BUDGET: Duration = Duration::from_millis(2_000);
 const PER_TARGET_SUBMIT_CAP: Duration = Duration::from_secs(3);
 const PER_TARGET_SUBMIT_FLOOR: Duration = Duration::from_millis(750);
 
@@ -30,7 +31,7 @@ enum AttemptFailure {
     Other(SdkError),
 }
 
-fn per_target_deadline(
+pub(super) fn per_target_deadline(
     now: tokio::time::Instant,
     overall_deadline: tokio::time::Instant,
     remaining_targets: usize,
@@ -46,6 +47,13 @@ fn per_target_deadline(
     now + slice
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct PriorDelivery {
+    pub peer_expected_total: usize,
+    pub peer_satisfied: bool,
+    pub any_satisfied: bool,
+}
+
 #[cfg(test)]
 pub(super) async fn submit_all(
     account: &mut LocalBusAccountState,
@@ -53,11 +61,33 @@ pub(super) async fn submit_all(
 ) -> Result<usize, SdkError> {
     submit_until(account, deliveries, tokio::time::Instant::now() + SUBMIT_ALLOWANCE).await
 }
-pub(super) async fn submit_all_tracked(
+pub(super) async fn submit_interactive_tracked(
     account: &mut LocalBusAccountState,
     deliveries: Vec<(String, Delivery)>,
+    timed_out_targets: &mut BTreeSet<String>,
 ) -> Result<TrackedSubmitOutcome, SdkError> {
-    submit_tracked_until(account, deliveries, tokio::time::Instant::now() + SUBMIT_ALLOWANCE).await
+    submit_interactive_tracked_with_prior(
+        account,
+        deliveries,
+        PriorDelivery::default(),
+        timed_out_targets,
+    )
+    .await
+}
+pub(super) async fn submit_interactive_tracked_with_prior(
+    account: &mut LocalBusAccountState,
+    deliveries: Vec<(String, Delivery)>,
+    prior: PriorDelivery,
+    timed_out_targets: &mut BTreeSet<String>,
+) -> Result<TrackedSubmitOutcome, SdkError> {
+    submit_tracked_with_policy(
+        account,
+        deliveries,
+        tokio::time::Instant::now() + SUBMIT_ALLOWANCE,
+        prior,
+        Some(timed_out_targets),
+    )
+    .await
 }
 #[cfg(test)]
 pub(super) async fn submit_until(
@@ -68,10 +98,21 @@ pub(super) async fn submit_until(
     let tracked = deliveries.into_iter().map(|delivery| (String::new(), delivery)).collect();
     submit_tracked_until(account, tracked, deadline).await.map(|outcome| outcome.submitted)
 }
+#[cfg(test)]
 pub(super) async fn submit_tracked_until(
     account: &mut LocalBusAccountState,
     deliveries: Vec<(String, Delivery)>,
     deadline: tokio::time::Instant,
+) -> Result<TrackedSubmitOutcome, SdkError> {
+    submit_tracked_with_policy(account, deliveries, deadline, PriorDelivery::default(), None).await
+}
+
+async fn submit_tracked_with_policy(
+    account: &mut LocalBusAccountState,
+    deliveries: Vec<(String, Delivery)>,
+    deadline: tokio::time::Instant,
+    prior: PriorDelivery,
+    mut interactive_timeouts: Option<&mut BTreeSet<String>>,
 ) -> Result<TrackedSubmitOutcome, SdkError> {
     if deliveries.is_empty() {
         return Ok(TrackedSubmitOutcome {
@@ -80,10 +121,13 @@ pub(super) async fn submit_tracked_until(
             delivered_counts: BTreeMap::new(),
         });
     }
+    let started = tokio::time::Instant::now();
     let total = deliveries.len();
-    let peer_expected = deliveries.iter().filter(|(_, delivery)| !delivery.own).count();
+    let peer_in_batch = deliveries.iter().filter(|(_, delivery)| !delivery.own).count();
+    let peer_expected = prior.peer_expected_total.max(peer_in_batch);
     let mut submitted = 0usize;
     let mut peer_submitted = 0usize;
+    let mut saw_timeout = false;
     let mut delivered_counts = BTreeMap::new();
     let mut first_error = None;
     let mut first_peer_error = None;
@@ -93,6 +137,22 @@ pub(super) async fn submit_tracked_until(
             let error = timeout_error(delivery.federation.is_some());
             record_target_error(delivery.own, error, &mut first_error, &mut first_peer_error);
             break;
+        }
+        let peer_ok = prior.peer_satisfied || peer_submitted > 0;
+        let any_ok = prior.any_satisfied || submitted > 0;
+        let satisfied_primary = if peer_expected > 0 { peer_ok } else { any_ok };
+        if let Some(ref timed_out) = interactive_timeouts
+            && satisfied_primary
+            && ((!target_key.is_empty() && timed_out.contains(&target_key))
+                || saw_timeout
+                || now.saturating_duration_since(started) >= INTERACTIVE_SUBMIT_HANDOFF_BUDGET)
+        {
+            tracing::debug!(
+                target_delivery_id = %delivery.envelope.target_delivery_id,
+                own = delivery.own,
+                "deferring remaining sibling task delivery to background courier"
+            );
+            continue;
         }
         let target_deadline = per_target_deadline(now, deadline, total.saturating_sub(idx));
         match submit(account, &delivery, target_deadline).await {
@@ -107,6 +167,12 @@ pub(super) async fn submit_tracked_until(
                 }
             }
             Err(AttemptFailure::TargetTimeout(error)) => {
+                saw_timeout = true;
+                if let Some(ref mut timed_out) = interactive_timeouts
+                    && !target_key.is_empty()
+                {
+                    timed_out.insert(target_key);
+                }
                 tracing::debug!(
                     target_delivery_id = %delivery.envelope.target_delivery_id,
                     own = delivery.own,
@@ -129,7 +195,9 @@ pub(super) async fn submit_tracked_until(
             }
         }
     }
-    let failed = (peer_expected > 0 && peer_submitted == 0) || submitted == 0;
+    let peer_ok = prior.peer_satisfied || peer_submitted > 0;
+    let any_ok = prior.any_satisfied || submitted > 0;
+    let failed = (peer_expected > 0 && !peer_ok) || !any_ok;
     if failed && let Some(error) = first_peer_error.or(first_error) {
         return Err(error);
     }
@@ -178,7 +246,11 @@ async fn submit(
     let mut engine = if let Ok(result) =
         tokio::time::timeout_at(deadline, account.session_client()).await
     {
-        result.map_err(AttemptFailure::Other)?
+        let session_budget = deadline.max(tokio::time::Instant::now() + account.timeouts.call);
+        result
+            .map_err(AttemptFailure::Other)?
+            .with_class(super::connection_manager::CallClass::Priority)
+            .with_deadline(session_budget)
     } else {
         account
             .checkpoint_gateway_resume_from(&account.gateway_config)

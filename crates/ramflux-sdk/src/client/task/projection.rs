@@ -192,6 +192,25 @@ impl RamfluxClient {
         delivery: &Delivery<'_>,
         body: &[u8],
     ) -> Result<Option<Outcome>, SdkError> {
+        let Some(outcome) = self.project_task_message_without_replay(delivery, body)? else {
+            return Ok(None);
+        };
+        if outcome.accepted
+            && let Some(ref task_id) = outcome.task_id
+        {
+            let _ = self.retry_pending_tasks_for(
+                delivery.conversation,
+                task_id,
+                crate::time::now_unix_timestamp(),
+            )?;
+        }
+        Ok(Some(outcome))
+    }
+    pub(super) fn project_task_message_without_replay(
+        &self,
+        delivery: &Delivery<'_>,
+        body: &[u8],
+    ) -> Result<Option<Outcome>, SdkError> {
         if Carrier::decode(body)?.is_none() {
             return Ok(None);
         }

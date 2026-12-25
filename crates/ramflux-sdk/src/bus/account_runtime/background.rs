@@ -58,12 +58,16 @@ impl AccountRuntime {
         if files_released() && self.wait_while_released().await? {
             return Ok(None);
         }
-        #[cfg(feature = "c-abi")]
-        self.resume_attachment_work().await?;
-        // A pipelined `message.read` would otherwise skip connection work. Apply one resumed
-        // receive item before the next read so the peer reply becomes visible inside the window.
-        self.kick_resumed_receive();
-        self.apply_resumed_receive().await?;
+        if !self.has_waiting_foreground_command() {
+            #[cfg(feature = "c-abi")]
+            self.resume_attachment_work().await?;
+            // A pipelined `message.read` would otherwise skip connection work. Apply one resumed
+            // receive item before the next read so the peer reply becomes visible inside the window.
+            self.kick_resumed_receive();
+            if !self.has_waiting_foreground_command() {
+                self.apply_resumed_receive().await?;
+            }
+        }
         Ok(Some(self.prepare_receive_turn().await?))
     }
 

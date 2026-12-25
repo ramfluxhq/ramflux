@@ -163,11 +163,13 @@ impl Shared {
     }
 
     pub fn failed(&self, id: u64, error: &SdkError) {
+        let effects =
+            if matches!(error, SdkError::AccountCommandBackpressure) { "none" } else { "unknown" };
         self.complete(
             id,
             serde_json::json!({
                 "code": super::super::sdk_error_code(error) as i32,
-                "effects": "unknown"
+                "effects": effects
             }),
         );
     }

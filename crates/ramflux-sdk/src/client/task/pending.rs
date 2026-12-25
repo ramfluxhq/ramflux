@@ -20,6 +20,10 @@ pub(super) struct Pending {
     #[serde(default)]
     pub(super) executor: Option<String>,
 }
+fn pending_order_key(c: &Carrier) -> u64 {
+    c.event().map_or(u64::MAX, |event| event.event().version())
+}
+
 impl RamfluxClient {
     pub(super) fn task_pending_key(&self, c: &Carrier) -> Result<String, SdkError> {
         scoped(
@@ -134,20 +138,164 @@ impl RamfluxClient {
             "task/local_pending/",
             101,
         )?);
+        rows.sort_by(|left, right| {
+            pending_order_key(&left.1.carrier)
+                .cmp(&pending_order_key(&right.1.carrier))
+                .then_with(|| left.1.at.cmp(&right.1.at))
+                .then_with(|| left.0.cmp(&right.0))
+        });
         let mut applied = 0;
         for (key, p) in rows {
             if applied >= 8 {
                 break;
             }
-            if now >= p.expires_at {
-                self.account_db()?.delete_task_state(&key)?;
+            if self.try_replay_pending_row(&key, &p, now)? {
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    }
+    pub(crate) fn retry_pending_tasks_for(
+        &self,
+        conversation: &str,
+        task_id: &str,
+        now: i64,
+    ) -> Result<usize, SdkError> {
+        self.release_local_task_slots(now)?;
+        let mut total_applied = 0usize;
+        for _ in 0..16 {
+            let mut rows = self.collect_all_pending_task_rows()?;
+            rows.retain(|(_, p)| {
+                p.conversation == conversation
+                    && (p.task_id == task_id
+                        || p.carrier.event().is_ok_and(|ev| ev.event().task_id() == task_id))
+            });
+            if rows.is_empty() {
+                break;
+            }
+            rows.sort_by(|left, right| {
+                pending_order_key(&left.1.carrier)
+                    .cmp(&pending_order_key(&right.1.carrier))
+                    .then_with(|| left.1.at.cmp(&right.1.at))
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            let mut pass_applied = 0usize;
+            for (key, p) in rows {
+                if self.try_replay_pending_row(&key, &p, now)? {
+                    pass_applied += 1;
+                    total_applied += 1;
+                }
+            }
+            if pass_applied == 0 {
+                break;
+            }
+        }
+        Ok(total_applied)
+    }
+    fn collect_all_pending_task_rows(&self) -> Result<Vec<(String, Pending)>, SdkError> {
+        let db = self.account_db()?;
+        let mut rows = Vec::new();
+        let mut peer_cursor = "task/pending/".to_owned();
+        for _ in 0..2 {
+            let page = db.task_record_page::<Pending>("task/pending/", &peer_cursor, 33)?;
+            let done = page.len() < 33;
+            if let Some((key, _)) = page.last() {
+                peer_cursor.clone_from(key);
+            }
+            rows.extend(page);
+            if done {
+                break;
+            }
+        }
+        let mut local_cursor = "task/local_pending/".to_owned();
+        for _ in 0..6 {
+            let page = db.task_record_page::<Pending>("task/local_pending/", &local_cursor, 101)?;
+            let done = page.len() < 101;
+            if let Some((key, _)) = page.last() {
+                local_cursor.clone_from(key);
+            }
+            rows.extend(page);
+            if done {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+    fn try_replay_pending_row(&self, key: &str, p: &Pending, now: i64) -> Result<bool, SdkError> {
+        if now >= p.expires_at {
+            if key.starts_with("task/local_pending/") {
+                self.release_local_task_slots(now)?;
+                return Ok(false);
+            }
+            self.account_db()?.delete_task_state(key)?;
+            let outcome = Outcome {
+                task_id: Some(p.carrier.event()?.event().task_id().into()),
+                reason_code: None,
+                accepted: false,
+                pending: false,
+                fallback_text: "[Task requires resync: earlier revisions unavailable]".into(),
+                reject: Some("task_holdback_expired".into()),
+            };
+            self.store_task_message_metadata(
+                &Delivery {
+                    conversation: &p.conversation,
+                    message: &p.message,
+                    principal: &p.carrier.principal_id,
+                    device: &p.carrier.device_id,
+                    at: p.at,
+                },
+                &outcome,
+                &p.carrier,
+            )?;
+            self.replace_task_pending_fallback(p, &outcome)?;
+            self.account_db()?.append_journal(
+                &format!("task-hold-expired:{key}"),
+                "task.changed",
+                &serde_json::json!({
+                    "conversation_id": p.conversation,
+                    "task_id": p.carrier.event()?.event().task_id(),
+                    "resync_required": true,
+                    "actor_kind": super::carrier_actor_kind(self, &p.carrier),
+                    "actor_kind_verified": super::carrier_kind_verified(self, &p.carrier),
+                }),
+                now,
+                None,
+            )?;
+            return Ok(false);
+        }
+        if self.task_event_is_future(&p.carrier)? {
+            return Ok(false);
+        }
+        let result = self.project_task_message_without_replay(
+            &Delivery {
+                conversation: &p.conversation,
+                message: &p.message,
+                principal: &p.carrier.principal_id,
+                device: &p.carrier.device_id,
+                at: p.at,
+            },
+            &p.carrier.bytes()?,
+        );
+        match result {
+            Ok(Some(outcome)) if !outcome.pending => {
+                self.replace_task_pending_fallback(p, &outcome)?;
+                Ok(true)
+            }
+            Ok(_)
+            | Err(
+                SdkError::InboundPending(_)
+                | SdkError::SenderManifestRequired { .. }
+                | SdkError::FreshHeadRequired { .. },
+            ) => Ok(false),
+            Err(error) => {
+                self.account_db()?.delete_task_state(key)?;
                 let outcome = Outcome {
                     task_id: Some(p.carrier.event()?.event().task_id().into()),
                     reason_code: None,
                     accepted: false,
                     pending: false,
-                    fallback_text: "[Task requires resync: earlier revisions unavailable]".into(),
-                    reject: Some("task_holdback_expired".into()),
+                    fallback_text: "[Task rejected]".into(),
+                    reject: Some(error.to_string()),
                 };
                 self.store_task_message_metadata(
                     &Delivery {
@@ -160,60 +308,10 @@ impl RamfluxClient {
                     &outcome,
                     &p.carrier,
                 )?;
-                self.replace_task_pending_fallback(&p, &outcome)?;
-                self.account_db()?.append_journal(&format!("task-hold-expired:{key}"),"task.changed",&serde_json::json!({"conversation_id":p.conversation,"task_id":p.carrier.event()?.event().task_id(),"resync_required":true,"actor_kind":super::carrier_actor_kind(self, &p.carrier),"actor_kind_verified":super::carrier_kind_verified(self, &p.carrier)}),now,None)?;
-                continue;
-            }
-            if self.task_event_is_future(&p.carrier)? {
-                continue;
-            }
-            let result = self.project_task_message(
-                &Delivery {
-                    conversation: &p.conversation,
-                    message: &p.message,
-                    principal: &p.carrier.principal_id,
-                    device: &p.carrier.device_id,
-                    at: p.at,
-                },
-                &p.carrier.bytes()?,
-            );
-            match result {
-                Ok(Some(outcome)) if !outcome.pending => {
-                    self.replace_task_pending_fallback(&p, &outcome)?;
-                    applied += 1;
-                }
-                Ok(_)
-                | Err(
-                    SdkError::InboundPending(_)
-                    | SdkError::SenderManifestRequired { .. }
-                    | SdkError::FreshHeadRequired { .. },
-                ) => {}
-                Err(error) => {
-                    self.account_db()?.delete_task_state(&key)?;
-                    let outcome = Outcome {
-                        task_id: Some(p.carrier.event()?.event().task_id().into()),
-                        reason_code: None,
-                        accepted: false,
-                        pending: false,
-                        fallback_text: "[Task rejected]".into(),
-                        reject: Some(error.to_string()),
-                    };
-                    self.store_task_message_metadata(
-                        &Delivery {
-                            conversation: &p.conversation,
-                            message: &p.message,
-                            principal: &p.carrier.principal_id,
-                            device: &p.carrier.device_id,
-                            at: p.at,
-                        },
-                        &outcome,
-                        &p.carrier,
-                    )?;
-                    self.replace_task_pending_fallback(&p, &outcome)?;
-                }
+                self.replace_task_pending_fallback(p, &outcome)?;
+                Ok(false)
             }
         }
-        Ok(applied)
     }
     pub(super) fn replace_task_pending_fallback(
         &self,

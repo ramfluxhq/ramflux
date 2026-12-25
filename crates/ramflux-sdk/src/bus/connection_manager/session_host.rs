@@ -168,16 +168,32 @@ async fn exchange(
                 }
                 ()=handle.shared.retirement_changed.notified()=>{if let Some(reason)=handle.take_retirement() {interrupted=Some(reason);result=Err(handle.pending());break;}}
                 _=cancelled.changed(), if waiting=>{
-                    if best_effort { reply=None; } else { interrupted=Some(DisconnectReason::CallerCancelled);break; }
+                    if best_effort {
+                        reply=None;
+                        #[cfg(test)]
+                        handle.shared.best_effort_draining.notify_one();
+                    } else {
+                        interrupted=Some(DisconnectReason::CallerCancelled);
+                        break;
+                    }
                 }
                 ()=caller_closed(&mut reply), if waiting=>{
-                    if best_effort { reply=None; } else { interrupted=Some(DisconnectReason::CallerCancelled);break; }
+                    if best_effort {
+                        reply=None;
+                        #[cfg(test)]
+                        handle.shared.best_effort_draining.notify_one();
+                    } else {
+                        interrupted=Some(DisconnectReason::CallerCancelled);
+                        break;
+                    }
                 }
                 ()=sleep_until_optional(caller_budget)=>{
                     tracing::debug!("best-effort exchange outlived its caller budget; draining its reply");
                     if let Some(waiting) = reply.take() {
                         let _ = waiting.send(Err(expired()));
                     }
+                    #[cfg(test)]
+                    handle.shared.best_effort_draining.notify_one();
                 }
                 ()=sleep_until_optional(queued_deadline)=>{},
                 ()=handle.shared.call_changed.notified()=>{},

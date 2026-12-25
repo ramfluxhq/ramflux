@@ -284,9 +284,13 @@ pub(super) fn completion(value: &mut Value) {
                 .or_else(|| map.get("reason").and_then(token))
                 .unwrap_or_else(|| default_reason(&name));
             let retry = nested.and_then(|e| e.get("retry_after_ms")).and_then(Value::as_u64);
+            let zero_effect_backpressure = reason == "account_command_backpressure";
             map.insert("name".into(), Value::String(name));
             map.insert("reason".into(), Value::String(reason.clone()));
             map.insert("reason_code".into(), Value::String(reason));
+            if zero_effect_backpressure {
+                map.insert("effects".into(), Value::String("none".into()));
+            }
             if let Some(ms) = retry {
                 map.insert("retry_after_ms".into(), Value::from(ms));
             }

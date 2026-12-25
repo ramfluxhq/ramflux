@@ -18,6 +18,21 @@ use std::sync::{
 // Preparation refreshes verified own and peer directories before sealing. Each
 // started courier item gets the same charged ceiling, independently of sync.
 const TASK_PREPARATION_TIMEOUT: Duration = Duration::from_secs(5);
+const PREPARE_ALLOWANCE: Duration = Duration::from_secs(10);
+const INTERACTIVE_ACTOR_HANDOFF_BUDGET: Duration = Duration::from_millis(1_500);
+#[cfg(test)]
+const DRAIN_TURN_BUDGET: Duration = Duration::from_millis(1_500);
+
+async fn priority_task_session_client(
+    account: &mut LocalBusAccountState,
+) -> Result<crate::bus::connection_manager::SessionClient, SdkError> {
+    let call_budget = tokio::time::Instant::now() + account.timeouts.call;
+    Ok(account
+        .session_client()
+        .await?
+        .with_class(crate::bus::connection_manager::CallClass::Priority)
+        .with_deadline(call_budget))
+}
 
 #[cfg(test)]
 pub(super) fn rotate_to_cursor<T>(rows: &mut [(String, T)], cursor: usize) {
@@ -102,39 +117,47 @@ pub(crate) async fn send(
         .account_db()?
         .client_record("conversation", &c.conversation_id)?
         .ok_or_else(|| invalid("task conversation missing"))?;
-    let mut engine = account.session_client().await?;
-    let result = Box::pin(prepare_tracked(account, &mut engine, c, &thread, Mode::Event)).await;
+    let turn_started = tokio::time::Instant::now();
+    let mut timed_out_targets = BTreeSet::new();
+    let event_body = c.event()?;
+    if !matches!(
+        event_body.event(),
+        ramflux_protocol::TaskEventBody::Start(_)
+            | ramflux_protocol::TaskEventBody::Proposal(_)
+            | ramflux_protocol::TaskEventBody::Resolve(_)
+    ) {
+        Box::pin(flush_pending_task_acks(
+            account,
+            &c.conversation_id,
+            event_body.event().task_id(),
+            &thread,
+            turn_started,
+            &mut timed_out_targets,
+        ))
+        .await?;
+    }
+    let mut engine = priority_task_session_client(account).await?;
+    let empty_delivered = BTreeSet::new();
+    let result = Box::pin(prepare_tracked_with_policy(
+        account,
+        &mut engine,
+        c,
+        &thread,
+        Mode::Event,
+        PreparePolicy {
+            already_delivered: &empty_delivered,
+            interactive_timeouts: Some(&mut timed_out_targets),
+            turn_started: Some(turn_started),
+        },
+    ))
+    .await;
     account.apply_session_metadata(engine);
     let prepared = result?;
-    let response = account.client.account_db()?.write_transaction(|| {
-        let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-        let mut authored = GatewayDirectMessage {
-            conversation_id: c.conversation_id.clone(), message_id: c.message_id.clone(),
-            envelope_id: crate::new_surface_message_id()?, source_principal_id: local.principal_id.clone(),
-            sender_id: local.device_id.clone(), recipient_device_id: Some(local.device_id.clone()),
-            recipient_principal_commitment: Some(account.client.own_account_anchor()?),
-            target_delivery_id: account.target_delivery_id.clone(), encrypted_body: Vec::new(),
-            created_at: now_unix_timestamp(), ttl: account.client.content_ttl()?,
-        };
-        let exact = prepare_task_inner(&account.client, &mut authored, &c.bytes()?)?;
-        let timeline = &authored.message_id;
-        let outcome = account.client.project_task_message(&Delivery {
-            conversation: &c.conversation_id,
-            message: timeline,
-            principal: &c.principal_id,
-            device: &c.device_id,
-            at: authored.created_at,
-        }, &c.bytes()?)?.ok_or_else(|| invalid("task projection absent"))?;
-        if !outcome.accepted && !outcome.pending {
-            return Err(crate::task_refusal::refused(outcome.reason_code.unwrap_or(crate::TaskRefusalCode::InvalidEvent),outcome.reject.unwrap_or_else(|| "task rejected".into())));
-        }
-        account.client.project_authored_message(&authored, &exact, &[])?;
-        account.client.set_task_delivery_state(&c.conversation_id,c.event()?.event().task_id(),"sending",None)?;
-        Ok(json!({"accepted":outcome.accepted,"pending":outcome.pending,"task_id":c.event()?.event().task_id(),"message_id":authored.message_id,"delivery_state":"submitted","actor_kind":crate::client::task::carrier_actor_kind(&account.client, c),"actor_kind_verified":crate::client::task::carrier_kind_verified(&account.client, c)}))
-    })?;
-    let outcome = match Box::pin(super::super::task_delivery::submit_all_tracked(
+    let response = project_local_task_send(account, c)?;
+    let outcome = match Box::pin(super::super::task_delivery::submit_interactive_tracked(
         account,
         prepared.deliveries,
+        &mut timed_out_targets,
     ))
     .await
     {
@@ -169,6 +192,202 @@ pub(crate) async fn send(
         None,
     )?;
     Ok(response)
+}
+
+fn project_local_task_send(account: &LocalBusAccountState, c: &Carrier) -> Result<Value, SdkError> {
+    account.client.account_db()?.write_transaction(|| {
+        let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let mut authored = GatewayDirectMessage {
+            conversation_id: c.conversation_id.clone(),
+            message_id: c.message_id.clone(),
+            envelope_id: crate::new_surface_message_id()?,
+            source_principal_id: local.principal_id.clone(),
+            sender_id: local.device_id.clone(),
+            recipient_device_id: Some(local.device_id.clone()),
+            recipient_principal_commitment: Some(account.client.own_account_anchor()?),
+            target_delivery_id: account.target_delivery_id.clone(),
+            encrypted_body: Vec::new(),
+            created_at: now_unix_timestamp(),
+            ttl: account.client.content_ttl()?,
+        };
+        let exact = prepare_task_inner(&account.client, &mut authored, &c.bytes()?)?;
+        let timeline = &authored.message_id;
+        let outcome = account
+            .client
+            .project_task_message(
+                &Delivery {
+                    conversation: &c.conversation_id,
+                    message: timeline,
+                    principal: &c.principal_id,
+                    device: &c.device_id,
+                    at: authored.created_at,
+                },
+                &c.bytes()?,
+            )?
+            .ok_or_else(|| invalid("task projection absent"))?;
+        if !outcome.accepted && !outcome.pending {
+            return Err(crate::task_refusal::refused(
+                outcome.reason_code.unwrap_or(crate::TaskRefusalCode::InvalidEvent),
+                outcome.reject.unwrap_or_else(|| "task rejected".into()),
+            ));
+        }
+        account.client.project_authored_message(&authored, &exact, &[])?;
+        account.client.set_task_delivery_state(
+            &c.conversation_id,
+            c.event()?.event().task_id(),
+            "sending",
+            None,
+        )?;
+        Ok(json!({
+            "accepted": outcome.accepted,
+            "pending": outcome.pending,
+            "task_id": c.event()?.event().task_id(),
+            "message_id": authored.message_id,
+            "delivery_state": "submitted",
+            "actor_kind": crate::client::task::carrier_actor_kind(&account.client, c),
+            "actor_kind_verified": crate::client::task::carrier_kind_verified(&account.client, c),
+        }))
+    })
+}
+
+async fn flush_pending_task_acks(
+    account: &mut LocalBusAccountState,
+    conversation_id: &str,
+    task_id: &str,
+    thread: &Value,
+    turn_started: tokio::time::Instant,
+    timed_out_targets: &mut BTreeSet<String>,
+) -> Result<(), SdkError> {
+    use crate::client::task::control::AckJob;
+    let rows =
+        account.client.account_db()?.task_record_page::<AckJob>("task/ack/", "task/ack/", 65)?;
+    let mut matching = Vec::new();
+    for (key, job) in rows {
+        let Ok(ack_carrier) = job.ack.original() else {
+            continue;
+        };
+        if ack_carrier.conversation_id != conversation_id {
+            continue;
+        }
+        let Ok(ev) = ack_carrier.event() else {
+            continue;
+        };
+        if ev.event().task_id() == task_id {
+            matching.push((ev.event().version(), job.created_at, key, job, ack_carrier));
+        }
+    }
+    if matching.is_empty() {
+        return Ok(());
+    }
+    matching.sort_by(|left, right| {
+        left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)).then_with(|| left.2.cmp(&right.2))
+    });
+    let peer_root = direct_target_input(account, thread).ok().map(|input| input.root);
+    for (_, _, key, mut job, ack_carrier) in matching {
+        if account.client.fit_task_ack_delivery_budget(&mut job.ack)? {
+            account.client.account_db()?.persist_actor_state(&key, &job)?;
+        }
+        let ack_hash = crate::client::task::certificate::carrier_hash(&ack_carrier)?;
+        let payload_digest =
+            crate::bus::task_courier_apply::background::payload_digest_bytes(ack_hash.as_bytes());
+        let already_delivered = crate::bus::task_courier_apply::background::load_delivered_targets(
+            account,
+            &key,
+            &payload_digest,
+        )?;
+        // Once the originating requester device already received `Control::Ack`, causal ordering
+        // ahead of subsequent `Mode::Event` updates is satisfied; leave remaining offline siblings
+        // to the off-actor background task courier instead of blocking or failing closed here.
+        if let Some(ref root) = peer_root {
+            let origin_peer_key = format!("{root}:{}", ack_carrier.device_id);
+            if already_delivered.contains(&origin_peer_key) {
+                account.signal_task_courier();
+                continue;
+            }
+        }
+        let mut engine = priority_task_session_client(account).await?;
+        let prepared = Box::pin(prepare_tracked_with_policy(
+            account,
+            &mut engine,
+            &ack_carrier,
+            thread,
+            Mode::Ack(&job.ack),
+            PreparePolicy {
+                already_delivered: &already_delivered,
+                interactive_timeouts: Some(timed_out_targets),
+                turn_started: Some(turn_started),
+            },
+        ))
+        .await;
+        account.apply_session_metadata(engine);
+        let prepared = prepared?;
+        let prior_peer_satisfied = peer_root.as_ref().is_some_and(|root| {
+            let prefix = format!("{root}:");
+            already_delivered.iter().any(|k| k.starts_with(&prefix))
+        });
+        let prior = super::super::task_delivery::PriorDelivery {
+            peer_expected_total: prepared.peer_expected,
+            peer_satisfied: prior_peer_satisfied,
+            any_satisfied: !already_delivered.is_empty(),
+        };
+        let mut cumulative = already_delivered;
+        if !prepared.deliveries.is_empty() {
+            let outcome =
+                Box::pin(super::super::task_delivery::submit_interactive_tracked_with_prior(
+                    account,
+                    prepared.deliveries,
+                    prior,
+                    timed_out_targets,
+                ))
+                .await?;
+            for (target_key, expected) in &prepared.expected_counts {
+                if *expected > 0 && outcome.delivered_counts.get(target_key) == Some(expected) {
+                    cumulative.insert(target_key.clone());
+                }
+            }
+        }
+        let all_done = prepared.expected_counts.keys().all(|k| cumulative.contains(k));
+        commit_flushed_task_ack(account, &key, &ack_hash, &payload_digest, &cumulative, all_done)?;
+    }
+    Ok(())
+}
+
+fn commit_flushed_task_ack(
+    account: &LocalBusAccountState,
+    key: &str,
+    ack_hash: &str,
+    payload_digest: &str,
+    cumulative: &BTreeSet<String>,
+    all_done: bool,
+) -> Result<(), SdkError> {
+    let now = now_unix_timestamp();
+    let d_key = crate::bus::task_courier_apply::background::delivered_key(key);
+    let db = account.client.account_db()?;
+    db.write_transaction(|| {
+        if all_done {
+            db.persist_actor_state(
+                &crate::client::task::key("ack_sent", ack_hash),
+                &json!({ "start": now }),
+            )?;
+            db.prune_task_diagnostics("task/ack_sent/", 1024)?;
+            db.delete_task_state(&d_key)?;
+            db.delete_task_state(key)?;
+        } else if !cumulative.is_empty() {
+            db.persist_actor_state(
+                &d_key,
+                &crate::bus::task_courier_apply::background::DeliveredTargets {
+                    payload_digest: payload_digest.to_owned(),
+                    targets: cumulative.clone(),
+                },
+            )?;
+            db.prune_task_diagnostics("task/courier_delivered/", 256)?;
+        }
+        Ok::<_, SdkError>(())
+    })?;
+    if !all_done {
+        account.signal_task_courier();
+    }
+    Ok(())
 }
 
 fn queue_partial_event_forward(
@@ -389,23 +608,11 @@ async fn mode_peers(
 struct PreparedDeliveries {
     deliveries: Vec<(String, SealedDelivery)>,
     expected_counts: BTreeMap<String, usize>,
+    peer_expected: usize,
 }
 
 fn target_storage_key(target: &Target) -> String {
     format!("{}:{}", target.identity.root_commitment(), target.device)
-}
-
-#[cfg(test)]
-pub(super) async fn prepare(
-    account: &LocalBusAccountState,
-    engine: &mut impl GatewaySessionAccess,
-    c: &Carrier,
-    thread: &Value,
-    mode: Mode<'_>,
-) -> Result<Vec<SealedDelivery>, SdkError> {
-    prepare_tracked(account, engine, c, thread, mode)
-        .await
-        .map(|prepared| prepared.deliveries.into_iter().map(|(_, d)| d).collect())
 }
 
 fn retain_resolve_executor(
@@ -429,18 +636,80 @@ fn retain_resolve_executor(
     Ok(())
 }
 
-async fn prepare_tracked(
+struct PreparePolicy<'a> {
+    already_delivered: &'a BTreeSet<String>,
+    interactive_timeouts: Option<&'a mut BTreeSet<String>>,
+    turn_started: Option<tokio::time::Instant>,
+}
+
+struct SealLoopState<'a> {
+    started: tokio::time::Instant,
+    overall_deadline: tokio::time::Instant,
+    total_targets: usize,
+    peer_expected: usize,
+    control: bool,
+    original_own_event: bool,
+    already_delivered: &'a BTreeSet<String>,
+    interactive_timeouts: Option<&'a mut BTreeSet<String>>,
+    deliveries: Vec<(String, SealedDelivery)>,
+    expected_counts: BTreeMap<String, usize>,
+    peer_sealed: usize,
+    own_sealed: usize,
+    saw_target_timeout: bool,
+    first_peer_error: Option<SdkError>,
+}
+
+impl SealLoopState<'_> {
+    fn defer_interactive_sibling(&self, key: &str, primary_ready: bool) -> bool {
+        let Some(ref timed_out) = self.interactive_timeouts else {
+            return false;
+        };
+        primary_ready
+            && (timed_out.contains(key)
+                || self.saw_target_timeout
+                || self.started.elapsed() >= INTERACTIVE_ACTOR_HANDOFF_BUDGET)
+    }
+
+    fn note_timeout(&mut self, key: String) {
+        self.saw_target_timeout = true;
+        if let Some(ref mut timed_out) = self.interactive_timeouts {
+            timed_out.insert(key);
+        }
+    }
+}
+
+async fn prepare_tracked_with_policy(
     account: &LocalBusAccountState,
     engine: &mut impl GatewaySessionAccess,
     c: &Carrier,
     thread: &Value,
     mode: Mode<'_>,
+    policy: PreparePolicy<'_>,
 ) -> Result<PreparedDeliveries, SdkError> {
+    let now = tokio::time::Instant::now();
+    let started = policy.turn_started.unwrap_or(now);
+    let prior_timeout = policy.interactive_timeouts.as_deref().is_some_and(|t| !t.is_empty());
+    let overall_deadline = now
+        + if policy.interactive_timeouts.is_some() {
+            Duration::from_secs(3)
+        } else {
+            PREPARE_ALLOWANCE
+        };
     let client = &account.client;
     let local = client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let mut own_targets = own_targets(account, engine.config()).await?;
+    let mut own_targets =
+        tokio::time::timeout(TASK_PREPARATION_TIMEOUT, own_targets(account, engine.config()))
+            .await
+            .map_err(|_| {
+                SdkError::InboundPending("task own manifest preparation timed out".into())
+            })??;
     require_direct(thread)?;
-    let mut peers = mode_peers(account, engine.config(), thread, c, mode).await?;
+    let mut peers = tokio::time::timeout(
+        TASK_PREPARATION_TIMEOUT,
+        mode_peers(account, engine.config(), thread, c, mode),
+    )
+    .await
+    .map_err(|_| SdkError::InboundPending("task peer manifest preparation timed out".into()))??;
     let intent = matches!(mode, Mode::Event)
         && matches!(c.event()?.event(), ramflux_protocol::TaskEventBody::Resolve(_));
     if intent {
@@ -473,57 +742,182 @@ async fn prepare_tracked(
         peers.len(),
         task_body.len(),
     )?;
-    let mut deliveries = Vec::new();
-    let mut expected_counts = BTreeMap::new();
     let peer_expected = peers.len();
-    let mut peer_sealed = 0usize;
-    let mut first_peer_error = None;
-    for target in peers {
+    let total_targets = peers.len().saturating_add(own_targets.len()).max(1);
+    let mut loop_state = SealLoopState {
+        started,
+        overall_deadline,
+        total_targets,
+        peer_expected,
+        control,
+        original_own_event,
+        already_delivered: policy.already_delivered,
+        interactive_timeouts: policy.interactive_timeouts,
+        deliveries: Vec::new(),
+        expected_counts: BTreeMap::new(),
+        peer_sealed: 0,
+        own_sealed: 0,
+        saw_target_timeout: prior_timeout,
+        first_peer_error: None,
+    };
+    seal_peer_targets(account, engine, &c.conversation_id, &task_body, peers, &mut loop_state)
+        .await;
+    if let Some(pages) = own_packet.as_deref() {
+        seal_own_targets(account, engine, &c.conversation_id, pages, own_targets, &mut loop_state)
+            .await;
+    }
+    if loop_state.peer_expected > 0
+        && loop_state.peer_sealed == 0
+        && let Some(error) = loop_state.first_peer_error
+    {
+        return Err(error);
+    }
+    Ok(PreparedDeliveries {
+        deliveries: loop_state.deliveries,
+        expected_counts: loop_state.expected_counts,
+        peer_expected: loop_state.peer_expected,
+    })
+}
+
+async fn seal_peer_targets(
+    account: &LocalBusAccountState,
+    engine: &mut impl GatewaySessionAccess,
+    conversation_id: &str,
+    task_body: &[u8],
+    peers: Vec<Target>,
+    state: &mut SealLoopState<'_>,
+) {
+    for (idx, target) in peers.into_iter().enumerate() {
         let key = target_storage_key(&target);
-        expected_counts.insert(key.clone(), 1);
-        let route = delivery_route(&target, control, original_own_event);
-        match seal(account, engine, &target, &c.conversation_id, &task_body, route).await {
-            Ok(delivery) => {
-                peer_sealed += 1;
-                deliveries.push((key, delivery));
+        state.expected_counts.insert(key.clone(), 1);
+        if state.already_delivered.contains(&key) {
+            state.peer_sealed += 1;
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        if idx > 0 && now >= state.overall_deadline {
+            state.first_peer_error.get_or_insert_with(|| {
+                SdkError::InboundPending("task fanout seal budget exhausted".into())
+            });
+            continue;
+        }
+        if state.defer_interactive_sibling(&key, state.peer_sealed > 0) {
+            tracing::debug!(
+                device = %target.device,
+                "deferring peer sibling task seal to background courier"
+            );
+            continue;
+        }
+        let route = delivery_route(&target, state.control, state.original_own_event);
+        let target_deadline = crate::bus::task_delivery::per_target_deadline(
+            now,
+            state.overall_deadline,
+            state.total_targets.saturating_sub(idx).max(1),
+        );
+        match tokio::time::timeout_at(
+            target_deadline,
+            seal(account, engine, &target, conversation_id, task_body, route),
+        )
+        .await
+        {
+            Ok(Ok(delivery)) => {
+                state.peer_sealed += 1;
+                state.deliveries.push((key, delivery));
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 tracing::debug!(
                     device = %target.device,
                     %error,
                     "task fanout skipped unreachable peer sibling target"
                 );
-                first_peer_error.get_or_insert(error);
+                state.first_peer_error.get_or_insert(error);
+            }
+            Err(_) => {
+                state.note_timeout(key);
+                let error = SdkError::InboundPending("task peer target seal timed out".into());
+                tracing::debug!(
+                    device = %target.device,
+                    "task fanout isolated slow peer target seal timeout"
+                );
+                state.first_peer_error.get_or_insert(error);
             }
         }
     }
-    for target in own_targets {
-        let pages = own_packet.as_ref().ok_or_else(|| invalid("own task pages missing"))?;
+}
+
+async fn seal_own_targets(
+    account: &LocalBusAccountState,
+    engine: &mut impl GatewaySessionAccess,
+    conversation_id: &str,
+    pages: &[Vec<u8>],
+    own_targets: Vec<Target>,
+    state: &mut SealLoopState<'_>,
+) {
+    for (own_idx, target) in own_targets.into_iter().enumerate() {
         let key = target_storage_key(&target);
         if !pages.is_empty() {
-            expected_counts.insert(key.clone(), pages.len());
+            state.expected_counts.insert(key.clone(), pages.len());
         }
-        let route = delivery_route(&target, control, original_own_event);
+        if pages.is_empty() || state.already_delivered.contains(&key) {
+            state.own_sealed += 1;
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        if (state.peer_expected > 0 || own_idx > 0) && now >= state.overall_deadline {
+            continue;
+        }
+        let primary_ready =
+            if state.peer_expected > 0 { state.peer_sealed > 0 } else { state.own_sealed > 0 };
+        if state.defer_interactive_sibling(&key, primary_ready) {
+            tracing::debug!(
+                device = %target.device,
+                "deferring own sibling task seal to background courier"
+            );
+            continue;
+        }
+        let route = delivery_route(&target, state.control, state.original_own_event);
+        let remaining =
+            state.total_targets.saturating_sub(state.peer_expected.saturating_add(own_idx)).max(1);
+        let mut target_deliveries = Vec::with_capacity(pages.len());
+        let mut target_complete = true;
         for page in pages {
-            match seal(account, engine, &target, &c.conversation_id, page, route.clone()).await {
-                Ok(delivery) => deliveries.push((key.clone(), delivery)),
-                Err(error) => {
+            let target_deadline = crate::bus::task_delivery::per_target_deadline(
+                tokio::time::Instant::now(),
+                state.overall_deadline,
+                remaining,
+            );
+            match tokio::time::timeout_at(
+                target_deadline,
+                seal(account, engine, &target, conversation_id, page, route.clone()),
+            )
+            .await
+            {
+                Ok(Ok(delivery)) => target_deliveries.push((key.clone(), delivery)),
+                Ok(Err(error)) => {
+                    target_complete = false;
                     tracing::debug!(
                         device = %target.device,
                         %error,
                         "task fanout skipped unreachable own sibling target"
                     );
+                    break;
+                }
+                Err(_) => {
+                    target_complete = false;
+                    state.note_timeout(key.clone());
+                    tracing::debug!(
+                        device = %target.device,
+                        "task fanout isolated slow own sibling target seal timeout"
+                    );
+                    break;
                 }
             }
         }
+        if target_complete {
+            state.own_sealed += 1;
+            state.deliveries.extend(target_deliveries);
+        }
     }
-    if peer_expected > 0
-        && peer_sealed == 0
-        && let Some(error) = first_peer_error
-    {
-        return Err(error);
-    }
-    Ok(PreparedDeliveries { deliveries, expected_counts })
 }
 pub(crate) fn check_preparation_budget(
     own: Option<&[Vec<u8>]>,
@@ -713,12 +1107,18 @@ async fn drain_acknowledgements(
     now: i64,
 ) -> Result<usize, SdkError> {
     use crate::client::task::control::AckJob;
+    let turn_started = tokio::time::Instant::now();
     let mut sent = 0;
     let mut jobs =
         account.client.account_db()?.task_record_page::<AckJob>("task/ack/", "task/ack/", 65)?;
     jobs.sort_by(|left, right| left.0.cmp(&right.0));
     rotate_to_cursor(&mut jobs, account.task_ack_cursor);
-    for (key, mut job) in jobs.into_iter().filter(|(_, j)| j.next_at <= now).take(2) {
+    for (idx, (key, mut job)) in
+        jobs.into_iter().filter(|(_, j)| j.next_at <= now).take(2).enumerate()
+    {
+        if idx > 0 && turn_started.elapsed() >= DRAIN_TURN_BUDGET {
+            break;
+        }
         if job.attempts >= 8 || now.saturating_sub(job.created_at) > 600 {
             account.client.account_db()?.delete_task_state(&key)?;
             continue;
@@ -745,6 +1145,9 @@ async fn drain_acknowledgements(
                 continue;
             }
         };
+        if account.client.fit_task_ack_delivery_budget(&mut job.ack)? {
+            account.client.account_db()?.persist_actor_state(&key, &job)?;
+        }
         let result = send_control(account, &c, Mode::Ack(&job.ack)).await;
         account.task_ack_cursor = account.task_ack_cursor.wrapping_add(1);
         if matches!(&result, Ok(Preparation::Ready(()))) {
@@ -786,6 +1189,7 @@ pub(crate) fn test_prepare_courier_drafts(
 #[cfg(test)]
 async fn drain_forwards(account: &mut LocalBusAccountState, now: i64) -> Result<usize, SdkError> {
     use crate::client::task::control::{EventForwardJob, ForwardJob};
+    let turn_started = tokio::time::Instant::now();
     let mut sent = 0;
     let mut keys = account.client.account_db()?.actor_state_key_page("task/forward/", 65)?;
     keys.sort();
@@ -795,6 +1199,9 @@ async fn drain_forwards(account: &mut LocalBusAccountState, now: i64) -> Result<
     }
     let mut selected = 0usize;
     for key in keys {
+        if selected > 0 && turn_started.elapsed() >= DRAIN_TURN_BUDGET {
+            break;
+        }
         if key.starts_with("task/forward/event/") {
             let d_key = crate::bus::task_courier_apply::background::delivered_key(&key);
             let Some(mut job) =
@@ -890,9 +1297,26 @@ pub(in crate::bus) async fn send_control(
     {
         return result;
     }
-    let mut engine = account.session_client().await?;
+    let mut engine = priority_task_session_client(account).await?;
+    let empty_delivered = BTreeSet::new();
+    let mut timed_out_targets = BTreeSet::new();
     let result = await_preparation(
-        Box::pin(prepare(account, &mut engine, c, &thread, mode)),
+        Box::pin(async {
+            prepare_tracked_with_policy(
+                account,
+                &mut engine,
+                c,
+                &thread,
+                mode,
+                PreparePolicy {
+                    already_delivered: &empty_delivered,
+                    interactive_timeouts: Some(&mut timed_out_targets),
+                    turn_started: None,
+                },
+            )
+            .await
+            .map(|prepared| prepared.deliveries.into_iter().map(|(_, d)| d).collect::<Vec<_>>())
+        }),
         "task confirmation preparation deferred",
     )
     .await;

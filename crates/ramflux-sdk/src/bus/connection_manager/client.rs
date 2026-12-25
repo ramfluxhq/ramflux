@@ -42,6 +42,12 @@ impl SessionClient {
         self.class = class;
         self
     }
+    /// Override the caller deadline carried on subsequent host exchanges.
+    #[must_use]
+    pub(crate) fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = deadline;
+        self
+    }
     fn call_generation<T, F>(
         &self,
         operation: F,

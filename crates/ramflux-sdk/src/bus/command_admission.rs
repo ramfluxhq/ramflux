@@ -140,7 +140,7 @@ impl CommandAdmission {
     }
 }
 
-pub(super) fn unavailable(message: &'static str) -> SdkError {
+pub(crate) fn unavailable(message: &'static str) -> SdkError {
     ramflux_transport::TransportError::Io(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         message,
@@ -149,7 +149,7 @@ pub(super) fn unavailable(message: &'static str) -> SdkError {
 }
 
 tokio::task_local! {
-    pub(super) static COMMAND_CONTEXT: Instant;
+    pub(crate) static COMMAND_CONTEXT: Instant;
     pub(super) static RETAIN_COMPLETION: ();
 }
 pub(super) fn current_deadline() -> Option<Instant> {

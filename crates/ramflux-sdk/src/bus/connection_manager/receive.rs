@@ -449,7 +449,7 @@ async fn pass(
     let _active_pass = handle.enter_receive_pass();
     let (active, _, backpressure) =
         Box::pin(catch_up(handle, work, generation, trigger, call_timeout, None)).await?;
-    let (more, _) = rescan(handle, work, generation, call_timeout, backpressure).await?;
+    let (more, _) = rescan(handle, work, generation, call_timeout, backpressure, None).await?;
     Ok(active || more)
 }
 
@@ -466,7 +466,7 @@ async fn pass_anchored(
     let _active_pass = handle.enter_receive_pass();
     let (active, paused, backpressure) =
         Box::pin(catch_up(handle, work, generation, trigger, call_timeout, progress)).await?;
-    let (more, _) = rescan(handle, work, generation, call_timeout, backpressure).await?;
+    let (more, _) = rescan(handle, work, generation, call_timeout, backpressure, progress).await?;
     if !paused {
         flush_acks(
             handle,
@@ -651,6 +651,42 @@ pub(crate) async fn test_pass_anchored(
     Box::pin(pass_anchored(handle, work, generation, trigger, call_timeout, None)).await
 }
 
+/// Test entry running `pass_anchored` under the real `until_stalled` progress watchdog.
+#[cfg(test)]
+pub(crate) async fn test_pass_anchored_until_stalled(
+    handle: &ConnectionHandle,
+    work: &crate::bus::connection_manager::WorkSender,
+    generation: u64,
+    trigger: ReceiveTrigger,
+    sync_budget: std::time::Duration,
+    call_timeout: std::time::Duration,
+) -> Result<Result<(bool, bool), SdkError>, tokio::time::error::Elapsed> {
+    let (progress, observed) = progress::Progress::start();
+    let _active_progress = handle.bind_receive_progress(progress.clone());
+    progress::until_stalled(
+        sync_budget,
+        observed,
+        Box::pin(pass_anchored(handle, work, generation, trigger, call_timeout, Some(&progress))),
+    )
+    .await
+}
+
+/// Negative-control probe confirming `until_stalled` still expires when progress does not advance.
+#[cfg(test)]
+pub(crate) async fn test_until_stalled_probe(
+    sync_budget: std::time::Duration,
+    observed: tokio::sync::watch::Receiver<tokio::time::Instant>,
+    progress: progress::Progress,
+) -> Result<(), tokio::time::error::Elapsed> {
+    progress::until_stalled(sync_budget, observed, async move {
+        progress.advanced(10, 10);
+        std::future::pending::<()>().await;
+    })
+    .await
+}
+
+const RESCAN_COMMIT_BATCH: usize = 4;
+
 /// Contact capacity can leave an unacknowledged range behind the live cursor. Redrive one
 /// bounded page with the same durable floor and per-pass root deduplication as normal receive.
 async fn rescan(
@@ -659,6 +695,7 @@ async fn rescan(
     generation: u64,
     call_timeout: std::time::Duration,
     mut backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
+    progress: Option<&progress::Progress>,
 ) -> Result<ReceiveAcked, SdkError> {
     let _work_span = crate::client::call::signal_trace::Work::start("receive_rescan", None);
     let writer = crate::bus::couriers::writer::Writer::new(work.clone(), generation);
@@ -685,20 +722,46 @@ async fn rescan(
     page.retain(|entry| entry.inbox_seq <= until);
     let last = page.iter().map(|entry| entry.inbox_seq).max();
     let mut active = false;
+    let mut highest_source_seq = cursor;
+    let mut committed_cursor = cursor;
+    let mut batch_count = 0usize;
+    let mut batch_last: Option<u64> = None;
     for entry in page {
-        let (accepted, next) = apply_entry(
+        let seq = entry.inbox_seq;
+        let (accepted, next) = apply_entry_tracked(TrackedEntryApply {
             handle,
             work,
             generation,
-            ReceiveEntry { entry, retry_key: None, replay: true, turn: None },
+            entry: ReceiveEntry { entry, retry_key: None, replay: true, turn: None },
             call_timeout,
             backpressure,
-        )
+            source_progress: progress.map(|p| (p, &mut highest_source_seq)),
+        })
         .await?;
         active |= accepted;
         backpressure = next;
+        batch_last = Some(batch_last.map_or(seq, |prev| prev.max(seq)));
+        batch_count = batch_count.saturating_add(1);
+        if batch_count >= RESCAN_COMMIT_BATCH {
+            if let Some(step_last) = batch_last {
+                backpressure = writer
+                    .apply(move |account| {
+                        backpressure.advance_scan_cursor(&account.client, step_last)?;
+                        Ok(backpressure)
+                    })
+                    .await?;
+                if let Some(p) = progress
+                    && step_last > committed_cursor
+                {
+                    p.advanced(committed_cursor, step_last);
+                    committed_cursor = step_last;
+                }
+            }
+            batch_count = 0;
+        }
+        tokio::task::yield_now().await;
     }
-    writer
+    let result = writer
         .apply(move |account| {
             backpressure.scanned(
                 &account.client,
@@ -708,7 +771,14 @@ async fn rescan(
             )?;
             Ok((active, backpressure))
         })
-        .await
+        .await?;
+    if let Some(final_last) = last
+        && let Some(p) = progress
+        && final_last > committed_cursor
+    {
+        p.advanced(committed_cursor, final_last);
+    }
+    Ok(result)
 }
 
 pub(crate) fn entry_id(entry: &crate::GatewayInboxEntry) -> (String, u64, String) {

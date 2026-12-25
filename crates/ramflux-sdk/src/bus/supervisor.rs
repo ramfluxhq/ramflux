@@ -832,16 +832,7 @@ impl Supervisor {
             return Err(self.account_unavailable(&id));
         };
         let method = request.method.clone();
-        let signing_out = method == "account.sign_out";
-        let locking = matches!(method.as_str(), "account.lock" | "account.sign_out");
-        if locking && self.index.app_lock_policy(&id)?.enabled {
-            self.close_locked_account(&id, signing_out, actor.is_open())?;
-            self.close_app_subscriptions(&id);
-            self.backup_jobs.app_lock_account(&id).await?;
-        }
-        if locking {
-            self.stop_agent_hosts_for(&id).await?;
-        }
+        let prior_lock_effects = self.prepare_locking_account(&id, &method, &actor).await?;
         let mut request = command(request, connection);
         request.attended = self.attended.borrow().values().any(|account| account == &id);
         request.nodes = Some(self.nodes.borrow().clone());
@@ -860,6 +851,16 @@ impl Supervisor {
         } else {
             actor.request(request).await
         };
+        let requested = if prior_lock_effects {
+            requested.map_err(|error| match error {
+                SdkError::AccountCommandBackpressure => {
+                    super::command_admission::unavailable("account command deadline expired")
+                }
+                other => other,
+            })
+        } else {
+            requested
+        };
         self.settle_account_route(
             AccountRoute {
                 method: &method,
@@ -871,6 +872,25 @@ impl Supervisor {
             requested,
         )
         .await
+    }
+
+    async fn prepare_locking_account(
+        &self,
+        id: &str,
+        method: &str,
+        actor: &AccountActor,
+    ) -> Result<bool, SdkError> {
+        let signing_out = method == "account.sign_out";
+        if !matches!(method, "account.lock" | "account.sign_out") {
+            return Ok(false);
+        }
+        if self.index.app_lock_policy(id)?.enabled {
+            self.close_locked_account(id, signing_out, actor.is_open())?;
+            self.close_app_subscriptions(id);
+            self.backup_jobs.app_lock_account(id).await?;
+        }
+        self.stop_agent_hosts_for(id).await?;
+        Ok(true)
     }
 
     async fn switch_account(&self, request: LocalBusFrame) -> Result<ActorResponse, SdkError> {

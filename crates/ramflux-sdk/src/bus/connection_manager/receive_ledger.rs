@@ -77,6 +77,21 @@ impl PassStats {
     }
 }
 
+fn note_fetched_page_progress(
+    page: &crate::gateway::push_resume::ResumePage,
+    highest_fetched_end: &mut u64,
+    progress: Option<&Progress>,
+) {
+    if let Some(page_end) = page.entries.iter().map(|entry| entry.entry.inbox_seq).max()
+        && page_end > *highest_fetched_end
+    {
+        if let Some(progress) = progress {
+            progress.advanced(*highest_fetched_end, page_end);
+        }
+        *highest_fetched_end = page_end;
+    }
+}
+
 pub(super) async fn catch_up_ledger(job: CatchUp<'_>) -> Result<LedgerCatchUp, SdkError> {
     let CatchUp {
         handle,
@@ -107,18 +122,12 @@ pub(super) async fn catch_up_ledger(job: CatchUp<'_>) -> Result<LedgerCatchUp, S
     if probed_high_water {
         // High-water Resume records last_seen. W1 cannot cover that page while C is
         // the clamped floor; the contact rescan pulls (floor, high-water].
-        resume_one(handle, cursor, limit, call_timeout).await?;
+        let page = resume_one(handle, cursor, limit, call_timeout).await?;
+        note_fetched_page_progress(&page, &mut highest_fetched_end, progress);
     } else {
         loop {
             let page = resume_one(handle, cursor, limit, call_timeout).await?;
-            if let Some(page_end) = page.entries.iter().map(|entry| entry.entry.inbox_seq).max()
-                && page_end > highest_fetched_end
-            {
-                if let Some(progress) = progress {
-                    progress.advanced(highest_fetched_end, page_end);
-                }
-                highest_fetched_end = page_end;
-            }
+            note_fetched_page_progress(&page, &mut highest_fetched_end, progress);
             pass.note_page(page.entries.len(), page.issued_inbox_seq);
             pages = pages.saturating_add(1);
             if catch_up_yields(pages) {

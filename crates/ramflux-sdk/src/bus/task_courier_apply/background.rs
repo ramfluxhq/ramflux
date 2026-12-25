@@ -298,7 +298,10 @@ fn build_job_drafts(
             )?;
             Ok(Some(JobDrafts { conversation, drafts, approval: true, payload_digest }))
         }
-        JobRow::Ack(job) => {
+        JobRow::Ack(mut job) => {
+            if account.client.fit_task_ack_delivery_budget(&mut job.ack)? {
+                account.client.account_db()?.persist_actor_state(item_key, &job)?;
+            }
             let carrier = job.ack.original()?;
             let payload_digest = payload_digest_bytes(
                 crate::client::task::certificate::carrier_hash(&carrier)?.as_bytes(),

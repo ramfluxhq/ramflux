@@ -229,6 +229,26 @@ impl Backpressure {
         }
         Ok(self.scan.as_ref().map(|scan| (scan.cursor, scan.until)))
     }
+    /// Persist intermediate forward progress inside an active rescan page without clearing
+    /// [`Self::scan`], so an interrupted large rescan resumes from `batch_last` on the next pass.
+    pub fn advance_scan_cursor(
+        &mut self,
+        client: &RamfluxClient,
+        batch_last: u64,
+    ) -> Result<(), SdkError> {
+        let mut changed = false;
+        if let Some(scan) = &mut self.scan
+            && batch_last > scan.cursor
+        {
+            scan.cursor = batch_last;
+            changed = true;
+        }
+        if changed {
+            self.save(client)?;
+        }
+        Ok(())
+    }
+
     pub fn scanned(
         &mut self,
         client: &RamfluxClient,
@@ -245,6 +265,41 @@ impl Backpressure {
                 self.scan = None;
                 self.next_at = now.saturating_add(60);
             }
+        }
+        self.save(client)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_due_floor(
+        client: &RamfluxClient,
+        floor: u64,
+        expires_at: i64,
+    ) -> Result<Self, SdkError> {
+        let bp = Self {
+            floor: Some(floor),
+            next_at: 0,
+            expires_at,
+            scan: None,
+            roots: BTreeMap::new(),
+            overflow: BTreeMap::new(),
+        };
+        bp.save(client)?;
+        Ok(bp)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_floor(&self) -> Option<u64> {
+        self.floor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_note_pending_seq(
+        &mut self,
+        client: &RamfluxClient,
+        seq: u64,
+    ) -> Result<(), SdkError> {
+        if let Some(scan) = &mut self.scan {
+            scan.pending = earliest(scan.pending, Some(seq));
         }
         self.save(client)
     }

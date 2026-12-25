@@ -51,10 +51,11 @@ pub(super) async fn prove_primary_retire(
     }
     actor.settle_primary_admission().await?;
     require_local_primary(&root, human, now)?;
-    let node = home_node(actor).await?;
+    let node = home_node(actor).await.map_err(super::agent_methods::post_effect_backpressure)?;
     let profile = supervisor.node_profile(&node)?;
     let device = local_device_id(&root, human, now)?;
-    let admission = actor.pairing_admission().await?;
+    let admission =
+        actor.pairing_admission().await.map_err(super::agent_methods::post_effect_backpressure)?;
     let config =
         proof_config(&root, &profile, human, &device, binding_mode(supervisor), admission).await?;
     let vault = super::custody_setup::primary_provider(&supervisor.config);
@@ -77,7 +78,7 @@ pub(super) async fn prove_agent_delete(
         open_agent_admission(supervisor, &root, human, &agent_account, vault.as_ref())?;
     let now = super::custody_setup::now()?;
     let device = local_device_id(&root, &agent_account, now)?;
-    let node = home_node(actor).await?;
+    let node = home_node(actor).await.map_err(super::agent_methods::post_effect_backpressure)?;
     let profile = supervisor.node_profile(&node)?;
     let config =
         proof_config(&root, &profile, &agent_account, &device, binding_mode(supervisor), admission)

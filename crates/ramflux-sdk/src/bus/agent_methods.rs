@@ -141,15 +141,11 @@ async fn apply(
         publish.precheck(prx.as_deref()).await?;
     }
     let purge = purge_anchor(&call);
-    if let AgentCall::Delete(mutation) = &call {
-        // The running session of the agent goes first (decision r23 F1 a).
-        supervisor.close_agent_before_delete(&account_id, mutation).await?;
-    }
-    // An unconfirmed call skips the node proof and lets the actor return `confirmation_required`.
-    if mutation_confirmed(&call) {
-        prove_node_retirement(supervisor, &actor, &account_id, &call).await?;
-    }
-    let result = call_actor_with_hosted_fallback(&actor, call, record_anchor.as_deref()).await?;
+    let prior_effects =
+        prepare_retirement_before_actor(supervisor, &actor, &account_id, &call).await?;
+    let result = call_actor_with_hosted_fallback(&actor, call, record_anchor.as_deref())
+        .await
+        .map_err(|error| if prior_effects { post_effect_backpressure(error) } else { error })?;
     // A completed local retirement/disable/delete must stop its participant even when PRX fails.
     supervisor.maintain_agent_hosts().await;
     if let Err(error) = crate::prx_owner::after_agent(
@@ -177,10 +173,41 @@ async fn apply(
             // A failed advance leaves the request where it was; the reread reports that state.
             let now = super::custody_setup::now()?;
             let _ = supervisor.advance_agent_creations(&account_id, now).await;
-            actor.agent_call(AgentCall::Get(id)).await
+            actor.agent_call(AgentCall::Get(id)).await.map_err(post_effect_backpressure)
         }
         _ => Ok(result),
     }
+}
+
+pub(super) fn post_effect_backpressure(error: SdkError) -> SdkError {
+    match error {
+        SdkError::AccountCommandBackpressure => {
+            super::command_admission::unavailable("account command deadline expired")
+        }
+        other => other,
+    }
+}
+
+async fn prepare_retirement_before_actor(
+    supervisor: &Supervisor,
+    actor: &AccountActor,
+    account_id: &str,
+    call: &AgentCall,
+) -> Result<bool, SdkError> {
+    let mut prior_effects = false;
+    if let AgentCall::Delete(mutation) = call {
+        // The running session of the agent goes first (decision r23 F1 a).
+        supervisor.close_agent_before_delete(account_id, mutation).await?;
+        prior_effects = mutation.confirmed == Some(true);
+    }
+    // An unconfirmed call skips the node proof and lets the actor return `confirmation_required`.
+    if mutation_confirmed(call) {
+        prove_node_retirement(supervisor, actor, account_id, call)
+            .await
+            .map_err(|error| if prior_effects { post_effect_backpressure(error) } else { error })?;
+        prior_effects = true;
+    }
+    Ok(prior_effects)
 }
 
 async fn call_actor_with_hosted_fallback(

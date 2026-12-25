@@ -482,6 +482,72 @@ fn shared_error_classes_keep_the_binding_numeric_contract() {
     assert_eq!(value["reason_code"], "OperationReconciliationRequired");
     assert_eq!(value["effects"], "unknown");
     assert_eq!(value["response"]["error"]["reason_code"], "OperationReconciliationRequired");
+
+    // Pre-claim queue residence backpressure (`account_command_backpressure`) never claims or
+    // executes the actor command, so C-ABI v2 MUST report `effects == "none"` both on LocalBus
+    // error responses and on direct `Shared::failed` completions.
+    let bp_request = LocalBusFrame::request(
+        "bp-1",
+        Some("alice".into()),
+        "conversation",
+        "conversation.send",
+        json!({}),
+    );
+    let bp_frame =
+        crate::bus::io::local_bus_error(&bp_request, &crate::SdkError::AccountCommandBackpressure);
+    let bp_name = bp_frame.error.as_ref().expect("test: bus error").code.clone();
+    let mut bp_completion = json!({
+        "code": error_code(&bp_name),
+        "response": serde_json::to_value(&bp_frame).expect("test: frame"),
+    });
+    super::native_error::completion(&mut bp_completion);
+    assert_eq!(bp_completion["code"], 15);
+    assert_eq!(bp_completion["reason_code"], "account_command_backpressure");
+    assert_eq!(
+        bp_completion["effects"], "none",
+        "zero-side-effect pre-claim account_command_backpressure must report effects='none'"
+    );
+
+    let shared = super::state::Shared::default();
+    let op = std::sync::Arc::new(super::state::Operation::default());
+    shared.operations.lock().expect("test: ops").insert(42, std::sync::Arc::clone(&op));
+    shared.failed(42, &crate::SdkError::AccountCommandBackpressure);
+    let direct_bytes = op
+        .state
+        .lock()
+        .expect("test: op state")
+        .result
+        .clone()
+        .expect("test: failed completion bytes");
+    let direct_json: serde_json::Value =
+        serde_json::from_slice(&direct_bytes).expect("test: valid json");
+    assert_eq!(direct_json["code"], 15);
+    assert_eq!(direct_json["effects"], "none");
+
+    // Negative control: post-claim timeouts (`unavailable("account command deadline expired")`
+    // or `NetworkingPending`) may have committed partial/full side effects and MUST preserve
+    // `effects == "unknown"` across `Shared::failed`.
+    for (op_id, post_claim_err) in [
+        (43_u64, crate::bus::command_admission::unavailable("account command deadline expired")),
+        (44_u64, crate::SdkError::NetworkingPending),
+    ] {
+        let post_op = std::sync::Arc::new(super::state::Operation::default());
+        shared.operations.lock().expect("test: ops").insert(op_id, std::sync::Arc::clone(&post_op));
+        shared.failed(op_id, &post_claim_err);
+        let post_bytes = post_op
+            .state
+            .lock()
+            .expect("test: op state")
+            .result
+            .clone()
+            .expect("test: post-claim failed bytes");
+        let post_json: serde_json::Value =
+            serde_json::from_slice(&post_bytes).expect("test: valid json");
+        assert_eq!(
+            post_json["effects"], "unknown",
+            "negative control: post-claim failure {post_claim_err} must keep effects='unknown'"
+        );
+    }
 }
 
 #[test]

@@ -57,14 +57,25 @@ impl Drop for SessionInboxOwner {
 /// The account host owns its lifetime; lock/stop closes this consumer and clears its state.
 pub struct EphemeralConsumer {
     inbox: SessionInbox,
+    adopted: bool,
+}
+
+impl EphemeralConsumer {
+    #[must_use]
+    pub(crate) fn adopt(mut self) -> Self {
+        self.adopted = true;
+        self
+    }
 }
 
 impl Drop for EphemeralConsumer {
     fn drop(&mut self) {
         let mut state = self.inbox.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending.clear();
-        state.bytes = 0;
-        state.receiver.disconnect();
+        if self.adopted {
+            state.pending.clear();
+            state.bytes = 0;
+            state.receiver.disconnect();
+        }
         state.taken = false;
     }
 }
@@ -103,7 +114,7 @@ impl SessionInbox {
             return None;
         }
         state.taken = true;
-        Some(EphemeralConsumer { inbox: self.clone() })
+        Some(EphemeralConsumer { inbox: self.clone(), adopted: false })
     }
 
     pub(crate) fn push(&self, bytes: &[u8], expires_at_ms: u64) {
@@ -196,6 +207,7 @@ impl EphemeralConsumer {
         &mut self,
         mut resolve: impl FnMut(&Envelope) -> Option<EphemeralSource>,
     ) -> Option<(Vec<u8>, u64)> {
+        self.adopted = true;
         loop {
             let changed = self.inbox.changed.notified();
             {
