@@ -912,9 +912,29 @@ pub(crate) async fn dispatch_message_receive_request(
             serde_json::json!({"entries":fresh}),
         )
     });
+    if let Some(acc) = state.accounts.get_mut(account_id) {
+        super::task_approval::apply_pending_inbound_decisions(acc);
+    }
+    if super::agent_approval::has_pending_predecisions(state, account_id) {
+        let live_or_inline = state
+            .accounts
+            .get(account_id)
+            .is_some_and(|acc| acc.engine.is_some() || acc.live_session_client().is_ok());
+        if live_or_inline {
+            if let Err(error) = super::agent_approval::settle_preapproved(state, account_id).await {
+                tracing::debug!(
+                    account_id = %account_id,
+                    %error,
+                    "predecided bridge settlement deferred"
+                );
+            }
+        } else if let Some(acc) = state.accounts.get(account_id) {
+            acc.signal_task_courier();
+        }
+    }
     let response_body = serde_json::json!({
         "durable_reader": "message.read",
-        "snapshot_sequence": account.client.account_db()?.journal_bounds()?.head_seq,
+        "snapshot_sequence": local_bus_account(state, account_id)?.client.account_db()?.journal_bounds()?.head_seq,
     });
     Ok(LocalBusDispatchResult { response_body, event, owner_copy: None })
 }

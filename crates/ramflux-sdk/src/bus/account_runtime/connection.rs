@@ -418,11 +418,21 @@ impl AccountRuntime {
         if matches!(&work, AccountWork::Courier(_)) {
             tokio::spawn(async {}).await.map_err(|_| SdkError::NetworkingPending)?;
         }
+        let was_receive_settle =
+            matches!(&work, AccountWork::ApplyPage { .. } | AccountWork::SettleRetained { .. });
+        let should_settle_predecisions =
+            was_receive_settle || matches!(&work, AccountWork::Courier(_));
         let result = self.apply_connection_work_inner(work).await;
         if let Some(account) = self.state.accounts.get(&self.id) {
             super::super::media::reconcile(account);
         }
         let publish_networking = result?;
+        if was_receive_settle && let Some(account) = self.state.accounts.get_mut(&self.id) {
+            super::super::dispatch::task_approval::apply_pending_inbound_decisions(account);
+        }
+        if should_settle_predecisions {
+            self.settle_predecided_after_receive().await;
+        }
         // A courier or send flight that refused with `FreshHeadRequired` waits for a wake; a head
         // that became current in this step (refresh, receive, another courier) is that wake.
         if let Some(account) = self.state.accounts.get(&self.id)
@@ -453,6 +463,34 @@ impl AccountRuntime {
             self.publish_yielding(&request).await?;
         }
         Ok(())
+    }
+
+    async fn settle_predecided_after_receive(&mut self) {
+        if !super::super::dispatch::agent_approval::has_pending_predecisions(&self.state, &self.id)
+        {
+            return;
+        }
+        if self
+            .state
+            .accounts
+            .get(&self.id)
+            .is_some_and(|account| account.live_session_client().is_ok())
+        {
+            if let Err(error) = super::super::dispatch::agent_approval::settle_preapproved(
+                &mut self.state,
+                &self.id,
+            )
+            .await
+            {
+                tracing::debug!(
+                    account_id = %self.id,
+                    %error,
+                    "predecided bridge settlement after receive deferred"
+                );
+            }
+        } else if let Some(account) = self.state.accounts.get(&self.id) {
+            account.signal_task_courier();
+        }
     }
 
     /// Test seam: forwards one `SettleRetained` input into the real receive-turn arm.

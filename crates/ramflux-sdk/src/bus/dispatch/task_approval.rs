@@ -158,6 +158,18 @@ pub(in crate::bus) fn prepare_queue(account: &mut LocalBusAccountState) {
     }
 }
 
+pub(in crate::bus) fn apply_pending_inbound_decisions(account: &mut LocalBusAccountState) {
+    let has_inbound = account
+        .client
+        .account_db()
+        .ok()
+        .and_then(|db| db.actor_state_key_page("task/approval_decision_in/", 1).ok())
+        .is_some_and(|keys| !keys.is_empty());
+    if has_inbound && let Err(error) = apply_decisions(account) {
+        tracing::warn!(%error, "task approval inbound decision apply deferred");
+    }
+}
+
 #[cfg(test)]
 async fn drive_queued_at(account: &mut LocalBusAccountState, now: i64) -> Result<usize, SdkError> {
     let mut rows = account.client.account_db()?.task_record_page::<Value>(

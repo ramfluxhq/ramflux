@@ -118,6 +118,11 @@ fn charge(account: &LocalBusAccountState, item: &Item, reason: Failure) -> Resul
                 job.next_at = next_at;
                 db.persist_actor_state(&item.key, job)?;
             }
+            JobRow::EventForward(job) => {
+                job.attempts = attempts;
+                job.next_at = next_at;
+                db.persist_actor_state(&item.key, job)?;
+            }
         }
         diagnose(db, item, reason, attempts, now)?;
         Ok::<_, SdkError>(())

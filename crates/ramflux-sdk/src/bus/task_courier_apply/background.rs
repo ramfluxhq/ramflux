@@ -143,9 +143,9 @@ async fn pass(
         .await
 }
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
-pub(super) struct DeliveredTargets {
-    pub(super) payload_digest: String,
-    pub(super) targets: BTreeSet<String>,
+pub(in crate::bus) struct DeliveredTargets {
+    pub(in crate::bus) payload_digest: String,
+    pub(in crate::bus) targets: BTreeSet<String>,
 }
 
 pub(in crate::bus) fn delivered_key(item_key: &str) -> String {
@@ -155,7 +155,7 @@ pub(in crate::bus) fn delivered_key(item_key: &str) -> String {
     )
 }
 
-pub(super) fn payload_digest_bytes(bytes: &[u8]) -> String {
+pub(in crate::bus) fn payload_digest_bytes(bytes: &[u8]) -> String {
     ramflux_protocol::hash_base64url("ramflux.task.courier.payload.v1", bytes)
 }
 
@@ -163,7 +163,7 @@ fn target_key(target: &crate::bus::dispatch::task_transport::Target) -> String {
     format!("{}:{}", target.identity.root_commitment(), target.device)
 }
 
-pub(super) fn load_delivered_targets(
+pub(in crate::bus) fn load_delivered_targets(
     account: &LocalBusAccountState,
     item_key: &str,
     payload_digest: &str,
@@ -343,6 +343,27 @@ fn build_job_drafts(
             )?;
             Ok(Some(JobDrafts {
                 conversation: job.conversation_id,
+                drafts,
+                approval: false,
+                payload_digest,
+            }))
+        }
+        JobRow::EventForward(job) => {
+            let carrier = job.original()?;
+            let payload_digest = payload_digest_bytes(&carrier.bytes()?);
+            let thread = account
+                .client
+                .account_db()?
+                .client_record("conversation", &carrier.conversation_id)?
+                .ok_or_else(|| SdkError::InboundRejected("task conversation missing".into()))?;
+            let drafts = task_transport::prepared::controls(
+                account,
+                &carrier,
+                &thread,
+                task_transport::Mode::Event,
+            )?;
+            Ok(Some(JobDrafts {
+                conversation: carrier.conversation_id,
                 drafts,
                 approval: false,
                 payload_digest,
@@ -591,11 +612,29 @@ fn complete(account: &LocalBusAccountState, plan: &Plan) -> Result<(), SdkError>
                 Ok::<_, SdkError>(())
             })
         }
-        JobRow::Forward(_) => {
+        JobRow::Forward(_) | JobRow::EventForward(_) => {
             db.delete_task_state(&plan.item.key)?;
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+pub(in crate::bus) fn test_prepare_item_drafts(
+    account: &mut LocalBusAccountState,
+    key: &str,
+    now: i64,
+    manifests: Vec<crate::prekey::SdkDeviceManifestResponse>,
+) -> Result<Option<Vec<Draft>>, SdkError> {
+    let Some(item) = queue::item(account, key, now)? else {
+        return Ok(None);
+    };
+    let plan = prepare(
+        account,
+        item,
+        Preparation::Ready { manifests, fetched_after: std::time::Instant::now() },
+    )?;
+    Ok(plan.map(|p| p.drafts))
 }
 
 fn rotate_drafts_by_key<T>(

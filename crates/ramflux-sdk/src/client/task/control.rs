@@ -275,6 +275,21 @@ pub(crate) struct ForwardJob {
     pub next_at: i64,
     pub created_at: i64,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EventForwardJob {
+    pub carrier_base64: String,
+    pub attempts: u32,
+    pub next_at: i64,
+    pub created_at: i64,
+}
+impl EventForwardJob {
+    pub(crate) fn original(&self) -> Result<Carrier, SdkError> {
+        let bytes = ramflux_protocol::decode_base64url(&self.carrier_base64)
+            .map_err(|_| invalid("invalid task event forward carrier"))?;
+        Carrier::decode(&bytes)?.ok_or_else(|| invalid("task event forward carrier missing"))
+    }
+}
 impl RamfluxClient {
     pub(super) fn queue_task_owned_forward(
         &self,

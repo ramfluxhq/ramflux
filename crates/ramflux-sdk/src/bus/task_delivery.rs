@@ -5,6 +5,9 @@
 use crate::gateway::access::ClassifiedSubmit;
 use crate::prelude::*;
 pub(super) const SUBMIT_ALLOWANCE: Duration = Duration::from_secs(15);
+const PER_TARGET_SUBMIT_CAP: Duration = Duration::from_secs(3);
+const PER_TARGET_SUBMIT_FLOOR: Duration = Duration::from_millis(750);
+
 pub(super) struct Destination {
     pub route: LocalBusFederationRoute,
 
@@ -16,34 +19,103 @@ pub(super) struct Delivery {
     pub federation: Option<Destination>,
     pub own: bool,
 }
+pub(super) struct TrackedSubmitOutcome {
+    #[cfg(test)]
+    pub submitted: usize,
+    pub delivered_counts: BTreeMap<String, usize>,
+}
+
+enum AttemptFailure {
+    TargetTimeout(SdkError),
+    Other(SdkError),
+}
+
+fn per_target_deadline(
+    now: tokio::time::Instant,
+    overall_deadline: tokio::time::Instant,
+    remaining_targets: usize,
+) -> tokio::time::Instant {
+    if remaining_targets <= 1 {
+        return overall_deadline;
+    }
+    let remaining_budget = overall_deadline.saturating_duration_since(now);
+    let divisor = u32::try_from(remaining_targets).unwrap_or(u32::MAX).max(1);
+    let fair_share = remaining_budget / divisor;
+    let slice =
+        fair_share.clamp(PER_TARGET_SUBMIT_FLOOR, PER_TARGET_SUBMIT_CAP).min(remaining_budget);
+    now + slice
+}
+
+#[cfg(test)]
 pub(super) async fn submit_all(
     account: &mut LocalBusAccountState,
     deliveries: Vec<Delivery>,
 ) -> Result<usize, SdkError> {
     submit_until(account, deliveries, tokio::time::Instant::now() + SUBMIT_ALLOWANCE).await
 }
+pub(super) async fn submit_all_tracked(
+    account: &mut LocalBusAccountState,
+    deliveries: Vec<(String, Delivery)>,
+) -> Result<TrackedSubmitOutcome, SdkError> {
+    submit_tracked_until(account, deliveries, tokio::time::Instant::now() + SUBMIT_ALLOWANCE).await
+}
+#[cfg(test)]
 pub(super) async fn submit_until(
     account: &mut LocalBusAccountState,
     deliveries: Vec<Delivery>,
     deadline: tokio::time::Instant,
 ) -> Result<usize, SdkError> {
+    let tracked = deliveries.into_iter().map(|delivery| (String::new(), delivery)).collect();
+    submit_tracked_until(account, tracked, deadline).await.map(|outcome| outcome.submitted)
+}
+pub(super) async fn submit_tracked_until(
+    account: &mut LocalBusAccountState,
+    deliveries: Vec<(String, Delivery)>,
+    deadline: tokio::time::Instant,
+) -> Result<TrackedSubmitOutcome, SdkError> {
     if deliveries.is_empty() {
-        return Ok(0);
+        return Ok(TrackedSubmitOutcome {
+            #[cfg(test)]
+            submitted: 0,
+            delivered_counts: BTreeMap::new(),
+        });
     }
-    let peer_expected = deliveries.iter().filter(|delivery| !delivery.own).count();
+    let total = deliveries.len();
+    let peer_expected = deliveries.iter().filter(|(_, delivery)| !delivery.own).count();
     let mut submitted = 0usize;
     let mut peer_submitted = 0usize;
+    let mut delivered_counts = BTreeMap::new();
     let mut first_error = None;
     let mut first_peer_error = None;
-    for delivery in deliveries {
-        match submit(account, &delivery, deadline).await {
+    for (idx, (target_key, delivery)) in deliveries.into_iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        if idx > 0 && now >= deadline {
+            let error = timeout_error(delivery.federation.is_some());
+            record_target_error(delivery.own, error, &mut first_error, &mut first_peer_error);
+            break;
+        }
+        let target_deadline = per_target_deadline(now, deadline, total.saturating_sub(idx));
+        match submit(account, &delivery, target_deadline).await {
             Ok(()) => {
                 submitted += 1;
                 if !delivery.own {
                     peer_submitted += 1;
                 }
+                if !target_key.is_empty() {
+                    let entry = delivered_counts.entry(target_key).or_insert(0usize);
+                    *entry = entry.saturating_add(1);
+                }
             }
-            Err(error) => {
+            Err(AttemptFailure::TargetTimeout(error)) => {
+                tracing::debug!(
+                    target_delivery_id = %delivery.envelope.target_delivery_id,
+                    own = delivery.own,
+                    %error,
+                    "task delivery target timed out; continuing remaining targets"
+                );
+                record_target_error(delivery.own, error, &mut first_error, &mut first_peer_error);
+            }
+            Err(AttemptFailure::Other(error)) => {
                 if is_gateway_or_session_stop(&error, delivery.federation.is_some()) {
                     return Err(error);
                 }
@@ -53,11 +125,7 @@ pub(super) async fn submit_until(
                     %error,
                     "task delivery skipped unreachable target endpoint"
                 );
-                if delivery.own {
-                    first_error.get_or_insert(error);
-                } else {
-                    first_peer_error.get_or_insert(error);
-                }
+                record_target_error(delivery.own, error, &mut first_error, &mut first_peer_error);
             }
         }
     }
@@ -65,7 +133,32 @@ pub(super) async fn submit_until(
     if failed && let Some(error) = first_peer_error.or(first_error) {
         return Err(error);
     }
-    Ok(submitted)
+    Ok(TrackedSubmitOutcome {
+        #[cfg(test)]
+        submitted,
+        delivered_counts,
+    })
+}
+
+fn timeout_error(federated: bool) -> SdkError {
+    if federated {
+        SdkError::TaskDeliveryTimeout
+    } else {
+        SdkError::InboundPending("task delivery tick budget exhausted".into())
+    }
+}
+
+fn record_target_error(
+    own: bool,
+    error: SdkError,
+    first_error: &mut Option<SdkError>,
+    first_peer_error: &mut Option<SdkError>,
+) {
+    if own {
+        first_error.get_or_insert(error);
+    } else {
+        first_peer_error.get_or_insert(error);
+    }
 }
 
 fn is_gateway_or_session_stop(error: &SdkError, federated: bool) -> bool {
@@ -81,24 +174,23 @@ async fn submit(
     account: &mut LocalBusAccountState,
     delivery: &Delivery,
     deadline: tokio::time::Instant,
-) -> Result<(), SdkError> {
-    let mut engine =
-        if let Ok(result) = tokio::time::timeout_at(deadline, account.session_client()).await {
-            result?
-        } else {
-            account.checkpoint_gateway_resume_from(&account.gateway_config)?;
-            if let Some(handle) = &account.connection {
-                handle.request_retirement(
-                    handle.generation(),
-                    super::connection_manager::DisconnectReason::CallTimeout,
-                );
-            }
-            return Err(if delivery.federation.is_some() {
-                SdkError::TaskDeliveryTimeout
-            } else {
-                SdkError::InboundPending("task delivery tick budget exhausted".into())
-            });
-        };
+) -> Result<(), AttemptFailure> {
+    let mut engine = if let Ok(result) =
+        tokio::time::timeout_at(deadline, account.session_client()).await
+    {
+        result.map_err(AttemptFailure::Other)?
+    } else {
+        account
+            .checkpoint_gateway_resume_from(&account.gateway_config)
+            .map_err(AttemptFailure::Other)?;
+        if let Some(handle) = &account.connection {
+            handle.request_retirement(
+                handle.generation(),
+                super::connection_manager::DisconnectReason::CallTimeout,
+            );
+        }
+        return Err(AttemptFailure::TargetTimeout(timeout_error(delivery.federation.is_some())));
+    };
     let result = if let Some(destination) = &delivery.federation {
         match federated_envelope(&engine.config, delivery, destination) {
             Ok(envelope) => {
@@ -117,17 +209,17 @@ async fn submit(
                 .await
                 {
                     Ok(Ok(Ok(_))) => Ok(()),
-                    Ok(Ok(Err(refusal))) => {
-                        Err(SdkError::GatewaySessionRejected(refusal.reason().to_owned()))
-                    }
-                    Ok(Err(error)) => Err(error),
+                    Ok(Ok(Err(refusal))) => Err(AttemptFailure::Other(
+                        SdkError::GatewaySessionRejected(refusal.reason().to_owned()),
+                    )),
+                    Ok(Err(error)) => Err(AttemptFailure::Other(error)),
                     Err(_) => {
-                        account.retire_session(&engine)?;
-                        Err(SdkError::TaskDeliveryTimeout)
+                        account.retire_session(&engine).map_err(AttemptFailure::Other)?;
+                        return Err(AttemptFailure::TargetTimeout(SdkError::TaskDeliveryTimeout));
                     }
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => Err(AttemptFailure::Other(error)),
         }
     } else if let Ok(result) = tokio::time::timeout_at(
         deadline,
@@ -140,12 +232,16 @@ async fn submit(
         // (`failed / task_transport_error`). Nothing here resubmits.
         match result {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(refusal)) => Err(SdkError::GatewaySessionRejected(refusal.reason().to_owned())),
-            Err(error) => Err(error),
+            Ok(Err(refusal)) => Err(AttemptFailure::Other(SdkError::GatewaySessionRejected(
+                refusal.reason().to_owned(),
+            ))),
+            Err(error) => Err(AttemptFailure::Other(error)),
         }
     } else {
-        account.retire_session(&engine)?;
-        return Err(SdkError::InboundPending("task delivery tick budget exhausted".into()));
+        account.retire_session(&engine).map_err(AttemptFailure::Other)?;
+        return Err(AttemptFailure::TargetTimeout(SdkError::InboundPending(
+            "task delivery tick budget exhausted".into(),
+        )));
     };
     account.apply_session_metadata(engine);
     result
@@ -588,6 +684,204 @@ mod tests {
         .await?;
         assert_eq!(partial_peer_ok, 1);
         account.connection.as_ref().ok_or("test: returned connection")?.stop().await;
+        Ok(())
+    }
+
+    struct SelectiveStallGateway {
+        responses: std::collections::VecDeque<Option<GatewayServerFrame>>,
+        stall_targets: std::collections::BTreeSet<String>,
+        refuse_targets: std::collections::BTreeSet<String>,
+    }
+
+    impl GatewaySessionFrameSink for SelectiveStallGateway {
+        fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> FrameFuture<'a, ()> {
+            Box::pin(async move {
+                let parsed: GatewayClientFrame = serde_json::from_slice(frame)
+                    .map_err(|error| TransportError::Quic(error.to_string()))?;
+                let reply = match parsed {
+                    GatewayClientFrame::Heartbeat { now } => {
+                        Some(GatewayServerFrame::Heartbeat { now })
+                    }
+                    GatewayClientFrame::Submit { submit } => {
+                        if self.stall_targets.contains(&submit.envelope.target_delivery_id) {
+                            None
+                        } else if self.refuse_targets.contains(&submit.envelope.target_delivery_id)
+                        {
+                            Some(GatewayServerFrame::Nack { reason: "target_offline".into() })
+                        } else {
+                            Some(GatewayServerFrame::Deliver {
+                                entry: GatewayInboxEntry {
+                                    forwarded: false,
+                                    inbox_seq: 1,
+                                    target_delivery_id: submit.envelope.target_delivery_id.clone(),
+                                    envelope: submit.envelope,
+                                },
+                            })
+                        }
+                    }
+                    other => {
+                        return Err(TransportError::Quic(format!(
+                            "unexpected frame in SelectiveStallGateway: {other:?}"
+                        )));
+                    }
+                };
+                self.responses.push_back(reply);
+                Ok(())
+            })
+        }
+
+        fn finish(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    impl GatewaySessionFrameSource for SelectiveStallGateway {
+        fn recv_idle_frame(&mut self) -> ramflux_transport::GatewaySessionFrameFuture<'_, Vec<u8>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn recv_frame(&mut self) -> FrameFuture<'_, Vec<u8>> {
+            let next = self.responses.pop_front();
+            Box::pin(async move {
+                match next {
+                    Some(Some(frame)) => serde_json::to_vec(&frame)
+                        .map_err(|error| TransportError::Quic(error.to_string())),
+                    Some(None) => std::future::pending().await,
+                    None => Err(TransportError::Quic("empty response".into())),
+                }
+            })
+        }
+    }
+
+    struct ReconnectingStallConnector {
+        stall_targets: std::collections::BTreeSet<String>,
+        refuse_targets: std::collections::BTreeSet<String>,
+    }
+
+    impl super::super::connection_manager::SessionConnector for ReconnectingStallConnector {
+        fn connect(
+            &self,
+            config: GatewaySessionConfig,
+            _: tokio::time::Instant,
+        ) -> super::super::connection_manager::SessionFuture<'_, GatewaySessionEngine> {
+            let stall_targets = self.stall_targets.clone();
+            let refuse_targets = self.refuse_targets.clone();
+            Box::pin(async move {
+                Ok(GatewaySessionEngine::with_test_transport(
+                    config,
+                    Box::new(SelectiveStallGateway {
+                        responses: std::collections::VecDeque::new(),
+                        stall_targets,
+                        refuse_targets,
+                    }),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_offline_target_timeout_does_not_starve_subsequent_online_peer_while_all_stalled_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut account = Box::pin(crate::client::native_test_support::Fixture::with_principal(
+            "per-target-timeout-isolation",
+            "device-sender",
+            "sender",
+        ))
+        .await?
+        .into_bus();
+        let mut stall_targets = std::collections::BTreeSet::new();
+        stall_targets.insert("peer-stalled-1".to_owned());
+        let mut refuse_targets = std::collections::BTreeSet::new();
+        refuse_targets.insert("peer-nack-2".to_owned());
+        account.test_connector = Some(Arc::new(ReconnectingStallConnector {
+            stall_targets: stall_targets.clone(),
+            refuse_targets: refuse_targets.clone(),
+        }));
+        account.install_test_session(GatewaySessionEngine::with_test_transport(
+            account.gateway_config.clone(),
+            Box::new(SelectiveStallGateway {
+                responses: std::collections::VecDeque::new(),
+                stall_targets: stall_targets.clone(),
+                refuse_targets: refuse_targets.clone(),
+            }),
+        ));
+
+        // Positive proof: first offline peer stalls until per-target slice timeout (<= 3s),
+        // second offline peer Nacks, third online peer still receives the envelope inside the
+        // 15s SUBMIT_ALLOWANCE without early loop abort!
+        let started = tokio::time::Instant::now();
+        let outcome = submit_tracked_until(
+            &mut account,
+            vec![
+                (
+                    "root-peer:00_offline_1".to_owned(),
+                    Delivery {
+                        envelope: synthetic_envelope("stalled-1", "peer-stalled-1")?,
+                        federation: None,
+                        own: false,
+                    },
+                ),
+                (
+                    "root-peer:00_offline_2".to_owned(),
+                    Delivery {
+                        envelope: synthetic_envelope("nack-2", "peer-nack-2")?,
+                        federation: None,
+                        own: false,
+                    },
+                ),
+                (
+                    "root-peer:a_online_8".to_owned(),
+                    Delivery {
+                        envelope: synthetic_envelope("online-8", "peer-online-8")?,
+                        federation: None,
+                        own: false,
+                    },
+                ),
+            ],
+            started + SUBMIT_ALLOWANCE,
+        )
+        .await?;
+        assert_eq!(outcome.submitted, 1);
+        assert_eq!(outcome.delivered_counts.get("root-peer:a_online_8"), Some(&1));
+        assert!(!outcome.delivered_counts.contains_key("root-peer:00_offline_1"));
+        assert!(!outcome.delivered_counts.contains_key("root-peer:00_offline_2"));
+        assert!(
+            started.elapsed() <= Duration::from_secs(4),
+            "single stalled target must be capped to <= 3s slice rather than consuming 15s budget"
+        );
+
+        // Negative control: when ALL peer targets stall/fail (even if an own sibling succeeds),
+        // submit_tracked_until MUST fail closed!
+        let all_peers_stalled = submit_tracked_until(
+            &mut account,
+            vec![
+                (
+                    "root-own:sibling".to_owned(),
+                    Delivery {
+                        envelope: synthetic_envelope("own-ok", "own-online")?,
+                        federation: None,
+                        own: true,
+                    },
+                ),
+                (
+                    "root-peer:00_offline_1".to_owned(),
+                    Delivery {
+                        envelope: synthetic_envelope("stalled-only", "peer-stalled-1")?,
+                        federation: None,
+                        own: false,
+                    },
+                ),
+            ],
+            tokio::time::Instant::now() + Duration::from_secs(4),
+        )
+        .await;
+        assert!(
+            all_peers_stalled.is_err(),
+            "negative control: zero delivered peers must fail closed even when own sibling succeeds"
+        );
+        if let Some(conn) = account.connection.as_ref() {
+            conn.stop().await;
+        }
         Ok(())
     }
 }

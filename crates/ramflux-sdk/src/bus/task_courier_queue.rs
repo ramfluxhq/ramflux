@@ -6,7 +6,7 @@
 use super::task_courier::{Failure, Item, ManifestRequest, ManifestSource};
 use crate::client::task::{
     approval::Job,
-    control::{AckJob, ForwardJob},
+    control::{AckJob, EventForwardJob, ForwardJob},
 };
 use crate::prelude::*;
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ pub(super) enum JobRow {
     Approval(Box<Job>),
     Ack(Box<AckJob>),
     Forward(ForwardJob),
+    EventForward(Box<EventForwardJob>),
 }
 
 impl JobRow {
@@ -23,6 +24,7 @@ impl JobRow {
             Self::Approval(job) => job.attempts,
             Self::Ack(job) => job.attempts,
             Self::Forward(job) => job.attempts,
+            Self::EventForward(job) => job.attempts,
         }
     }
 
@@ -33,6 +35,7 @@ impl JobRow {
             }
             Self::Ack(job) => job.next_at <= now,
             Self::Forward(job) => job.next_at <= now,
+            Self::EventForward(job) => job.next_at <= now,
         }
     }
 }
@@ -57,6 +60,8 @@ pub(super) fn load(
     );
     let decoded = if key.starts_with("task/ack/") {
         serde_json::from_value(row).map(|job| JobRow::Ack(Box::new(job)))
+    } else if key.starts_with("task/forward/event/") {
+        serde_json::from_value(row).map(|job| JobRow::EventForward(Box::new(job)))
     } else if key.starts_with("task/forward/") {
         serde_json::from_value(row).map(JobRow::Forward)
     } else {
@@ -168,10 +173,13 @@ pub(super) fn item(
     let expired = match &job {
         JobRow::Ack(job) => job.attempts >= 8 || now.saturating_sub(job.created_at) > 600,
         JobRow::Forward(job) => job.attempts >= 8 || now.saturating_sub(job.created_at) > 600,
+        JobRow::EventForward(job) => job.attempts >= 8 || now.saturating_sub(job.created_at) > 600,
         JobRow::Approval(_) => false,
     };
     if expired {
-        account.client.account_db()?.delete_task_state(key)?;
+        let db = account.client.account_db()?;
+        db.delete_task_state(&super::task_courier_apply::background::delivered_key(key))?;
+        db.delete_task_state(key)?;
         return Ok(None);
     }
     if !job.eligible(now) {
@@ -188,6 +196,14 @@ pub(super) fn item(
             }
         }
         JobRow::Forward(job) => job.conversation_id.clone(),
+        JobRow::EventForward(job) => {
+            if let Ok(carrier) = job.original() {
+                carrier.conversation_id
+            } else {
+                quarantine(account, key, Failure::UndecodableCarrier)?;
+                return Ok(None);
+            }
+        }
     };
     let requests = requests_for(account, &conversation, matches!(job, JobRow::Forward(_)));
     let (requests, failure) = match requests {

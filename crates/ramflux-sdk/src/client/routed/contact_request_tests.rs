@@ -742,6 +742,8 @@ mod followups;
 mod inline_grant_resolve;
 #[path = "multidevice_lifecycle_tests.rs"]
 mod multidevice_lifecycle;
+#[path = "rfcore225_multidevice_closeout_tests.rs"]
+mod rfcore225_multidevice_closeout;
 #[path = "contact_request_safety_tests.rs"]
 mod safety;
 

@@ -103,9 +103,9 @@ pub(crate) async fn send(
         .client_record("conversation", &c.conversation_id)?
         .ok_or_else(|| invalid("task conversation missing"))?;
     let mut engine = account.session_client().await?;
-    let result = Box::pin(prepare(account, &mut engine, c, &thread, Mode::Event)).await;
+    let result = Box::pin(prepare_tracked(account, &mut engine, c, &thread, Mode::Event)).await;
     account.apply_session_metadata(engine);
-    let deliveries = result?;
+    let prepared = result?;
     let response = account.client.account_db()?.write_transaction(|| {
         let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
         let mut authored = GatewayDirectMessage {
@@ -132,15 +132,35 @@ pub(crate) async fn send(
         account.client.set_task_delivery_state(&c.conversation_id,c.event()?.event().task_id(),"sending",None)?;
         Ok(json!({"accepted":outcome.accepted,"pending":outcome.pending,"task_id":c.event()?.event().task_id(),"message_id":authored.message_id,"delivery_state":"submitted","actor_kind":crate::client::task::carrier_actor_kind(&account.client, c),"actor_kind_verified":crate::client::task::carrier_kind_verified(&account.client, c)}))
     })?;
-    if let Err(error) = Box::pin(super::super::task_delivery::submit_all(account, deliveries)).await
+    let outcome = match Box::pin(super::super::task_delivery::submit_all_tracked(
+        account,
+        prepared.deliveries,
+    ))
+    .await
     {
-        account.client.set_task_delivery_state(
-            &c.conversation_id,
-            c.event()?.event().task_id(),
-            "failed",
-            Some("task_transport_error"),
-        )?;
-        return Err(error);
+        Ok(outcome) => outcome,
+        Err(error) => {
+            account.client.set_task_delivery_state(
+                &c.conversation_id,
+                c.event()?.event().task_id(),
+                "failed",
+                Some("task_transport_error"),
+            )?;
+            return Err(error);
+        }
+    };
+    let fully_delivered: BTreeSet<String> = prepared
+        .expected_counts
+        .iter()
+        .filter(|(key, expected)| {
+            **expected > 0 && outcome.delivered_counts.get(*key) == Some(*expected)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if !matches!(c.event()?.event(), ramflux_protocol::TaskEventBody::Resolve(_))
+        && fully_delivered.len() < prepared.expected_counts.len()
+    {
+        queue_partial_event_forward(account, c, &fully_delivered)?;
     }
     account.client.set_task_delivery_state(
         &c.conversation_id,
@@ -150,11 +170,201 @@ pub(crate) async fn send(
     )?;
     Ok(response)
 }
+
+fn queue_partial_event_forward(
+    account: &LocalBusAccountState,
+    carrier: &Carrier,
+    delivered_targets: &BTreeSet<String>,
+) -> Result<(), SdkError> {
+    let db = account.client.account_db()?;
+    let hash = crate::client::task::certificate::carrier_hash(carrier)?;
+    let item_key = format!("task/forward/event/{hash}");
+    let bytes = carrier.bytes()?;
+    let payload_digest = crate::bus::task_courier_apply::background::payload_digest_bytes(&bytes);
+    if !db.actor_state_exists(&item_key)? {
+        let (count, used_bytes) = db.task_state_usage("task/forward/")?;
+        let add_bytes = u64::try_from(bytes.len().saturating_mul(2)).unwrap_or(u64::MAX);
+        if count >= 64 || used_bytes.saturating_add(add_bytes) > 8 * 1024 * 1024 {
+            tracing::debug!(
+                conversation_id = %carrier.conversation_id,
+                "task partial-delivery forward skipped: forward queue at capacity"
+            );
+            return Ok(());
+        }
+    }
+    let mut cumulative = crate::bus::task_courier_apply::background::load_delivered_targets(
+        account,
+        &item_key,
+        &payload_digest,
+    )?;
+    cumulative.extend(delivered_targets.iter().cloned());
+    let job = crate::client::task::control::EventForwardJob {
+        carrier_base64: ramflux_protocol::encode_base64url(&bytes),
+        attempts: 0,
+        next_at: 0,
+        created_at: now_unix_timestamp(),
+    };
+    db.write_transaction(|| {
+        db.persist_actor_state(
+            &crate::bus::task_courier_apply::background::delivered_key(&item_key),
+            &crate::bus::task_courier_apply::background::DeliveredTargets {
+                payload_digest,
+                targets: cumulative,
+            },
+        )?;
+        db.prune_task_diagnostics("task/courier_delivered/", 256)?;
+        db.persist_actor_state(&item_key, &job)?;
+        Ok::<_, SdkError>(())
+    })?;
+    account.signal_task_courier();
+    Ok(())
+}
 #[derive(Clone, Copy)]
 pub(crate) enum Mode<'a> {
     Event,
     Ack(&'a crate::client::task::control::Ack),
     Own,
+}
+
+fn push_preferred_device(preferred: &mut Vec<String>, candidate: &str, local_device: Option<&str>) {
+    if candidate.is_empty() || Some(candidate) == local_device {
+        return;
+    }
+    if !preferred.iter().any(|existing| existing == candidate) {
+        preferred.push(candidate.to_owned());
+    }
+}
+
+fn collect_history_peer_devices(
+    client: &RamfluxClient,
+    conversation_id: &str,
+    task_id: &str,
+    local_principal: Option<&str>,
+    local_device: Option<&str>,
+    preferred: &mut Vec<String>,
+) {
+    let Ok(history) = client.task_history(conversation_id, task_id) else {
+        return;
+    };
+    for accepted in history.events.iter().rev() {
+        if Some(accepted.carrier.principal_id.as_str()) == local_principal {
+            continue;
+        }
+        if accepted.carrier.event().is_ok_and(|ev| {
+            matches!(
+                ev.event(),
+                ramflux_protocol::TaskEventBody::Accept(_)
+                    | ramflux_protocol::TaskEventBody::Resolve(_)
+                    | ramflux_protocol::TaskEventBody::Start(_)
+            )
+        }) {
+            push_preferred_device(preferred, &accepted.carrier.device_id, local_device);
+        }
+    }
+    for accepted in history.events.iter().rev() {
+        if Some(accepted.carrier.principal_id.as_str()) != local_principal {
+            push_preferred_device(preferred, &accepted.carrier.device_id, local_device);
+        }
+    }
+    if let Some(ref cp) = history.checkpoint {
+        for (device, _, _) in cp.openings.values() {
+            push_preferred_device(preferred, device, local_device);
+        }
+    }
+}
+
+pub(in crate::bus) fn prioritize_active_event_peers(
+    client: &RamfluxClient,
+    carrier: &Carrier,
+    peers: &mut [Target],
+) {
+    if peers.len() <= 1 {
+        return;
+    }
+    let local_principal = client.device_branch.as_ref().map(|d| d.principal_id.as_str());
+    let local_device = client.device_branch.as_ref().map(|d| d.device_id.as_str());
+    let conversation_id = carrier.conversation_id.as_str();
+    let mut preferred = Vec::new();
+    if let Ok(event) = carrier.event() {
+        collect_history_peer_devices(
+            client,
+            conversation_id,
+            event.event().task_id(),
+            local_principal,
+            local_device,
+            &mut preferred,
+        );
+    }
+    if let Ok(db) = client.account_db()
+        && let Ok(mut identities) = db.generated_message_identities(conversation_id)
+    {
+        identities.sort_by(|(left_id, left_seq), (right_id, right_seq)| {
+            right_seq.cmp(left_seq).then_with(|| right_id.hlc.cmp(&left_id.hlc))
+        });
+        for (identity, _) in &identities {
+            if let Some(author) = identity.author.as_ref()
+                && peers.iter().any(|peer| {
+                    peer.device == author.device_id
+                        && peer.identity.root_commitment() == author.account_anchor
+                })
+            {
+                push_preferred_device(&mut preferred, &author.device_id, local_device);
+                if preferred.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    if preferred.is_empty()
+        && let Ok(list) = client.task_list(conversation_id, None, "", 4)
+    {
+        for row in list.get("tasks").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(tid) = row.get("task_id").and_then(Value::as_str) {
+                collect_history_peer_devices(
+                    client,
+                    conversation_id,
+                    tid,
+                    local_principal,
+                    local_device,
+                    &mut preferred,
+                );
+            }
+        }
+    }
+    if preferred.is_empty()
+        && let Ok(db) = client.account_db()
+        && let Ok(proj) = db.conversation_projection(conversation_id, None)
+    {
+        if let Some(last_id) = proj.last_message_id.as_deref()
+            && let Some(origin) = client.message_origin(conversation_id, last_id).ok().flatten()
+            && origin.get("direction").and_then(Value::as_str) != Some("outgoing")
+            && let Some(dev) = origin.get("sender_device_id").and_then(Value::as_str)
+        {
+            push_preferred_device(&mut preferred, dev, local_device);
+        }
+        if preferred.is_empty()
+            && proj.message_count <= 64
+            && let Ok(messages) = client.direct_messages(conversation_id)
+        {
+            for msg in messages.iter().rev().filter(|m| !m.is_own && !m.deleted).take(16) {
+                if let Some(origin) =
+                    client.message_origin(conversation_id, &msg.message_id).ok().flatten()
+                    && origin.get("direction").and_then(Value::as_str) != Some("outgoing")
+                    && let Some(dev) = origin.get("sender_device_id").and_then(Value::as_str)
+                {
+                    push_preferred_device(&mut preferred, dev, local_device);
+                }
+                if peers.iter().any(|peer| peer.device == msg.sender_id) {
+                    push_preferred_device(&mut preferred, &msg.sender_id, local_device);
+                }
+            }
+        }
+    }
+    if !preferred.is_empty() {
+        peers.sort_by_key(|target| {
+            preferred.iter().position(|dev| dev == &target.device).unwrap_or(usize::MAX)
+        });
+    }
 }
 
 async fn mode_peers(
@@ -168,12 +378,24 @@ async fn mode_peers(
         return Ok(Vec::new());
     }
     let mut peers = task_direct_targets(account, config, thread).await?;
-    if matches!(mode, Mode::Ack(_)) {
-        peers.sort_by_key(|target| target.device != c.device_id);
+    match mode {
+        Mode::Ack(_) => peers.sort_by_key(|target| target.device != c.device_id),
+        Mode::Event => prioritize_active_event_peers(&account.client, c, &mut peers),
+        Mode::Own => {}
     }
     Ok(peers)
 }
 
+struct PreparedDeliveries {
+    deliveries: Vec<(String, SealedDelivery)>,
+    expected_counts: BTreeMap<String, usize>,
+}
+
+fn target_storage_key(target: &Target) -> String {
+    format!("{}:{}", target.identity.root_commitment(), target.device)
+}
+
+#[cfg(test)]
 pub(super) async fn prepare(
     account: &LocalBusAccountState,
     engine: &mut impl GatewaySessionAccess,
@@ -181,6 +403,39 @@ pub(super) async fn prepare(
     thread: &Value,
     mode: Mode<'_>,
 ) -> Result<Vec<SealedDelivery>, SdkError> {
+    prepare_tracked(account, engine, c, thread, mode)
+        .await
+        .map(|prepared| prepared.deliveries.into_iter().map(|(_, d)| d).collect())
+}
+
+fn retain_resolve_executor(
+    client: &RamfluxClient,
+    local_device: &str,
+    c: &Carrier,
+    peers: &mut Vec<Target>,
+) -> Result<(), SdkError> {
+    let state = client.task_history(&c.conversation_id, c.event()?.event().task_id())?.state()?;
+    let task = state.task().ok_or_else(|| invalid("task not found"))?;
+    let ramflux_protocol::TaskEventBody::Resolve(resolution) = c.event()?.event().clone() else {
+        return Err(invalid("task resolve expected"));
+    };
+    let (executor, _) = client
+        .task_history(&c.conversation_id, &task.task_id)?
+        .intervention_source(&resolution.step_id, &resolution.target)?;
+    peers.retain(|target| target.device == executor);
+    if peers.is_empty() && executor != local_device {
+        return Err(invalid("task executor has no active delivery route"));
+    }
+    Ok(())
+}
+
+async fn prepare_tracked(
+    account: &LocalBusAccountState,
+    engine: &mut impl GatewaySessionAccess,
+    c: &Carrier,
+    thread: &Value,
+    mode: Mode<'_>,
+) -> Result<PreparedDeliveries, SdkError> {
     let client = &account.client;
     let local = client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
     let mut own_targets = own_targets(account, engine.config()).await?;
@@ -203,20 +458,7 @@ pub(super) async fn prepare(
     };
     let control = intent || matches!(mode, Mode::Ack(_));
     if control && intent {
-        let state =
-            client.task_history(&c.conversation_id, c.event()?.event().task_id())?.state()?;
-        let task = state.task().ok_or_else(|| invalid("task not found"))?;
-        let ramflux_protocol::TaskEventBody::Resolve(resolution) = c.event()?.event().clone()
-        else {
-            return Err(invalid("task resolve expected"));
-        };
-        let (executor, _) = client
-            .task_history(&c.conversation_id, &task.task_id)?
-            .intervention_source(&resolution.step_id, &resolution.target)?;
-        peers.retain(|target| target.device == executor);
-        if peers.is_empty() && executor != local.device_id {
-            return Err(invalid("task executor has no active delivery route"));
-        }
+        retain_resolve_executor(client, &local.device_id, c, &mut peers)?;
     }
     let (own_packet, original_own_event) = if own_targets.is_empty() {
         (None, false)
@@ -232,30 +474,18 @@ pub(super) async fn prepare(
         task_body.len(),
     )?;
     let mut deliveries = Vec::new();
+    let mut expected_counts = BTreeMap::new();
     let peer_expected = peers.len();
     let mut peer_sealed = 0usize;
     let mut first_peer_error = None;
-    for target in own_targets {
-        let route = delivery_route(&target, control, original_own_event);
-        for page in own_packet.as_ref().ok_or_else(|| invalid("own task pages missing"))? {
-            match seal(account, engine, &target, &c.conversation_id, page, route.clone()).await {
-                Ok(delivery) => deliveries.push(delivery),
-                Err(error) => {
-                    tracing::debug!(
-                        device = %target.device,
-                        %error,
-                        "task fanout skipped unreachable own sibling target"
-                    );
-                }
-            }
-        }
-    }
     for target in peers {
+        let key = target_storage_key(&target);
+        expected_counts.insert(key.clone(), 1);
         let route = delivery_route(&target, control, original_own_event);
         match seal(account, engine, &target, &c.conversation_id, &task_body, route).await {
             Ok(delivery) => {
                 peer_sealed += 1;
-                deliveries.push(delivery);
+                deliveries.push((key, delivery));
             }
             Err(error) => {
                 tracing::debug!(
@@ -267,13 +497,33 @@ pub(super) async fn prepare(
             }
         }
     }
+    for target in own_targets {
+        let pages = own_packet.as_ref().ok_or_else(|| invalid("own task pages missing"))?;
+        let key = target_storage_key(&target);
+        if !pages.is_empty() {
+            expected_counts.insert(key.clone(), pages.len());
+        }
+        let route = delivery_route(&target, control, original_own_event);
+        for page in pages {
+            match seal(account, engine, &target, &c.conversation_id, page, route.clone()).await {
+                Ok(delivery) => deliveries.push((key.clone(), delivery)),
+                Err(error) => {
+                    tracing::debug!(
+                        device = %target.device,
+                        %error,
+                        "task fanout skipped unreachable own sibling target"
+                    );
+                }
+            }
+        }
+    }
     if peer_expected > 0
         && peer_sealed == 0
         && let Some(error) = first_peer_error
     {
         return Err(error);
     }
-    Ok(deliveries)
+    Ok(PreparedDeliveries { deliveries, expected_counts })
 }
 pub(crate) fn check_preparation_budget(
     own: Option<&[Vec<u8>]>,
@@ -517,26 +767,65 @@ async fn drain_acknowledgements(
 }
 
 #[cfg(test)]
+pub(crate) fn test_delivered_key(item_key: &str) -> String {
+    crate::bus::task_courier_apply::background::delivered_key(item_key)
+}
+
+#[cfg(test)]
+pub(crate) fn test_prepare_courier_drafts(
+    account: &mut LocalBusAccountState,
+    key: &str,
+    now: i64,
+    manifests: Vec<SdkDeviceManifestResponse>,
+) -> Result<Option<Vec<prepared::Draft>>, SdkError> {
+    crate::bus::task_courier_apply::background::test_prepare_item_drafts(
+        account, key, now, manifests,
+    )
+}
+
+#[cfg(test)]
 async fn drain_forwards(account: &mut LocalBusAccountState, now: i64) -> Result<usize, SdkError> {
-    use crate::client::task::control::ForwardJob;
+    use crate::client::task::control::{EventForwardJob, ForwardJob};
     let mut sent = 0;
-    let mut jobs = account.client.account_db()?.task_record_page::<ForwardJob>(
-        "task/forward/",
-        "task/forward/",
-        65,
-    )?;
-    jobs.sort_by(|left, right| left.0.cmp(&right.0));
-    rotate_to_cursor(&mut jobs, account.task_forward_cursor);
-    for (key, mut job) in jobs.into_iter().filter(|(_, j)| j.next_at <= now).take(2) {
-        if job.attempts >= 8 || now.saturating_sub(job.created_at) > 600 {
-            account.client.account_db()?.delete_task_state(&key)?;
-            continue;
-        }
-        let history = account.client.task_history(&job.conversation_id, &job.task_id)?;
-        if let Some(last) = history.events.last() {
-            let result = send_control(account, &last.carrier, Mode::Own).await;
+    let mut keys = account.client.account_db()?.actor_state_key_page("task/forward/", 65)?;
+    keys.sort();
+    if !keys.is_empty() {
+        let offset = account.task_forward_cursor % keys.len();
+        keys.rotate_left(offset);
+    }
+    let mut selected = 0usize;
+    for key in keys {
+        if key.starts_with("task/forward/event/") {
+            let d_key = crate::bus::task_courier_apply::background::delivered_key(&key);
+            let Some(mut job) =
+                account.client.account_db()?.load_actor_state::<EventForwardJob>(&key)?
+            else {
+                continue;
+            };
+            if job.next_at > now {
+                continue;
+            }
+            selected += 1;
+            if job.attempts >= 8 || now.saturating_sub(job.created_at) > 600 {
+                account.client.account_db()?.delete_task_state(&d_key)?;
+                account.client.account_db()?.delete_task_state(&key)?;
+                if selected >= 2 {
+                    break;
+                }
+                continue;
+            }
+            let Ok(carrier) = job.original() else {
+                account.client.account_db()?.delete_task_state(&d_key)?;
+                account.client.account_db()?.delete_task_state(&key)?;
+                if selected >= 2 {
+                    break;
+                }
+                continue;
+            };
+            let result = send_control(account, &carrier, Mode::Event).await;
             account.task_forward_cursor = account.task_forward_cursor.wrapping_add(1);
             if matches!(&result, Ok(Preparation::Ready(()))) {
+                account.client.account_db()?.delete_task_state(&d_key)?;
                 account.client.account_db()?.delete_task_state(&key)?;
                 sent += 1;
             } else if !matches!(&result, Ok(Preparation::Deferred)) {
@@ -545,9 +834,42 @@ async fn drain_forwards(account: &mut LocalBusAccountState, now: i64) -> Result<
                 account.client.account_db()?.persist_actor_state(&key, &job)?;
             }
         } else {
-            account.client.account_db()?.delete_task_state(&key)?;
+            let Some(mut job) =
+                account.client.account_db()?.load_actor_state::<ForwardJob>(&key)?
+            else {
+                continue;
+            };
+            if job.next_at > now {
+                continue;
+            }
+            selected += 1;
+            if job.attempts >= 8 || now.saturating_sub(job.created_at) > 600 {
+                account.client.account_db()?.delete_task_state(&key)?;
+                if selected >= 2 {
+                    break;
+                }
+                continue;
+            }
+            let history = account.client.task_history(&job.conversation_id, &job.task_id)?;
+            if let Some(last) = history.events.last() {
+                let result = send_control(account, &last.carrier, Mode::Own).await;
+                account.task_forward_cursor = account.task_forward_cursor.wrapping_add(1);
+                if matches!(&result, Ok(Preparation::Ready(()))) {
+                    account.client.account_db()?.delete_task_state(&key)?;
+                    sent += 1;
+                } else if !matches!(&result, Ok(Preparation::Deferred)) {
+                    job.attempts += 1;
+                    job.next_at = now.saturating_add(2_i64.pow(job.attempts.min(6)));
+                    account.client.account_db()?.persist_actor_state(&key, &job)?;
+                }
+            } else {
+                account.client.account_db()?.delete_task_state(&key)?;
+            }
         }
         tokio::task::yield_now().await;
+        if selected >= 2 {
+            break;
+        }
     }
     Ok(sent)
 }
