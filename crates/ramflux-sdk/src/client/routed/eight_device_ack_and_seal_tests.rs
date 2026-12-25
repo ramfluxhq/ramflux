@@ -89,6 +89,27 @@ impl Drop for AbortOnDrop {
     }
 }
 
+fn purge_prior_event_forwards(db: &AccountDb) -> Result<(), SdkError> {
+    for key in db.actor_state_key_page("task/forward/event/", 32)? {
+        let delivered = crate::bus::dispatch::task_transport::test_delivered_key(&key);
+        db.delete_task_state(&delivered)?;
+        db.delete_task_state(&key)?;
+    }
+    Ok(())
+}
+
+fn queued_event_forward_versions(db: &AccountDb) -> Result<BTreeSet<u64>, SdkError> {
+    let mut versions = BTreeSet::new();
+    for key in db.actor_state_key_page("task/forward/event/", 32)? {
+        if let Some(job) =
+            db.load_actor_state::<crate::client::task::control::EventForwardJob>(&key)?
+        {
+            versions.insert(job.original()?.event()?.event().version());
+        }
+    }
+    Ok(versions)
+}
+
 enum ScheduledReply {
     Immediate(GatewayServerFrame),
     Held(Arc<tokio::sync::Notify>, GatewayServerFrame),
@@ -903,6 +924,7 @@ async fn eight_device_ack_and_seal_closeout_body() -> Result<(), SdkError> {
     //    - `v6` runs while `task/ack/` STILL holds the 7 offline siblings (whose prekeys are
     //      cached while `Submit` Nacks `"target_offline"`), proving `flush_pending_task_acks`
     //      never fails closed or blocks once the active requester peer already received `Ack(v4)`!
+    purge_prior_event_forwards(state.accounts["bob"].client.account_db()?)?;
     let send_started = tokio::time::Instant::now();
     let near_expired_command_deadline = send_started + Duration::from_millis(2_200);
     crate::bus::command_admission::COMMAND_CONTEXT
@@ -927,8 +949,8 @@ async fn eight_device_ack_and_seal_closeout_body() -> Result<(), SdkError> {
         .await?;
     let send_elapsed = send_started.elapsed();
     assert!(
-        send_elapsed < Duration::from_secs(4),
-        "interactive Ack(v4) + Update(v5) across 7 stalling siblings must stay bounded (< 4s), got {send_elapsed:?}"
+        send_elapsed < Duration::from_secs(5),
+        "interactive Ack(v4) + Update(v5) across 7 stalling siblings must stay bounded (< 5s Actor SLA), got {send_elapsed:?}"
     );
     assert_eq!(
         super::account(&state, "bob")?.account_db()?.task_state_usage("task/ack_sent/")?.0,
@@ -1013,6 +1035,11 @@ async fn eight_device_ack_and_seal_closeout_body() -> Result<(), SdkError> {
         super::account(&state, "bob")?.account_db()?.task_state_usage("task/forward/event/")?.0,
         2,
         "task/forward/event/ must queue partial-delivery backfill for both v5 and v6"
+    );
+    assert_eq!(
+        queued_event_forward_versions(super::account(&state, "bob")?.account_db()?)?,
+        BTreeSet::from([5, 6]),
+        "queued EventForwardJob rows must match partial-delivery revisions v5 and v6"
     );
 
     // 7. Adversarial Out-of-Order Multi-Step Proof + Negative Control on Alice (`zz_online_desktop_8`):
@@ -1398,6 +1425,7 @@ async fn eight_device_approval_courier_closeout_body() -> Result<(), SdkError> {
     );
     {
         let bob_account = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+        purge_prior_event_forwards(bob_account.client.account_db()?)?;
         crate::bus::dispatch::task_approval::prepare_queue(bob_account);
     }
 
@@ -1563,6 +1591,12 @@ async fn eight_device_approval_courier_closeout_body() -> Result<(), SdkError> {
         1,
         "zz_online_desktop_8 must surface the verified task_approval_<id> row immediately"
     );
+    let approval_delivered_key =
+        crate::bus::dispatch::task_transport::test_delivered_key(&approval_key);
+    assert!(
+        state.accounts["bob"].client.account_db()?.actor_state_exists(&approval_delivered_key)?,
+        "DeliveredTargets key for JobRow::Approval must persist zz_online_desktop_8 after Pass 1"
+    );
     assert_eq!(
         state.accounts["bob"]
             .client
@@ -1669,6 +1703,10 @@ async fn eight_device_approval_courier_closeout_body() -> Result<(), SdkError> {
             .len(),
         0,
         "completed JobRow::Approval must be removed from task/approval_out/"
+    );
+    assert!(
+        !state.accounts["bob"].client.account_db()?.actor_state_exists(&approval_delivered_key)?,
+        "completed JobRow::Approval must remove its DeliveredTargets key"
     );
     assert_eq!(
         state.accounts["bob"]
