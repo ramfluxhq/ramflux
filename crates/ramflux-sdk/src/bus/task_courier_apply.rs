@@ -51,6 +51,27 @@ pub(in crate::bus) fn conflict_terminal(
             let now = now_unix_timestamp();
             let db = account.client.account_db()?;
             db.write_transaction(|| {
+                match account
+                    .client
+                    .task_approval_receipt(&job.packet.id()?)?
+                    .map(|receipt| receipt.delivery_state)
+                {
+                    Some(DeliveryState::Applied) => {
+                        db.delete_task_state(&background::delivered_key(&item.key))?;
+                        db.delete_task_state(&item.key)?;
+                        return Ok(());
+                    }
+                    Some(DeliveryState::Submitted) => {
+                        db.delete_task_state(&background::delivered_key(&item.key))?;
+                        account.client.retire_task_approval(
+                            &job.packet,
+                            DeliveryState::Submitted,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 job.attempts = 8;
                 db.persist_actor_state(&item.key, &**job)?;
                 db.delete_task_state(&background::delivered_key(&item.key))?;

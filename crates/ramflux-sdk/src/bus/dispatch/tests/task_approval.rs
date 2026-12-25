@@ -214,5 +214,128 @@ fn open_task(
     Ok(())
 }
 
+fn stage_remote_shell_decision(
+    agent: &mut LocalBusAccountState,
+    human: &LocalBusAccountState,
+) -> Result<(String, Job), Box<dyn std::error::Error>> {
+    let arguments = json!({"command":"echo partial-submitted"});
+    let hash = ramflux_protocol::hash_base64url(
+        ramflux_protocol::domain::MCP_GRANT,
+        &ramflux_protocol::canonical_json_bytes(&arguments)?,
+    );
+    agent.mcp_pending_approvals.insert(
+        "approval".into(),
+        LocalMcpApprovalRecord {
+            approval_id: "approval".into(),
+            server_id: "shell".into(),
+            tool_name: "run".into(),
+            capability: McpCapability::RunShell,
+            risk_level: RiskLevel::High,
+            tool_scope: None,
+            confirmation_mode: "remote_app".into(),
+            expires_at: now_unix_timestamp() + 300,
+            status: "pending".into(),
+            details: json!({
+                "requested_grant_id": "grant",
+                "arguments": arguments,
+                "arguments_hash": hash,
+                "single_use": true,
+                "full_delegation": false
+            }),
+        },
+    );
+    persist_pending_approval(agent)?;
+    queue_requests(agent)?;
+    let jobs = agent.client.account_db()?.task_record_page::<Job>(
+        "task/approval_out/",
+        "task/approval_out/",
+        10,
+    )?;
+    let (_, req_job) = jobs.first().ok_or("missing request job")?;
+    human.client.accept_task_approval(&req_job.packet)?;
+    let rows = list(human)?;
+    let scoped = rows.first().and_then(|r| r["approval_id"].as_str()).ok_or("approval_id")?;
+    human.client.decide_task_approval(scoped, true)?;
+    let decisions = human.client.account_db()?.task_record_page::<Job>(
+        "task/approval_decision_out/",
+        "task/approval_decision_out/",
+        10,
+    )?;
+    Ok(decisions.first().cloned().ok_or("missing decision job")?)
+}
+
+#[test]
+fn record_delivery_false_preserves_submitted_receipt_across_offline_sibling_retries_and_retires_at_exhaustion()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::client::task::approval_retention::{DeliveryReason, DeliveryState};
+
+    let root = runtime_tests::root("task-approval-partial-submitted");
+    let mut agent = native_account(root.child("agent"), "agent")?;
+    let human = native_account(root.child("human"), "human")?;
+    open_task(&human, &agent)?;
+    let (storage, decision_job) = stage_remote_shell_decision(&mut agent, &human)?;
+    let raw_id = decision_job.packet.id()?;
+    let now = now_unix_timestamp();
+
+    // Negative control: while peer has NOT yet received the decision (`Pending`), failed
+    // courier passes record `Pending(TransportUnavailable)` and then `Failed(RetryExhausted)` at 8.
+    let mut unsubmitted = decision_job.clone();
+    record_delivery(&human, &storage, &mut unsubmitted, false, now)?;
+    let pending_receipt =
+        human.client.task_approval_receipt(&raw_id)?.ok_or("pending receipt missing")?;
+    assert_eq!(pending_receipt.delivery_state, DeliveryState::Pending);
+    assert_eq!(pending_receipt.reason_code, Some(DeliveryReason::TransportUnavailable));
+    unsubmitted.attempts = 7;
+    record_delivery(&human, &storage, &mut unsubmitted, false, now)?;
+    let exhausted_receipt =
+        human.client.task_approval_receipt(&raw_id)?.ok_or("exhausted receipt missing")?;
+    assert_eq!(exhausted_receipt.delivery_state, DeliveryState::Failed);
+    assert_eq!(exhausted_receipt.reason_code, Some(DeliveryReason::RetryExhausted));
+
+    // Positive proof: once `record_partial_delivery` marks the decision `Submitted` (online
+    // peer delivered while offline own siblings defer), subsequent `record_delivery(..., false)`
+    // passes across attempts 1..=8 NEVER regress `Submitted` back to `Pending` or `Failed`,
+    // and attempt 8 retires `approval_decision_out` cleanly.
+    human.client.account_db()?.persist_actor_state(&storage, &decision_job)?;
+    let submitted_receipt = human.client.record_task_approval_delivery(
+        &decision_job.packet,
+        DeliveryState::Submitted,
+        None,
+    )?;
+    let submitted_rev = submitted_receipt.revision;
+    let mut partial = decision_job;
+    for expected_attempt in 1..=8_u32 {
+        record_delivery(&human, &storage, &mut partial, false, now)?;
+        assert_eq!(partial.attempts, expected_attempt);
+        let current =
+            human.client.task_approval_receipt(&raw_id)?.ok_or("submitted receipt lost")?;
+        assert_eq!(
+            current.delivery_state,
+            DeliveryState::Submitted,
+            "attempt {expected_attempt} regressed Submitted receipt"
+        );
+        assert_eq!(current.reason_code, None);
+        assert_eq!(
+            current.revision, submitted_rev,
+            "attempt {expected_attempt} emitted spurious receipt revision bump"
+        );
+        if expected_attempt < 8 {
+            assert!(
+                human.client.account_db()?.actor_state_exists(&storage)?,
+                "own-sibling retry row must remain queued before attempt 8"
+            );
+        } else {
+            assert!(
+                !human.client.account_db()?.actor_state_exists(&storage)?,
+                "attempt 8 must retire approval_decision_out cleanly once peer was already Submitted"
+            );
+        }
+    }
+
+    drop(agent);
+    drop(human);
+    Ok(())
+}
+
 #[path = "task_approval_r5.rs"]
 mod r5;

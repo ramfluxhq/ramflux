@@ -66,18 +66,18 @@ async fn prepare(
         .ok_or_else(|| invalid("task approval conversation missing"))?;
     super::task_transport::require_direct(&thread)?;
     diagnostic(account, "own_targets begin");
-    let mut targets = own_targets(account, engine.config()).await?;
+    let own = own_targets(account, engine.config()).await?;
     diagnostic(account, "own_targets complete");
     diagnostic(account, "peer_targets begin");
     let candidates =
         super::task_transport::task_direct_targets(account, engine.config(), &thread).await?;
     diagnostic(account, "peer_targets complete");
-    let peers = endpoint_targets(client, candidates, recipient)?;
+    let mut targets = endpoint_targets(client, candidates, recipient)?;
     let local = client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    if peers.is_empty() && recipient != local.principal_id {
+    if targets.is_empty() && recipient != local.principal_id {
         return Err(invalid("task approval endpoint has no active route"));
     }
-    targets.extend(peers);
+    targets.extend(own);
     if body.len().saturating_add(4096).saturating_mul(targets.len()).saturating_mul(32)
         > 32 * 1024 * 1024
     {
@@ -131,7 +131,7 @@ fn endpoint_targets(
     Ok(result)
 }
 
-pub(in crate::bus) fn prepared_drafts(
+pub(crate) fn prepared_drafts(
     account: &LocalBusAccountState,
     conversation: &str,
     recipient: &str,
@@ -144,13 +144,14 @@ pub(in crate::bus) fn prepared_drafts(
         .account_db()?
         .client_record("conversation", conversation)?
         .ok_or_else(|| invalid("task approval conversation missing"))?;
-    let mut targets = prepared::own_targets(account)?;
-    let peers = endpoint_targets(&account.client, prepared::peers(account, &thread)?, recipient)?;
+    let own = prepared::own_targets(account)?;
+    let mut targets =
+        endpoint_targets(&account.client, prepared::peers(account, &thread)?, recipient)?;
     let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    if peers.is_empty() && recipient != local.principal_id {
+    if targets.is_empty() && recipient != local.principal_id {
         return Err(invalid("task approval endpoint has no active route"));
     }
-    targets.extend(peers);
+    targets.extend(own);
     if body.len().saturating_add(4096).saturating_mul(targets.len()).saturating_mul(32)
         > 32 * 1024 * 1024
     {

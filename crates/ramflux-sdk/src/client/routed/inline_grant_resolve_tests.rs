@@ -349,7 +349,83 @@ async fn inline_grant_approve_and_deny_body() -> Result<(), SdkError> {
         "pre-Ack idempotent task.resolve must not stage a duplicate second local_pending row"
     );
 
-    // 4. Deliver signed decision + auto-dispatched task.resolve to bob (agent) -> bob moves to
+    // 4. Verify `task_approval_transport::prepared_drafts` on alice's REAL queued
+    // `TaskApprovalDecision` Job places peer `bob` (`own == false`) at `drafts[0]`
+    // strictly ahead of alice's 2 offline own siblings, while still failing closed
+    // when the target recipient has no active peer route!
+    {
+        let alice_manifest = directory
+            .records
+            .lock()
+            .map_err(|_| invalid("directory lock"))?
+            .iter()
+            .find(|record| record.principal_id == "alice")
+            .cloned()
+            .ok_or_else(|| invalid("alice manifest"))?;
+        let bob_manifest = directory
+            .records
+            .lock()
+            .map_err(|_| invalid("directory lock"))?
+            .iter()
+            .find(|record| record.principal_id == "bob")
+            .cloned()
+            .ok_or_else(|| invalid("bob manifest"))?;
+        let alice_account = state.accounts.get_mut("alice").ok_or_else(|| invalid("alice"))?;
+        let decision_jobs = alice_account
+            .client
+            .account_db()?
+            .task_record_page::<crate::client::task::approval::Job>(
+                "task/approval_decision_out/",
+                "task/approval_decision_out/",
+                10,
+            )?;
+        let (_, decision_job) =
+            decision_jobs.first().ok_or_else(|| invalid("missing queued decision Job"))?;
+        let decision_bytes = decision_job.packet.bytes()?;
+        alice_account
+            .task_prepared_manifests
+            .insert(alice_manifest.principal_commitment.clone(), alice_manifest);
+        alice_account
+            .task_prepared_manifests
+            .insert(bob_manifest.principal_commitment.clone(), bob_manifest);
+        alice_account.task_prepared_only = true;
+        let approval_drafts_res = crate::bus::dispatch::task_approval_transport::prepared_drafts(
+            alice_account,
+            &dm,
+            decision_job.packet.recipient(),
+            &decision_bytes,
+        );
+        let missing_route_res = crate::bus::dispatch::task_approval_transport::prepared_drafts(
+            alice_account,
+            &dm,
+            "missing-peer-principal",
+            &decision_bytes,
+        );
+        alice_account.task_prepared_manifests.clear();
+        alice_account.task_prepared_only = false;
+        let approval_drafts = approval_drafts_res?;
+        assert_eq!(
+            approval_drafts.len(),
+            3,
+            "expected peer bob + 2 own siblings in approval drafts"
+        );
+        let first_draft = approval_drafts.first().ok_or_else(|| invalid("empty drafts"))?;
+        assert!(
+            !first_draft.target.own,
+            "peer target must be drafts[0] ahead of offline own siblings, got own=true device={}",
+            first_draft.target.device
+        );
+        assert!(
+            approval_drafts.iter().skip(1).all(|draft| draft.target.own),
+            "own sibling copies must follow peer drafts"
+        );
+        assert!(
+            missing_route_res.is_err(),
+            "negative control: missing peer route must fail closed even when own siblings exist"
+        );
+    }
+
+    // Deliver signed decision + auto-dispatched task.resolve to bob (agent) -> bob moves to
     // `running` AND sends Control::Ack back to alice!
     directory.reinstall_session(&mut state, "alice")?;
     crate::bus::dispatch::task_approval::drive(

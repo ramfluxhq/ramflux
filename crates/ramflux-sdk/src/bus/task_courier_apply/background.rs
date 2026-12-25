@@ -549,11 +549,18 @@ fn record_partial_delivery(
         && let Some((JobRow::Approval(job), _)) = queue::load(account, &plan.item.key)?
         && matches!(job.packet.payload, crate::client::task::approval::Payload::Decision { .. })
     {
-        account.client.record_task_approval_delivery(
-            &job.packet,
-            crate::client::task::approval_retention::DeliveryState::Submitted,
-            None,
-        )?;
+        let already_applied =
+            account.client.task_approval_receipt(&job.packet.id()?)?.is_some_and(|receipt| {
+                receipt.delivery_state
+                    == crate::client::task::approval_retention::DeliveryState::Applied
+            });
+        if !already_applied {
+            account.client.record_task_approval_delivery(
+                &job.packet,
+                crate::client::task::approval_retention::DeliveryState::Submitted,
+                None,
+            )?;
+        }
     }
     Ok(())
 }

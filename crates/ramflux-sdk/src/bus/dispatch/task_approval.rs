@@ -36,9 +36,29 @@ pub(super) fn decide(
     Ok(Some(row))
 }
 
+fn is_prx_bridge_task_approval(
+    db: &AccountDb,
+    raw_id: &str,
+    receipt: &crate::client::task::approval_retention::Receipt,
+) -> Result<bool, SdkError> {
+    if let Some(job) = db.load_actor_state::<Job>(&key("approval_decision_out", raw_id))? {
+        let approval = &job.packet.request().approval;
+        return Ok(approval.server_id == "ramflux-prx-bridge"
+            && approval.tool_name == "prx_pending_approval");
+    }
+    for namespace in ["approval_decision_in", "approval_in"] {
+        if let Some(packet) = db.load_actor_state::<Packet>(&key(namespace, raw_id))? {
+            let approval = &packet.request().approval;
+            return Ok(approval.server_id == "ramflux-prx-bridge"
+                && approval.tool_name == "prx_pending_approval");
+        }
+    }
+    Ok(receipt.binding.task_id.starts_with("prx-") && receipt.binding.step_id == "approval")
+}
+
 /// Automatically author the corresponding `task.resolve` event when `grant.approve` / `grant.deny`
-/// (or `mcp.approval.granted` / `mcp.approval.denied`) decides a `task_approval_<request_id>`
-/// intervention whose local task is still in `needs_me`.
+/// (or `mcp.approval.granted` / `mcp.approval.denied`) decides a PRX bridge
+/// `task_approval_<request_id>` intervention whose local task is still in `needs_me`.
 pub(crate) async fn settle_inline_task_resolve(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
@@ -64,10 +84,9 @@ pub(crate) async fn settle_inline_task_resolve(
         let Some(receipt) = client.task_approval_receipt(raw_id)? else {
             return Ok(());
         };
-        if client
-            .account_db()?
-            .client_record("conversation", &receipt.binding.conversation_id)?
-            .is_none()
+        let db = client.account_db()?;
+        if !is_prx_bridge_task_approval(db, raw_id, &receipt)?
+            || db.client_record("conversation", &receipt.binding.conversation_id)?.is_none()
         {
             return Ok(());
         }
@@ -336,15 +355,41 @@ pub(in crate::bus) fn record_delivery(
             job.next_at = now.saturating_add(2_i64.pow(job.attempts.min(6)));
             db.persist_actor_state(storage, job)?;
             if decision {
-                account.client.record_task_approval_delivery(
-                    &job.packet,
-                    if job.attempts >= 8 { DeliveryState::Failed } else { DeliveryState::Pending },
-                    Some(if job.attempts >= 8 {
-                        DeliveryReason::RetryExhausted
-                    } else {
-                        DeliveryReason::TransportUnavailable
-                    }),
-                )?;
+                let current_state = account
+                    .client
+                    .task_approval_receipt(&job.packet.id()?)?
+                    .map(|receipt| receipt.delivery_state);
+                match current_state {
+                    Some(DeliveryState::Applied) => {
+                        if job.attempts >= 8 {
+                            db.delete_task_state(storage)?;
+                        }
+                    }
+                    Some(DeliveryState::Submitted) => {
+                        if job.attempts >= 8 {
+                            account.client.retire_task_approval(
+                                &job.packet,
+                                DeliveryState::Submitted,
+                                None,
+                            )?;
+                        }
+                    }
+                    _ => {
+                        account.client.record_task_approval_delivery(
+                            &job.packet,
+                            if job.attempts >= 8 {
+                                DeliveryState::Failed
+                            } else {
+                                DeliveryState::Pending
+                            },
+                            Some(if job.attempts >= 8 {
+                                DeliveryReason::RetryExhausted
+                            } else {
+                                DeliveryReason::TransportUnavailable
+                            }),
+                        )?;
+                    }
+                }
             }
         }
         Ok(())
