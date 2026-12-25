@@ -854,6 +854,12 @@ fn append_pending_entries(
         }
     }
     for (key, bytes) in account.client.account_db()?.due_inbox_retry_rows(now)? {
+        if !head_inbound::eligible(account, &key)
+            && (head_inbound::head_waiting(account, &key)
+                || super::push_receiver::expiry_hold::resting(&key, now))
+        {
+            continue;
+        }
         let entry: GatewayInboxEntry = serde_json::from_slice(&bytes)?;
         retry_keys.insert(pending_entry_id(&entry), key.clone());
         if seen.insert(key) {

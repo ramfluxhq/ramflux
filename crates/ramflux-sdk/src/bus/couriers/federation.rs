@@ -290,6 +290,9 @@ pub(crate) async fn material_for_route(
     class: crate::bus::connection_manager::CallClass,
     home: HomeLookup<'_>,
 ) -> Result<SendMaterial, SdkError> {
+    if request.root.is_none() && request.prekey.is_none() && request.dm.is_none() {
+        return Ok(SendMaterial { manifest: None, bundle: None });
+    }
     let base = if request.root.is_none() && request.prekey.is_none() {
         None
     } else {

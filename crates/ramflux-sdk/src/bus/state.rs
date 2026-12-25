@@ -156,6 +156,9 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) attachment_send: super::account_runtime::attachment_sends::Slot,
     /// Sealed conversation sends staged for the account runtime to submit.
     pub(crate) send_flight: super::dispatch::conversation_flight::Slot,
+    /// Bounded in-memory cache of acknowledged gateway entries for `message.receipt.read`
+    /// so scroll bursts on the same message return without repeating MLS seal or session I/O.
+    pub(crate) sent_read_receipts: BTreeMap<String, (i64, GatewayInboxEntry)>,
     /// MLS runtime of this account, opened on first use by the debug.mls surface (MLS-0c, debug builds only).
     #[cfg(feature = "itest-mls-debug")]
     pub(crate) mls: Option<crate::mls::MlsRuntime>,
@@ -242,6 +245,7 @@ impl LocalBusAccountState {
             receive_active_cache: None,
             attachment_send: super::account_runtime::attachment_sends::Slot::default(),
             send_flight: super::dispatch::conversation_flight::Slot::default(),
+            sent_read_receipts: BTreeMap::new(),
             #[cfg(feature = "itest-mls-debug")]
             mls: None,
         }
@@ -315,6 +319,7 @@ impl LocalBusAccountState {
             receive_active_cache: None,
             attachment_send: super::account_runtime::attachment_sends::Slot::default(),
             send_flight: super::dispatch::conversation_flight::Slot::default(),
+            sent_read_receipts: BTreeMap::new(),
             #[cfg(feature = "itest-mls-debug")]
             mls: None,
         }

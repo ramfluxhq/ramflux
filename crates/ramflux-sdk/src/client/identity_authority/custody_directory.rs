@@ -344,14 +344,16 @@ impl RamfluxClient {
             };
             if own.pairing_adoption_required() {
                 if let Some(vault) = &self.born_v3_vault {
-                    crate::custody::pairing::refresh_owner::observe(
-                        root,
-                        self.account_db()?,
-                        vault.as_ref(),
-                        own.local_account_id(),
-                        &authority,
-                        now,
-                    )?;
+                    if !self.unchanged_admitted_paired_authority(root, own, &authority, now)? {
+                        crate::custody::pairing::refresh_owner::observe(
+                            root,
+                            self.account_db()?,
+                            vault.as_ref(),
+                            own.local_account_id(),
+                            &authority,
+                            now,
+                        )?;
+                    }
                 } else if ramflux_protocol::custody::object_hash(own.record())?
                     != ramflux_protocol::custody::object_hash(&authority.publication.record)?
                     || !crate::custody::pairing::ordinary_session_admitted(
@@ -366,6 +368,54 @@ impl RamfluxClient {
             }
         }
         Ok(())
+    }
+
+    /// Skips repeating hardware-keystore branch re-derivation on passive directory observations
+    /// when the observed own authority is byte-identical to the already-admitted in-memory head
+    /// and no refresh or install handover is pending. Any changed record, full-generation
+    /// handover, or pending marker falls back to full `refresh_owner::observe` verification.
+    fn unchanged_admitted_paired_authority(
+        &self,
+        root: &std::path::Path,
+        own: &crate::custody::BornAccount,
+        authority: &ramflux_protocol::custody::CustodyAuthority,
+        now: u64,
+    ) -> Result<bool, SdkError> {
+        if own.branch_pending()
+            || own.authority_blocked()
+            || self.device_branch.is_none()
+            || own.record() != &authority.publication.record
+        {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        if db.authority_refresh_pending()? {
+            return Ok(false);
+        }
+        if own.custodian_publication(root, now)?.as_ref()
+            != authority.custodian_publication.as_ref()
+        {
+            return Ok(false);
+        }
+        let id = own.local_account_id();
+        if !crate::custody::pairing::install_store::list_pending(root, id)?.is_empty() {
+            return Ok(false);
+        }
+        let (Some(installed), Some(adoption)) = (
+            crate::custody::pairing::install_store::read_installed(root, id)?,
+            db.pairing_adoption()?,
+        ) else {
+            return Ok(false);
+        };
+        if installed.state != "installed"
+            || installed.full_transfer.is_some()
+            || adoption.full_generation_nonce.is_some()
+            || adoption.full_initial_union_root.is_some()
+        {
+            return Ok(false);
+        }
+        Ok(crate::custody::pairing::activate::adoption(&installed)? == adoption
+            && crate::custody::matches_install(own, &installed)?)
     }
 
     fn observe_custodian_manifest(
@@ -844,6 +894,205 @@ mod cache_tests {
         );
         std::fs::write(&path, original)?;
         fixture.client.trusted_device(HeadUse::NewAuthorization, &own)?;
+        Ok(())
+    }
+
+    struct CountingVault {
+        inner: std::sync::Arc<crate::custody::tests::TestVault>,
+        load_branch_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::custody::PrimaryVault for CountingVault {
+        fn preflight(&self) -> Result<(), SdkError> {
+            self.inner.preflight()
+        }
+        fn store_new(
+            &self,
+            reference: &str,
+            key: &ramflux_crypto::custody::SelfSigningKey,
+        ) -> Result<(), SdkError> {
+            self.inner.store_new(reference, key)
+        }
+        fn load_primary(
+            &self,
+            reference: &str,
+        ) -> Result<ramflux_crypto::custody::SelfSigningKey, SdkError> {
+            self.inner.load_primary(reference)
+        }
+        fn delete(&self, reference: &str) -> Result<(), SdkError> {
+            self.inner.delete(reference)
+        }
+        fn store_branch(
+            &self,
+            reference: &str,
+            seeds: &zeroize::Zeroizing<[u8; 64]>,
+        ) -> Result<(), SdkError> {
+            self.inner.store_branch(reference, seeds)
+        }
+        fn load_branch(
+            &self,
+            reference: &str,
+            principal: &str,
+            device: &ramflux_protocol::custody::DeviceRef,
+        ) -> Result<crate::custody::BranchCredentials, SdkError> {
+            self.load_branch_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.load_branch(reference, principal, device)
+        }
+        fn store_provisioning_secret(
+            &self,
+            reference: &str,
+            secret: &[u8],
+        ) -> Result<(), SdkError> {
+            self.inner.store_provisioning_secret(reference, secret)
+        }
+        fn load_provisioning_secret(
+            &self,
+            reference: &str,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, SdkError> {
+            self.inner.load_provisioning_secret(reference)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn paired_secondary_unchanged_manifest_skips_vault_load_branch_while_changed_head_invokes_it()
+    -> TestResult {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut primary = Fixture::with_device("paired-obs-primary", "phone").await?;
+        let mut secondary_seed = primary.enroll_sibling("paired-obs-sec", "oppo-secondary").await?;
+        let now = crate::custody::network_now()?;
+
+        // Convert secondary_seed into a genuine pairing-adopted store (`pairing_adoption_required = true`)
+        // with matching `installed.json` and `pairing_adoption` receipt, mirroring mobile pairing.
+        let sec_id = "paired-obs-sec";
+        let anchor = primary.manifest.principal_commitment.clone();
+        let sec_native = secondary_seed.manifest.custody.as_ref().ok_or("secondary custody")?;
+        let authority = ramflux_protocol::custody::CustodyAuthority {
+            publication: sec_native.publication.clone(),
+            custodian_publication: sec_native.custodian_publication.clone(),
+        };
+        let sec_device_entry = authority
+            .publication
+            .record
+            .body
+            .devices
+            .iter()
+            .find(|d| d.device_id == "oppo-secondary")
+            .ok_or("oppo-secondary device entry")?;
+        let recipient_ref = ramflux_protocol::custody::DeviceRef {
+            account_anchor: anchor.clone(),
+            device_id: "oppo-secondary".into(),
+            device_epoch: sec_device_entry.device_epoch,
+        };
+        let branch_vault_ref = secondary_seed
+            .client
+            .born_v3_account
+            .as_ref()
+            .ok_or("seed born account")?
+            .branch_vault_ref()
+            .to_owned();
+        let mut install = crate::custody::pairing::install_store::Install {
+            schema: "ramflux.pairing.Install.v2".into(),
+            version: 2,
+            account_id: sec_id.into(),
+            account_anchor: anchor.clone(),
+            operation_id: ramflux_protocol::encode_base64url([7_u8; 32]),
+            recipient_mode: "new".into(),
+            install_purpose: "enroll".into(),
+            record_hash: Some(ramflux_protocol::custody::object_hash(
+                &authority.publication.record,
+            )?),
+            prior_record_hash: None,
+            branch_vault_ref,
+            data_vault_ref: ramflux_storage::FileVaultSecretSource::owner_ref(sec_id),
+            primary_vault_ref: None,
+            recipient_ref,
+            state: "installed".into(),
+            cleanup_ref: None,
+            cleanup_owner_ref: None,
+            full_transfer: None,
+        };
+        let counting_vault = Arc::new(CountingVault {
+            inner: secondary_seed.vault.clone(),
+            load_branch_calls: AtomicUsize::new(0),
+        });
+        let _ = std::fs::remove_file(
+            secondary_seed.root.0.join("custody_accounts").join(sec_id).join("authority.json"),
+        );
+        crate::custody::write_pairing_authority(
+            &secondary_seed.root.0,
+            &install,
+            &authority,
+            counting_vault.as_ref(),
+            now,
+        )?;
+        crate::custody::pairing::install_store::write_installed(&secondary_seed.root.0, &install)?;
+        let adoption = crate::custody::pairing::activate::adoption(&install)?;
+        secondary_seed.client.account_db()?.put_pairing_adoption(&adoption)?;
+        secondary_seed
+            .client
+            .initialize_born_v3_branch("oppo-secondary", counting_vault.clone())
+            .await?;
+        assert!(
+            secondary_seed
+                .client
+                .born_v3_account
+                .as_ref()
+                .is_some_and(|own| own.pairing_adoption_required()),
+            "fixture must exercise pairing_adoption_required == true"
+        );
+
+        // Positive control: 16 passive directory observations of the unchanged own manifest
+        // must invoke vault.load_branch 0 times (zero Android Keystore TEE IPC spin).
+        counting_vault.load_branch_calls.store(0, Ordering::SeqCst);
+        for _ in 0..16 {
+            secondary_seed.client.persist_observed_identity_directory_now(&primary.manifest)?;
+        }
+        assert_eq!(
+            counting_vault.load_branch_calls.load(Ordering::SeqCst),
+            0,
+            "unchanged admitted paired manifest observations must not re-invoke vault.load_branch"
+        );
+
+        // Negative sensitivity control 1: tampered pairing_adoption receipt must not take the
+        // fast bypass; it falls through to refresh_owner::observe and fails closed.
+        let mut tampered = adoption.clone();
+        tampered.data_vault_ref = "foreign-owner".into();
+        secondary_seed.client.account_db()?.put_pairing_adoption(&tampered)?;
+        assert!(
+            secondary_seed
+                .client
+                .persist_observed_identity_directory_now(&primary.manifest)
+                .is_err(),
+            "corrupted pairing_adoption must fail closed rather than bypassing refresh_owner"
+        );
+        secondary_seed.client.account_db()?.put_pairing_adoption(&adoption)?;
+
+        // Negative sensitivity control 2: when primary publishes a new device_set_epoch head,
+        // the secondary detects record inequality and invokes vault.load_branch in refresh_owner.
+        crate::client::native_test_support::activation_send::tests::publish_layer_four(
+            &mut primary,
+        )
+        .await?;
+        let new_hash = ramflux_protocol::custody::object_hash(
+            &primary.manifest.custody.as_ref().ok_or("new primary custody")?.publication.record,
+        )?;
+        assert_ne!(Some(new_hash.as_str()), install.record_hash.as_deref());
+        counting_vault.load_branch_calls.store(0, Ordering::SeqCst);
+        secondary_seed.client.persist_observed_identity_directory_now(&primary.manifest)?;
+        assert!(
+            counting_vault.load_branch_calls.load(Ordering::SeqCst) >= 1,
+            "changed primary authority epoch must invoke vault.load_branch during refresh_owner::observe"
+        );
+        install.record_hash = Some(new_hash.clone());
+        let refreshed_account = crate::custody::load_account(&secondary_seed.root.0, sec_id, now)?;
+        assert_eq!(
+            ramflux_protocol::custody::object_hash(refreshed_account.record())?,
+            new_hash,
+            "refresh_owner::observe must adopt the advanced primary record"
+        );
         Ok(())
     }
 }

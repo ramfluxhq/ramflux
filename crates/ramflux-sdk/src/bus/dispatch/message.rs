@@ -651,8 +651,20 @@ pub(crate) async fn dispatch_message_receipt_read(
         "scope": "local_projection",
     });
     if let Some((receipt_id, message)) = route {
-        let mut engine = account.session_client().await?;
         let read_at = body.read_at.or(retained_at).unwrap_or(read_at);
+        if retained_at == Some(read_at)
+            && !account.client.account_db()?.message_is_deleted(&body.message_id)?
+            && let Some((cached_at, cached_entry)) = account.sent_read_receipts.get(&receipt_id)
+            && *cached_at == read_at
+        {
+            response["scope"] = serde_json::Value::String("network_e2ee".to_owned());
+            response["entry"] = serde_json::to_value(cached_entry)?;
+            return Ok(local_bus_ok(response));
+        }
+        let mut engine = account
+            .session_client()
+            .await?
+            .with_class(crate::bus::connection_manager::CallClass::Priority);
         let event = SdkReceiptEventEnvelope {
             schema: "ramflux.sdk.receipt_event.v1".to_owned(),
             version: 1,
@@ -671,8 +683,16 @@ pub(crate) async fn dispatch_message_receipt_read(
         let entry =
             account.client.send_receipt_event_via_gateway(&mut engine, message, event).await;
         account.apply_session_metadata(engine);
+        let entry = entry?;
+        if account.sent_read_receipts.len() >= 128
+            && !account.sent_read_receipts.contains_key(&receipt_id)
+            && let Some(oldest) = account.sent_read_receipts.keys().next().cloned()
+        {
+            account.sent_read_receipts.remove(&oldest);
+        }
+        account.sent_read_receipts.insert(receipt_id, (read_at, entry.clone()));
         response["scope"] = serde_json::Value::String("network_e2ee".to_owned());
-        response["entry"] = serde_json::to_value(entry?)?;
+        response["entry"] = serde_json::to_value(entry)?;
     }
     Ok(local_bus_ok(response))
 }

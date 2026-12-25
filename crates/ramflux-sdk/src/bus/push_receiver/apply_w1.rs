@@ -739,6 +739,7 @@ fn cover_or_retire_retry(
         return Ok(());
     };
     tx.account().remove_inbox_retry(&key)?;
+    expiry_hold::clear(&key);
     if turn.compat {
         return Ok(());
     }
@@ -878,15 +879,16 @@ fn admit_failure(
                 }
                 expiry_hold::raise(tx, &key, wire_expiry, at)?;
                 if tx.account().has_inbox_retry(&key)? {
-                    return Ok(Some(key));
+                    return Ok(Some(expiry_hold::PlannedRest::Full(key)));
                 }
             }
-            let rest = waiting && expiry_hold::rests(tx, client, entry, &key, kind, at)?;
-            Ok(rest.then_some(key))
+            if waiting {
+                return expiry_hold::plan_waiting_rest(tx, client, entry, &key, kind, at)
+                    .map_err(SdkError::from);
+            }
+            Ok(None)
         })?;
-    if let Some(key) = resting {
-        expiry_hold::rest(&key, at);
-    }
+    expiry_hold::apply_planned(resting, at);
     Ok(())
 }
 
@@ -1323,9 +1325,11 @@ async fn fetch_entry_reply(
 fn retire_retry_in(tx: &ReceiveTransaction<'_>, prepared: &ReceiveEntry) -> Result<(), SdkError> {
     if let Some(key) = &prepared.retry_key {
         tx.account().remove_inbox_retry(key)?;
+        expiry_hold::clear(key);
     }
     if let Some(key) = tx.work_admission_key(prepared.entry.inbox_seq)? {
         tx.account().remove_inbox_retry(&key)?;
+        expiry_hold::clear(&key);
     }
     Ok(())
 }
@@ -1690,6 +1694,7 @@ fn cover_w1_outcome(
     // Compat keeps ledger work until WA; the inbox retry is only the W1 deferral.
     if !held && let Some(key) = tx.work_admission_key(sequence)? {
         tx.account().remove_inbox_retry(&key)?;
+        expiry_hold::clear(&key);
     }
     Ok(())
 }

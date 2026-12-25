@@ -1521,7 +1521,7 @@ pub(super) fn unread_counts(
 ) -> Result<(u64, u64), SdkError> {
     let mine = display::our_p(&group.owner_seed);
     let material = join::local_material(engine.client).ok();
-    let history = parts.store.visible_history(&group.group_id)?;
+    let history = parts.store.history(&group.group_id)?;
     let roster = parts.store.roster(&group.group_id)?;
     let mine_anchor = own_anchor(&roster, mine);
     let anchor = material
@@ -1541,6 +1541,7 @@ pub(super) fn unread_counts(
         if own_post(row, anchor)
             || seq <= group.read_log_seq
             || history_state(&row.state) != "visible"
+            || super::media::deleted_seq(parts.store, &group.group_id, &row.post_id)?.is_some()
         {
             continue;
         }

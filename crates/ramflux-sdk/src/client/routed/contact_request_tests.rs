@@ -738,6 +738,8 @@ async fn contact02_accepting_a_received_lookup_request_keeps_stable_lookup_prove
 
 #[path = "eight_device_ack_and_seal_tests.rs"]
 mod eight_device_ack_and_seal;
+#[path = "eight_device_backfill_receive_yield_tests.rs"]
+mod eight_device_backfill_receive_yield;
 #[path = "contact_followup_tests.rs"]
 mod followups;
 #[path = "inline_grant_resolve_tests.rs"]

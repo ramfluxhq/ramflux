@@ -640,6 +640,19 @@ impl AccountRuntime {
         let (_writer_budget, mut schedule, mut next) = self.serve_setup();
         let mut checkpoints = 0_u8;
         loop {
+            if !background::files_released()
+                && self.lifecycle.is_empty()
+                && !self.preempt.has_changed().unwrap_or(false)
+                && self.has_waiting_foreground_command()
+            {
+                self.adopt_send_flights();
+                if let Some(command) = self.queued_command(&mut checkpoints) {
+                    if Box::pin(self.apply(command)).await? {
+                        break;
+                    }
+                    continue;
+                }
+            }
             let prepared = Box::pin(self.prepare_until_command()).await?;
             let Some((transient_deadline, username_deadline)) = prepared else { break };
             self.adopt_send_flights();

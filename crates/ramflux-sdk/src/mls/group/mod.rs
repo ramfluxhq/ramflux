@@ -52,6 +52,8 @@ mod policy_snapshot;
 mod post;
 mod presentation;
 mod read_sync;
+#[cfg(test)]
+pub(crate) use read_sync::seed_test_group_for_mark_read;
 pub(crate) use read_sync::{
     clear_deferred as clear_deferred_read_sync, flush_deferred as flush_deferred_read_sync,
 };
@@ -416,9 +418,16 @@ impl<'a> GroupEngine<'a> {
             })?;
             read_sync::stage_or_defer(self.client, group_id, target_log_seq)?;
         }
-        let parts =
-            Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        let (unread, mentions) = json_out::unread_counts(self, &parts, &group)?;
+        let (unread, mentions) = if group.read_log_seq >= known_log_seq {
+            (0, 0)
+        } else {
+            let parts = Parts {
+                mls: self.runtime.mls(),
+                store: &store,
+                root: join::data_root(self.client)?,
+            };
+            json_out::unread_counts(self, &parts, &group)?
+        };
         Ok(events::read_event(&group.group_id, group.read_log_seq, unread, mentions))
     }
 

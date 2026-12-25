@@ -317,11 +317,12 @@ async fn apply_leftover(
     leftover.sort_by_key(|entry| entry.entry.inbox_seq);
     bind_retry_turns(&mut leftover, Some(turn));
     let mut active = false;
-    let mut highest_source_seq = turn.cursor;
+    let mut leftover_source_seq = 0_u64;
+    let mut leftover_step = 0_u64;
     for mut entry in leftover {
         let before = turn.cursor;
         entry.turn = Some(turn.clone());
-        let source_progress = progress.map(|p| (p, &mut highest_source_seq));
+        let source_progress = progress.map(|p| (p, &mut leftover_source_seq));
         let (accepted, next) = apply_entry_tracked(TrackedEntryApply {
             handle,
             work,
@@ -338,6 +339,9 @@ async fn apply_leftover(
             take_or_refresh_cursor(handle, writer, generation, &turn.target, turn.cursor).await?;
         if let Some(progress) = progress {
             progress.advanced(before, turn.cursor);
+            let next_step = leftover_step.saturating_add(1);
+            progress.advanced(leftover_step, next_step);
+            leftover_step = next_step;
         }
         applied = applied.saturating_add(1);
         if applied.is_multiple_of(ACK_FLUSH_COUNT) {

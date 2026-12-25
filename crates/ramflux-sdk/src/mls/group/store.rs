@@ -15,6 +15,7 @@ const GROUP: &str = "rf/lg/group";
 const INVITE: &str = "rf/lg/invite";
 const OUTBOX: &str = "rf/lg/outbox";
 const HISTORY: &str = "rf/lg/history";
+const HISTORY_MAX_SEQ: &str = "rf/lg/history-max-seq";
 const PENDING: &str = "rf/lg/pending";
 const JOIN_SK: &str = "rf/lg/join_sk";
 const TOKENS: &str = "rf/lg/tokens";
@@ -395,12 +396,15 @@ impl Store {
             return Ok(group.log_seq);
         }
         let accepted = self.read::<u64>("rf/lg/accepted-seq", &group.group_id)?.unwrap_or(0);
-        let history_max = self
-            .history(&group.group_id)?
-            .iter()
-            .filter_map(|item| item.log_seq)
-            .max()
-            .unwrap_or(0);
+        let history_max = match self.read::<u64>(HISTORY_MAX_SEQ, &group.group_id)? {
+            Some(max_seq) => max_seq,
+            None => self
+                .history(&group.group_id)?
+                .iter()
+                .filter_map(|item| item.log_seq)
+                .max()
+                .unwrap_or(0),
+        };
         Ok(group.log_seq.max(accepted).max(history_max))
     }
 
@@ -542,6 +546,8 @@ impl Store {
         group: &[u8; 32],
         rows: &[HistoryRow],
     ) -> Result<(), SdkError> {
+        let max_seq = rows.iter().filter_map(|item| item.log_seq).max().unwrap_or(0);
+        self.write(HISTORY_MAX_SEQ, group, &max_seq)?;
         self.write(HISTORY, group, &rows)
     }
 

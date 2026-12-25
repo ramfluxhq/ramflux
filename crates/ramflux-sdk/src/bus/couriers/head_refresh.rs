@@ -476,6 +476,15 @@ fn adopt_own_authority(
     let id = account.client.account_db()?.local_account_id.clone();
     let root = account.client.account_index()?.root().to_path_buf();
     let now = crate::custody::network_now()?;
+    if let Some(own) = account.client.born_v3_account.as_deref()
+        && !own.branch_pending()
+        && !own.authority_blocked()
+        && own.record() == &authority.publication.record
+        && own.custodian_publication(&root, now)?.as_ref()
+            == authority.custodian_publication.as_ref()
+    {
+        return Ok(());
+    }
     crate::custody::accept_publication(&root, &id, &authority, now)?;
     let current = crate::custody::load_data_account(&root, &id, now)?;
     account.client.born_v3_account = Some(Box::new(current));

@@ -145,6 +145,15 @@ pub(super) async fn run(
     }
 }
 
+fn arm_pending_receive_pass(
+    handle: &ConnectionHandle,
+    slot: &mut Option<super::ActiveReceivePass>,
+) {
+    if slot.is_none() {
+        *slot = Some(handle.enter_receive_pass());
+    }
+}
+
 /// Candidate P23 loop: Connected catch-up within 100 ms, then an anchored sweep.
 /// Activated sessions (`session_push_advertise`) run this in place of [`run`].
 pub(crate) async fn run_anchored(
@@ -158,6 +167,7 @@ pub(crate) async fn run_anchored(
     let mut stop = handle.stop.subscribe();
     let mut planner = Planner::new(&setting, mode);
     let mut mode_locked = false;
+    let mut pending_receive_pass: Option<super::ActiveReceivePass> = None;
     let origin = handle.receive_origin();
     loop {
         let snapshot = handle.snapshot();
@@ -180,14 +190,16 @@ pub(crate) async fn run_anchored(
             if handle.reorder().in_flight() {
                 handle.reorder().note_hint(hint_of(kind));
             }
+            arm_pending_receive_pass(&handle, &mut pending_receive_pass);
             if handle.in_flight_calls() > 0 {
                 if !wait_engine_idle(&handle, &mut stop).await {
                     break;
                 }
                 continue;
             }
+            let _active_pass = pending_receive_pass.take();
             let trigger = trigger_of(Some(kind));
-            match Box::pin(run_one_anchored(
+            let Some((ok, paused)) = Box::pin(run_one_anchored(
                 &handle,
                 &work,
                 &limits,
@@ -196,30 +208,30 @@ pub(crate) async fn run_anchored(
                 &mut stop,
             ))
             .await
-            {
-                None => break,
-                Some((ok, paused)) => {
-                    let finished_ms = handle.receive_now_ms();
-                    if trigger == ReceiveTrigger::Resync && ok && !paused {
-                        handle.reorder().finish_resync_pull(finished_ms);
-                    } else {
-                        handle.reorder().finish_catch_up(finished_ms);
-                    }
-                    if ok {
-                        handle.note_catch_up_finished(finished_ms);
-                    }
-                    planner.finish(now_ms, finished_ms, snapshot.generation, ok, paused);
-                }
+            else {
+                break;
+            };
+            let finished_ms = handle.receive_now_ms();
+            if trigger == ReceiveTrigger::Resync && ok && !paused {
+                handle.reorder().finish_resync_pull(finished_ms);
+            } else {
+                handle.reorder().finish_catch_up(finished_ms);
             }
+            if ok {
+                handle.note_catch_up_finished(finished_ms);
+            }
+            planner.finish(now_ms, finished_ms, snapshot.generation, ok, paused);
             continue;
         }
         if reorder_catch_up_due(&handle, now_ms) {
+            arm_pending_receive_pass(&handle, &mut pending_receive_pass);
             if handle.in_flight_calls() > 0 {
                 if !wait_engine_idle(&handle, &mut stop).await {
                     break;
                 }
                 continue;
             }
+            let _active_pass = pending_receive_pass.take();
             let Some(_) = Box::pin(run_one_anchored(
                 &handle,
                 &work,
@@ -236,6 +248,7 @@ pub(crate) async fn run_anchored(
             handle.reorder().finish_catch_up(finished_ms);
             continue;
         }
+        pending_receive_pass = None;
         let wait = anchored_wait(&handle, origin, now_ms, &planner, snapshot.state);
         tokio::select! {biased;
             _ = stop.changed() => break,

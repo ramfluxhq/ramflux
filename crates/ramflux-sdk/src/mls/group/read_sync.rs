@@ -177,6 +177,81 @@ pub(super) fn receive(
 }
 
 #[cfg(test)]
+pub(crate) fn seed_test_group_for_mark_read(
+    client: &RamfluxClient,
+    group_id: [u8; 32],
+    post_count: u64,
+) -> Result<String, SdkError> {
+    use super::display;
+    use super::store::{GroupRow, HistoryRow};
+
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    let engine = GroupEngine::new(client, runtime);
+    let store = engine.store_handle()?;
+    let row = GroupRow {
+        group_id,
+        name: "Burst-Group".to_owned(),
+        host_node_id: "node.test".to_owned(),
+        approval: false,
+        created_at_ms: 1_700_000_000_000,
+        joined_at_ms: 1_700_000_000_000,
+        owner_seed: [3_u8; 32],
+        owner_p: [4_u8; 32],
+        authority_hash: group_id,
+        ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+        dissolved_seq: None,
+        join_pk: vec![5_u8; 32],
+        join_sk: [6_u8; 32],
+        mention_key: [7_u8; 32],
+        epoch: 1,
+        log_seq: post_count,
+        applied_seq: post_count,
+        te: 1,
+        floor_seq: 1,
+        leaf_count: 2,
+        own_leaf: 0,
+        admin: true,
+        read_log_seq: 0,
+        genesis: Vec::new(),
+        token_root_pk: [8_u8; 32],
+        warnings: Vec::new(),
+        open_per_day: 0,
+        open_spent: 0,
+        member: true,
+        removed: false,
+        last_commit_ms: 0,
+    };
+    let mine_p = host::b64(&display::our_p(&row.owner_seed));
+    store.put_group(&row)?;
+    let mut posts = Vec::with_capacity(usize::try_from(post_count).unwrap_or(0));
+    for seq in 1..=post_count {
+        let mut pid = [0_u8; 16];
+        pid[..8].copy_from_slice(&seq.to_be_bytes());
+        posts.push(HistoryRow {
+            log_seq: Some(seq),
+            appended_at: Some(seq),
+            post_id: host::b64(&pid),
+            kind: "text".to_owned(),
+            body: format!("group post {seq}"),
+            author_p: String::new(),
+            author_anchor: "peer-anchor".to_owned(),
+            is_me: false,
+            state: "sent".to_owned(),
+            send: None,
+            attachments: Vec::new(),
+            mentions: if seq == post_count { vec![mine_p.clone()] } else { Vec::new() },
+            reply_to: None,
+            revision: 1,
+            edited_at: None,
+            reactions: std::collections::BTreeMap::new(),
+        });
+    }
+    store.put_history(&group_id, &posts)?;
+    Ok(host::b64(&group_id))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::bus::own_device_copy::{self, MAX_PENDING};
@@ -327,6 +402,62 @@ mod tests {
         );
 
         drop(desktop);
+        drop(phone);
+        Ok(())
+    }
+
+    #[test]
+    fn burst_group_mark_read_uses_cached_max_seq_and_preserves_partial_and_post_append_unread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let phone = native_person("group-read-burst-owner", "phone")?;
+        install_native_directories(&[&phone])?;
+        let group_id = [91_u8; 32];
+        let mut slot = None;
+        let runtime = phone.client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(&phone.client, runtime);
+        let store = engine.store_handle()?;
+        seed_qa_group_r4_with_unread(&store, group_id)?;
+
+        // Mark post 60 deleted in DELETIONS; post 87 remains a live unread mention.
+        let deleted_id = host::b64(&[60_u8; 16]);
+        crate::mls::group::media::mark_deleted(&store, &group_id, &deleted_id, 61)?;
+
+        // Partial read below 60 must skip the deleted post (60) and still count post 87 + mention.
+        let partial = engine.mark_read(&group_id, 50)?;
+        assert_eq!(partial.read_log_seq, Some(50));
+        assert_eq!(partial.unread, Some(1), "deleted post 60 must not count as unread");
+        assert_eq!(partial.unread_mentions, Some(1), "live mention at 87 must still count");
+
+        // 25 back-to-back mark_read(87) burst calls must all settle at (0, 0).
+        for _ in 0..25 {
+            let settled = engine.mark_read(&group_id, 87)?;
+            assert_eq!(settled.read_log_seq, Some(87));
+            assert_eq!(settled.unread, Some(0));
+            assert_eq!(settled.unread_mentions, Some(0));
+        }
+
+        // Negative sensitivity control: appending a new peer post at log_seq = 88 updates
+        // cached max sequence and immediately reports unread = 1 before mark_read(88).
+        let mut rows = store.history(&group_id)?;
+        let mut post_88 = rows[0].clone();
+        post_88.log_seq = Some(88);
+        post_88.post_id = host::b64(&[88_u8; 16]);
+        post_88.body = "fresh peer post after burst".to_owned();
+        rows.push(post_88);
+        store.put_history(&group_id, &rows)?;
+        let mut group = store.group(&group_id)?.ok_or("group row")?;
+        group.log_seq = 88;
+        group.applied_seq = 88;
+        store.put_group(&group)?;
+
+        let after_append = engine.mark_read(&group_id, 87)?;
+        assert_eq!(
+            after_append.unread,
+            Some(1),
+            "new post at log_seq 88 must advance cached max seq and report 1 unread"
+        );
+        let caught_up = engine.mark_read(&group_id, 88)?;
+        assert_eq!(caught_up.unread, Some(0));
         drop(phone);
         Ok(())
     }

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 type FrameFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, TransportError>> + Send + 'a>>;
 
-async fn native_with_device(
+pub(super) async fn native_with_device(
     id: &str,
     device_id: &str,
     principal: &str,
@@ -37,7 +37,7 @@ async fn native_with_device(
     })
 }
 
-async fn enroll_routed_sibling(
+pub(super) async fn enroll_routed_sibling(
     primary: &mut Fixture,
     account_label: &str,
     device_id: &str,
@@ -59,7 +59,7 @@ async fn enroll_routed_sibling(
     })
 }
 
-fn mint_presence_proof(
+pub(super) fn mint_presence_proof(
     state: &mut LocalBusDaemonState,
     who: &str,
     reference: &str,
@@ -82,14 +82,14 @@ fn mint_presence_proof(
         .ok_or_else(|| invalid("missing presence_proof"))
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-fn purge_prior_event_forwards(db: &AccountDb) -> Result<(), SdkError> {
+pub(super) fn purge_prior_event_forwards(db: &AccountDb) -> Result<(), SdkError> {
     for key in db.actor_state_key_page("task/forward/event/", 32)? {
         let delivered = crate::bus::dispatch::task_transport::test_delivered_key(&key);
         db.delete_task_state(&delivered)?;
@@ -110,7 +110,7 @@ fn queued_event_forward_versions(db: &AccountDb) -> Result<BTreeSet<u64>, SdkErr
     Ok(versions)
 }
 
-enum ScheduledReply {
+pub(super) enum ScheduledReply {
     Immediate(GatewayServerFrame),
     Held(Arc<tokio::sync::Notify>, GatewayServerFrame),
 }
@@ -119,17 +119,17 @@ enum ScheduledReply {
 /// immediately, while offline sibling prekey/submit exchanges stall until `release_slow`
 /// fires after the 750 ms per-target seal slice expires (remaining within the 10 s session
 /// call budget so `CallClass::Priority` drains the reply with 0 `CallTimeout` disconnects).
-struct DelayedOfflineSiblingGateway {
-    captured_online: Arc<Mutex<Vec<GatewayInboxEntry>>>,
-    stalled_submits: Arc<std::sync::atomic::AtomicUsize>,
-    records: Vec<crate::prekey::SdkDeviceManifestResponse>,
-    online_target: String,
-    slow_devices: BTreeSet<String>,
-    slow_targets: BTreeSet<String>,
-    hold_slow_submits: bool,
-    release_slow: Arc<tokio::sync::Notify>,
-    next_seq: u64,
-    responses: VecDeque<ScheduledReply>,
+pub(super) struct DelayedOfflineSiblingGateway {
+    pub(super) captured_online: Arc<Mutex<Vec<GatewayInboxEntry>>>,
+    pub(super) stalled_submits: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) records: Vec<crate::prekey::SdkDeviceManifestResponse>,
+    pub(super) online_target: String,
+    pub(super) slow_devices: BTreeSet<String>,
+    pub(super) slow_targets: BTreeSet<String>,
+    pub(super) hold_slow_submits: bool,
+    pub(super) release_slow: Arc<tokio::sync::Notify>,
+    pub(super) next_seq: u64,
+    pub(super) responses: VecDeque<ScheduledReply>,
 }
 
 impl DelayedOfflineSiblingGateway {

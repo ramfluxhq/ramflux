@@ -187,6 +187,7 @@ struct Shared {
     active_receive_progress: std::sync::Mutex<Option<receive::Progress>>,
     committed_receive_cursor: std::sync::Mutex<Option<(u64, String, u64)>>,
     receive_pass_active: std::sync::atomic::AtomicUsize,
+    receive_pass_idle: Notify,
     deferred_mls_unlock: std::sync::atomic::AtomicBool,
     receive_origin: Instant,
     #[cfg(test)]
@@ -289,6 +290,7 @@ fn new_shared(
         active_receive_progress: std::sync::Mutex::new(None),
         committed_receive_cursor: std::sync::Mutex::new(None),
         receive_pass_active: std::sync::atomic::AtomicUsize::new(0),
+        receive_pass_idle: Notify::new(),
         deferred_mls_unlock: std::sync::atomic::AtomicBool::new(false),
         receive_origin: Instant::now(),
     })
@@ -340,10 +342,14 @@ pub(crate) struct ActiveReceivePass(Arc<Shared>);
 
 impl Drop for ActiveReceivePass {
     fn drop(&mut self) {
-        let _ = self
-            .0
-            .receive_pass_active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if let Ok(prev) =
+            self.0
+                .receive_pass_active
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            && prev == 1
+        {
+            self.0.receive_pass_idle.notify_waiters();
+        }
     }
 }
 
@@ -455,17 +461,39 @@ impl SessionContext {
     pub(crate) fn network_wait(&self) -> std::time::Duration {
         self.connection.shared.timeouts.network_wait
     }
-    pub(crate) fn task_deadline(&self, approval: bool) -> Instant {
-        Instant::now()
-            + if approval {
-                self.connection.shared.timeouts.task_approval
-            } else {
-                self.connection.shared.timeouts.task_submit
-            }
+    #[must_use]
+    pub(crate) fn task_timeout(&self, approval: bool) -> std::time::Duration {
+        if approval {
+            self.connection.shared.timeouts.task_approval
+        } else {
+            self.connection.shared.timeouts.task_submit
+        }
     }
     #[must_use]
     pub(crate) fn task_approval_target_timeout(&self) -> std::time::Duration {
         self.connection.shared.timeouts.task_approval
+    }
+    #[must_use]
+    pub(crate) fn is_receive_pass_active(&self) -> bool {
+        self.connection.is_receive_pass_active()
+    }
+    pub(crate) async fn wait_receive_pass_idle(&self) {
+        let mut cancel = self.cancel.clone();
+        let mut stop = self.connection.stop.subscribe();
+        loop {
+            let notified = self.connection.shared.receive_pass_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_receive_pass_active() || self.is_stopping() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                _ = stop.changed() => return,
+                () = &mut notified => {}
+            }
+        }
     }
     pub(crate) fn subscribe(
         &self,
@@ -767,8 +795,12 @@ impl ConnectionHandle {
         ActiveReceivePass(Arc::clone(&self.shared))
     }
     #[must_use]
+    pub(crate) fn is_receive_pass_active(&self) -> bool {
+        self.shared.receive_pass_active.load(Ordering::Acquire) > 0
+    }
+    #[must_use]
     pub(crate) fn is_receive_or_call_active(&self) -> bool {
-        self.in_flight_calls() > 0 || self.shared.receive_pass_active.load(Ordering::Acquire) > 0
+        self.in_flight_calls() > 0 || self.is_receive_pass_active()
     }
     pub(crate) fn note_deferred_mls_unlock(&self) {
         self.shared.deferred_mls_unlock.store(true, Ordering::Release);
