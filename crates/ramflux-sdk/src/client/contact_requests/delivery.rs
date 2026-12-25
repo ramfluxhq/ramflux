@@ -861,14 +861,39 @@ impl RamfluxClient {
         if self.signs_contact_consent_locally()? || !self.friend_link_peer_is_accepted(peer_root)? {
             return Ok(false);
         }
-        let net_now = crate::custody::network_now()?;
-        if self.verified_custodian_or_own_agent(peer_root, net_now)? {
+        if let Ok(net_now) = crate::custody::network_now()
+            && self.verified_custodian_or_own_agent(peer_root, net_now)?
+        {
             return Ok(true);
         }
         Ok(self
             .account_db()?
             .contact_request(peer_root, "inbound")?
             .is_some_and(|row| row.state == "accepted"))
+    }
+
+    /// True when this secondary human device holds a pre-created local `friend_link` paired with
+    /// an unaccepted `"outbound"` `"pending"` contact request lacking `MasterKey` primary consent.
+    pub(crate) fn has_unconsented_secondary_outbound(
+        &self,
+        peer_root: &str,
+    ) -> Result<bool, SdkError> {
+        if self.born_v3_account.is_none() || self.signs_contact_consent_locally()? {
+            return Ok(false);
+        }
+        if self.secondary_outbound_has_primary_consent(peer_root)? {
+            return Ok(false);
+        }
+        Ok(self
+            .account_db()?
+            .contact_request(peer_root, "outbound")?
+            .is_some_and(|row| row.state == "pending"))
+    }
+
+    /// Accepted `friend_link` excluding unconsented secondary-device local `outbound pending` rows.
+    pub(crate) fn peer_has_effective_consent(&self, peer_root: &str) -> Result<bool, SdkError> {
+        Ok(self.friend_link_peer_is_accepted(peer_root)?
+            && !self.has_unconsented_secondary_outbound(peer_root)?)
     }
 
     pub(crate) fn settle_secondary_outbound_request(

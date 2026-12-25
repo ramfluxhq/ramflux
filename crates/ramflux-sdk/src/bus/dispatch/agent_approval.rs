@@ -7,8 +7,20 @@ use crate::client::{
     task::approval_retention::{DeliveryState, Receipt},
 };
 use crate::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+const PREAPPROVED_PREFIX: &str = "agent-approval-preapproved/";
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PreapprovedBridge {
+    decider_account_id: String,
+    binding: Binding,
+}
+
+fn preapproved_key(approval_id: &str) -> String {
+    format!("{PREAPPROVED_PREFIX}{approval_id}")
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +197,7 @@ fn close(
     record["error_code"] = json!(code);
     record["decided_at"] = json!(decided_at);
     record["decider"] = decider;
+    client.account_db()?.remove_actor_state(&preapproved_key(&binding.approval_id))?;
     Ok(())
 }
 
@@ -261,10 +274,14 @@ pub(super) async fn decide_bound(
         Err(other) => return Err(other),
     };
     let client = &local_bus_account(state, account)?.client;
+    let preapproved = client
+        .account_db()?
+        .load_actor_state::<PreapprovedBridge>(&preapproved_key(&binding.approval_id))?
+        .is_some_and(|saved| saved.decider_account_id == account && saved.binding == binding);
     client
         .account_db()?
         .write_transaction(|| {
-            if decision == "approved" && receipt.is_none() {
+            if decision == "approved" && receipt.is_none() && !preapproved {
                 super::notification_class::require_approved_proof(
                     client,
                     account,
@@ -288,6 +305,10 @@ pub(super) async fn decide_bound(
             other => other,
         })?;
     resolve_native(request, state, &binding, decision == "approved").await?;
+    local_bus_account(state, account)?
+        .client
+        .account_db()?
+        .remove_actor_state(&preapproved_key(&binding.approval_id))?;
     record["decision"] = json!(decision);
     record["source"] = json!("owner");
     // A human choice precedes the one terminal peer outcome.
@@ -343,50 +364,234 @@ async fn advance_proposed_bridge_task(
             return Ok(true);
         }
     }
+    if decision == "approved" {
+        return approve_pending_bridge_task(
+            request,
+            state,
+            account,
+            binding,
+            (task_state, task_version),
+            record,
+        )
+        .await;
+    }
     if task_state != Some("proposed") || task_version != Some(1) {
         return Ok(false);
     }
-    if decision == "approved" {
-        super::notification_class::verify_approved_proof_present(
-            client,
-            account,
-            &binding.approval_id,
-            &request.body,
-        )?;
-    }
     let hash = ramflux_protocol::hash_base64url(
         "ramflux.agent.bridge.task.proposal.v1",
-        &ramflux_protocol::canonical_json_bytes(&(
-            &binding.approval_id,
-            &binding.task_id,
-            decision == "approved",
-        ))?,
+        &ramflux_protocol::canonical_json_bytes(&(&binding.approval_id, &binding.task_id, false))?,
     );
     let mut frame = request.clone();
     frame.sdk_api = "task".into();
-    if decision == "denied" {
-        frame.method = "task.decline".into();
-        frame.body = json!({
-            "conversation_id": binding.conversation_id,
-            "task_id": binding.task_id,
-            "message_id": format!("bridge-decline-{hash}"),
-            "version": 2,
-        });
-        super::task::dispatch_task(&frame, state).await?;
-        record["decision"] = json!("denied");
-        record["source"] = json!("owner");
-        record["status"] = json!("pending");
-        return Ok(true);
-    }
-    frame.method = "task.accept".into();
+    frame.method = "task.decline".into();
     frame.body = json!({
         "conversation_id": binding.conversation_id,
         "task_id": binding.task_id,
-        "message_id": format!("bridge-accept-{hash}"),
+        "message_id": format!("bridge-decline-{hash}"),
         "version": 2,
     });
     super::task::dispatch_task(&frame, state).await?;
-    Ok(false)
+    record["decision"] = json!("denied");
+    record["source"] = json!("owner");
+    record["status"] = json!("pending");
+    Ok(true)
+}
+
+async fn approve_pending_bridge_task(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+    account: &str,
+    binding: &Binding,
+    (task_state, task_version): (Option<&str>, Option<u64>),
+    record: &mut Value,
+) -> Result<bool, SdkError> {
+    if !matches!(task_state, Some("proposed" | "running" | "needs_me")) {
+        return Ok(false);
+    }
+    let pre_key = preapproved_key(&binding.approval_id);
+    let already_preapproved = {
+        let client = &local_bus_account(state, account)?.client;
+        let saved = record.get("decision").and_then(Value::as_str) == Some("approved")
+            && client.account_db()?.load_actor_state::<PreapprovedBridge>(&pre_key)?.is_some_and(
+                |saved| saved.decider_account_id == account && saved.binding == *binding,
+            );
+        if !saved {
+            super::notification_class::verify_approved_proof_present(
+                client,
+                account,
+                &binding.approval_id,
+                &request.body,
+            )?;
+        }
+        saved
+    };
+    if task_state == Some("proposed") && task_version == Some(1) {
+        let hash = ramflux_protocol::hash_base64url(
+            "ramflux.agent.bridge.task.proposal.v1",
+            &ramflux_protocol::canonical_json_bytes(&(
+                &binding.approval_id,
+                &binding.task_id,
+                true,
+            ))?,
+        );
+        let mut frame = request.clone();
+        frame.sdk_api = "task".into();
+        frame.method = "task.accept".into();
+        frame.body = json!({
+            "conversation_id": binding.conversation_id,
+            "task_id": binding.task_id,
+            "message_id": format!("bridge-accept-{hash}"),
+            "version": 2,
+        });
+        super::task::dispatch_task(&frame, state).await?;
+    }
+    {
+        let account_state = local_bus_account(state, account)?;
+        let client = &account_state.client;
+        client.account_db()?.write_transaction(|| {
+            if !already_preapproved {
+                super::notification_class::require_approved_proof(
+                    client,
+                    account,
+                    &binding.approval_id,
+                    &request.body,
+                )?;
+            }
+            client.account_db()?.persist_actor_state(
+                &pre_key,
+                &PreapprovedBridge {
+                    decider_account_id: account.to_owned(),
+                    binding: binding.clone(),
+                },
+            )?;
+            Ok::<_, SdkError>(())
+        })?;
+        account_state.signal_task_courier();
+    }
+    record["decision"] = json!("approved");
+    record["source"] = json!("owner");
+    record["status"] = json!("pending");
+    Ok(true)
+}
+
+fn remove_preapproved_row(
+    state: &LocalBusDaemonState,
+    account_id: &str,
+    key: &str,
+) -> Result<(), SdkError> {
+    if let Some(account) = state.accounts.get(account_id) {
+        account.client.account_db()?.remove_actor_state(key)?;
+    }
+    Ok(())
+}
+
+/// Settle pre-authorized drawer approvals whose `TaskApprovalRequest` arrived after `task.accept`.
+pub(crate) async fn settle_preapproved(
+    state: &mut LocalBusDaemonState,
+    account_id: &str,
+) -> Result<(), SdkError> {
+    let keys = {
+        let Some(account) = state.accounts.get(account_id) else { return Ok(()) };
+        let Ok(db) = account.client.account_db() else { return Ok(()) };
+        db.actor_state_key_page(PREAPPROVED_PREFIX, 16)?
+    };
+    for key in keys {
+        settle_one_preapproved(state, account_id, &key).await?;
+    }
+    Ok(())
+}
+
+fn card_still_preapproved(client: &RamfluxClient, binding: &Binding) -> Result<bool, SdkError> {
+    let card_key = format!("agent-approval/{}", binding.approval_id);
+    let Some(card) = client.account_db()?.load_actor_state::<Value>(&card_key)? else {
+        return Ok(false);
+    };
+    let open_outcome = card.get("outcome").is_none_or(Value::is_null);
+    let approved = card.get("decision").and_then(Value::as_str) == Some("approved");
+    Ok(open_outcome && approved && approval::binding(&card)?.as_ref() == Some(binding))
+}
+
+async fn settle_one_preapproved(
+    state: &mut LocalBusDaemonState,
+    account_id: &str,
+    key: &str,
+) -> Result<(), SdkError> {
+    let Some(saved) = ({
+        let Some(account) = state.accounts.get(account_id) else { return Ok(()) };
+        account.client.account_db()?.load_actor_state::<PreapprovedBridge>(key)?
+    }) else {
+        return Ok(());
+    };
+    let binding = saved.binding;
+    if saved.decider_account_id != account_id
+        || binding.account_id.is_empty()
+        || binding.deadline_ms.is_some_and(deadline_expired)
+    {
+        return remove_preapproved_row(state, account_id, key);
+    }
+    let (state_str, already_resumed) = {
+        let Some(account) = state.accounts.get(account_id) else { return Ok(()) };
+        let client = &account.client;
+        if !card_still_preapproved(client, &binding)? {
+            return remove_preapproved_row(state, account_id, key);
+        }
+        if let Ok(task) = client.task_get(Some(&binding.conversation_id), &binding.task_id)
+            && matches!(
+                task.get("state").and_then(Value::as_str),
+                Some("cancelled" | "failed" | "declined" | "completed")
+            )
+        {
+            return remove_preapproved_row(state, account_id, key);
+        }
+        let native = match binding.requester_id(client) {
+            Err(SdkError::InboundPending(_)) => return Ok(()),
+            Err(_) => return remove_preapproved_row(state, account_id, key),
+            Ok(native) => native,
+        };
+        if binding.receipt(client)?.is_none() {
+            if let Err(error) = client.decide_task_approval(&native, true) {
+                tracing::debug!(
+                    %error,
+                    approval_id = %binding.approval_id,
+                    "preapproved bridge native grant signature deferred"
+                );
+                return Ok(());
+            }
+            account.signal_task_courier();
+        }
+        let task = client.task_get(Some(&binding.conversation_id), &binding.task_id).ok();
+        let state_str =
+            task.as_ref().and_then(|t| t.get("state").and_then(Value::as_str)).map(str::to_owned);
+        let resumed = state_str.as_deref() == Some("running")
+            && binding.receipt(client)?.is_some_and(|receipt| {
+                task.as_ref()
+                    .and_then(|t| t.get("version").and_then(Value::as_u64))
+                    .is_some_and(|v| v > receipt.binding.opening_revision)
+            });
+        (state_str, resumed)
+    };
+    if already_resumed {
+        return remove_preapproved_row(state, account_id, key);
+    }
+    if state_str.as_deref() == Some("needs_me") {
+        let frame = LocalBusFrame::request(
+            format!("preapproved-{}", binding.approval_id),
+            Some(account_id.to_owned()),
+            "task",
+            "task.resolve",
+            json!({}),
+        );
+        match resolve_native(&frame, state, &binding, true).await {
+            Ok(()) => remove_preapproved_row(state, account_id, key)?,
+            Err(error) => tracing::debug!(
+                %error,
+                approval_id = %binding.approval_id,
+                "preapproved bridge task.resolve deferred"
+            ),
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_native(

@@ -18,7 +18,7 @@ impl RamfluxClient {
             .ok_or_else(|| invalid("sender root address required"))?;
         // Consent can arrive through own-device sync before the sender's device directory.
         // A cold device cache needs normal authenticated refresh, not request-body decoding.
-        if self.friend_link_peer_is_accepted(&root)? {
+        if self.peer_has_effective_consent(&root)? {
             return Ok(false);
         }
         let cached = self.device_identity(&reference).and_then(|identity| {
@@ -30,11 +30,12 @@ impl RamfluxClient {
                 let closed = db.contact_request(&root, "inbound")?.is_some_and(|row| {
                     matches!(row.state.as_str(), "declined" | "blocked" | "expired")
                 });
-                let outbound = db.contact_request(&root, "outbound")?.is_some_and(|row| {
-                    matches!(row.state.as_str(), "pending" | "accepted")
-                        && row.expires_at > now_unix_timestamp()
-                });
-                if !closed || outbound || self.friend_link_peer_is_accepted(&root)? {
+                let outbound = self.signs_contact_consent_locally()?
+                    && db.contact_request(&root, "outbound")?.is_some_and(|row| {
+                        matches!(row.state.as_str(), "pending" | "accepted")
+                            && row.expires_at > now_unix_timestamp()
+                    });
+                if !closed || outbound || self.peer_has_effective_consent(&root)? {
                     return Ok(false);
                 }
                 // A closed direct relationship must not steal independently

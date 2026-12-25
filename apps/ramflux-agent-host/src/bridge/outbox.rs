@@ -217,6 +217,9 @@ pub(super) struct State {
     // A connection-local gate; turn phase and admission facts themselves remain durable.
     #[serde(skip)]
     recovery_armed: bool,
+    // Accepted turns inherited from before the current `bridge.hello` handshake.
+    #[serde(skip)]
+    pub(super) pre_recovery_turns: BTreeSet<String>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -251,6 +254,7 @@ impl State {
             stop_notices: VecDeque::new(),
             retired: BTreeMap::new(),
             recovery_armed: false,
+            pre_recovery_turns: BTreeSet::new(),
         }
     }
     pub(super) fn restore(value: &Value, account: &str) -> Result<Self> {
@@ -551,6 +555,7 @@ impl State {
         let conversation = wire::field(params, "conversation_id")?;
         let id = wire::field(params, "turn_id")?;
         let key = Self::key(conversation, id);
+        self.pre_recovery_turns.remove(&key);
         let Some(current) = self.turns.get_mut(&key) else { return Ok(()) };
         if !current.is_terminal() {
             current.phase = TurnPhase::Running;
@@ -662,6 +667,7 @@ impl State {
         {
             let conversation = wire::field(params, "conversation_id")?;
             let turn = wire::field(params, "turn_id")?;
+            self.pre_recovery_turns.remove(&Self::key(conversation, turn));
             let code = if params.get("state").and_then(Value::as_str) == Some("failed") {
                 params
                     .pointer("/error/code")
@@ -846,14 +852,109 @@ impl Journal {
         })
     }
     pub(super) fn begin_recovery(&self) -> Result<()> {
+        const MIN_REAL_EPOCH_MS: u64 = 1_000_000_000_000;
+        let now_ms = crate::bus::now_ms();
         self.update(|state| {
             state.recovery_armed = true;
             for item in &mut state.outbound {
                 item.sent = false;
             }
+            let stale_unaccepted: Vec<String> = state
+                .turns
+                .iter()
+                .filter(|(_, turn)| {
+                    !turn.accepted
+                        && !turn.is_terminal()
+                        && !turn.context_input()
+                        && turn.request.get("timestamp_ms").and_then(Value::as_u64).is_some_and(
+                            |ts| {
+                                ts >= MIN_REAL_EPOCH_MS
+                                    && now_ms.saturating_sub(ts)
+                                        > crate::runner::STALE_CATCHUP_TURN_MS
+                            },
+                        )
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in stale_unaccepted {
+                if let Some(files) = state.files.get_mut(&key) {
+                    files.abort();
+                }
+                state.cancel_one(&key)?;
+            }
+            state.pre_recovery_turns = state
+                .turns
+                .iter()
+                .filter(|(_, turn)| turn.accepted && !turn.is_terminal())
+                .map(|(key, _)| key.clone())
+                .collect();
             // Stored observations from a dead session need no replay to reach the card.
             state.approvals.release_outcomes();
             Ok(())
+        })
+    }
+
+    pub(super) fn has_pre_recovery_turns(&self) -> Result<bool> {
+        Ok(!self.state.lock().map_err(|_| Error::Storage)?.pre_recovery_turns.is_empty())
+    }
+
+    pub(super) fn retire_silent_recovery_orphans(&self) -> Result<usize> {
+        if !self.has_pre_recovery_turns()? {
+            return Ok(0);
+        }
+        self.update(|state| {
+            let keys: Vec<String> = state.pre_recovery_turns.iter().cloned().collect();
+            let mut retired = 0usize;
+            let mut closed = Vec::new();
+            for key in keys {
+                let Some(turn) = state.turns.get(&key) else {
+                    state.pre_recovery_turns.remove(&key);
+                    continue;
+                };
+                if turn.is_terminal() {
+                    state.pre_recovery_turns.remove(&key);
+                    continue;
+                }
+                if state.approvals.has_open_turn_approval(&turn.conversation, &turn.id) {
+                    continue;
+                }
+                let conversation = turn.conversation.clone();
+                let turn_id = turn.id.clone();
+                if let Some(turn) = state.turns.get_mut(&key) {
+                    turn.finish("prx_restarted")?;
+                }
+                state.approvals.terminal(&conversation, &turn_id, "prx_restarted")?;
+                closed.push((key.clone(), conversation, turn_id));
+                state.pre_recovery_turns.remove(&key);
+                retired = retired.saturating_add(1);
+            }
+            for (turn_key, conversation, turn_id) in closed {
+                let params = serde_json::json!({
+                    "conversation_id": conversation,
+                    "turn_id": turn_id,
+                    "state": "failed",
+                    "error": {"code": "prx_restarted"},
+                });
+                state.close_tools(&params)?;
+                state.note_activity("turn.status", &params)?;
+                if state.outbound.len() < 32 {
+                    let cancel_key = format!(
+                        "rf:stale:{}",
+                        ramflux_protocol::hash_base64url(
+                            "ramflux.agent.bridge.stale-recovery.v1",
+                            turn_key.as_bytes()
+                        )
+                    );
+                    let cancel_params = serde_json::json!({
+                        "conversation_id": params["conversation_id"],
+                        "turn_id": params["turn_id"],
+                        "reason": "stale_recovery",
+                        "idempotency_key": cancel_key,
+                    });
+                    let _ = state.enqueue_outbound("turn.cancel", cancel_key, cancel_params);
+                }
+            }
+            Ok(retired)
         })
     }
     // JSON-RPC errors consume PRX's replay entry too. Persist a typed refusal then ACK {}.

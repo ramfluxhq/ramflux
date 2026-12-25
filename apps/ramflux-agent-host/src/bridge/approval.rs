@@ -860,6 +860,14 @@ impl State {
             .filter_map(|pending| pending.outgoing().map(|decision| (&pending.request, decision)))
     }
 
+    pub(super) fn has_open_turn_approval(&self, conversation: &str, turn: &str) -> bool {
+        self.pending.values().any(|pending| {
+            pending.request.conversation_id == conversation
+                && pending.request.turn_id == turn
+                && matches!(pending.phase, Phase::Pending | Phase::Ready)
+        })
+    }
+
     fn schedule_cancel(&mut self, conversation: &str, turn: &str) {
         self.cancellations.insert(
             super::outbox::State::key(conversation, turn),

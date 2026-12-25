@@ -137,7 +137,7 @@ impl RamfluxClient {
         };
         let db = self.account_db()?;
         // An accepted contact link is never fenced; block and decline fences gate strangers only.
-        if self.friend_link_peer_is_accepted(&root)? {
+        if self.peer_has_effective_consent(&root)? {
             return Ok(());
         }
         // Own-device controls must be able to deliver the snapshot that clears this gate.
@@ -182,7 +182,11 @@ impl RamfluxClient {
         let body = &control.body;
         let db = self.account_db()?;
         let now = now_unix_timestamp();
-        if db.friend_link_decided_at(&body.requester_root)?.is_some_and(|at| body.issued_at < at) {
+        if !self.has_unconsented_secondary_outbound(&body.requester_root)?
+            && db
+                .friend_link_decided_at(&body.requester_root)?
+                .is_some_and(|at| body.issued_at < at)
+        {
             return Ok(false);
         }
         db.expire_contact_requests(now)?;
@@ -269,7 +273,8 @@ impl RamfluxClient {
         Ok(true)
     }
     fn prepare_inbound_contact_link(&self, body: &wire::Body) -> Result<(String, bool), SdkError> {
-        let reciprocal = self.friend_link_peer_is_accepted(&body.requester_root)?;
+        let reciprocal = self.signs_contact_consent_locally()?
+            && self.peer_has_effective_consent(&body.requester_root)?;
         let prior = self.account_db()?.friend_link_for_peer(&body.requester_root)?.filter(|link| {
             !link.blocked && link.capability_revoked_at.is_none() && link.state != "removed"
         });

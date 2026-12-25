@@ -1853,3 +1853,117 @@ async fn persisted_unadmitted_cancelled_card_self_heals_on_startup_without_starv
     drop(listener);
     Ok(())
 }
+
+#[test]
+fn silent_pre_recovery_orphan_turns_retire_without_killing_active_approval_turns() -> TestResult {
+    let (_dir, store) = store()?;
+    let mut state = State::new("agent");
+    state.next_input = 3;
+    let stale_ts = crate::bus::now_ms().saturating_sub(600_000);
+    for (ordinal, message, accepted, phase, ts) in [
+        (1, "silent-orphan", true, TurnPhase::Running, stale_ts),
+        (2, "awaiting-approval", true, TurnPhase::Running, stale_ts),
+        (3, "stale-unaccepted", false, TurnPhase::Queued, stale_ts),
+    ] {
+        let id = format!("m.{message}");
+        state.turns.insert(
+            State::key("dm", &id),
+            Turn {
+                id: id.clone(),
+                ordinal,
+                message: message.into(),
+                accepted,
+                phase,
+                request: json!({
+                    "conversation_id": "dm",
+                    "message_id": message,
+                    "turn_id": id,
+                    "timestamp_ms": ts,
+                }),
+                ..turn()
+            },
+        );
+    }
+    state.approvals.receive(
+        "agent",
+        "awaiting-approval",
+        0,
+        super::approval::Request::parse(&json!({
+            "approval_id": "dec-live-1",
+            "conversation_id": "dm",
+            "turn_id": "m.awaiting-approval",
+            "tool_name": "shell",
+            "arguments_redacted": {"cmd": "echo ok"},
+            "args_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "risk": "high",
+            "expires_at_ms": crate::bus::now_ms().saturating_add(300_000)
+        }))?,
+    )?;
+
+    let journal = Journal::new(state, store)?;
+    journal.begin_recovery()?;
+    assert!(
+        !journal.snapshot()?.turns.contains_key(&State::key("dm", "m.stale-unaccepted")),
+        "unaccepted turn older than 180s must be retired immediately on begin_recovery"
+    );
+    let retired = journal.retire_silent_recovery_orphans()?;
+    assert_eq!(retired, 1, "exactly the silent orphan turn without an open approval must retire");
+    let snap = journal.snapshot()?;
+    assert!(
+        snap.turns.get(&State::key("dm", "m.silent-orphan")).ok_or("orphan")?.is_terminal(),
+        "silent pre-recovery orphan turn must transition to terminal PrxRestarted without waiting 240s"
+    );
+    assert!(
+        !snap
+            .turns
+            .get(&State::key("dm", "m.awaiting-approval"))
+            .ok_or("approval turn")?
+            .is_terminal(),
+        "negative control: turn holding an active human approval must not be killed as a silent orphan"
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_pre_reconnect_backlog_predicate_skips_old_messages_and_admits_recent_or_live() -> TestResult
+{
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let config = crate::Config {
+        socket: dir.path().join("rfd.sock"),
+        account_id: "agent".into(),
+        state_file: dir.path().join("state.json"),
+        rules: vec![crate::Rule { pattern: "ping".into(), reply: "pong".into(), surface: None }],
+        engine: None,
+        poll_interval_ms: 250,
+        max_pending_turns: 8,
+    };
+    let engine = crate::RuleEngine::new(&config)?;
+    let mut host = crate::AgentHost::new(config, engine)?;
+    let t0 = 1_798_166_300_000_u64;
+    host.catchup_head_seq = Some(185);
+    host.session_started_ms = Some(t0);
+
+    assert!(
+        host.is_stale_catchup_message(184, Some(t0 - 600_000), t0),
+        "10-minute-old pre-subscribe backlog message must be skipped"
+    );
+    assert!(
+        host.is_stale_catchup_message(188, Some(t0 - 600_000), t0 + 1_500),
+        "10-minute-old offline Gateway inbox message drained after subscribe (seq > head_seq) must also be skipped"
+    );
+    assert!(
+        !host.is_stale_catchup_message(184, Some(t0 - 30_000), t0),
+        "negative control: recent 30s-old offline message must NOT be skipped"
+    );
+    assert!(
+        !host.is_stale_catchup_message(191, Some(t0 + 500), t0 + 200_000),
+        "negative control: live message authored after session_started_ms must NEVER be skipped"
+    );
+    assert!(
+        !host.is_stale_catchup_message(5, Some(90), 500_000),
+        "negative control: synthetic non-epoch test timestamps must never be treated as stale"
+    );
+    Ok(())
+}

@@ -509,6 +509,11 @@ impl AccountRuntime {
     ) -> Result<(), SdkError> {
         if let Some(outcome) = outcome {
             self.apply_courier_outcome(outcome)?;
+            if let Err(error) =
+                super::dispatch::agent_approval::settle_preapproved(&mut self.state, &self.id).await
+            {
+                tracing::debug!(account_id = %self.id, %error, "preapproved bridge settlement deferred");
+            }
         } else {
             tracing::warn!(account_id = %self.id, "task preparation courier stopped; restarting");
             self.stop_courier().await;
@@ -864,6 +869,8 @@ impl AccountRuntime {
             self.maintain_agent_owner_contact().await;
         }
         self.service_waiting_commands().await?;
+        let _ =
+            super::dispatch::agent_approval::settle_preapproved(&mut self.state, &self.id).await;
         let activity = {
             let _work = crate::client::call::signal_trace::Work::start("maintenance_local", None);
             self.record_local_maintenance().await?

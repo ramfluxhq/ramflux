@@ -566,6 +566,239 @@ async fn multidevice_bridge_task_proposal_accept_needs_me_and_decide_lifecycle_b
         json!("cancelled"),
         "Deny (approved=false) while awaiting courier packet must cancel task cleanly"
     );
+
+    // 6. Round-11 P0 regression + negative controls: clicking `Approve` (`approved: true`) in the
+    // drawer while the bound bridge task is still `proposed` (`version == 1`, BEFORE `TaskApprovalRequest`
+    // courier packet exists!) must consume `presence_proof`, dispatch `task.accept`, return `Ok`
+    // (`decision: "approved", status: "pending"`) instead of `InboundPending`/`ValidationFailed`,
+    // refuse subsequent `Deny` with `approval_already_decided`, and auto-settle `decide_task_approval`
+    // + `task.resolve` as soon as the agent opens `needs_me` and delivers `TaskApprovalRequest`.
+    let pre_id = "dec-r11-preapprove-1";
+    let pre_hash = ramflux_protocol::hash_base64url(
+        "ramflux.agent.prx.task.v1",
+        &ramflux_protocol::canonical_json_bytes(&(&dm, pre_id))?,
+    );
+    let pre_task_id = format!("prx-{pre_hash}");
+    let pre_started = crate::bus::dispatch::grant_mcp::dispatch_mcp_bus_request(
+        &super::request(
+            "bob",
+            "mcp.tool.started",
+            json!({
+                "server_id": "ramflux-prx-bridge",
+                "tool_name": "prx_pending_approval",
+                "arguments": {
+                    "decision_id": pre_id,
+                    "pending_tool": "shell.exec",
+                    "arguments_summary": {
+                        "account_id": "bob",
+                        "conversation_id": dm,
+                        "message_id": "msg-turn-3",
+                        "turn_id": "turn-3",
+                        "approval_id": pre_id,
+                        "pending_tool": "shell.exec",
+                        "arguments_summary": {"cmd": "ls"},
+                        "args_hash": args_hash,
+                        "risk": "high",
+                        "deadline_ms": null
+                    },
+                    "effect": "high",
+                    "call_digest": args_hash,
+                    "deadline_ms": null
+                },
+                "operation_origin": "ai_mcp"
+            }),
+        ),
+        &mut state,
+        &mut conn,
+    )?
+    .response_body;
+    let pre_native_id = pre_started["approval"]["approval_id"]
+        .as_str()
+        .ok_or_else(|| invalid("pre approval_id"))?
+        .to_owned();
+    let pre_grant_id = format!("grant_{pre_native_id}");
+    directory.reinstall_session(&mut state, "bob")?;
+    crate::bus::dispatch::task::dispatch_task(
+        &super::request(
+            "bob",
+            "task.propose",
+            json!({
+                "conversation_id": dm,
+                "task_id": pre_task_id,
+                "message_id": "prx-propose-r11-3",
+                "assignee": "bob",
+                "title": "shell.exec",
+                "steps": [{"id": "approval", "title": "shell.exec", "state": "proposed"}]
+            }),
+        ),
+        &mut state,
+    )
+    .await?;
+    let pre_card = crate::bus::dispatch::agent_activity::dispatch(
+        &super::request(
+            "bob",
+            "agent.approval.publish",
+            json!({
+                "approval_id": pre_id,
+                "conversation_id": dm,
+                "session": dm,
+                "source": "prx",
+                "status": "pending",
+                "tool": "shell.exec",
+                "preview": "shell.exec",
+                "bridge_binding": {
+                    "native_approval_id": pre_native_id,
+                    "task_id": pre_task_id,
+                    "step_id": "approval"
+                }
+            }),
+        ),
+        &mut state,
+    )
+    .await?
+    .response_body;
+    super::account(&state, "alice")?
+        .account_db()?
+        .persist_actor_state(&format!("agent-approval/{pre_id}"), &pre_card)?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == state.accounts["alice"].gateway_config.target_delivery_id {
+            super::deliver(&mut state, "alice", &frame).await?;
+        }
+    }
+    assert_eq!(
+        super::account(&state, "alice")?.task_get(Some(&dm), &pre_task_id)?["state"],
+        json!("proposed"),
+        "precondition: bridge task is still proposed when user opens drawer"
+    );
+
+    // Negative control A: drawer Approve on proposed bridge task without presence_proof must fail closed.
+    directory.reinstall_session(&mut state, "alice")?;
+    let pre_no_proof = crate::bus::dispatch::agent_activity::dispatch(
+        &super::request(
+            "alice",
+            "agent.approval.decide",
+            json!({"approval_id": pre_id, "approved": true}),
+        ),
+        &mut state,
+    )
+    .await;
+    assert!(
+        pre_no_proof.is_err(),
+        "negative control: proposed bridge Approve without presence_proof must fail closed"
+    );
+    assert_eq!(
+        super::account(&state, "alice")?.task_get(Some(&dm), &pre_task_id)?["state"],
+        json!("proposed"),
+        "rejected Approve must not accept proposed task"
+    );
+
+    // Positive proof: drawer Approve with presence_proof succeeds immediately (`Ok`, zero ValidationFailed)!
+    let pre_proof = mint_presence_proof(&mut state, "alice", pre_id)?;
+    directory.reinstall_session(&mut state, "alice")?;
+    let pre_decided = crate::bus::dispatch::agent_activity::dispatch(
+        &super::request(
+            "alice",
+            "agent.approval.decide",
+            json!({
+                "approval_id": pre_id,
+                "approved": true,
+                "presence_proof": pre_proof
+            }),
+        ),
+        &mut state,
+    )
+    .await?
+    .response_body;
+    assert_eq!(pre_decided["decision"], json!("approved"));
+    assert_eq!(pre_decided["status"], json!("pending"));
+    assert_eq!(
+        super::account(&state, "alice")?.task_get(Some(&dm), &pre_task_id)?["state"],
+        json!("running"),
+        "proposed bridge Approve must automatically accept proposal to version 2"
+    );
+
+    // Negative control B: flipping decision to Deny after pre-approval must fail with approval_already_decided.
+    let flip_deny_err = crate::bus::dispatch::agent_activity::dispatch(
+        &super::request(
+            "alice",
+            "agent.approval.decide",
+            json!({"approval_id": pre_id, "approved": false}),
+        ),
+        &mut state,
+    )
+    .await
+    .err();
+    assert!(
+        matches!(flip_deny_err, Some(SdkError::LocalBusRefused { ref code, .. }) if code == "approval_already_decided"),
+        "negative control: conflicting Deny after pre-approval must return approval_already_decided, got {flip_deny_err:?}"
+    );
+
+    // Deliver task.accept to bob (agent), open `needs_me` (v3), and drive TaskApprovalRequest to alice.
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == state.accounts["bob"].gateway_config.target_delivery_id {
+            super::deliver(&mut state, "bob", &frame).await?;
+        }
+    }
+    directory.reinstall_session(&mut state, "bob")?;
+    crate::bus::dispatch::task::dispatch_task(
+        &super::request(
+            "bob",
+            "task.update",
+            json!({
+                "conversation_id": dm,
+                "task_id": pre_task_id,
+                "message_id": "prx-needs-me-r11-3",
+                "version": 3,
+                "state": "needs_me",
+                "steps": [{
+                    "id": "approval",
+                    "title": "shell.exec",
+                    "state": "needs_me",
+                    "needs_me": {"kind": "approval", "grant_id": pre_grant_id}
+                }]
+            }),
+        ),
+        &mut state,
+    )
+    .await?;
+    directory.reinstall_session(&mut state, "bob")?;
+    crate::bus::dispatch::task_approval::drive(
+        state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?,
+    )
+    .await?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == state.accounts["alice"].gateway_config.target_delivery_id {
+            super::deliver(&mut state, "alice", &frame).await?;
+        }
+    }
+
+    // Auto-settle pre-approved decision on alice and deliver signed MCP grant + task.resolve to bob!
+    directory.reinstall_session(&mut state, "alice")?;
+    crate::bus::dispatch::agent_approval::settle_preapproved(&mut state, "alice").await?;
+    directory.reinstall_session(&mut state, "alice")?;
+    crate::bus::dispatch::task_approval::drive(
+        state.accounts.get_mut("alice").ok_or_else(|| invalid("alice"))?,
+    )
+    .await?;
+    directory.reinstall_session(&mut state, "bob")?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == state.accounts["bob"].gateway_config.target_delivery_id {
+            super::deliver(&mut state, "bob", &frame).await?;
+        }
+    }
+    crate::bus::dispatch::task_approval::drive(
+        state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?,
+    )
+    .await?;
+    assert_eq!(
+        super::account(&state, "bob")?.task_get(Some(&dm), &pre_task_id)?["state"],
+        json!("running"),
+        "pre-approved bridge task must auto-resolve NeedsMe to running without a second user click"
+    );
+    assert!(
+        state.accounts["bob"].mcp_grants.contains_key(&pre_grant_id),
+        "agent must receive verified MCP grant from pre-approved drawer decision"
+    );
     Ok(())
 }
 
@@ -1181,6 +1414,103 @@ async fn online_secondary_inbound_contact_request_body() -> Result<(), SdkError>
     assert!(
         !super::account(&state, "bob")?.stranger_welcome_admissible(&alice_root)?,
         "negative control: blocked stranger must be refused by stranger_welcome_admissible on secondary"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn online_secondary_with_stale_unconsented_outbound_still_surfaces_pending_inbound_request()
+-> Result<(), SdkError> {
+    crate::client::native_test_support::watchdog::within(Box::pin(
+        online_secondary_stale_outbound_inbound_request_body(),
+    ))
+    .await
+    .map_err(|_| invalid("test: secondary stale outbound inbound request exceeded watchdog"))?
+}
+
+async fn online_secondary_stale_outbound_inbound_request_body() -> Result<(), SdkError> {
+    let mut alice = Box::pin(Fixture::native_named("alice", 221)).await?;
+    let mut bob_primary = Box::pin(Fixture::native_named("bob", 231)).await?;
+    let mut bob_desktop = enroll_routed_sibling(&mut bob_primary, "bob", "bob_desktop_h5").await?;
+    let directory = Directory::new(&alice, &bob_desktop).await?;
+    let mut state = super::state(&mut alice, &mut bob_desktop, &directory)?;
+    let alice_root = super::r2::root(&state, "alice")?;
+    let bob_root = super::r2::root(&state, "bob")?;
+
+    // Reproduce exact warm h5 `qa-desktop-5` state: a pre-existing local `friend_link` (`accepted`)
+    // plus an unsigned `"outbound"` `"pending"` ContactRequestRecord created before PrimaryRequired
+    // gated secondary `contact.add`, with `updated_at` in the future relative to Alice's `issued_at`.
+    let now = now_unix_timestamp();
+    {
+        let bob_client = super::account(&state, "bob")?;
+        bob_client.establish_friend_link("link:stale-secondary-out", &bob_root, &alice_root)?;
+        bob_client.account_db()?.persist_contact_request(
+            &ramflux_storage::ContactRequestRecord {
+                contact_identity_commitment: alice_root.clone(),
+                direction: "outbound".into(),
+                request_id: "req-stale-out-1".into(),
+                principal_id: "alice".into(),
+                link_id: "link:stale-secondary-out".into(),
+                state: "pending".into(),
+                request_json: b"{}".to_vec(),
+                expires_at: now.saturating_add(86_400),
+                updated_at: now.saturating_add(600),
+            },
+        )?;
+        assert!(
+            bob_client.has_unconsented_secondary_outbound(&alice_root)?,
+            "precondition: secondary holds unconsented local outbound pending row"
+        );
+        assert!(
+            !bob_client.peer_has_effective_consent(&alice_root)?,
+            "precondition: unconsented secondary outbound row must not masquerade as primary consent"
+        );
+    }
+
+    // Alice (primary mobile device) sends `contact.add` to Bob while Bob's primary phone is offline.
+    super::contact(&mut state, "alice", "contact.add", json!({"principal_id": "bob"})).await?;
+    directory.reinstall_session(&mut state, "alice")?;
+    super::flush(&mut state, "alice").await?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == state.accounts["bob"].gateway_config.target_delivery_id {
+            super::deliver(&mut state, "bob", &frame).await?;
+        }
+    }
+
+    // Bob's online secondary Desktop must surface BOTH the new Inbound Pending request AND the
+    // existing Outbound Pending row (never dropping via `friend_link_decided_at` or auto-swallowing
+    // into `"accepted"` via unsigned `reciprocal`!).
+    let listed = super::contact(&mut state, "bob", "contact.requests.list", json!({})).await?;
+    let requests = listed["requests"]
+        .as_array()
+        .ok_or_else(|| invalid(&format!("missing requests array: {listed}")))?;
+    let inbound_row = requests
+        .iter()
+        .find(|row| {
+            row["direction"] == json!("inbound") && row["root_commitment"] == json!(alice_root)
+        })
+        .ok_or_else(|| {
+            invalid(&format!(
+                "inbound pending request from Alice missing on secondary Desktop with stale outbound row: {listed}"
+            ))
+        })?;
+    assert_eq!(
+        inbound_row["state"],
+        json!("pending"),
+        "inbound request must remain pending and visible on secondary Desktop"
+    );
+
+    // Negative control: secondary Desktop still refuses `contact.accept` without PrimaryVault.
+    let accept_err = super::contact(
+        &mut state,
+        "bob",
+        "contact.accept",
+        json!({"request_id": inbound_row["request_id"]}),
+    )
+    .await;
+    assert!(
+        matches!(accept_err, Err(SdkError::PairingCode("PrimaryRequired"))),
+        "negative control: secondary Desktop without PrimaryVault must return PrimaryRequired on contact.accept, got {accept_err:?}"
     );
     Ok(())
 }

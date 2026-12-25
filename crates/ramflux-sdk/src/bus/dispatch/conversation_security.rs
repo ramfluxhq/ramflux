@@ -779,7 +779,7 @@ fn join_welcome(
                 let peer =
                     roots.iter().find(|root| **root != own).ok_or(SdkError::IdentityRootMissing)?;
                 if !from_own
-                    && !client.friend_link_peer_is_accepted(peer)?
+                    && !client.peer_has_effective_consent(peer)?
                     && (client.contact_request_policy()?.as_str() != "auto_accept"
                         || !client.signs_contact_consent_locally()?)
                     && !client.open_direct_allowed(
@@ -1705,7 +1705,7 @@ pub(crate) fn replay_admitted_strangers(client: &RamfluxClient) -> Result<(), Sd
             let Some(peer) = row.peers.iter().find(|peer| **peer != own) else {
                 continue;
             };
-            if !client.friend_link_peer_is_accepted(peer)?
+            if !client.peer_has_effective_consent(peer)?
                 && !client.stranger_welcome_admissible(peer)?
             {
                 continue;

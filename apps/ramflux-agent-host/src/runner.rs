@@ -11,6 +11,7 @@ use serde_json::json;
 use std::collections::VecDeque;
 
 const DEFERRED_EVENT_CAP: usize = 32;
+pub(crate) const STALE_CATCHUP_TURN_MS: u64 = 180_000;
 
 pub struct AgentHost<E> {
     pub(crate) config: Config,
@@ -29,6 +30,10 @@ pub struct AgentHost<E> {
     pub(crate) group_anchor: Option<String>,
     /// Last timestamp when detached `prx-*` approval tasks were swept against `state.approvals`.
     pub(crate) last_orphan_task_sweep_ms: Option<u64>,
+    /// Journal head observed at `bus.subscribe` time; pre-connect events (`seq <= head`) skip stale turns.
+    pub(crate) catchup_head_seq: Option<u64>,
+    /// First real epoch-ms observed after `start()`, fencing stale offline Gateway inbox backlog.
+    pub(crate) session_started_ms: Option<u64>,
 }
 struct IntentDelivery<'a> {
     conversation_id: &'a str,
@@ -94,7 +99,28 @@ impl<E: EngineProvider> AgentHost<E> {
             loop_guard: crate::loop_guard::LoopGuard::default(),
             group_anchor: None,
             last_orphan_task_sweep_ms: None,
+            catchup_head_seq: None,
+            session_started_ms: None,
         })
+    }
+
+    pub(crate) fn is_stale_catchup_message(
+        &self,
+        seq: u64,
+        sent_ms: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        const MIN_REAL_EPOCH_MS: u64 = 1_000_000_000_000;
+        let Some(sent) = sent_ms.filter(|sent| *sent >= MIN_REAL_EPOCH_MS) else {
+            return false;
+        };
+        if now_ms < MIN_REAL_EPOCH_MS {
+            return false;
+        }
+        let pre_connect = self.catchup_head_seq.is_some_and(|head| seq <= head)
+            || self.session_started_ms.is_some_and(|started| sent < started);
+        let anchor_ms = self.session_started_ms.unwrap_or(now_ms);
+        pre_connect && anchor_ms.saturating_sub(sent) > STALE_CATCHUP_TURN_MS
     }
     pub(crate) fn save_state(&mut self) -> Result<()> {
         self.state.engine = self.engine.checkpoint()?;
@@ -187,8 +213,11 @@ impl<E: EngineProvider> AgentHost<E> {
             }
             Err(error) => return Err(error),
         };
+        let head_seq = ack["head_seq"].as_u64().ok_or(Error::State)?;
+        self.catchup_head_seq = Some(head_seq);
+        self.session_started_ms = None;
         if self.state.cursor.is_none() {
-            self.state.cursor = Some(ack["head_seq"].as_u64().ok_or(Error::State)?);
+            self.state.cursor = Some(head_seq);
         }
         participant::snapshot(bus, "conversation.directory", "conversations").await?;
         self.save_state()?;
@@ -217,6 +246,9 @@ impl<E: EngineProvider> AgentHost<E> {
             eprintln!("agent host ignored an event without a sequence");
             return Ok(());
         };
+        if now_ms >= 1_000_000_000_000 && self.session_started_ms.is_none() {
+            self.session_started_ms = Some(now_ms);
+        }
         if self.state.cursor.is_some_and(|cursor| seq <= cursor) {
             return Ok(());
         }
@@ -326,6 +358,10 @@ impl<E: EngineProvider> AgentHost<E> {
             && now_ms.saturating_sub(sent) > window
         {
             eprintln!("agent host skipped a message older than the PRX dedup window");
+            return Ok(());
+        }
+        if self.is_stale_catchup_message(seq, message["hlc_ms"].as_u64(), now_ms) {
+            eprintln!("agent host skipped a stale pre-reconnect message older than 180s");
             return Ok(());
         }
         let text = message["text"].as_str().ok_or(Error::MalformedField("text"))?;
