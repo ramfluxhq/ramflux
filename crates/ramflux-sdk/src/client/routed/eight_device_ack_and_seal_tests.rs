@@ -408,6 +408,14 @@ async fn eight_device_ack_and_seal_closeout_body() -> Result<(), SdkError> {
     let alice_online_target = state.accounts["alice"].gateway_config.target_delivery_id.clone();
     let bob_target = state.accounts["bob"].gateway_config.target_delivery_id.clone();
 
+    directory.reinstall_session(&mut state, "alice")?;
+    super::message(&mut state, "run-8dev-ack-sync-prompt").await?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == bob_target {
+            super::deliver(&mut state, "bob", &frame).await?;
+        }
+    }
+
     // 2. Drive task to v3 (NeedsMe) + MCP bridge approval card on both `bob` and `alice`.
     let decision_id = "dec-8dev-ack-sync-1";
     let task_hash = ramflux_protocol::hash_base64url(
@@ -1234,6 +1242,14 @@ async fn eight_device_approval_courier_closeout_body() -> Result<(), SdkError> {
     let mut state = super::state(&mut alice_online, &mut bob, &directory)?;
     let alice_online_target = state.accounts["alice"].gateway_config.target_delivery_id.clone();
     let bob_target = state.accounts["bob"].gateway_config.target_delivery_id.clone();
+
+    directory.reinstall_session(&mut state, "alice")?;
+    super::message(&mut state, "run-8dev-approval-courier-prompt").await?;
+    for frame in super::frames(&directory)? {
+        if frame.target_delivery_id == bob_target {
+            super::deliver(&mut state, "bob", &frame).await?;
+        }
+    }
 
     let decision_id = "dec-8dev-approval-courier-1";
     let task_hash = ramflux_protocol::hash_base64url(

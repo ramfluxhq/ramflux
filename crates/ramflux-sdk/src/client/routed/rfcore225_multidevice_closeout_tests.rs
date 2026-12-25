@@ -319,11 +319,29 @@ async fn eight_device_mode_event_body() -> Result<(), SdkError> {
     )
     .await?;
     let proposal_frames = super::frames(&directory)?;
-    assert_eq!(proposal_frames.len(), 8, "all 8 enrolled peer devices must be sealed");
+    assert!(!proposal_frames.is_empty(), "active online peer device must be sealed inline");
     assert_eq!(
         proposal_frames[0].target_delivery_id, alice_online_target,
         "Mode::Event TaskProposal(v1) must place active online peer device at slot 0 ahead of 7 offline prefix siblings"
     );
+    if proposal_frames.len() < 8 {
+        let bob_account = state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?;
+        let v1_keys =
+            bob_account.client.account_db()?.actor_state_key_page("task/forward/event/", 10)?;
+        assert_eq!(v1_keys.len(), 1, "deferred v1 tail siblings must queue EventForwardJob");
+        let v1_drafts = crate::bus::dispatch::task_transport::test_prepare_courier_drafts(
+            bob_account,
+            &v1_keys[0],
+            now_unix_timestamp(),
+            vec![bob_manifest.clone(), alice_manifest.clone()],
+        )?
+        .ok_or_else(|| invalid("v1 EventForwardJob plan"))?;
+        assert_eq!(
+            proposal_frames.len() + v1_drafts.len(),
+            8,
+            "inline + background backfill must cover all 8 enrolled peer devices without duplication"
+        );
+    }
     super::deliver(&mut state, "alice", &proposal_frames[0]).await?;
     assert_eq!(super::account(&state, "alice")?.task_get(Some(&dm), task_id)?["version"], json!(1));
 
@@ -373,6 +391,20 @@ async fn eight_device_mode_event_body() -> Result<(), SdkError> {
         "Mode::Event TaskUpdate(Running) must prioritize task_history acceptor device at slot 0"
     );
     super::deliver(&mut state, "alice", &running_frames[0]).await?;
+    while !state.accounts["bob"]
+        .client
+        .account_db()?
+        .actor_state_key_page("task/forward/event/", 10)?
+        .is_empty()
+    {
+        directory.reinstall_session(&mut state, "bob")?;
+        let _ = crate::bus::dispatch::task_transport::drain_confirmations_at(
+            state.accounts.get_mut("bob").ok_or_else(|| invalid("bob"))?,
+            now_unix_timestamp(),
+        )
+        .await?;
+    }
+    let _ = super::frames(&directory)?;
 
     // 4. Install partial-delivery gateway on Bob: ONLY `00_offline_prefix_1` mailbox succeeds
     // (`submitted = 1 < 8`), while `zz_online_desktop_8` + 6 other siblings return `"target_offline"`!
