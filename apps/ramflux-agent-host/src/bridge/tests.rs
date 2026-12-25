@@ -1967,3 +1967,132 @@ fn stale_pre_reconnect_backlog_predicate_skips_old_messages_and_admits_recent_or
     );
     Ok(())
 }
+
+async fn run_transient_rfd_test_peer(
+    listener: UnixListener,
+    asked_tx: tokio::sync::oneshot::Sender<()>,
+    drop_peer_rx: tokio::sync::oneshot::Receiver<()>,
+    closed_tx: tokio::sync::oneshot::Sender<()>,
+) -> Result<(), Error> {
+    let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+    let (reader, mut writer) = socket.into_split();
+    let mut reader = BufReader::new(reader);
+    hello(&mut reader, &mut writer).await?;
+    let input = read(&mut reader).await?;
+    send(&mut writer, json!({"jsonrpc":"2.0","id":input.id,"result":{"ok":true}})).await?;
+    send(
+        &mut writer,
+        wire::request(
+            &Id::String("ask-1".into()),
+            "approval.request",
+            json!({
+                "conversation_id": "dm",
+                "turn_id": "m.input",
+                "approval_id": "ask-1",
+                "tool_name": "shell.exec",
+                "arguments_redacted": {"cmd": "ls"},
+                "args_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "risk": "high",
+                "expires_at_ms": null
+            }),
+        ),
+    )
+    .await?;
+    assert!(read(&mut reader).await?.result.is_some());
+    send(
+        &mut writer,
+        wire::request(
+            &Id::String("unsol-1".into()),
+            "reply.text",
+            json!({
+                "conversation_id": "dm",
+                "turn_id": "cron-unsolicited-1",
+                "idempotency_key": "unsol:1",
+                "text": "tick",
+                "final": true
+            }),
+        ),
+    )
+    .await?;
+    let unsol_reply = read(&mut reader).await?;
+    assert_eq!(
+        unsol_reply.error.as_ref().map(|err| err.code),
+        Some(-32603),
+        "transient rfd bus error during unsolicited admission must return -32603 without dropping openprx socket"
+    );
+    asked_tx.send(()).map_err(|()| Error::State)?;
+    drop_peer_rx.await.map_err(|_| Error::State)?;
+    drop(reader);
+    drop(writer);
+    let _ = closed_tx.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_rfd_bus_errors_preserve_pending_bridge_approval_while_peer_disconnect_retires_it()
+-> TestResult {
+    let (dir, store) = store()?;
+    let path = dir.path().join("bridge.sock");
+    let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let config = BridgeConfig {
+        sync: None,
+        socket: path,
+        workspace_dir: dir.path().join("prx-workspace"),
+        authorization: BridgeAuthorization::Supervised,
+    };
+    let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
+    let (drop_peer_tx, drop_peer_rx) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let peer =
+        tokio::spawn(run_transient_rfd_test_peer(listener, asked_tx, drop_peer_rx, closed_tx));
+
+    let mut engine = BridgeEngine::new(&config, "agent")?;
+    engine.attach_checkpoint(Arc::clone(&store), std::path::Path::new("/unused-rfd.sock"))?;
+    engine.configure_authorization(&policy())?;
+    engine.set_sender(json!({
+        "principal_id": "human-root",
+        "device_id": "human-device",
+        "kind": "human",
+        "trust": "unverified",
+        "is_self": false,
+        "timestamp_ms": 1
+    }))?;
+    engine
+        .submit(
+            EngineInput {
+                conversation: ConversationInput {
+                    conversation_id: "dm",
+                    message_id: "input",
+                    text: "run ls",
+                },
+                sender_display_name: "Human",
+                chat_kind: "direct",
+                mentioned: false,
+            },
+            1,
+        )
+        .await?;
+    asked_rx.await?;
+    assert_eq!(
+        engine.approval_result(("dm", "input", "ask-1"))?,
+        None,
+        "transient rfd Error::Bus must preserve unexpired Phase::Pending approval (None, not Some(false))"
+    );
+
+    // Trigger actual peer bridge socket disconnect -> `approval_result` must become `Some(false)` (`Unavailable`).
+    drop_peer_tx.send(()).map_err(|()| "drop peer")?;
+    closed_rx.await?;
+    let mut retired = false;
+    for _ in 0..50_000 {
+        if engine.approval_result(("dm", "input", "ask-1"))? == Some(false) {
+            retired = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(retired, "expected openprx peer socket disconnect to retire orphaned Pending approval");
+    engine.shutdown().await;
+    peer.await??;
+    Ok(())
+}

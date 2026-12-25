@@ -14,8 +14,21 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct UsernameHomeCall {
     pub request: wire::NativeUsernameRequest,
-    pub history: home::ResolveResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<home::ResolveResult>,
     pub authority: ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
+}
+
+/// Home-local relationship and reply-permission actions whose sole authority is the
+/// authenticated owner session on this home node rather than an external username centre.
+#[must_use]
+pub const fn action_is_home_local(action: &wire::NativeUsernameAction) -> bool {
+    matches!(
+        action,
+        wire::NativeUsernameAction::RelationshipReport { .. }
+            | wire::NativeUsernameAction::ReplyAuthorize { .. }
+            | wire::NativeUsernameAction::ReplyDelete { .. }
+    )
 }
 
 pub const USERNAME_LOCAL_PATH: &str = "/internal/username-directory";
@@ -84,7 +97,8 @@ impl NativeUsernameService {
         now: u64,
     ) -> Result<wire::NativeUsernameReply, NodeCoreError> {
         request.validate().map_err(|e| NodeCoreError::InvalidConfiguration(e.to_string()))?;
-        if !wire::enabled() || request.center != self.center.public_identity() {
+        let home_local = action_is_home_local(&request.action);
+        if !wire::enabled() || (!home_local && request.center != self.center.public_identity()) {
             return Ok(wire::NativeUsernameReply::Refused {
                 failure: super::failure(wire::DirectoryCode::OwnershipMismatch),
             });
@@ -106,10 +120,15 @@ impl NativeUsernameService {
             return Err(NodeCoreError::Unauthorized("username operation owner mismatch".into()));
         }
         let _lease = store.acquire_home_operation(source.root_commitment())?;
-        let history = self.history(router, store, source.root_commitment(), now)?;
         let authority = router
             .custody_record(source.root_commitment(), now)?
             .ok_or_else(|| NodeCoreError::Unauthorized("reach authority unavailable".into()))?;
+        router.verify_custody_possession_authority(&authority, now, true)?;
+        let history = if home_local && store.migration_home(source.root_commitment())?.is_none() {
+            None
+        } else {
+            Some(self.history(router, store, source.root_commitment(), now)?)
+        };
         if let wire::NativeUsernameAction::ReachSet { policy } = &request.action {
             if source.device_id()
                 != authority.record.body.master_certificate.body.primary_device_ref.device_id
@@ -150,5 +169,228 @@ impl NativeUsernameService {
             ));
         }
         Ok(history)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::custody_sessions::Driver;
+    use crate::{CustodyService, MigrationEndpoints};
+    use ramflux_crypto::custody::verify_record;
+    use ramflux_protocol::custody::CustodyServerFrame;
+    use std::sync::Mutex;
+
+    const NOW: u64 = 1_760_000_000;
+
+    struct RecordingBackend {
+        calls: Mutex<Vec<UsernameHomeCall>>,
+    }
+
+    impl UsernameHomeBackend for RecordingBackend {
+        fn execute(
+            &self,
+            call: UsernameHomeCall,
+            _deadline: Instant,
+        ) -> Result<wire::NativeUsernameReply, NodeCoreError> {
+            let reply = match &call.request.action {
+                wire::NativeUsernameAction::RelationshipReport { .. } => {
+                    wire::NativeUsernameReply::Relationship {
+                        revision: 1,
+                        conflict: false,
+                        decisions: Vec::new(),
+                    }
+                }
+                wire::NativeUsernameAction::ReplyAuthorize {
+                    accepted,
+                    peer_root,
+                    conversation_id,
+                    operation_id,
+                } => wire::NativeUsernameReply::ReplyAuthorized {
+                    permission: ramflux_protocol::account_reach::ReplyPermission {
+                        owner_root: call.authority.body.account_anchor.clone(),
+                        peer_root: peer_root.clone(),
+                        conversation_id: conversation_id.clone(),
+                        operation_id: operation_id.clone(),
+                        accepted: *accepted,
+                        revision: 1,
+                    },
+                },
+                wire::NativeUsernameAction::ReplyDelete { peer_root } => {
+                    wire::NativeUsernameReply::ReplyDeleted { peer_root: peer_root.clone() }
+                }
+                _ => wire::NativeUsernameReply::Refused {
+                    failure: super::super::failure(wire::DirectoryCode::DirectoryUnavailable),
+                },
+            };
+            self.calls.lock().map_err(|_| NodeCoreError::Redb("backend lock".into()))?.push(call);
+            Ok(reply)
+        }
+    }
+
+    fn center_pin(host: &str, key_byte: u8) -> super::super::CenterPin {
+        super::super::CenterPin {
+            url: format!("https://{host}"),
+            id: host.to_owned(),
+            public_key: ramflux_protocol::encode_base64url([key_byte; 32]),
+            generation: 1,
+            ca_file: std::path::PathBuf::new(),
+            tls_server_name: host.to_owned(),
+        }
+    }
+
+    type Setup = (
+        RouterCore,
+        RouterRedbStore,
+        RootQualifiedDeviceRef,
+        Arc<RecordingBackend>,
+        NativeUsernameService,
+    );
+
+    fn setup_service() -> std::result::Result<Setup, Box<dyn std::error::Error>> {
+        let path = ramflux_test_support::TestPath::new()?.child("native-username-home-local.redb");
+        let store = RouterRedbStore::open_without_wal(&path)?;
+        let router = RouterCore::new();
+        store.bootstrap_router(&router)?;
+
+        let human = Driver::new("home-local-human", 21)?;
+        let custody = CustodyService::new(human.node.clone(), false, &store, NOW)?;
+        assert!(matches!(
+            human.run(&custody, &router, &store, human.publish())?,
+            CustodyServerFrame::Published { .. }
+        ));
+        let verified = verify_record(&human.publication.record, NOW, None, None)?;
+        let device = &human.publication.record.body.devices[0];
+        let source = RootQualifiedDeviceRef::from_custody_record(&verified, &device.device_id)?;
+        assert!(
+            store.migration_home(source.root_commitment())?.is_none(),
+            "precondition: account has no migration_home genesis row yet"
+        );
+
+        let mig_node = MigrationNode::new(
+            human.node.envelope().clone(),
+            [8; 32],
+            MigrationEndpoints {
+                gateway_tcp_addr: "127.0.0.1:443".into(),
+                federation_endpoint: "https://node".into(),
+                discovery_hash: ramflux_protocol::encode_base64url([1; 32]),
+                server_record_hash: ramflux_protocol::encode_base64url([2; 32]),
+            },
+            NOW,
+        )?;
+        let backend = Arc::new(RecordingBackend { calls: Mutex::new(Vec::new()) });
+        let service = NativeUsernameService::new(
+            Arc::new(mig_node),
+            backend.clone(),
+            center_pin("central-qa.example.org", 0x41),
+        );
+        Ok((router, store, source, backend, service))
+    }
+
+    #[test]
+    fn home_local_relationship_report_succeeds_with_mismatched_center_and_no_migration_genesis_while_center_actions_refuse()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (router, store, source, backend, service) = setup_service()?;
+        let client_mismatched_center =
+            center_pin("central-prod.example.org", 0x52).public_identity();
+        let peer_root = ramflux_protocol::encode_base64url([0x77; 32]);
+
+        let report_reply = service.execute(
+            &router,
+            &store,
+            &source,
+            wire::NativeUsernameRequest {
+                center: client_mismatched_center.clone(),
+                declaration: None,
+                action: wire::NativeUsernameAction::RelationshipReport {
+                    expected_revision: 0,
+                    accepted: vec![peer_root.clone()],
+                    blocked: Vec::new(),
+                    decisions: Vec::new(),
+                },
+            },
+            NOW,
+        )?;
+        assert!(
+            matches!(
+                report_reply,
+                wire::NativeUsernameReply::Relationship { revision: 1, conflict: false, .. }
+            ),
+            "home-local RelationshipReport must succeed with mismatched center pin: {report_reply:?}"
+        );
+        {
+            let recorded = backend.calls.lock().map_err(|_| "lock")?;
+            assert_eq!(recorded.len(), 1);
+            assert!(recorded[0].history.is_none());
+            assert_eq!(recorded[0].authority.body.account_anchor, source.root_commitment());
+        }
+
+        let delete_reply = service.execute(
+            &router,
+            &store,
+            &source,
+            wire::NativeUsernameRequest {
+                center: client_mismatched_center.clone(),
+                declaration: None,
+                action: wire::NativeUsernameAction::ReplyDelete { peer_root },
+            },
+            NOW,
+        )?;
+        assert!(matches!(delete_reply, wire::NativeUsernameReply::ReplyDeleted { .. }));
+
+        let resolve_reply = service.execute(
+            &router,
+            &store,
+            &source,
+            wire::NativeUsernameRequest {
+                center: client_mismatched_center.clone(),
+                declaration: None,
+                action: wire::NativeUsernameAction::Resolve {
+                    name: "alice".into(),
+                    nonce: ramflux_protocol::encode_base64url([0x99; 32]),
+                },
+            },
+            NOW,
+        )?;
+        assert!(
+            matches!(
+                resolve_reply,
+                wire::NativeUsernameReply::Refused {
+                    failure: wire::DirectoryFailure {
+                        code: wire::DirectoryCode::OwnershipMismatch,
+                        ..
+                    }
+                }
+            ),
+            "negative control: centre-bound Resolve must still reject mismatched center pin: {resolve_reply:?}"
+        );
+
+        let stranger = Driver::new("unregistered-stranger", 55)?;
+        let stranger_verified = verify_record(&stranger.publication.record, NOW, None, None)?;
+        let stranger_source = RootQualifiedDeviceRef::from_custody_record(
+            &stranger_verified,
+            &stranger.publication.record.body.devices[0].device_id,
+        )?;
+        let unauthorized = service.execute(
+            &router,
+            &store,
+            &stranger_source,
+            wire::NativeUsernameRequest {
+                center: client_mismatched_center,
+                declaration: None,
+                action: wire::NativeUsernameAction::RelationshipReport {
+                    expected_revision: 0,
+                    accepted: Vec::new(),
+                    blocked: Vec::new(),
+                    decisions: Vec::new(),
+                },
+            },
+            NOW,
+        );
+        assert!(
+            matches!(unauthorized, Err(NodeCoreError::Unauthorized(_))),
+            "negative control: unregistered account root must fail closed: {unauthorized:?}"
+        );
+        Ok(())
     }
 }

@@ -115,7 +115,19 @@ pub(crate) async fn change(
         (w::NativeUsernameReply::ReplyDeleted { peer_root }, None) if peer_root == peer => {}
         _ => return Err(w::DirectoryCode::DirectoryUnavailable.into()),
     }
-    refresh(client, config, &pin).await?;
+    if let Err(error) = refresh(client, config, &pin).await {
+        if accepted.is_none()
+            && !has_prior_reach_state(client.account_db()?, &owner)?
+            && ignorable_without_prior_reach_state(&error)
+        {
+            tracing::debug!(
+                %error,
+                "skipping post-delete reach refresh on node without matching directory center"
+            );
+        } else {
+            return Err(error);
+        }
+    }
     if accepted.is_none() {
         if permission(client.account_db()?, &owner, peer)?.is_some() {
             return Err(w::DirectoryCode::DirectoryUnavailable.into());

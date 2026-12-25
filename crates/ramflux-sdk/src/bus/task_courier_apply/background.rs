@@ -238,6 +238,7 @@ fn prepare(
             account.task_prepared_manifests.insert(manifest.principal_commitment.clone(), manifest);
         }
         let Some((job, _)) = queue::load(account, &item.key)? else { return Ok(None) };
+        let attempts = usize::try_from(job.attempts()).unwrap_or(0);
         let Some(JobDrafts { conversation, drafts, approval, payload_digest }) =
             build_job_drafts(account, &item.key, job)?
         else {
@@ -250,6 +251,8 @@ fn prepare(
             remaining_drafts
                 .retain(|draft| !already_delivered.contains(&target_key(&draft.target)));
         }
+        let remaining_drafts =
+            rotate_drafts_by_key(remaining_drafts, attempts, |draft| target_key(&draft.target));
         let plan = Plan {
             payload_digest,
             routing,
@@ -585,5 +588,76 @@ fn complete(account: &LocalBusAccountState, plan: &Plan) -> Result<(), SdkError>
             db.delete_task_state(&plan.item.key)?;
             Ok(())
         }
+    }
+}
+
+fn rotate_drafts_by_key<T>(
+    items: Vec<T>,
+    attempts: usize,
+    mut key_of: impl FnMut(&T) -> String,
+) -> Vec<T> {
+    if items.len() <= 1 || attempts == 0 {
+        return items;
+    }
+    let mut groups: Vec<(String, Vec<T>)> = Vec::new();
+    for item in items {
+        let key = key_of(&item);
+        if let Some((_, bucket)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+            bucket.push(item);
+        } else {
+            groups.push((key, vec![item]));
+        }
+    }
+    if groups.len() > 1 {
+        let offset = attempts % groups.len();
+        groups.rotate_left(offset);
+    }
+    groups.into_iter().flat_map(|(_, bucket)| bucket).collect()
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::rotate_drafts_by_key;
+
+    #[test]
+    fn rotate_drafts_by_key_prevents_offline_prefix_starvation_and_preserves_multipage_order() {
+        let mut drafts = Vec::new();
+        for idx in 1..=7 {
+            drafts.push((format!("root:00-offline-{idx}"), 0_u8));
+        }
+        drafts.push(("root:a-online-requester".to_owned(), 0_u8));
+        drafts.push(("own:sibling-multi".to_owned(), 0_u8));
+        drafts.push(("own:sibling-multi".to_owned(), 1_u8));
+
+        // Attempt 0 preserves priority ordering (`idx = 0` untouched).
+        let attempt0 = rotate_drafts_by_key(drafts.clone(), 0, |(k, _)| k.clone());
+        assert_eq!(attempt0, drafts);
+
+        // Across attempts 0..9 (9 distinct targets), every target reaches the head slot at least once,
+        // and the 2-page `own:sibling-multi` target never has its pages split or reordered.
+        let mut seen_heads = std::collections::BTreeSet::new();
+        for attempt in 0..9 {
+            let rotated = rotate_drafts_by_key(drafts.clone(), attempt, |(k, _)| k.clone());
+            seen_heads.insert(rotated[0].0.clone());
+            let multi_pages: Vec<u8> = rotated
+                .iter()
+                .filter(|(k, _)| k == "own:sibling-multi")
+                .map(|(_, page)| *page)
+                .collect();
+            assert_eq!(
+                multi_pages,
+                vec![0, 1],
+                "negative control: multi-page target must preserve contiguous page order"
+            );
+        }
+        assert!(
+            seen_heads.contains("root:a-online-requester"),
+            "8th online device after 7 offline prefix siblings must reach head slot without starvation"
+        );
+        assert_eq!(
+            seen_heads.len(),
+            9,
+            "every distinct target must rotate to head across 9 attempts"
+        );
     }
 }

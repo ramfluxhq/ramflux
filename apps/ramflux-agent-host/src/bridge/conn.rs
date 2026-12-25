@@ -69,6 +69,13 @@ struct Pending {
     began: Instant,
 }
 
+const fn rfd_transient(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Bus | Error::Resync | Error::AccountRestorePending | Error::RateLimited { .. }
+    )
+}
+
 pub(super) async fn run(
     config: BridgeConfig,
     account: String,
@@ -100,7 +107,9 @@ pub(super) async fn run(
             }
             _ => {}
         }
-        if journal.disconnected().is_err() {
+        if !matches!(result, Err(ref error) if rfd_transient(error))
+            && journal.disconnected().is_err()
+        {
             journal.fail(0);
             return;
         }
@@ -214,6 +223,11 @@ async fn prepare_incoming(
     let admitted = super::unsolicited::admit(journal, method, params).await;
     match admitted.and_then(|()| super::mentions::check(journal, method, params)) {
         Ok(()) => Ok(true),
+        Err(error) if rfd_transient(&error) => {
+            write(writer, &wire::answer(&frame.id, Some(-32603))).await?;
+            diagnostics.answered(&frame.id);
+            Ok(false)
+        }
         Err(Error::Unauthorized | Error::EngineRejected | Error::Limit) => {
             write(writer, &wire::answer(&frame.id, Some(-32602))).await?;
             diagnostics.answered(&frame.id);

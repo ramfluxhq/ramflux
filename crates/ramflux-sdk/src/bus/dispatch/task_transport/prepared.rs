@@ -102,7 +102,7 @@ pub(in crate::bus) fn peers(
         .clone();
     super::direct_targets_from_manifest(account, thread, manifest)
 }
-pub(in crate::bus) fn controls(
+pub(crate) fn controls(
     account: &LocalBusAccountState,
     carrier: &Carrier,
     thread: &Value,
@@ -111,7 +111,7 @@ pub(in crate::bus) fn controls(
     if !account.task_prepared_only {
         return Err(invalid("prepared task transport requires manifest snapshot"));
     }
-    let mut targets = own_targets(account)?;
+    let own = own_targets(account)?;
     let peers = if matches!(mode, Mode::Own) { Vec::new() } else { peers(account, thread)? };
     let body = match &mode {
         Mode::Ack(ack) => {
@@ -120,14 +120,24 @@ pub(in crate::bus) fn controls(
         Mode::Own => carrier.bytes()?,
         Mode::Event => return Err(invalid("background task transport requires a control")),
     };
-    let (pages, original) = if targets.is_empty() {
+    let (pages, original) = if own.is_empty() {
         (Vec::new(), false)
     } else {
         own_payloads(&account.client, carrier, &body, &mode)?
     };
     crate::client::task::check_delivery_size(body.len())?;
-    check_preparation_budget(Some(&pages), targets.len(), peers.len(), body.len())?;
-    targets.extend(peers);
+    check_preparation_budget(Some(&pages), own.len(), peers.len(), body.len())?;
+    let mut targets = Vec::with_capacity(own.len().saturating_add(peers.len()));
+    if matches!(mode, Mode::Ack(_)) {
+        let (origin, remaining_peers): (Vec<_>, Vec<_>) =
+            peers.into_iter().partition(|target| target.device == carrier.device_id);
+        targets.extend(origin);
+        targets.extend(own);
+        targets.extend(remaining_peers);
+    } else {
+        targets.extend(own);
+        targets.extend(peers);
+    }
     let mut drafts = Vec::new();
     for target in targets {
         let route = delivery_route(&target, matches!(mode, Mode::Ack(_)), original);

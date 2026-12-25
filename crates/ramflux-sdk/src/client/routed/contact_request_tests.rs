@@ -738,6 +738,8 @@ async fn contact02_accepting_a_received_lookup_request_keeps_stable_lookup_prove
 
 #[path = "contact_followup_tests.rs"]
 mod followups;
+#[path = "inline_grant_resolve_tests.rs"]
+mod inline_grant_resolve;
 #[path = "multidevice_lifecycle_tests.rs"]
 mod multidevice_lifecycle;
 #[path = "contact_request_safety_tests.rs"]

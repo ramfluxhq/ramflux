@@ -151,10 +151,27 @@ pub(crate) async fn send(
     Ok(response)
 }
 #[derive(Clone, Copy)]
-pub(in crate::bus) enum Mode<'a> {
+pub(crate) enum Mode<'a> {
     Event,
     Ack(&'a crate::client::task::control::Ack),
     Own,
+}
+
+async fn mode_peers(
+    account: &LocalBusAccountState,
+    config: &GatewaySessionConfig,
+    thread: &Value,
+    c: &Carrier,
+    mode: Mode<'_>,
+) -> Result<Vec<Target>, SdkError> {
+    if matches!(mode, Mode::Own) {
+        return Ok(Vec::new());
+    }
+    let mut peers = task_direct_targets(account, config, thread).await?;
+    if matches!(mode, Mode::Ack(_)) {
+        peers.sort_by_key(|target| target.device != c.device_id);
+    }
+    Ok(peers)
 }
 
 pub(super) async fn prepare(
@@ -168,10 +185,7 @@ pub(super) async fn prepare(
     let local = client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
     let mut own_targets = own_targets(account, engine.config()).await?;
     require_direct(thread)?;
-    let mut peers = Vec::new();
-    if !matches!(mode, Mode::Own) {
-        peers = task_direct_targets(account, engine.config(), thread).await?;
-    }
+    let mut peers = mode_peers(account, engine.config(), thread, c, mode).await?;
     let intent = matches!(mode, Mode::Event)
         && matches!(c.event()?.event(), ramflux_protocol::TaskEventBody::Resolve(_));
     if intent {
@@ -426,7 +440,7 @@ pub(in crate::bus) async fn seal_assigned(
 
 /// Confirmation and same-root forwarding are bounded independently of inbound processing.
 #[cfg(test)]
-pub(super) async fn drain_confirmations_at(
+pub(crate) async fn drain_confirmations_at(
     account: &mut LocalBusAccountState,
     now: i64,
 ) -> Result<usize, SdkError> {

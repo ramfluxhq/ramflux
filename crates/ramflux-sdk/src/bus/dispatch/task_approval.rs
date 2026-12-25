@@ -30,7 +30,88 @@ pub(super) fn decide(
     else {
         return Ok(None);
     };
-    Ok(Some(local_bus_account(state, account_id)?.client.decide_task_approval(id, approved)?))
+    let account = local_bus_account(state, account_id)?;
+    let row = account.client.decide_task_approval(id, approved)?;
+    account.signal_task_courier();
+    Ok(Some(row))
+}
+
+/// Automatically author the corresponding `task.resolve` event when `grant.approve` / `grant.deny`
+/// (or `mcp.approval.granted` / `mcp.approval.denied`) decides a `task_approval_<request_id>`
+/// intervention whose local task is still in `needs_me`.
+pub(crate) async fn settle_inline_task_resolve(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+) -> Result<(), SdkError> {
+    if !matches!(
+        request.method.as_str(),
+        "grant.approve" | "grant.deny" | "mcp.approval.granted" | "mcp.approval.denied"
+    ) {
+        return Ok(());
+    }
+    let Some(scoped) =
+        request.body["approval_id"].as_str().filter(|id| id.starts_with("task_approval_"))
+    else {
+        return Ok(());
+    };
+    let Some(raw_id) = scoped.strip_prefix("task_approval_") else {
+        return Ok(());
+    };
+    let account_id = request_account_id(request)?;
+    let Some(receipt) = ({
+        let account = local_bus_account(state, account_id)?;
+        let client = &account.client;
+        let Some(receipt) = client.task_approval_receipt(raw_id)? else {
+            return Ok(());
+        };
+        if client
+            .account_db()?
+            .client_record("conversation", &receipt.binding.conversation_id)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let Ok(task) =
+            client.task_get(Some(&receipt.binding.conversation_id), &receipt.binding.task_id)
+        else {
+            return Ok(());
+        };
+        if task.get("state").and_then(Value::as_str) != Some("needs_me") {
+            return Ok(());
+        }
+        Some(receipt)
+    }) else {
+        return Ok(());
+    };
+    let hash = ramflux_protocol::hash_base64url(
+        "ramflux.task.approval.inline_resolve.v1",
+        &ramflux_protocol::canonical_json_bytes(&(
+            &receipt.binding.task_id,
+            &receipt.request_id,
+            receipt.approved,
+        ))?,
+    );
+    let mut frame = request.clone();
+    frame.sdk_api = "task".into();
+    frame.method = "task.resolve".into();
+    frame.body = json!({
+        "conversation_id": receipt.binding.conversation_id,
+        "task_id": receipt.binding.task_id,
+        "message_id": format!("inline-resolve-{hash}"),
+        "step_id": receipt.binding.step_id,
+        "base_revision": receipt.binding.opening_revision,
+        "target": { "kind": "approval", "grant_id": receipt.grant_id },
+        "decision_id": format!("task_approval_{}", receipt.request_id),
+        "decision": if receipt.approved { "resume" } else { "deny" },
+    });
+    if let Err(error) = super::task::dispatch_task(&frame, state).await {
+        tracing::debug!(
+            %error,
+            approval_id = %scoped,
+            "inline grant task.resolve deferred"
+        );
+    }
+    Ok(())
 }
 #[cfg(test)]
 pub(crate) async fn drive(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {

@@ -11,24 +11,19 @@ pub(crate) async fn dispatch_contact_bus_request(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
-    let pin = match state.config.username_directory.clone() {
-        Some(pin) => {
-            crate::username_directory::validate_center(&pin)?;
-            local_bus_account(state, account_id)?
-                .client
-                .account_db()?
-                .persist_actor_state("reach/center", &pin)?;
-            Some(pin)
-        }
-        None => local_bus_account(state, account_id)?
+    if let Some(pin) = state.config.username_directory.clone() {
+        crate::username_directory::validate_center(&pin)?;
+        local_bus_account(state, account_id)?
             .client
             .account_db()?
-            .load_actor_state::<ramflux_protocol::username_directory::NativeDirectoryPin>(
-            "reach/center",
-        )?,
-    };
+            .persist_actor_state("reach/center", &pin)?;
+    }
 
     let result = dispatch_contact_recorded(request, state).await;
+    let pin = crate::bus::username_directory::relationship::effective_pin(
+        state,
+        local_bus_account(state, account_id)?,
+    )?;
     if matches!(
         request.method.as_str(),
         "contact.accept"
@@ -48,6 +43,11 @@ pub(crate) async fn dispatch_contact_bus_request(
         )
         .await
     {
+        let account = local_bus_account(state, account_id)?;
+        let ignorable =
+            crate::bus::username_directory::relationship::ignorable_unacknowledged_refusal(
+                account, &error,
+            )?;
         if matches!(
             request.method.as_str(),
             "contact.remove"
@@ -56,14 +56,23 @@ pub(crate) async fn dispatch_contact_bus_request(
                 | "contact.decline"
                 | "contact.requests.decline"
         ) && result.is_ok()
+            && !ignorable
         {
             return Err(error);
         }
-        tracing::warn!(
-            method = request.method.as_str(),
-            %error,
-            "foreground relationship report deferred; background replay will retry"
-        );
+        if ignorable {
+            tracing::debug!(
+                method = request.method.as_str(),
+                %error,
+                "home relationship fence unavailable without prior directory state; retaining local mutation"
+            );
+        } else {
+            tracing::warn!(
+                method = request.method.as_str(),
+                %error,
+                "foreground relationship report deferred; background replay will retry"
+            );
+        }
     }
     result
 }

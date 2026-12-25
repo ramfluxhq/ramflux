@@ -185,35 +185,72 @@ pub(crate) fn local(
 }
 
 impl HomeService {
+    fn verify_call_authority(
+        &self,
+        call: &directory::UsernameHomeCall,
+        home_local: bool,
+    ) -> Result<ramflux_crypto::custody::HybridVerifyingKey> {
+        let authority_master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
+            &call.authority.body.master_certificate.body.master_public_key,
+        )?;
+        let authority_root = call.authority.body.account_anchor.as_str();
+        if ramflux_crypto::custody::root_commitment(&authority_master) != authority_root {
+            return refuse("username master/root mismatch");
+        }
+        if let Some(history) = &call.history {
+            let root = history.home.record.account_anchor();
+            if root != authority_root {
+                return refuse("username authority/history anchor mismatch");
+            }
+            self.client.verify_history(root, history)?;
+            let history_master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
+                &history.home.authority.record.body.master_certificate.body.master_public_key,
+            )?;
+            if ramflux_crypto::custody::root_commitment(&history_master) != *root {
+                return refuse("username master/root mismatch");
+            }
+        } else if !home_local {
+            return refuse("username action requires home history");
+        }
+        Ok(authority_master)
+    }
+
     fn execute(
         &self,
         call: directory::UsernameHomeCall,
         deadline: Instant,
     ) -> Result<w::NativeUsernameReply> {
         call.request.validate()?;
-        if call.request.center != self.client.pin.public_identity() {
+        let home_local = directory::action_is_home_local(&call.request.action);
+        if !home_local && call.request.center != self.client.pin.public_identity() {
             return refuse("independent username centre pins disagree");
         }
-        let root = call.history.home.record.account_anchor();
-        let _permit = self.budgets.acquire(root)?;
-        self.client.verify_history(root, &call.history)?;
-        let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
-            &call.history.home.authority.record.body.master_certificate.body.master_public_key,
-        )?;
-        if ramflux_crypto::custody::root_commitment(&master) != *root {
-            return refuse("username master/root mismatch");
+        let authority_master = self.verify_call_authority(&call, home_local)?;
+        let authority_root = call.authority.body.account_anchor.as_str();
+        let _permit = self.budgets.acquire(authority_root)?;
+        if call.history.is_some() {
+            self.directory.enrol(authority_root)?;
         }
-        self.directory.enrol(root)?;
         match call.request.action {
             action @ (w::NativeUsernameAction::ReplyAuthorize { .. }
             | w::NativeUsernameAction::ReplyDelete { .. }
-            | w::NativeUsernameAction::ReachGet
-            | w::NativeUsernameAction::ReachSet { .. }
             | w::NativeUsernameAction::RelationshipReport { .. }) => {
-                self.execute_reach(root, &call.authority, &call.history, action)
+                self.execute_local_reach(authority_root, action)
+            }
+            action @ (w::NativeUsernameAction::ReachGet
+            | w::NativeUsernameAction::ReachSet { .. }) => {
+                let history = call
+                    .history
+                    .as_ref()
+                    .ok_or_else(|| error("reach action requires home history"))?;
+                self.execute_reach(authority_root, &call.authority, history, action)
             }
             w::NativeUsernameAction::Recover { operation, profile } => {
-                let native = &call.history.home.authority.record.body;
+                let history = call
+                    .history
+                    .as_ref()
+                    .ok_or_else(|| error("recover action requires home history"))?;
+                let native = &history.home.authority.record.body;
                 if profile.body.principal_id != native.principal_id
                     || profile.body.display_name != native.profile.display_name
                     || profile.body.kind
@@ -224,9 +261,9 @@ impl HomeService {
                     )
                     .into());
                 }
-                let live = self.client.revalidate(&self.directory, root, None)?;
+                let live = self.client.revalidate(&self.directory, authority_root, None)?;
                 self.directory.recover_committed(
-                    &master,
+                    &authority_master,
                     directory::HomeIntent {
                         operation: *operation,
                         profile: *profile,
@@ -235,21 +272,35 @@ impl HomeService {
                     live,
                     crate::now_unix_seconds()?,
                 )?;
-                self.status(root, None, &native.master_certificate.body.master_public_key)
+                self.status(authority_root, None, &native.master_certificate.body.master_public_key)
             }
-            w::NativeUsernameAction::Mutate { operation, profile } => self.mutate(
-                root,
-                &call.history.home.authority.record.body,
-                *operation,
-                *profile,
-                deadline,
-            ),
-            w::NativeUsernameAction::Status { operation_id } => self.status(
-                root,
-                operation_id,
-                &call.history.home.authority.record.body.master_certificate.body.master_public_key,
-            ),
-            w::NativeUsernameAction::Resolve { name, nonce } => self.resolve(root, &name, &nonce),
+            w::NativeUsernameAction::Mutate { operation, profile } => {
+                let history = call
+                    .history
+                    .as_ref()
+                    .ok_or_else(|| error("mutate action requires home history"))?;
+                self.mutate(
+                    authority_root,
+                    &history.home.authority.record.body,
+                    *operation,
+                    *profile,
+                    deadline,
+                )
+            }
+            w::NativeUsernameAction::Status { operation_id } => {
+                let history = call
+                    .history
+                    .as_ref()
+                    .ok_or_else(|| error("status action requires home history"))?;
+                self.status(
+                    authority_root,
+                    operation_id,
+                    &history.home.authority.record.body.master_certificate.body.master_public_key,
+                )
+            }
+            w::NativeUsernameAction::Resolve { name, nonce } => {
+                self.resolve(authority_root, &name, &nonce)
+            }
         }
     }
 

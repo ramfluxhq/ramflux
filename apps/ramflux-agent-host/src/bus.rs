@@ -88,6 +88,20 @@ impl AgentBus for RfdBus {
             if error.code == "resync_required" {
                 return Err(Error::Resync);
             }
+            if method == "message.receive"
+                && matches!(
+                    error.code.as_str(),
+                    "NetworkingPending"
+                        | "InboundPending"
+                        | "Busy"
+                        | "queued"
+                        | "catch_up"
+                        | "catch_up_running"
+                        | "account_command_backpressure"
+                )
+            {
+                return Ok(serde_json::json!({"messages": []}));
+            }
             if method.starts_with("attachment.prepare.")
                 && matches!(error.code.as_str(), "queued" | "catch_up_running")
             {

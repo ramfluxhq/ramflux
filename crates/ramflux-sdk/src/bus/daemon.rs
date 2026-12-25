@@ -273,10 +273,14 @@ async fn dispatch_local_bus_remainder(
         method if method.starts_with("bot.") => dispatch_bot_bus_request(request, state),
         method if method.starts_with("a2i.") => dispatch_a2i_bus_request(request, state).await,
         method if method.starts_with("mcp.") => {
-            dispatch_mcp_bus_request(request, state, connection)
+            let out = dispatch_mcp_bus_request(request, state, connection)?;
+            super::dispatch::task_approval::settle_inline_task_resolve(request, state).await?;
+            Ok(out)
         }
         method if method.starts_with("grant.") => {
-            dispatch_grant_bus_request(request, state, connection)
+            let out = dispatch_grant_bus_request(request, state, connection)?;
+            super::dispatch::task_approval::settle_inline_task_resolve(request, state).await?;
+            Ok(out)
         }
         method if method.starts_with("daemon.") => dispatch_daemon_bus_request(request, state),
         method if method.starts_with("diag.") => {
