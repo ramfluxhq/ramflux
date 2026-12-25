@@ -12,8 +12,8 @@ use crate::custody::BornAccount;
 use ramflux_protocol::agent_profile::{AgentProfileEnvelope, decode_agent_profile};
 use ramflux_protocol::custody::{
     AgentPublishReceipt, CustodyProofAction, CustodyRefusal, DeviceSet, Envelope, Publication,
-    RegisterDecision, RegisterPlan, RegisterPurpose, decode_register_decision,
-    decode_register_plan, object_hash, register_plan_hash,
+    RegisterDecision, RegisterPlan, RegisterPurpose, decode_agent_publish_receipt,
+    decode_register_decision, decode_register_plan, object_hash, register_plan_hash,
 };
 use ramflux_protocol::{PrincipalKind, canonical_json_bytes, decode_base64url, encode_base64url};
 use std::path::Path;
@@ -51,16 +51,19 @@ pub(crate) fn load_publishing(
 }
 
 /// The first proof action of a registration. A human account publishes as before. A headless
-/// account publishes only with its saved approval; without one it is refused.
+/// account uses `AgentPublish` until its birth or rebind receipt is verified (and for exact
+/// idempotent replays of that receipted record), then switches to ordinary `Publish` for
+/// subsequent same-primary / same-range renewals or `message_layer` updates.
 /// # Errors
-/// `CustodyRefusal::AgentAuthorizationRequired` for a headless account without a saved approval.
+/// `CustodyRefusal::AgentAuthorizationRequired` for a headless account without a saved approval
+/// or with an unapproved primary/range change; `CustodySetupInvalid` for a corrupt receipt.
 pub(crate) fn first_action(
     kind: PrincipalKind,
     publishing: Option<&AgentPublishing>,
     publication: &Publication,
 ) -> Result<CustodyProofAction, SdkError> {
     match (kind, publishing) {
-        (PrincipalKind::HeadlessAi, Some(saved)) => Ok(saved.publish_action(publication)),
+        (PrincipalKind::HeadlessAi, Some(saved)) => saved.registration_action(publication),
         (PrincipalKind::HeadlessAi, None) => Err(CustodyRefusal::AgentAuthorizationRequired.into()),
         _ => Ok(CustodyProofAction::Publish { publication: Box::new(publication.clone()) }),
     }
@@ -123,6 +126,46 @@ impl AgentPublishing {
             plan: Box::new(self.plan.clone()),
             authorization: Box::new(self.decision.clone()),
         }
+    }
+
+    /// Selects `AgentPublish` for unreceipted requests or exact replays of the receipted record,
+    /// and ordinary `Publish` once a verified receipt exists and `publication.record` has
+    /// advanced under the same `range_index` and `custodian_primary` (e.g. `message_layer` or
+    /// branch renewal).
+    pub(crate) fn registration_action(
+        &self,
+        publication: &Publication,
+    ) -> Result<CustodyProofAction, SdkError> {
+        let Some(receipt_b64) = self.record.receipt_b64.as_deref() else {
+            return Ok(self.publish_action(publication));
+        };
+        let receipt_bytes =
+            decode_base64url(receipt_b64).map_err(|_| SdkError::CustodySetupInvalid)?;
+        let receipt = decode_agent_publish_receipt(&receipt_bytes)
+            .map_err(|_| SdkError::CustodySetupInvalid)?;
+        let profile_hash = object_hash(&self.profile).map_err(|_| SdkError::CustodySetupInvalid)?;
+        let valid = receipt.request_id == self.plan.request_id
+            && receipt.request_hash == self.record.request_hash
+            && receipt.profile_hash == profile_hash
+            && receipt.custodian_head_hash == self.plan.human_head_hash
+            && receipt.custodian_primary == self.plan.human_primary
+            && receipt.accepted_at > 0
+            && receipt.accepted_at < self.decision.body.expires_at;
+        if !valid {
+            return Err(SdkError::CustodySetupInvalid);
+        }
+        let current_record_hash =
+            object_hash(&publication.record).map_err(|_| SdkError::CustodySetupInvalid)?;
+        if current_record_hash == receipt.record_hash {
+            return Ok(self.publish_action(publication));
+        }
+        let cert = &publication.record.body.master_certificate.body;
+        if cert.primary_device_ref != receipt.custodian_primary
+            || cert.range_index != self.plan.next_range
+        {
+            return Err(CustodyRefusal::AgentAuthorizationRequired.into());
+        }
+        Ok(CustodyProofAction::Publish { publication: Box::new(publication.clone()) })
     }
 
     /// Compare every receipt field with the stored request and the record that was published.

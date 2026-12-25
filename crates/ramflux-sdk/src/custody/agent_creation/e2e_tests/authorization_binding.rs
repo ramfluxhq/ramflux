@@ -535,3 +535,168 @@ async fn refuse_tampered(
     }
     Ok(())
 }
+
+#[test]
+fn headless_agent_reconnects_cleanly_after_layer_publish_and_refuses_tampered_receipt_or_primary()
+-> TestResult {
+    let mut pair = pair("headless-layer-reconnect")?;
+    scenario(headless_layer_reconnect_case(&mut pair))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn headless_layer_reconnect_case(pair: &mut Pair) -> TestResult {
+    let vault = vault_of(&pair.laptop.client)?;
+    let phone_vault = vault_of(&pair.phone.client)?;
+    let at = now()?;
+    let record = desk_create(pair, vault.as_ref(), at)?;
+    phone_decides(pair, &OwnRouter::new()?, &record, true, now()?).await?;
+    let phone_root = root_of(&pair.phone)?;
+    let phone_id = pair.phone.client.account_db()?.local_account_id.clone();
+    let phone_device = pair.phone.client.owned_device_identity()?.device_id().to_owned();
+    let laptop_root = root_of(&pair.laptop)?;
+    let human = pair.laptop.client.account_db()?.local_account_id.clone();
+    let agent_id = record.account_id.clone().ok_or("test: reserved agent account")?;
+    let plan = decode_register_plan(&record.plan_bytes()?)?;
+    let node = TestNode::start(4, None).await?;
+    node.publish_current(
+        &phone_root,
+        &phone_id,
+        &phone_device,
+        phone_vault,
+        pair.phone.client.account_db()?,
+    )
+    .await?;
+    let store = desk_store(pair)?;
+    commit_approved(&store, vault.as_ref(), &human, &record.request_id, &capable(), now()?)?;
+
+    // 1. Initial birth registration: performs AgentPublish, saves verified receipt, marks Complete.
+    let initial = CustodyConnection::connect(
+        node.config(&laptop_root, &agent_id, &plan.agent_device.device_id),
+        vault.clone(),
+    )
+    .await?;
+    let h1_pub = initial.account().publication();
+    assert_eq!(h1_pub.record.body.device_set_epoch, 4_294_967_297);
+    assert!(initial.session().is_some());
+    drop(initial);
+
+    let completed = store.load(&record.request_id)?.ok_or("test: completed creation record")?;
+    assert_eq!(completed.state, AgentCreationState::Complete);
+    assert!(completed.receipt_b64.is_some());
+
+    // Negative control 1: while publication.record still equals receipt.record_hash (H_1),
+    // first_action keeps AgentPublish so idempotent receipt replay works unchanged.
+    let born_h1 = crate::custody::load_account(&laptop_root, &agent_id, now()?)?;
+    let saved = load_publishing(&laptop_root, &born_h1)?.ok_or("test: saved publishing")?;
+    assert!(
+        matches!(
+            first_action(PrincipalKind::HeadlessAi, Some(&saved), &h1_pub)?,
+            CustodyProofAction::AgentPublish { .. }
+        ),
+        "unchanged genesis record hash must keep AgentPublish for idempotent receipt replay"
+    );
+
+    // 2. Advance HeadlessAi record from H_1 (epoch 4294967297) to H_2 (epoch 4294967298) by
+    // endorsing a layer-4 message_layer declaration and publishing H_2 to the node (exact h5 + vd2 state).
+    let issued = now()?.max(born_h1.record().body.issued_at + 1);
+    let cert_expiry = born_h1
+        .record()
+        .body
+        .devices
+        .iter()
+        .find(|d| d.device_id == plan.agent_device.device_id)
+        .and_then(|d| d.branch_certificate.as_ref())
+        .ok_or("test: agent branch cert")?
+        .body
+        .expires_at;
+    let (device_ref, branch) =
+        born_h1.credentials(vault.as_ref(), &plan.agent_device.device_id, issued)?;
+    let signed_layer = crate::custody::sign_layer_declaration(
+        &branch.signing,
+        device_ref,
+        ramflux_protocol::message::registry::COMPILED_LAYER,
+        1,
+        issued,
+        cert_expiry.min(issued + 600),
+    )?;
+    let agent_primary = born_h1.layer_primary(vault.as_ref())?;
+    let record_h2 = agent_primary.endorse_device_layer(
+        born_h1.verified(),
+        &plan.agent_device.device_id,
+        signed_layer,
+        issued,
+    )?;
+    assert_eq!(record_h2.body.device_set_epoch, 4_294_967_298);
+    let h2_pub = Publication { record: record_h2, compacted_ids: None };
+    crate::custody::accept_publication(
+        &laptop_root,
+        &agent_id,
+        &ramflux_protocol::custody::CustodyAuthority {
+            publication: h2_pub.clone(),
+            custodian_publication: born_h1.custodian_publication(&laptop_root, issued)?,
+        },
+        issued,
+    )?;
+
+    // Publish H_2 to the node while online (mirroring layer_publish courier before daemon restart).
+    let mut layer_conn = CustodyConnection::connect_for_proof(
+        node.config(&laptop_root, &agent_id, &plan.agent_device.device_id),
+        vault.clone(),
+    )
+    .await?;
+    let published_h2 = layer_conn
+        .prove(CustodyProofAction::Publish { publication: Box::new(h2_pub.clone()) })
+        .await?;
+    assert!(matches!(published_h2, CustodyServerFrame::Published { .. }));
+    drop(layer_conn);
+
+    // Positive proof: first_action on H_2 selects ordinary Publish (not AgentPublish), and a full
+    // CustodyConnection::connect after restart (where registration_fingerprint changed from H_1 to H_2)
+    // establishes a live session without CustodyRefusal::IdempotencyConflict!
+    let born_h2 = crate::custody::load_account(&laptop_root, &agent_id, issued)?;
+    let saved_h2 = load_publishing(&laptop_root, &born_h2)?.ok_or("test: saved h2")?;
+    assert!(
+        matches!(
+            first_action(PrincipalKind::HeadlessAi, Some(&saved_h2), &h2_pub)?,
+            CustodyProofAction::Publish { .. }
+        ),
+        "post-layer-publish HeadlessAi reconnect under same primary/range must use Publish"
+    );
+    let reconnected = CustodyConnection::connect(
+        node.config(&laptop_root, &agent_id, &plan.agent_device.device_id),
+        vault.clone(),
+    )
+    .await?;
+    assert!(
+        reconnected.session().is_some(),
+        "HeadlessAi daemon restart after layer publish must recover live custody session"
+    );
+    assert_eq!(reconnected.account().record().body.device_set_epoch, 4_294_967_298);
+    drop(reconnected);
+
+    // Negative control 2: unapproved change to primary_device_ref or range_index MUST fail closed!
+    let mut altered_primary = h2_pub.clone();
+    altered_primary.record.body.master_certificate.body.primary_device_ref.device_id.push('x');
+    assert!(matches!(
+        first_action(PrincipalKind::HeadlessAi, Some(&saved_h2), &altered_primary),
+        Err(SdkError::CustodyNetwork(CustodyRefusal::AgentAuthorizationRequired))
+    ));
+    let mut altered_range = h2_pub.clone();
+    altered_range.record.body.master_certificate.body.range_index += 1;
+    assert!(matches!(
+        first_action(PrincipalKind::HeadlessAi, Some(&saved_h2), &altered_range),
+        Err(SdkError::CustodyNetwork(CustodyRefusal::AgentAuthorizationRequired))
+    ));
+
+    // Negative control 3: tampered receipt_b64 in AgentCreationRecord MUST fail closed!
+    let mut tampered = store.load(&record.request_id)?.ok_or("test: record to tamper")?;
+    tampered.receipt_b64 = Some(encode_base64url(b"{\"corrupt\":true}"));
+    store.save(&tampered)?;
+    let saved_tampered = load_publishing(&laptop_root, &born_h2)?.ok_or("test: tampered load")?;
+    assert!(matches!(
+        first_action(PrincipalKind::HeadlessAi, Some(&saved_tampered), &h2_pub),
+        Err(SdkError::CustodySetupInvalid)
+    ));
+
+    node.finish().await
+}

@@ -44,6 +44,9 @@ pub(super) async fn submit_until(
                 }
             }
             Err(error) => {
+                if is_gateway_or_session_stop(&error, delivery.federation.is_some()) {
+                    return Err(error);
+                }
                 tracing::debug!(
                     target_delivery_id = %delivery.envelope.target_delivery_id,
                     own = delivery.own,
@@ -63,6 +66,16 @@ pub(super) async fn submit_until(
         return Err(error);
     }
     Ok(submitted)
+}
+
+fn is_gateway_or_session_stop(error: &SdkError, federated: bool) -> bool {
+    match error {
+        SdkError::GatewaySessionRejected(reason) => {
+            crate::gateway::session_push::SubmitRefusal::from_reason(reason).is_some()
+        }
+        SdkError::InboundPending(_) | SdkError::InboundRejected(_) => !federated,
+        _ => false,
+    }
 }
 async fn submit(
     account: &mut LocalBusAccountState,
