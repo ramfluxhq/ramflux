@@ -256,16 +256,20 @@ impl RamfluxClient {
     }
 
     /// Read-only half of [`Self::admit_stranger_welcome`]: whether a join would be admitted now
-    /// (primary device, no fence or blocked request, capacity and both buckets available). A
-    /// parked Welcome is replayed when this turns true after the buckets refill.
+    /// (active authorized device of this account, no fence or blocked request, capacity and both
+    /// buckets available). Online secondary devices join `before_consent` so pending inbound
+    /// friend requests remain visible while the primary phone is offline; direct traffic stays
+    /// held until consent is signed and accepted.
     ///
     /// # Errors
     /// Returns an error when the account state cannot be read.
     pub(crate) fn stranger_welcome_admissible(&self, peer: &str) -> Result<bool, SdkError> {
         let Some(born) = self.born_v3_account.as_deref() else { return Ok(false) };
-        if born.record().body.master_certificate.body.primary_device_ref.device_id
-            != born.local_device_id()?
-        {
+        let local_id = born.local_device_id()?;
+        if !born.record().body.devices.iter().any(|entry| {
+            entry.device_id == local_id
+                && entry.status != ramflux_protocol::DeviceSetStatus::Revoked
+        }) {
             return Ok(false);
         }
         if self.contact_request_rejection_reason(peer)?.is_some() {

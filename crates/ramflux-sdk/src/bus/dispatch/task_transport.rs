@@ -218,19 +218,46 @@ pub(super) async fn prepare(
         task_body.len(),
     )?;
     let mut deliveries = Vec::new();
-    own_targets.append(&mut peers);
+    let peer_expected = peers.len();
+    let mut peer_sealed = 0usize;
+    let mut first_peer_error = None;
     for target in own_targets {
         let route = delivery_route(&target, control, original_own_event);
-        if target.own {
-            for page in own_packet.as_ref().ok_or_else(|| invalid("own task pages missing"))? {
-                deliveries.push(
-                    seal(account, engine, &target, &c.conversation_id, page, route.clone()).await?,
-                );
+        for page in own_packet.as_ref().ok_or_else(|| invalid("own task pages missing"))? {
+            match seal(account, engine, &target, &c.conversation_id, page, route.clone()).await {
+                Ok(delivery) => deliveries.push(delivery),
+                Err(error) => {
+                    tracing::debug!(
+                        device = %target.device,
+                        %error,
+                        "task fanout skipped unreachable own sibling target"
+                    );
+                }
             }
-        } else {
-            deliveries
-                .push(seal(account, engine, &target, &c.conversation_id, &task_body, route).await?);
         }
+    }
+    for target in peers {
+        let route = delivery_route(&target, control, original_own_event);
+        match seal(account, engine, &target, &c.conversation_id, &task_body, route).await {
+            Ok(delivery) => {
+                peer_sealed += 1;
+                deliveries.push(delivery);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    device = %target.device,
+                    %error,
+                    "task fanout skipped unreachable peer sibling target"
+                );
+                first_peer_error.get_or_insert(error);
+            }
+        }
+    }
+    if peer_expected > 0
+        && peer_sealed == 0
+        && let Some(error) = first_peer_error
+    {
+        return Err(error);
     }
     Ok(deliveries)
 }
@@ -393,6 +420,7 @@ pub(in crate::bus) async fn seal_assigned(
             route,
             device_id: target.device.clone(),
         }),
+        own: target.own,
     })
 }
 

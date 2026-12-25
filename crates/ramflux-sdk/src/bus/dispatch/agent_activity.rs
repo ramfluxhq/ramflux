@@ -58,8 +58,13 @@ fn progress(
         .ok_or_else(|| field_invalid("conversation_id"))?;
     let mut record = json!({
         "conversation_id": conversation_id,
-        "session": optional(body, "session").unwrap_or(conversation_id),
-        "agent": optional(body, "agent").unwrap_or(""),
+        "session": optional_session(body, "session").unwrap_or(conversation_id),
+        "agent": resolve_agent_anchor(
+            state,
+            &account_id,
+            conversation_id,
+            optional(body, "agent").unwrap_or(""),
+        ),
         "run_id": run_id,
         "idx": idx,
         "kind": kind,
@@ -165,11 +170,85 @@ fn publish(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?.to_owned();
-    let record = approval_record(&request.body, "prx")?;
+    let mut record = approval_record(&request.body, "prx")?;
+    let conversation_id = record
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .filter(|value| agent_activity::conversation_ok(value))
+        .ok_or_else(|| field_invalid("conversation_id"))?
+        .to_owned();
+    let current_agent = optional(&record, "agent").unwrap_or("").to_owned();
+    record["agent"] =
+        json!(resolve_agent_anchor(state, &account_id, &conversation_id, &current_agent,));
     let record = super::agent_approval::prepare(request, state, record)?;
     let id = required(&record, "approval_id")?;
     let state_kind = format!("agent-approval/{id}");
     finish(state, &account_id, &state_kind, record.clone(), record)
+}
+
+pub(super) fn parse_decision(body: &Value) -> Result<&'static str, SdkError> {
+    let explicit = match body.get("decision") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some("approved") => Some("approved"),
+            Some("denied") => Some("denied"),
+            _ => return Err(field_invalid("decision")),
+        },
+    };
+    let flag = match body.get("approved") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_bool() {
+            Some(true) => Some("approved"),
+            Some(false) => Some("denied"),
+            None => return Err(field_invalid("approved")),
+        },
+    };
+    match (explicit, flag) {
+        (Some(left), Some(right)) if left != right => Err(field_invalid("decision")),
+        (Some(decision), _) | (None, Some(decision)) => Ok(decision),
+        (None, None) => Err(field_invalid("decision")),
+    }
+}
+
+fn resolve_agent_anchor(
+    state: &LocalBusDaemonState,
+    account_id: &str,
+    conversation_id: &str,
+    current: &str,
+) -> String {
+    if !current.is_empty() {
+        return current.to_owned();
+    }
+    let Ok(account) = local_bus_account(state, account_id) else {
+        return String::new();
+    };
+    if account.client.born_v3_account.as_ref().is_some_and(|born| {
+        born.record().body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+    }) && let Ok(anchor) = account.client.own_account_anchor()
+        && !anchor.is_empty()
+    {
+        return anchor;
+    }
+    if let Ok(db) = account.client.account_db()
+        && let Ok(Some(thread)) = db.client_record("conversation", conversation_id)
+        && let Some(participants) = thread.get("participants").and_then(Value::as_array)
+    {
+        for principal in participants.iter().filter_map(Value::as_str) {
+            if let Ok(Some(identity)) = db.client_record("identity", principal)
+                && matches!(
+                    identity.get("kind").and_then(Value::as_str),
+                    Some("headless_ai" | "bot" | "workflow")
+                )
+                && let Some(anchor) = identity
+                    .get("contact_identity_commitment")
+                    .and_then(Value::as_str)
+                    .filter(|anchor| !anchor.is_empty())
+            {
+                return anchor.to_owned();
+            }
+        }
+    }
+    account.client.own_account_anchor().unwrap_or_default()
 }
 
 async fn decide(
@@ -178,10 +257,7 @@ async fn decide(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?.to_owned();
     let id = required(&request.body, "approval_id")?;
-    let decision = required(&request.body, "decision")?;
-    if decision != "approved" && decision != "denied" {
-        return Err(field_invalid("decision"));
-    }
+    let decision = parse_decision(&request.body)?;
     let state_kind = format!("agent-approval/{id}");
     let existing = {
         let client = &local_bus_account_mut(state, &account_id)?.client;
@@ -459,7 +535,7 @@ fn approval_record(body: &Value, source: &str) -> Result<Value, SdkError> {
     let mut record = json!({
         "approval_id": approval_id,
         "conversation_id": conversation_id,
-        "session": optional(body, "session").unwrap_or(conversation_id),
+        "session": optional_session(body, "session").unwrap_or(conversation_id),
         "agent": optional(body, "agent").unwrap_or(""),
         "status": status,
         "source": source,
@@ -542,6 +618,12 @@ fn required<'a>(body: &'a Value, key: &str) -> Result<&'a str, SdkError> {
 
 fn optional<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(Value::as_str).filter(|text| id_ok(text))
+}
+
+fn optional_session<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .filter(|text| id_ok(text) || agent_activity::conversation_ok(text))
 }
 
 fn id_ok(text: &str) -> bool {

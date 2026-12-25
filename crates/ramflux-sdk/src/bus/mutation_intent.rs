@@ -73,7 +73,21 @@ impl<'a> MutationIntent<'a> {
                     | "group.message.react"
                     | "group.message.delete"
                     | "agent.approval.publish"
-            ) || super::publication_wait::carries_group_media(request),
+            ) || (matches!(
+                request.method.as_str(),
+                "task.start"
+                    | "task.propose"
+                    | "task.accept"
+                    | "task.decline"
+                    | "task.update"
+                    | "task.cancel"
+                    | "task.resolve"
+            ) && request
+                .body
+                .get("message_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty()))
+                || super::publication_wait::carries_group_media(request),
         })
     }
     /// Claims the operation for this process. A key already live here is refused, never resumed.

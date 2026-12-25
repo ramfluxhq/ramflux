@@ -27,9 +27,9 @@ use super::codes::{
 };
 use super::plane::{OwnerCall, Plane, ReadCall, RegisterCall, RetireCall};
 
-pub(super) const NOW: u64 = 2_000_000_000;
+pub(crate) const NOW: u64 = 2_000_000_000;
 
-pub(super) struct Listener {
+pub(crate) struct Listener {
     registry: ramflux_node_core::ScopedGrantRegistry,
     backend: ramflux_node_core::backend::LocalAttachmentBackend,
     requester: QualifiedOwner,
@@ -55,7 +55,7 @@ impl Listener {
     }
 
     /// A listener whose ledger clock is `now`, for callers whose account clock is the real one.
-    pub(super) fn open_at(dir: &Path, requester: QualifiedOwner, now: u64) -> Result<Self, String> {
+    pub(crate) fn open_at(dir: &Path, requester: QualifiedOwner, now: u64) -> Result<Self, String> {
         let store =
             RelayRedbStore::open(dir.join("relay.redb")).map_err(|error| error.to_string())?;
         let authority = SigningKey::from_bytes(&[77; 32]);
@@ -88,7 +88,7 @@ impl Listener {
         })
     }
 
-    pub(super) fn set_reader(&self, reader: QualifiedOwner) {
+    pub(crate) fn set_reader(&self, reader: QualifiedOwner) {
         *self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = reader;
     }
 
@@ -125,6 +125,21 @@ impl Listener {
 }
 
 impl Plane for Listener {
+    fn authority(&self) -> Result<Vec<u8>, Refusal> {
+        if self.unreachable.load(Ordering::Relaxed) {
+            return Err(Refusal::new(CODE_AUTHORITY_UNAVAILABLE));
+        }
+        serde_json::to_vec(&ramflux_protocol::attachment_wire::AttachmentAuthorityReply {
+            source: "node-a".into(),
+            generation: 4,
+            signing_public_key: ramflux_protocol::encode_base64url(
+                self.authority.verifying_key().to_bytes(),
+            ),
+            home_node_id: "node-a".into(),
+        })
+        .map_err(|_| Refusal::new(CODE_AUTHORITY_UNAVAILABLE))
+    }
+
     fn upload_status(
         &self,
         query: &super::plane::UploadQuery,

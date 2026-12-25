@@ -16,6 +16,8 @@ pub struct Checkpoint {
     pub account_id: String,
     pub principal_id: String,
     pub device_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_anchor: String,
     pub cursor: Option<u64>,
     #[serde(default)]
     pub last_refusal: Option<OutputRefusal>,

@@ -59,6 +59,9 @@ pub(super) fn apply_using(
             break;
         }
     }
+    if accepted > 0 {
+        account.client.retry_pending_tasks(now_unix_timestamp())?;
+    }
     Ok(())
 }
 fn reject_row(account: &LocalBusAccountState, storage: &str) -> Result<(), SdkError> {

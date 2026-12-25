@@ -19,7 +19,7 @@ mod contact_preview;
 pub(crate) use contact_preview::PendingOpen;
 mod context;
 mod conversation;
-pub(crate) use conversation::ConversationEvent;
+pub(crate) use conversation::{ConversationEvent, LocalReactionProjection};
 pub(crate) mod control;
 mod generated_applications;
 pub(crate) mod generated_receive;

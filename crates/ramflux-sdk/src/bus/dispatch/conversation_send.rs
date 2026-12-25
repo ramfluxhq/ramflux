@@ -248,6 +248,7 @@ pub(in crate::bus) async fn send_account(
     let content = send_content(account, &intent, &sending).await?;
     clock.mark("content");
     if !intent.prepares.is_empty() {
+        crate::attachment_send::bus::ensure_headless_authority(account).await?;
         let pin = crate::attachment_send::authority(&account.client)?;
         account.client.attachment_binding =
             Some(crate::attachment_send::Binding::of(account, &pin)?);

@@ -14,6 +14,7 @@ pub(super) struct Destination {
 pub(super) struct Delivery {
     pub envelope: ramflux_protocol::Envelope,
     pub federation: Option<Destination>,
+    pub own: bool,
 }
 pub(super) async fn submit_all(
     account: &mut LocalBusAccountState,
@@ -26,11 +27,42 @@ pub(super) async fn submit_until(
     deliveries: Vec<Delivery>,
     deadline: tokio::time::Instant,
 ) -> Result<usize, SdkError> {
-    let count = deliveries.len();
-    for delivery in deliveries {
-        submit(account, &delivery, deadline).await?;
+    if deliveries.is_empty() {
+        return Ok(0);
     }
-    Ok(count)
+    let peer_expected = deliveries.iter().filter(|delivery| !delivery.own).count();
+    let mut submitted = 0usize;
+    let mut peer_submitted = 0usize;
+    let mut first_error = None;
+    let mut first_peer_error = None;
+    for delivery in deliveries {
+        match submit(account, &delivery, deadline).await {
+            Ok(()) => {
+                submitted += 1;
+                if !delivery.own {
+                    peer_submitted += 1;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target_delivery_id = %delivery.envelope.target_delivery_id,
+                    own = delivery.own,
+                    %error,
+                    "task delivery skipped unreachable target endpoint"
+                );
+                if delivery.own {
+                    first_error.get_or_insert(error);
+                } else {
+                    first_peer_error.get_or_insert(error);
+                }
+            }
+        }
+    }
+    let failed = (peer_expected > 0 && peer_submitted == 0) || submitted == 0;
+    if failed && let Some(error) = first_peer_error.or(first_error) {
+        return Err(error);
+    }
+    Ok(submitted)
 }
 async fn submit(
     account: &mut LocalBusAccountState,
@@ -236,7 +268,7 @@ mod tests {
             recipient_root: "remote-root".into(),
         };
         let started = tokio::time::Instant::now();
-        let envelope = Delivery { envelope, federation: Some(destination) };
+        let envelope = Delivery { envelope, federation: Some(destination), own: false };
         let (result, account) = LocalSet::new()
             .run_until(Box::pin(async move {
                 let mut task = tokio::task::spawn_local(async move {
@@ -315,7 +347,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let result = submit_until(
             &mut account,
-            vec![Delivery { envelope, federation: Some(destination) }],
+            vec![Delivery { envelope, federation: Some(destination), own: false }],
             started + Duration::from_millis(100),
         )
         .await;
@@ -368,7 +400,7 @@ mod tests {
         }))?;
         let error = submit_until(
             &mut account,
-            vec![Delivery { envelope, federation: None }],
+            vec![Delivery { envelope, federation: None, own: false }],
             tokio::time::Instant::now() + Duration::from_millis(1),
         )
         .await
@@ -393,6 +425,156 @@ mod tests {
         assert_eq!(persisted["resume_token"], "resume-token-before-timeout");
         assert_eq!(persisted["last_seen_inbox_seq"], 41);
         drop(account);
+        Ok(())
+    }
+
+    struct SelectiveSubmitGateway {
+        responses: std::collections::VecDeque<GatewayServerFrame>,
+        refuse_targets: std::collections::BTreeSet<String>,
+    }
+
+    impl GatewaySessionFrameSink for SelectiveSubmitGateway {
+        fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> FrameFuture<'a, ()> {
+            Box::pin(async move {
+                let parsed: GatewayClientFrame = serde_json::from_slice(frame)
+                    .map_err(|error| TransportError::Quic(error.to_string()))?;
+                let reply = match parsed {
+                    GatewayClientFrame::Heartbeat { now } => GatewayServerFrame::Heartbeat { now },
+                    GatewayClientFrame::Submit { submit } => {
+                        if self.refuse_targets.contains(&submit.envelope.target_delivery_id) {
+                            GatewayServerFrame::Nack { reason: "target_offline".into() }
+                        } else {
+                            GatewayServerFrame::Deliver {
+                                entry: GatewayInboxEntry {
+                                    forwarded: false,
+                                    inbox_seq: 1,
+                                    target_delivery_id: submit.envelope.target_delivery_id.clone(),
+                                    envelope: submit.envelope,
+                                },
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(TransportError::Quic(format!(
+                            "unexpected frame in SelectiveSubmitGateway: {other:?}"
+                        )));
+                    }
+                };
+                self.responses.push_back(reply);
+                Ok(())
+            })
+        }
+
+        fn finish(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    impl GatewaySessionFrameSource for SelectiveSubmitGateway {
+        fn recv_idle_frame(&mut self) -> ramflux_transport::GatewaySessionFrameFuture<'_, Vec<u8>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn recv_frame(&mut self) -> FrameFuture<'_, Vec<u8>> {
+            let next = self.responses.pop_front();
+            Box::pin(async move {
+                let frame = next.ok_or_else(|| TransportError::Quic("empty response".into()))?;
+                serde_json::to_vec(&frame).map_err(|error| TransportError::Quic(error.to_string()))
+            })
+        }
+    }
+
+    fn synthetic_envelope(
+        id: &str,
+        target_delivery_id: &str,
+    ) -> Result<ramflux_protocol::Envelope, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "schema":"ramflux.envelope.v2","version":2,"domain":"ramflux.envelope.v2",
+            "signing_key_id":"device-sender","signature_alg":"ed25519","signature":"fixture",
+            "envelope_id":id,"source_principal_id":"sender",
+            "source_device_id":"device-sender","target_delivery_id":target_delivery_id,
+            "delivery_class":"opaque_event","priority":"normal","ttl":600,
+            "created_at":now_unix_timestamp(),"encrypted_payload":"b3BhcXVl",
+            "payload_hash":"opaque-hash"
+        }))
+    }
+
+    #[tokio::test]
+    async fn own_sibling_success_does_not_mask_failed_peer_delivery_while_partial_peer_delivery_succeeds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut account = Box::pin(crate::client::native_test_support::Fixture::with_principal(
+            "peer-vs-own-submit",
+            "device-sender",
+            "sender",
+        ))
+        .await?
+        .into_bus();
+        let mut refuse_targets = std::collections::BTreeSet::new();
+        refuse_targets.insert("peer-offline".to_owned());
+        refuse_targets.insert("own-offline".to_owned());
+        account.install_test_session(GatewaySessionEngine::with_test_transport(
+            account.gateway_config.clone(),
+            Box::new(SelectiveSubmitGateway {
+                responses: std::collections::VecDeque::new(),
+                refuse_targets: refuse_targets.clone(),
+            }),
+        ));
+
+        // Negative control: own sibling succeeds, sole peer fails -> MUST fail closed!
+        let all_peers_failed = submit_until(
+            &mut account,
+            vec![
+                Delivery {
+                    envelope: synthetic_envelope("own-ok-1", "own-online")?,
+                    federation: None,
+                    own: true,
+                },
+                Delivery {
+                    envelope: synthetic_envelope("peer-fail-1", "peer-offline")?,
+                    federation: None,
+                    own: false,
+                },
+            ],
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            all_peers_failed.is_err(),
+            "negative control: own-sibling delivery must never mask zero successful peer deliveries"
+        );
+
+        // Positive proof: offline own sibling + offline peer sibling fail, online peer succeeds -> Ok!
+        account.install_test_session(GatewaySessionEngine::with_test_transport(
+            account.gateway_config.clone(),
+            Box::new(SelectiveSubmitGateway {
+                responses: std::collections::VecDeque::new(),
+                refuse_targets,
+            }),
+        ));
+        let partial_peer_ok = submit_until(
+            &mut account,
+            vec![
+                Delivery {
+                    envelope: synthetic_envelope("own-fail-2", "own-offline")?,
+                    federation: None,
+                    own: true,
+                },
+                Delivery {
+                    envelope: synthetic_envelope("peer-fail-2", "peer-offline")?,
+                    federation: None,
+                    own: false,
+                },
+                Delivery {
+                    envelope: synthetic_envelope("peer-ok-2", "peer-online")?,
+                    federation: None,
+                    own: false,
+                },
+            ],
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await?;
+        assert_eq!(partial_peer_ok, 1);
+        account.connection.as_ref().ok_or("test: returned connection")?.stop().await;
         Ok(())
     }
 }

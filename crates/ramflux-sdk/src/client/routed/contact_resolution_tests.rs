@@ -284,6 +284,9 @@ impl ramflux_transport::GatewaySessionFrameSink for DirectorySession {
                         .map_err(|_| ramflux_transport::TransportError::Quic("cursor lock".into()))?
                         .clone(),
                 },
+                GatewayClientFrame::DmOrder { .. } => {
+                    GatewayServerFrame::Nack { reason: crate::mls::order::UNSUPPORTED_NACK.into() }
+                }
                 _ => {
                     return Err(ramflux_transport::TransportError::Quic(
                         "unexpected directory frame".into(),

@@ -70,6 +70,7 @@ async fn begin(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: BeginBody = serde_json::from_value(request.body.clone())?;
     let id = request_account_id(request)?;
+    ensure_headless_authority(account).await?;
     let recipient = recipient(&body)?;
     if let Recipient::Group { group_id } = &recipient {
         authority(&account.client)?;
@@ -119,6 +120,11 @@ fn finish(
     let store = open_store(&account.client, request_account_id(request)?)?;
     let digest =
         decode_hex(&body.plaintext_digest).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    let (width, height) = if body.width == Some(0) && body.height == Some(0) {
+        (None, None)
+    } else {
+        (body.width, body.height)
+    };
     let row = store.finish(
         &body.prepare_id,
         body.generation,
@@ -126,9 +132,9 @@ fn finish(
         super::metadata::Finished {
             digest,
             metadata: super::metadata::Metadata {
-                width: body.width,
-                height: body.height,
-                duration_ms: body.duration_ms,
+                width,
+                height,
+                duration_ms: body.duration_ms.filter(|ms| *ms > 0),
                 animated: body.animated,
             },
             thumbnail: body.thumbnail.map(super::thumbnail::Input::decode).transpose()?,
@@ -294,6 +300,33 @@ async fn enable(
         "source": row["source"],
         "authority_generation": row["authority_generation"],
     })))
+}
+
+pub(crate) async fn ensure_headless_authority(
+    account: &mut crate::bus::state::LocalBusAccountState,
+) -> Result<(), SdkError> {
+    if account.client.born_v3_account.as_ref().is_none_or(|born| {
+        born.record().body.principal_kind != ramflux_protocol::PrincipalKind::HeadlessAi
+    }) {
+        return Ok(());
+    }
+    if flag(&account.client)? {
+        return Ok(());
+    }
+    let reply = node_authority(account).await?;
+    let key = ramflux_protocol::decode_base64url(&reply.signing_public_key)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| SdkError::from(Refusal::new(CODE_AUTHORITY_UNAVAILABLE)))?;
+    let row = json!({
+        "enabled": true,
+        "source": reply.source,
+        "authority_generation": reply.generation,
+        "authority_public_key": super::owner_wire::encode_hex(&key),
+        "home_node_id": reply.home_node_id,
+    });
+    account.client.account_db()?.persist_client_record(CONFIG_DIRECTORY, CONFIG_ID, &row)?;
+    Ok(())
 }
 
 async fn node_authority(

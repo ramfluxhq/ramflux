@@ -82,7 +82,10 @@ pub(super) async fn seal_content_with_identity(
             "test: Message producer must retain its signed origin commitment"
         );
     }
-    Ok((crate::bus::task_delivery::Delivery { envelope, federation: None }, message.message_id))
+    Ok((
+        crate::bus::task_delivery::Delivery { envelope, federation: None, own: target.own },
+        message.message_id,
+    ))
 }
 pub(super) async fn seal_message(
     account: &LocalBusAccountState,

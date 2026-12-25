@@ -54,6 +54,7 @@ async fn dispatch_task_inner(
     let mut body = request.body.clone();
     let object = body.as_object_mut().ok_or_else(|| invalid("task request must be an object"))?;
     object.remove("message_id");
+    object.remove("presence_proof");
     if object.contains_key("proposal_id") {
         return Err(invalid("proposal acceptance uses task.accept {task_id,version}"));
     }
@@ -108,6 +109,7 @@ async fn dispatch_task_inner(
         }
     }
     let response = super::task_transport::send(account, &carrier).await?;
+    super::task_approval::prepare_queue(account);
     Ok(local_bus_ok(response))
 }
 pub(crate) fn read_task(

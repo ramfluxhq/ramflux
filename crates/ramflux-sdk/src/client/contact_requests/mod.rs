@@ -256,12 +256,14 @@ impl RamfluxClient {
             return Ok(false);
         }
         self.record_pending_friend_link(&request.link_id, root, &body.target_root)?;
+        let signs_locally = self.signs_contact_consent_locally()?;
         if reciprocal
-            || self.requester_is_named_custodian(root)
-            || self.contact_request_policy()? == "auto_accept"
+            || (signs_locally
+                && (self.requester_is_named_custodian(root)
+                    || self.contact_request_policy()? == "auto_accept"))
         {
             self.decide_inbound_contact(&request, "accepted")?;
-        } else {
+        } else if signs_locally {
             self.accept_pending_own_agent(&request)?;
         }
         Ok(true)

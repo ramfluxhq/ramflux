@@ -146,6 +146,7 @@ async fn begin_inner(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    bus::ensure_headless_authority(account).await?;
     let mut body: BeginBody = serde_json::from_value(request.body.clone())?;
     match normalize(&mut body)? {
         Some(scope) => begin_group(account, request, body, scope).await,

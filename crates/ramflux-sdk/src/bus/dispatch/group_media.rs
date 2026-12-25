@@ -70,6 +70,7 @@ async fn drive(
         Some(value) => value.as_str().ok_or_else(layout)?,
     };
     validate(account, &group, &request.body)?;
+    attachment_send::bus::ensure_headless_authority(account).await?;
     let current = policy(account, &group, None, now).await?;
     let (job, mut calls) = Job::capture(account, account_id, caption, &group)?;
     let job = Arc::new(job);

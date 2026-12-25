@@ -780,7 +780,8 @@ fn join_welcome(
                     roots.iter().find(|root| **root != own).ok_or(SdkError::IdentityRootMissing)?;
                 if !from_own
                     && !client.friend_link_peer_is_accepted(peer)?
-                    && client.contact_request_policy()?.as_str() != "auto_accept"
+                    && (client.contact_request_policy()?.as_str() != "auto_accept"
+                        || !client.signs_contact_consent_locally()?)
                     && !client.open_direct_allowed(
                         peer,
                         &String::from_utf8(Scope::dm(&own, peer)?.conversation_id)
@@ -1680,7 +1681,8 @@ fn drain_pin_sync(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
 /// buckets have refilled. Called on unlock, on MLS prepare, and the moment a sibling's consent
 /// lands through own-device sync.
 pub(crate) fn replay_admitted_strangers(client: &RamfluxClient) -> Result<(), SdkError> {
-    let automatic = client.contact_request_policy()?.as_str() == "auto_accept";
+    let automatic = client.contact_request_policy()?.as_str() == "auto_accept"
+        && client.signs_contact_consent_locally()?;
     let own = client.own_account_anchor()?;
     let db = client.account_db()?;
     db.expire_actor_states(STRANGER_PREFIX, now_unix_timestamp())?;

@@ -56,6 +56,7 @@ pub struct ErasureView {
 pub struct ReactionView {
     pub token: String,
     pub count: u32,
+    pub mine: bool,
     pub actors: Vec<PersonMarker>,
 }
 
@@ -630,16 +631,19 @@ fn marker(client: &RamfluxClient, anchor: &str) -> Result<PersonMarker, SdkError
 }
 
 fn reaction_views(client: &RamfluxClient, message_id: &str) -> Result<Vec<ReactionView>, SdkError> {
-    let mut grouped = std::collections::BTreeMap::<String, (u32, Vec<PersonMarker>)>::new();
+    let own_anchor = client.own_account_anchor().ok();
+    let mut grouped = std::collections::BTreeMap::<String, (u32, bool, Vec<PersonMarker>)>::new();
     for row in client.generated_visible_reaction_rows(message_id)? {
+        let is_mine = own_anchor.as_deref() == Some(row.anchor.as_str());
         let actor = marker(client, &row.anchor)?;
         let entry = grouped.entry(row.reaction.token).or_default();
         entry.0 = entry.0.saturating_add(1);
-        entry.1.push(actor);
+        entry.1 |= is_mine;
+        entry.2.push(actor);
     }
     Ok(grouped
         .into_iter()
-        .map(|(token, (count, actors))| ReactionView { token, count, actors })
+        .map(|(token, (count, mine, actors))| ReactionView { token, count, mine, actors })
         .collect())
 }
 

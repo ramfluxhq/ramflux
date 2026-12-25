@@ -226,7 +226,7 @@ pub(super) async fn decide_bound(
     let Some(binding) = approval::binding(record)? else {
         return Ok(false);
     };
-    let decision = field(&request.body, "decision")?;
+    let decision = super::agent_activity::parse_decision(&request.body)?;
     let client = &local_bus_account(state, account)?.client;
     let repeated = record.get("decision").and_then(Value::as_str);
     let receipt = binding.receipt(client)?;
@@ -307,9 +307,43 @@ async fn advance_proposed_bridge_task(
     let Ok(task) = client.task_get(Some(&binding.conversation_id), &binding.task_id) else {
         return Ok(false);
     };
-    if task.get("state").and_then(Value::as_str) != Some("proposed")
-        || task.get("version").and_then(Value::as_u64) != Some(1)
-    {
+    let task_state = task.get("state").and_then(Value::as_str);
+    let task_version = task.get("version").and_then(Value::as_u64);
+    if decision == "denied" {
+        if matches!(task_state, Some("cancelled" | "failed")) {
+            record["decision"] = json!("denied");
+            record["source"] = json!("owner");
+            record["status"] = json!("pending");
+            return Ok(true);
+        }
+        if matches!(task_state, Some("running" | "needs_me"))
+            && let Some(version) = task_version
+        {
+            let hash = ramflux_protocol::hash_base64url(
+                "ramflux.agent.bridge.task.cancel.v1",
+                &ramflux_protocol::canonical_json_bytes(&(
+                    &binding.approval_id,
+                    &binding.task_id,
+                    version,
+                ))?,
+            );
+            let mut frame = request.clone();
+            frame.sdk_api = "task".into();
+            frame.method = "task.cancel".into();
+            frame.body = json!({
+                "conversation_id": binding.conversation_id,
+                "task_id": binding.task_id,
+                "message_id": format!("bridge-cancel-{hash}"),
+                "base_revision": version,
+            });
+            super::task::dispatch_task(&frame, state).await?;
+            record["decision"] = json!("denied");
+            record["source"] = json!("owner");
+            record["status"] = json!("pending");
+            return Ok(true);
+        }
+    }
+    if task_state != Some("proposed") || task_version != Some(1) {
         return Ok(false);
     }
     if decision == "approved" {

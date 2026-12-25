@@ -209,6 +209,18 @@ fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or(Error::EngineRejected)
 }
 
+fn is_utf8_text_mime(mime: &str) -> bool {
+    matches!(mime, "text/plain" | "text/markdown" | "text/csv" | "application/json")
+}
+
+fn is_iso_bmff(bytes: &[u8]) -> bool {
+    bytes.len() >= 12
+        && matches!(
+            bytes.get(4..8),
+            Some(b"ftyp" | b"moov" | b"styp" | b"wide" | b"free" | b"skip" | b"mdat")
+        )
+}
+
 fn validate_metadata(name: &str, mime: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > NAME_BYTES
@@ -218,8 +230,24 @@ fn validate_metadata(name: &str, mime: &str) -> Result<()> {
             mime,
             "image/png"
                 | "image/jpeg"
+                | "image/webp"
+                | "image/gif"
+                | "image/heic"
+                | "image/heif"
+                | "video/mp4"
+                | "video/quicktime"
+                | "video/webm"
+                | "audio/mpeg"
+                | "audio/mp4"
+                | "audio/wav"
+                | "audio/ogg"
+                | "audio/webm"
                 | "application/pdf"
+                | "application/zip"
                 | "text/plain"
+                | "text/markdown"
+                | "text/csv"
+                | "application/json"
                 | "application/octet-stream"
         )
     {
@@ -232,8 +260,27 @@ fn validate_content(mime: &str, bytes: &[u8]) -> Result<()> {
     let valid = match mime {
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        "application/pdf" => bytes.starts_with(b"%PDF-"),
-        "text/plain" => std::str::from_utf8(bytes).is_ok(),
+        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/heic" | "image/heif" | "video/mp4" | "video/quicktime" | "audio/mp4" => {
+            is_iso_bmff(bytes)
+        }
+        "video/webm" | "audio/webm" => bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        "audio/mpeg" => {
+            bytes.starts_with(b"ID3")
+                || matches!(bytes, [0xff, second, ..] if (second & 0xe0) == 0xe0)
+        }
+        "audio/wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+        "audio/ogg" => bytes.starts_with(b"OggS"),
+        "application/pdf" => bytes
+            .get(..bytes.len().min(1024))
+            .is_some_and(|head| head.windows(5).any(|w| w == b"%PDF-")),
+        "application/zip" => {
+            bytes.starts_with(b"PK\x03\x04")
+                || bytes.starts_with(b"PK\x05\x06")
+                || bytes.starts_with(b"PK\x07\x08")
+        }
+        mime if is_utf8_text_mime(mime) => std::str::from_utf8(bytes).is_ok(),
         "application/octet-stream" => true,
         _ => false,
     };
@@ -1739,11 +1786,11 @@ impl<'a> ContentCheck<'a> {
         Self { mime, first: true, tail: Zeroizing::new(Vec::new()) }
     }
     fn chunk(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.first && self.mime != "text/plain" {
+        if self.first && !is_utf8_text_mime(self.mime) {
             validate_content(self.mime, bytes)?;
         }
         self.first = false;
-        if self.mime == "text/plain" {
+        if is_utf8_text_mime(self.mime) {
             self.tail.try_reserve(bytes.len()).map_err(|_| Error::Limit)?;
             self.tail.extend_from_slice(bytes);
             let consumed = match std::str::from_utf8(&self.tail) {
@@ -1900,5 +1947,58 @@ pub(in crate::bridge) fn input_ready(
             reject(journal, id, Some(crate::EngineFailure::AttachmentInvalid))?;
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod content_validation_tests {
+    use super::*;
+
+    #[test]
+    fn admits_valid_media_and_streamed_multibyte_text_while_rejecting_corrupt_headers() {
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41";
+        validate_metadata("clip.mp4", "video/mp4").expect("video/mp4 metadata");
+        let mut mp4_check = ContentCheck::new("video/mp4");
+        mp4_check.chunk(mp4).expect("valid ISO BMFF mp4");
+        mp4_check.finish().expect("mp4 finish");
+
+        let pdf_with_bom = b"\xef\xbb\xbf%PDF-1.7\n1 0 obj\n<<>>\nendobj\n";
+        validate_metadata("doc.pdf", "application/pdf").expect("pdf metadata");
+        let mut pdf_check = ContentCheck::new("application/pdf");
+        pdf_check.chunk(pdf_with_bom).expect("valid pdf");
+        pdf_check.finish().expect("pdf finish");
+
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        validate_metadata("pic.webp", "image/webp").expect("webp metadata");
+        let mut webp_check = ContentCheck::new("image/webp");
+        webp_check.chunk(webp).expect("valid webp");
+        webp_check.finish().expect("webp finish");
+
+        // Multibyte UTF-8 (Georgian + CJK + emoji) split mid-codepoint across chunks.
+        let markdown = "ქართული · 中文 · 🧪\n".as_bytes();
+        validate_metadata("notes.md", "text/markdown").expect("markdown metadata");
+        let mut md_check = ContentCheck::new("text/markdown");
+        md_check.chunk(&markdown[..5]).expect("split Georgian UTF-8 prefix");
+        md_check.chunk(&markdown[5..]).expect("split Georgian UTF-8 continuation");
+        md_check.finish().expect("markdown finish");
+
+        // Negative controls: mismatched magic bytes, truncated UTF-8, and disallowed MIME fail closed.
+        let mut bad_mp4 = ContentCheck::new("video/mp4");
+        assert!(matches!(bad_mp4.chunk(b"NOT_AN_MP4_FILE!"), Err(Error::EngineRejected)));
+
+        let mut bad_pdf = ContentCheck::new("application/pdf");
+        assert!(matches!(
+            bad_pdf.chunk(b"plain text pretending to be pdf"),
+            Err(Error::EngineRejected)
+        ));
+
+        let mut truncated_utf8 = ContentCheck::new("text/markdown");
+        truncated_utf8.chunk(&markdown[..2]).expect("incomplete UTF-8 buffered");
+        assert!(matches!(truncated_utf8.finish(), Err(Error::EngineRejected)));
+
+        assert!(matches!(
+            validate_metadata("payload.exe", "application/x-msdownload"),
+            Err(Error::EngineRejected)
+        ));
     }
 }

@@ -145,7 +145,7 @@ impl RamfluxClient {
         let bytes = zeroize::Zeroizing::new(packet.to_generated()?.encode_to_vec());
         // The local mutation and its copy commit together. Siblings must learn the
         // committed erasure even when the peer gateway acknowledgement is lost.
-        crate::bus::own_device_copy::stage(
+        if let Err(error) = crate::bus::own_device_copy::stage(
             self,
             super::own_device_copy::OwnMessageInput {
                 payload_kind: crate::client::own_device_copy::OwnPayloadKind::Sent,
@@ -155,7 +155,17 @@ impl RamfluxClient {
                 body: &bytes,
             },
             Some(("message", owner.as_str())),
-        )?;
+        ) {
+            if crate::bus::own_device_copy::is_capacity_exceeded(&error) {
+                tracing::warn!(
+                    conversation_id = %input.conversation,
+                    message_id = %input.message,
+                    "own-device mutation copy skipped due to retry queue capacity backpressure"
+                );
+                return Ok(());
+            }
+            return Err(error);
+        }
         // A mutation has no timeline row and cannot own a message replay alias.
         // Its qualified event, source marker and own-copy logical replay guard
         // provide idempotency without inventing a second displayed message.

@@ -125,6 +125,7 @@ pub(in crate::bus) async fn publish_prepares(
     if prepares.is_empty() || prepares.len() > MAX_ATTACHMENTS {
         return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
     }
+    crate::attachment_send::bus::ensure_headless_authority(account).await?;
     let pin = authority(&account.client)?;
     crate::attachment_send::hooks::sweep(account, &pin).await;
     let store = open_store(&account.client, account_id)?;

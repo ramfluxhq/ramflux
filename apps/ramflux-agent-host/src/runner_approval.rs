@@ -38,6 +38,9 @@ impl<E: EngineProvider> AgentHost<E> {
             .await?
             .ok_or(Error::IdentityLost)?;
         let anchor = field(&own, "contact_identity_commitment")?.to_owned();
+        if !anchor.is_empty() {
+            self.state.agent_anchor.clone_from(&anchor);
+        }
         let owner = self.owner_account().ok_or(Error::Unauthorized)?.to_owned();
         let mut owner_bus = crate::RfdBus::connect_owner(&self.config.socket, &owner).await?;
         let owner_status = owner_bus.request("account.status", json!({}), None).await?;
@@ -238,13 +241,22 @@ impl<E: EngineProvider> AgentHost<E> {
             return Ok(());
         }
         let bridge = self.state.approvals.get(conversation).ok_or(Error::State)?;
-        bus.request("agent.approval.publish", json!({
+        let mut payload = json!({
             "approval_id":bridge.decision_id,"conversation_id":bridge.task_conversation(),
             "session":bridge.conversation_id,
             "source":"prx","status":"pending","tool":bridge.pending_tool,
             "preview":bridge.pending_tool,
             "bridge_binding":{"native_approval_id":bridge.approval_id,"task_id":bridge.task_id,"step_id":bridge.step_id}
-        }), Some(&task_operation(bridge, "card-pending"))).await?;
+        });
+        if !self.state.agent_anchor.is_empty() {
+            payload["agent"] = json!(self.state.agent_anchor);
+        }
+        bus.request(
+            "agent.approval.publish",
+            payload,
+            Some(&task_operation(bridge, "card-pending")),
+        )
+        .await?;
         Ok(())
     }
 
@@ -290,6 +302,9 @@ impl<E: EngineProvider> AgentHost<E> {
             match self.drive_approval(bus, &bridge, now_ms).await {
                 Ok(mut ready) => events.append(&mut ready),
                 Err(error) if error.stops_host() => return Err(error),
+                Err(error @ (Error::Bus | Error::Resync | Error::AccountRestorePending)) => {
+                    return Err(error);
+                }
                 Err(_) => {
                     let failure = self
                         .abandon_approval(
@@ -691,18 +706,23 @@ impl<E: EngineProvider> AgentHost<E> {
         bridge: &ApprovalBridge,
         view: &Value,
     ) -> Result<()> {
-        if view["version"] != 2 {
-            return Err(Error::State);
+        if awaiting_decision(view, bridge) {
+            return self.mark_awaiting_decision(&bridge.conversation_id);
         }
+        let next_version = view["version"]
+            .as_u64()
+            .filter(|version| *version >= 2)
+            .and_then(|version| version.checked_add(1))
+            .ok_or(Error::State)?;
         bus.request(
             "task.update",
-            task_update(
+            task_update_from_view(
                 bridge,
-                3,
-                "needs_me",
+                view,
+                next_version,
                 "needs_me",
                 Some(&bridge.grant_id),
-                existing_step_title(view, &bridge.step_id).as_deref(),
+                None,
             ),
             Some(&task_operation(bridge, "needs-me")),
         )
@@ -859,21 +879,20 @@ impl<E: EngineProvider> AgentHost<E> {
                     .flatten()
             })
             .unwrap_or_else(|| conversation_id.clone());
+        let mut publish_body = json!({
+            "approval_id":decision_id,"conversation_id":task_conversation,"session":conversation_id,
+            "source":"prx","status":"decided","outcome":outcome,
+            "decision":human_decision.then_some(outcome),
+            "reason":error_code.is_none().then_some(reason),"error_code":error_code,
+            "decided_at":decided_at,"decider":decider,
+            "tool":safe_tool_label(tool),"preview":summary
+        });
+        if !self.state.agent_anchor.is_empty() {
+            publish_body["agent"] = json!(self.state.agent_anchor);
+        }
         // Update the admitted pending record; the peer observation never mints a grant.
-        if let Err(error) = bus
-            .request(
-                "agent.approval.publish",
-                json!({
-                    "approval_id":decision_id,"conversation_id":task_conversation,"session":conversation_id,
-                    "source":"prx","status":"decided","outcome":outcome,
-                    "decision":human_decision.then_some(outcome),
-                    "reason":error_code.is_none().then_some(reason),"error_code":error_code,
-                    "decided_at":decided_at,"decider":decider,
-                    "tool":safe_tool_label(tool),"preview":summary
-                }),
-                Some(&operation),
-            )
-            .await
+        if let Err(error) =
+            bus.request("agent.approval.publish", publish_body, Some(&operation)).await
         {
             match error {
                 Error::SurfaceRefused(refusal) => {
@@ -974,23 +993,10 @@ impl<E: EngineProvider> AgentHost<E> {
         }
         let version =
             view["version"].as_u64().ok_or(Error::State)?.checked_add(1).ok_or(Error::Limit)?;
-        let step_title = existing_step_title(view, &bridge.step_id)
-            .unwrap_or_else(|| bridge.pending_tool.clone());
         let operation = task_operation(bridge, state);
-        bus.request(
-            "task.update",
-            json!({
-                "conversation_id":bridge.task_conversation(),
-                "task_id":bridge.task_id,
-                "message_id":format!("prx-update-{operation}"),
-                "version":version,
-                "state":state,
-                "steps":[{"id":bridge.step_id,"title":step_title,"state":state}],
-                "result_summary":summary
-            }),
-            Some(&operation),
-        )
-        .await?;
+        let mut body = task_update_from_view(bridge, view, version, state, None, Some(summary));
+        body["message_id"] = json!(format!("prx-update-{operation}"));
+        bus.request("task.update", body, Some(&operation)).await?;
         Ok(())
     }
 
@@ -1107,34 +1113,64 @@ fn existing_step_title(view: &Value, step_id: &str) -> Option<String> {
         .find(|step| step["id"].as_str() == Some(step_id))?
         .get("title")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|title| !title.is_empty())
         .map(str::to_owned)
 }
 
-fn task_update(
+fn task_update_from_view(
     bridge: &ApprovalBridge,
+    view: &Value,
     version: u64,
     state: &str,
-    step_state: &str,
     grant_id: Option<&str>,
-    title_override: Option<&str>,
+    result_summary: Option<&str>,
 ) -> Value {
-    let mut step = json!({
-        "id":bridge.step_id,
-        "title":title_override.unwrap_or(bridge.pending_tool.as_str()),
-        "state":step_state
+    let fallback_title = safe_tool_label(&bridge.pending_tool);
+    let title = existing_step_title(view, &bridge.step_id).unwrap_or(fallback_title);
+    let mut target_step = json!({
+        "id": bridge.step_id,
+        "title": title,
+        "state": state
     });
     if let Some(grant_id) = grant_id {
-        step["needs_me"] = json!({"kind":"approval","grant_id":grant_id});
+        target_step["needs_me"] = json!({"kind": "approval", "grant_id": grant_id});
     }
-    json!({
-        "conversation_id":bridge.task_conversation(),
-        "task_id":bridge.task_id,
-        "message_id":format!("prx-task-{}-{version}",bridge.task_id),
-        "version":version,
-        "state":state,
-        "steps":[step]
-    })
+    let mut steps = Vec::new();
+    let mut replaced = false;
+    if let Some(existing) = view["steps"].as_array() {
+        for old in existing {
+            if old["id"].as_str() == Some(bridge.step_id.as_str()) {
+                steps.push(target_step.clone());
+                replaced = true;
+            } else if matches!(old["state"].as_str(), Some("done" | "failed" | "cancelled"))
+                || !matches!(state, "done" | "failed")
+            {
+                steps.push(old.clone());
+            } else if let (Some(id), Some(old_title)) =
+                (old["id"].as_str(), old["title"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            {
+                steps.push(json!({"id": id, "title": old_title, "state": state}));
+            } else {
+                steps.push(old.clone());
+            }
+        }
+    }
+    if !replaced {
+        steps.push(target_step);
+    }
+    let mut body = json!({
+        "conversation_id": bridge.task_conversation(),
+        "task_id": bridge.task_id,
+        "message_id": format!("prx-task-{}-{version}", bridge.task_id),
+        "version": version,
+        "state": state,
+        "steps": steps
+    });
+    if let Some(summary) = result_summary {
+        body["result_summary"] = json!(summary);
+    }
+    body
 }
 
 fn task_operation(bridge: &ApprovalBridge, kind: &str) -> String {
@@ -1150,7 +1186,8 @@ fn safe_tool_label(value: &str) -> String {
         .filter(|character| character.is_ascii_alphanumeric() || "._:/ -".contains(*character))
         .take(96)
         .collect::<String>();
-    if label.is_empty() { "prx.tool".into() } else { label }
+    let trimmed = label.trim();
+    if trimmed.is_empty() { "prx.tool".into() } else { trimmed.to_owned() }
 }
 
 fn field<'a>(value: &'a Value, name: &'static str) -> Result<&'a str> {
@@ -1204,6 +1241,7 @@ mod tests {
         removed: bool,
         custom_conversations: Option<Vec<Value>>,
         refuse_method: Option<&'static str>,
+        transient_bus_method: Option<&'static str>,
     }
 
     impl TestBus {
@@ -1237,6 +1275,9 @@ mod tests {
 
         fn respond(&mut self, method: &str, body: Value) -> Result<Value> {
             self.requests.push((method.into(), body.clone()));
+            if self.transient_bus_method == Some(method) {
+                return Err(Error::Bus);
+            }
             if self.refuse_method == Some(method) {
                 return Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotPermitted));
             }
@@ -2436,6 +2477,99 @@ mod tests {
             )
             .await?;
         assert!(next_turn, "multi-turn conversation must unblock immediately after NeedsMe cancel");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_bus_error_preserves_approval_bridge_and_publishes_agent_anchor()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (_dir, mut host_instance) = host()?;
+        host_instance.engine.signed_bridge = true;
+        host_instance.state.agent_anchor = "anchor-agent-r10".into();
+        let mut bus = TestBus::default();
+        host_instance
+            .start_approval(
+                &mut bus,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-transient-1".into(),
+                    decision_id: "decision-transient-1".into(),
+                    approval: approval("   "),
+                    now_ms: 100,
+                },
+            )
+            .await?;
+        let pending_card = bus
+            .requests
+            .iter()
+            .find(|(method, body)| {
+                method == "agent.approval.publish" && body["status"] == json!("pending")
+            })
+            .ok_or("missing pending card publish")?;
+        assert_eq!(pending_card.1["agent"], json!("anchor-agent-r10"));
+        assert_eq!(
+            pending_card.1["tool"],
+            json!("prx.tool"),
+            "whitespace-only tool names must fall back to prx.tool"
+        );
+
+        // User accepts proposal (v2, running) with an extra step present in view.
+        bus.task["version"] = json!(2);
+        bus.task["state"] = json!("running");
+        bus.task["steps"] = json!([
+            {"id": "prep", "title": "prepare", "state": "done"},
+            {"id": "approval", "title": "prx.tool", "state": "proposed"}
+        ]);
+
+        // Transient NetworkingPending / Error::Bus during open_needs_me MUST NOT abandon bridge.
+        bus.transient_bus_method = Some("task.update");
+        let transient = host_instance.drive_approvals(&mut bus, 110).await;
+        assert!(matches!(transient, Err(Error::Bus)));
+        assert!(
+            host_instance.state.approvals.contains_key("conversation"),
+            "transient Error::Bus must preserve open ApprovalBridge across reconnects"
+        );
+        assert!(
+            host_instance.engine.decisions.is_empty(),
+            "transient Error::Bus must not decline the pending engine approval"
+        );
+
+        // Once bus recovers, open_needs_me succeeds on the next poll and preserves both steps.
+        bus.transient_bus_method = None;
+        host_instance.drive_approvals(&mut bus, 120).await?;
+        assert_eq!(bus.task["state"], json!("needs_me"));
+        assert_eq!(bus.task["version"], json!(3));
+        assert_eq!(bus.task["steps"].as_array().map(Vec::len), Some(2));
+        assert_eq!(bus.task["steps"][0]["id"], json!("prep"));
+        assert_eq!(bus.task["steps"][1]["id"], json!("approval"));
+        assert_eq!(bus.task["steps"][1]["state"], json!("needs_me"));
+        assert!(!bus.task["steps"][1]["needs_me"]["grant_id"].is_null());
+
+        // Negative control: permanent refusal on open_needs_me still abandons cleanly.
+        let (_dir2, mut host2) = host()?;
+        host2.engine.signed_bridge = true;
+        let mut bus2 = TestBus::default();
+        host2
+            .start_approval(
+                &mut bus2,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-perm-1".into(),
+                    decision_id: "decision-perm-1".into(),
+                    approval: approval("shell.exec"),
+                    now_ms: 200,
+                },
+            )
+            .await?;
+        bus2.task["version"] = json!(2);
+        bus2.task["state"] = json!("running");
+        bus2.refuse_method = Some("task.update");
+        let events = host2.drive_approvals(&mut bus2, 210).await?;
+        assert!(
+            host2.state.approvals.is_empty(),
+            "negative control: permanent SurfaceRefused must retire the bridge instead of looping"
+        );
+        assert_eq!(events.len(), 1);
         Ok(())
     }
 }
