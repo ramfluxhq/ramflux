@@ -551,7 +551,7 @@ mod tests {
                 &format!("routed/generated-identity/{peer_msg_1}"),
                 &peer_event_1,
             )?;
-            // Negative control (`[R2-BLOCK-01]`): own sibling device reacted to `peer_msg_1`,
+            // Negative control: own sibling device reacted to `peer_msg_1`,
             // binding an `OwnSentAttestation` raw copy with `owner_id = peer_msg_1` and
             // `verified_source_anchor = own_anchor` (`copy_id = routed/own-sent-attestation/<peer>/<reaction>`).
             // Reopening `AccountDb` must NEVER flip `peer_msg_1` to `is_own = 1`!
