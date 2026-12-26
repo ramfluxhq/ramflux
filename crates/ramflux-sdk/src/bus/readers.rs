@@ -57,11 +57,14 @@ pub(super) enum CachedGateway {
 }
 
 #[derive(Clone)]
-pub(super) struct AccountReaders {
+pub(crate) struct AccountReaders {
     generation_path: std::path::PathBuf,
     search: Option<Arc<crate::search::LocalSearch>>,
     identity: ReaderIdentity,
     view: Arc<RwLock<Arc<local::AccountView>>>,
+    last_view_stamp: Arc<std::sync::Mutex<Option<local::AccountViewStamp>>>,
+    #[cfg(test)]
+    view_captures: Arc<std::sync::atomic::AtomicU64>,
     senders: Vec<mpsc::Sender<ReadCommand>>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     import_senders: Vec<mpsc::Sender<ReadCommand>>,
@@ -216,7 +219,7 @@ impl AccountReaders {
         Ok(pool)
     }
 
-    pub(super) fn start(
+    pub(crate) fn start(
         db: &AccountDb,
         device: Option<RootQualifiedDeviceRef>,
     ) -> Result<Self, SdkError> {
@@ -248,6 +251,9 @@ impl AccountReaders {
             search,
             identity,
             view,
+            last_view_stamp: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            view_captures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             senders,
             next: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             import_senders,
@@ -256,14 +262,53 @@ impl AccountReaders {
         })
     }
 
-    pub(super) fn set_account_view(
+    pub(crate) fn set_account_view(
         &self,
         state: &LocalBusDaemonState,
         id: &str,
     ) -> Result<(), SdkError> {
+        let stamp = local::AccountViewStamp::capture(state, id)?;
+        self.capture_and_install_view(state, id, stamp)
+    }
+
+    pub(crate) fn set_account_view_if_changed(
+        &self,
+        state: &LocalBusDaemonState,
+        id: &str,
+    ) -> Result<bool, SdkError> {
+        let stamp = local::AccountViewStamp::capture(state, id)?;
+        let current_valid = {
+            let view = self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            view.captured && !view.approval_expired(crate::time::now_unix_timestamp())
+        };
+        if stamp.is_some()
+            && current_valid
+            && *self.last_view_stamp.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                == stamp
+        {
+            return Ok(false);
+        }
+        self.capture_and_install_view(state, id, stamp)?;
+        Ok(true)
+    }
+
+    fn capture_and_install_view(
+        &self,
+        state: &LocalBusDaemonState,
+        id: &str,
+        stamp: Option<local::AccountViewStamp>,
+    ) -> Result<(), SdkError> {
         let view = Arc::new(local::AccountView::capture(state, id)?);
         *self.view.write().map_err(|_| closed())? = view;
+        *self.last_view_stamp.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = stamp;
+        #[cfg(test)]
+        self.view_captures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_capture_count(&self) -> u64 {
+        self.view_captures.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The PCM gate the actor published with its last account view.
@@ -308,7 +353,7 @@ impl AccountReaders {
         Ok(())
     }
 
-    pub(super) async fn request(
+    pub(crate) async fn request(
         &self,
         request: LocalBusFrame,
     ) -> Result<serde_json::Value, SdkError> {
@@ -331,7 +376,7 @@ impl AccountReaders {
         result.await.map_err(|_| closed())?
     }
 
-    pub(super) async fn stop(&self) {
+    pub(crate) async fn stop(&self) {
         self.suspended.store(true, std::sync::atomic::Ordering::Release);
         if let Some(search) = self.search.as_ref() {
             search.invalidate();

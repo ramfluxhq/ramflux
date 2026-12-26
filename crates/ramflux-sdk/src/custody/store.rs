@@ -1248,7 +1248,44 @@ pub(crate) fn load_account_with_cache(
     now: u64,
     cache: &mut PublicAuthorityCache,
 ) -> Result<BornAccount, SdkError> {
-    read_account(root, id, now, true, Some(cache))
+    Ok(load_account_with_cache_and_hash(root, id, now, cache)?.0)
+}
+pub(crate) fn load_account_with_cache_and_hash(
+    root: &Path,
+    id: &str,
+    now: u64,
+    cache: &mut PublicAuthorityCache,
+) -> Result<(BornAccount, String), SdkError> {
+    read_account_cached(root, id, now, cache)
+}
+fn read_account_cached(
+    root: &Path,
+    id: &str,
+    now: u64,
+    cache: &mut PublicAuthorityCache,
+) -> Result<(BornAccount, String), SdkError> {
+    let path = directory(root, id)?.join("authority.json");
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_STORED_AUTHORITY_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STORED_AUTHORITY_BYTES {
+        return Err(invalid());
+    }
+    if let Some(hit) = cache.try_load_cached(root, id, &bytes, now)? {
+        return Ok(hit);
+    }
+    let (account, human) = decode_and_verify_account(root, id, &bytes, now, true, Some(cache))?;
+    let hash = ramflux_protocol::custody::object_hash(account.record())?;
+    cache.remember_disk(verification_cache::DiskCacheWrite {
+        root,
+        id,
+        authority_bytes: &bytes,
+        now,
+        human: human.as_ref(),
+        account: &account,
+        record_object_hash: &hash,
+    })?;
+    Ok((account, hash))
 }
 fn read_account(
     root: &Path,
@@ -1264,8 +1301,18 @@ fn read_account(
     if bytes.len() > MAX_STORED_AUTHORITY_BYTES {
         return Err(invalid());
     }
+    Ok(decode_and_verify_account(root, id, &bytes, now, require_current, cache)?.0)
+}
+fn decode_and_verify_account(
+    root: &Path,
+    id: &str,
+    bytes: &[u8],
+    now: u64,
+    require_current: bool,
+    cache: Option<&mut PublicAuthorityCache>,
+) -> Result<(BornAccount, Option<VerifiedRecord>), SdkError> {
     let stored: StoredAuthority =
-        ramflux_protocol::custody::decode(&bytes, MAX_STORED_AUTHORITY_BYTES)?;
+        ramflux_protocol::custody::decode(bytes, MAX_STORED_AUTHORITY_BYTES)?;
     let stored = recovery::selected_authority(root, id, stored)?;
     if stored.schema != "ramflux.local.custody_account.v1"
         || stored.local_account_id != id
@@ -1295,7 +1342,7 @@ fn read_account(
         pairing::require_installed_marker(root, &account)?;
     }
     let _ = account.networking_view(now);
-    Ok(account)
+    Ok((account, human))
 }
 /// Stage D4 (contract 7.5): replace the authority of a headless agent account after its rebind. The
 /// new record is verified against its custodian `human`, and the stored pins must observe it as the

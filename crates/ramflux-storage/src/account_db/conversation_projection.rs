@@ -270,21 +270,28 @@ impl AccountDb {
         let reader_id = reader.map(ramflux_crypto::RootQualifiedDeviceRef::storage_key);
         let list_state = self.read_conversation_list_state(conversation_id)?;
         let cleared_at = list_state.cleared_at.unwrap_or(i64::MIN);
+        let addressable = crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
         let message_count = self.connection.query_row(
-            "SELECT COUNT(*)
-               FROM direct_message_projection
-              WHERE conversation_id = ?1 AND deleted = 0 AND created_at > ?2",
+            &format!(
+                "SELECT COUNT(*)
+                   FROM direct_message_projection m
+                  WHERE m.conversation_id = ?1 AND m.deleted = 0 AND m.created_at > ?2
+                    AND {addressable}"
+            ),
             params![conversation_id, cleared_at],
             |row| row.get::<_, u64>(0),
         )?;
         let last_message_id = self
             .connection
             .query_row(
-                "SELECT message_id
-                   FROM direct_message_projection
-                  WHERE conversation_id = ?1 AND deleted = 0 AND created_at > ?2
-                  ORDER BY created_at DESC, message_id DESC
-                  LIMIT 1",
+                &format!(
+                    "SELECT m.message_id
+                       FROM direct_message_projection m
+                      WHERE m.conversation_id = ?1 AND m.deleted = 0 AND m.created_at > ?2
+                        AND {addressable}
+                      ORDER BY m.created_at DESC, m.message_id DESC
+                      LIMIT 1"
+                ),
                 params![conversation_id, cleared_at],
                 |row| row.get(0),
             )
@@ -292,11 +299,14 @@ impl AccountDb {
         let last_message_created_at = self
             .connection
             .query_row(
-                "SELECT created_at
-                   FROM direct_message_projection
-                  WHERE conversation_id = ?1 AND deleted = 0
-                  ORDER BY created_at DESC, message_id DESC
-                  LIMIT 1",
+                &format!(
+                    "SELECT m.created_at
+                       FROM direct_message_projection m
+                      WHERE m.conversation_id = ?1 AND m.deleted = 0
+                        AND {addressable}
+                      ORDER BY m.created_at DESC, m.message_id DESC
+                      LIMIT 1"
+                ),
                 params![conversation_id],
                 |row| row.get::<_, i64>(0),
             )

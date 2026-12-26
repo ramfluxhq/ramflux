@@ -500,5 +500,51 @@ async fn sibling_unsupported_projection_marks_is_own_and_keeps_unread_at_zero_wh
             .first_unread_message_id,
         None
     );
+
+    // 3. Positive control B: peer (`a`, `source != own_account_anchor`) sends a trailing identity-less
+    // future-layer `KIND_CONTROL = 8` (`operation = 11` / `CONTROL_A2I`) frame in the DM after the
+    // read cursor -> must retain `raw_inner_copy`, MUST NOT create a `direct_message_projection` or
+    // `routed/unsupported/` ghost row, MUST keep `latest_visible_message` on `sibling_msg_id`, and
+    // MUST keep `unread_count` at 0!
+    let raw_before = b.client.account_db()?.unsupported_raw_quota(None)?.owners;
+    let peer_a2i_control = g::Inner {
+        layer: g::registry::COMPILED_LAYER + 1,
+        kind: 8,
+        identity: None,
+        body: g::Control {
+            operation: g::ControlOperation::ControlA2i as i32,
+            payload: Some(g::control::Payload::A2i(g::A2iControlEvent::default())),
+        }
+        .encode_to_vec(),
+    }
+    .encode_to_vec();
+    let mut peer_ctrl_outbound = message("peer-trailing-a2i-control", &dm);
+    peer_ctrl_outbound.source_principal_id = a.config()?.principal_id;
+    peer_ctrl_outbound.sender_id = a.id.clone();
+    peer_ctrl_outbound.created_at = 5_000;
+    let peer_ctrl_entry = seal(&a, &b, peer_ctrl_outbound, &peer_a2i_control)?;
+    apply(&mut b, &peer_ctrl_entry).await?;
+
+    let db = b.client.account_db()?;
+    assert!(
+        db.unsupported_raw_quota(None)?.owners > raw_before,
+        "peer unsupported KIND_CONTROL frame must still retain its raw_inner_copy"
+    );
+    assert!(
+        db.direct_message_by_id("peer-trailing-a2i-control")?.is_none(),
+        "peer KIND_CONTROL=8 (operation=11) frame must never enter direct_message_projection"
+    );
+    assert!(
+        !db.actor_state_exists("routed/unsupported/peer-trailing-a2i-control")?,
+        "peer non-chat KIND_CONTROL=8 frame must not publish a chat unsupported view"
+    );
+    assert_eq!(
+        db.latest_visible_message(&dm)?.map(|(id, _)| id),
+        Some(sibling_msg_id),
+        "trailing peer KIND_CONTROL=8 frame must not clobber last visible chat preview"
+    );
+    assert_eq!(db.client_conversation_totals(Some(&b_reader))?.unread, 0);
+    assert_eq!(db.client_conversation_metadata(&dm, Some(&b_reader))?["unread_count"], 0);
+    assert!(!db.conversation_projection(&dm, Some(&b_reader))?.is_unread);
     Ok(())
 }

@@ -407,10 +407,21 @@ fn stage_backfill(
     account: &crate::bus::state::LocalBusAccountState,
 ) -> Result<BackfillProgress, SdkError> {
     let db = account.client.account_db()?;
-    let before_backfill = db.load_actor_state::<serde_json::Value>("own-contact/backfill")?;
+    let before_stamp = db.exclusive_writer_stamp();
+    let before_backfill = if before_stamp.is_some() {
+        None
+    } else {
+        db.load_actor_state::<serde_json::Value>("own-contact/backfill")?
+    };
     let staged = account.client.stage_contact_backfill_batch()?;
-    let after_backfill = db.load_actor_state::<serde_json::Value>("own-contact/backfill")?;
-    let local_progress = staged > 0 || before_backfill != after_backfill;
+    let local_progress = match (before_stamp, db.exclusive_writer_stamp()) {
+        (Some(before), Some(after)) => staged > 0 || before != after,
+        _ => {
+            staged > 0
+                || before_backfill
+                    != db.load_actor_state::<serde_json::Value>("own-contact/backfill")?
+        }
+    };
     if staged > 0
         && let Some(connection) = &account.connection
     {

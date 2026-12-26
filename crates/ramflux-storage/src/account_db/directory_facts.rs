@@ -82,15 +82,21 @@ impl AccountDb {
         &self,
         conversation_id: &str,
     ) -> Result<Option<(String, i64)>, StorageError> {
+        use crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
         let cleared =
             self.read_conversation_list_state(conversation_id)?.cleared_at.unwrap_or(i64::MIN);
         self.connection
             .query_row(
-                "SELECT message_id, created_at
-                   FROM direct_message_projection
-                  WHERE conversation_id = ?1 AND deleted = 0 AND created_at > ?2
-                  ORDER BY created_at DESC, message_id DESC
-                  LIMIT 1",
+                &format!(
+                    "SELECT m.message_id, m.created_at
+                       FROM direct_message_projection m
+                      WHERE m.conversation_id = ?1
+                        AND m.deleted = 0
+                        AND m.created_at > ?2
+                        AND {ADDRESSABLE_PROJECTION_M_SQL}
+                      ORDER BY m.created_at DESC, m.message_id DESC
+                      LIMIT 1"
+                ),
                 params![conversation_id, cleared],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -124,11 +130,13 @@ impl AccountDb {
     }
 
     fn unread_total(&self, reader_id: Option<&str>) -> Result<u64, StorageError> {
+        use crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
         let sql = format!(
             "SELECT coalesce(sum(unread), 0) FROM (
                 SELECT (
                     SELECT count(*) FROM direct_message_projection m
                      WHERE m.conversation_id = ids.id AND m.deleted = 0 AND m.is_own = 0
+                       AND {ADDRESSABLE_PROJECTION_M_SQL}
                        AND m.created_at > coalesce(
                             (SELECT cleared_at FROM conversation_list_state
                               WHERE conversation_id = ids.id), ?1)
@@ -208,23 +216,27 @@ impl AccountDb {
         reader_id: Option<&str>,
         cleared_at: i64,
     ) -> Result<Option<String>, StorageError> {
+        use crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
         self.connection
             .query_row(
-                "SELECT m.message_id
-                   FROM direct_message_projection m
-                  WHERE m.conversation_id = ?1 AND m.deleted = 0 AND m.is_own = 0
-                    AND m.created_at > ?2
-                    AND NOT EXISTS (
-                         SELECT 1 FROM conversation_read_state r
-                         JOIN direct_message_projection last
-                           ON last.message_id = r.read_through_message_id
-                        WHERE r.conversation_id = ?1 AND r.reader_id = ?3
-                          AND (m.created_at < last.created_at
-                               OR (m.created_at = last.created_at
-                                   AND m.message_id <= last.message_id))
-                    )
-                  ORDER BY m.created_at ASC, m.message_id ASC
-                  LIMIT 1",
+                &format!(
+                    "SELECT m.message_id
+                       FROM direct_message_projection m
+                      WHERE m.conversation_id = ?1 AND m.deleted = 0 AND m.is_own = 0
+                        AND {ADDRESSABLE_PROJECTION_M_SQL}
+                        AND m.created_at > ?2
+                        AND NOT EXISTS (
+                             SELECT 1 FROM conversation_read_state r
+                             JOIN direct_message_projection last
+                               ON last.message_id = r.read_through_message_id
+                            WHERE r.conversation_id = ?1 AND r.reader_id = ?3
+                              AND (m.created_at < last.created_at
+                                   OR (m.created_at = last.created_at
+                                       AND m.message_id <= last.message_id))
+                        )
+                      ORDER BY m.created_at ASC, m.message_id ASC
+                      LIMIT 1"
+                ),
                 params![conversation_id, cleared_at, reader_id],
                 |row| row.get(0),
             )

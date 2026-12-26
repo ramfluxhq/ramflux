@@ -225,6 +225,7 @@ impl<E: EngineProvider> AgentHost<E> {
             deadline_ms: approval.deadline_ms,
             phase: ApprovalPhase::Proposed,
         };
+        self.resolved_awaiting_signature_ms.remove(&conversation_id);
         self.state.approvals.insert(conversation_id.clone(), bridge);
         self.save_state()?;
         self.ensure_proposal(bus, &conversation_id).await?;
@@ -481,6 +482,7 @@ impl<E: EngineProvider> AgentHost<E> {
             && bridge_result != Some(true)
             && bridge.deadline_ms.is_some_and(|deadline| now_ms >= deadline)
         {
+            self.resolved_awaiting_signature_ms.remove(&bridge.conversation_id);
             self.decline_bridge(bridge, now_ms).await?;
             if self.engine.signed_bridge_approvals() {
                 self.publish_bridge_closure(bus, bridge, true, now_ms).await?;
@@ -555,6 +557,26 @@ impl<E: EngineProvider> AgentHost<E> {
         Ok(())
     }
 
+    fn signed_decision_within_arrival_window(
+        &mut self,
+        bridge: &ApprovalBridge,
+        now_ms: u64,
+    ) -> bool {
+        const FALLBACK_ARRIVAL_GRACE_MS: u64 = 30_000;
+        let entry = self
+            .resolved_awaiting_signature_ms
+            .entry(bridge.conversation_id.clone())
+            .or_insert_with(|| (bridge.decision_id.clone(), now_ms));
+        if entry.0 != bridge.decision_id {
+            *entry = (bridge.decision_id.clone(), now_ms);
+        }
+        let first_seen = entry.1;
+        match bridge.deadline_ms {
+            Some(deadline) => now_ms < deadline,
+            None => now_ms < first_seen.saturating_add(FALLBACK_ARRIVAL_GRACE_MS),
+        }
+    }
+
     async fn drive_resolved_approval(
         &mut self,
         bus: &mut impl AgentBus,
@@ -563,7 +585,22 @@ impl<E: EngineProvider> AgentHost<E> {
         now_ms: u64,
         events: &mut Vec<EngineEvent>,
     ) -> Result<()> {
-        let approved = decision(view, bridge)?;
+        let approved = match decision_or_pending(view, bridge) {
+            Ok(approved) => approved,
+            Err(Error::ApprovalAuthorityPending) => {
+                if self.signed_decision_within_arrival_window(bridge, now_ms) {
+                    return Ok(());
+                }
+                self.resolved_awaiting_signature_ms.remove(&bridge.conversation_id);
+                if self.engine.signed_bridge_approvals() {
+                    self.decline_bridge(bridge, now_ms).await?;
+                }
+                self.fail_approval(bus, bridge, view, EngineFailure::ApprovalUnavailable, events)
+                    .await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let grants = if self.engine.signed_bridge_approvals() && approved {
             bus.request("grant.list", json!({}), None).await?
         } else {
@@ -581,18 +618,32 @@ impl<E: EngineProvider> AgentHost<E> {
             .await
         {
             Ok(()) if approved => {
+                self.resolved_awaiting_signature_ms.remove(&bridge.conversation_id);
                 if let Some(saved) = self.state.approvals.get_mut(&bridge.conversation_id) {
                     saved.phase = ApprovalPhase::Resuming;
                 }
                 self.save_state()?;
             }
             Ok(()) => {
+                self.resolved_awaiting_signature_ms.remove(&bridge.conversation_id);
                 self.fail_approval(bus, bridge, view, EngineFailure::ApprovalDeclined, events)
+                    .await?;
+            }
+            Err(Error::ApprovalAuthorityPending) => {
+                if self.signed_decision_within_arrival_window(bridge, now_ms) {
+                    return Ok(());
+                }
+                self.resolved_awaiting_signature_ms.remove(&bridge.conversation_id);
+                if self.engine.signed_bridge_approvals() {
+                    self.decline_bridge(bridge, now_ms).await?;
+                }
+                self.fail_approval(bus, bridge, view, EngineFailure::ApprovalUnavailable, events)
                     .await?;
             }
             Err(Error::EngineUnavailable | Error::EngineTimeout | Error::RateLimited { .. }) => {}
             Err(error) if error.stops_host() => return Err(error),
             Err(_) => {
+                self.resolved_awaiting_signature_ms.remove(&bridge.conversation_id);
                 if self.engine.signed_bridge_approvals() {
                     self.decline_bridge(bridge, now_ms).await?;
                 }
@@ -627,6 +678,7 @@ impl<E: EngineProvider> AgentHost<E> {
         {
             return Err(error);
         }
+        self.resolved_awaiting_signature_ms.remove(conversation_id);
         self.save_state()?;
         Ok(EngineEvent::VisibleFailure {
             conversation_id: conversation_id.into(),
@@ -654,6 +706,7 @@ impl<E: EngineProvider> AgentHost<E> {
                 return Err(error);
             }
         }
+        self.resolved_awaiting_signature_ms.remove(&bridge.conversation_id);
         self.state.approvals.remove(&bridge.conversation_id);
         self.save_state()?;
         if denied {
@@ -690,6 +743,7 @@ impl<E: EngineProvider> AgentHost<E> {
                 error => return Err(error),
             }
         }
+        self.resolved_awaiting_signature_ms.remove(&bridge.conversation_id);
         self.state.approvals.remove(&bridge.conversation_id);
         self.save_state()?;
         events.push(EngineEvent::VisibleFailure {
@@ -1084,22 +1138,32 @@ fn awaiting_decision(view: &Value, bridge: &ApprovalBridge) -> bool {
         })
 }
 
-fn decision(view: &Value, bridge: &ApprovalBridge) -> Result<bool> {
-    view["approval_decisions"]
+fn decision_or_pending(view: &Value, bridge: &ApprovalBridge) -> Result<bool> {
+    let matching = view["approval_decisions"]
         .as_array()
-        .and_then(|rows| {
-            rows.iter().find(|row| {
-                row["grant_id"] == bridge.grant_id
-                    && row["task_binding"]["task_id"] == bridge.task_id
-                    && row["task_binding"]["step_id"] == bridge.step_id
-            })
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["task_binding"]["task_id"] == bridge.task_id
+                && row["task_binding"]["step_id"] == bridge.step_id
         })
+        .collect::<Vec<_>>();
+    if matching.is_empty() {
+        return Err(Error::ApprovalAuthorityPending);
+    }
+    matching
+        .into_iter()
+        .find(|row| row["grant_id"] == bridge.grant_id)
         .and_then(|row| match row["status"].as_str() {
             Some("approved") => Some(true),
             Some("denied") => Some(false),
             _ => None,
         })
         .ok_or(Error::State)
+}
+
+fn decision(view: &Value, bridge: &ApprovalBridge) -> Result<bool> {
+    decision_or_pending(view, bridge).map_err(|_| Error::State)
 }
 
 fn terminal(view: &Value) -> bool {
@@ -1208,6 +1272,7 @@ mod tests {
     struct TestEngine {
         decisions: Vec<(String, String, bool)>,
         signed_bridge: bool,
+        require_grant_in_list: bool,
     }
 
     impl EngineProvider for TestEngine {
@@ -1217,6 +1282,33 @@ mod tests {
 
         fn intents(&mut self, _input: &ConversationInput<'_>) -> Result<Vec<Intent>> {
             Ok(Vec::new())
+        }
+
+        fn decide_task<'a>(
+            &'a mut self,
+            scope: (&'a str, &'a str, &'a str),
+            approved: bool,
+            task: &'a Value,
+            grants: &'a Value,
+            now_ms: u64,
+        ) -> impl std::future::Future<Output = Result<()>> + 'a {
+            if self.require_grant_in_list && approved {
+                let grant_id = task["approval_decisions"]
+                    .as_array()
+                    .and_then(|rows| rows.first())
+                    .and_then(|row| row["grant_id"].as_str());
+                let present = grant_id.is_some_and(|wanted| {
+                    grants["grants"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["grant_id"] == wanted))
+                });
+                if !present {
+                    return std::future::ready(Err(Error::ApprovalAuthorityPending));
+                }
+            }
+            self.decisions.push((scope.0.into(), scope.2.into(), approved));
+            let _ = now_ms;
+            std::future::ready(Ok(()))
         }
 
         fn decide<'a>(
@@ -1235,6 +1327,7 @@ mod tests {
     #[derive(Default)]
     struct TestBus {
         task: Value,
+        grants: Value,
         standing_grant: bool,
         requests: Vec<(String, Value)>,
         replies: Vec<Value>,
@@ -1284,6 +1377,13 @@ mod tests {
             Ok(match method {
                 "mcp.server.add" | "agent.approval.publish" | "agent.progress" => {
                     json!({"accepted":true})
+                }
+                "grant.list" => {
+                    if self.grants.is_null() {
+                        json!({"grants": []})
+                    } else {
+                        self.grants.clone()
+                    }
                 }
                 "mcp.tool.started" if self.standing_grant => {
                     json!({"status":"ok","standing_approval_id":"standing"})
@@ -2570,6 +2670,222 @@ mod tests {
             "negative control: permanent SurfaceRefused must retire the bridge instead of looping"
         );
         assert_eq!(events.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn inline_task_resolve_before_signed_decision_waits_within_deadline_and_fails_closed_on_timeout_or_conflict()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // 1. Positive control: `settle_inline_task_resolve` updates task to v4 running (`needs_me: null`)
+        // 2 poll cycles BEFORE `task_approval_transport` lands the signed `approval_decisions` row.
+        // Host must stay in AwaitingDecision without cancelling, then resume once the decision lands.
+        let (_dir, mut host_ok) = host()?;
+        host_ok.engine.signed_bridge = true;
+        host_ok.engine.require_grant_in_list = true;
+        let mut bus_ok = TestBus::default();
+        host_ok
+            .start_approval(
+                &mut bus_ok,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-race-1".into(),
+                    decision_id: "decision-race-1".into(),
+                    approval: approval("shell.exec"),
+                    now_ms: 100,
+                },
+            )
+            .await?;
+        bus_ok.task["version"] = json!(2);
+        bus_ok.task["state"] = json!("running");
+        host_ok.drive_approvals(&mut bus_ok, 110).await?;
+        assert_eq!(bus_ok.task["state"], json!("needs_me"));
+
+        let bridge = host_ok.state.approvals["conversation"].clone();
+        // Inline `task.resolve(resume)` arrives first; `approval_decisions` is still empty.
+        bus_ok.task["version"] = json!(4);
+        bus_ok.task["state"] = json!("running");
+        bus_ok.task["steps"] =
+            json!([{"id": &bridge.step_id, "title": "shell.exec", "state": "running"}]);
+        bus_ok.task["approval_decisions"] = json!([]);
+
+        let first_events = host_ok.drive_approvals(&mut bus_ok, 200).await?;
+        let retry_events = host_ok.drive_approvals(&mut bus_ok, 450).await?;
+        assert_eq!(first_events.len() + retry_events.len(), 0);
+        assert_eq!(
+            host_ok.engine.decisions.len(),
+            0,
+            "host must not emit premature decline_bridge while signed decision packet is in flight"
+        );
+        assert!(
+            host_ok.state.approvals["conversation"].phase == ApprovalPhase::AwaitingDecision,
+            "approval bridge must remain in AwaitingDecision awaiting signed packet"
+        );
+
+        // Signed `Payload::Decision` arrives on tick 3 while `grant.list` view lags 1 tick ->
+        // still waits cleanly; once `grant.list` publishes `grant_id` on tick 4 -> Resuming!
+        bus_ok.task["approval_decisions"] = json!([{
+            "grant_id": &bridge.grant_id,
+            "status": "approved",
+            "task_binding": {"task_id": &bridge.task_id, "step_id": &bridge.step_id}
+        }]);
+        let lag_events = host_ok.drive_approvals(&mut bus_ok, 600).await?;
+        assert_eq!(lag_events.len(), 0);
+        assert_eq!(
+            host_ok.engine.decisions.len(),
+            0,
+            "host must also wait while grant.list reader snapshot has not yet materialized grant_id"
+        );
+        bus_ok.grants = json!({"grants": [{"grant_id": &bridge.grant_id}]});
+        let settle_events = host_ok.drive_approvals(&mut bus_ok, 700).await?;
+        assert_eq!(settle_events.len(), 0);
+        assert_eq!(
+            host_ok.engine.decisions,
+            vec![("conversation".into(), "decision-race-1".into(), true)]
+        );
+        assert!(host_ok.state.approvals["conversation"].phase == ApprovalPhase::Resuming);
+
+        // 2. Negative control A: `task.resolve(resume)` arrives without signed decision and clock
+        // reaches deadline (or fallback 30s grace when deadline_ms is None) -> fails closed!
+        let (_dir_to, mut host_to) = host()?;
+        host_to.engine.signed_bridge = true;
+        let mut bus_to = TestBus::default();
+        let mut no_deadline = approval("shell.exec");
+        no_deadline.deadline_ms = None;
+        host_to
+            .start_approval(
+                &mut bus_to,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-timeout-1".into(),
+                    decision_id: "decision-timeout-1".into(),
+                    approval: no_deadline,
+                    now_ms: 1_000,
+                },
+            )
+            .await?;
+        bus_to.task["version"] = json!(2);
+        bus_to.task["state"] = json!("running");
+        host_to.drive_approvals(&mut bus_to, 1_010).await?;
+        let bridge_to = host_to.state.approvals["conversation"].clone();
+        bus_to.task["version"] = json!(4);
+        bus_to.task["state"] = json!("running");
+        bus_to.task["steps"] =
+            json!([{"id": &bridge_to.step_id, "title": "shell.exec", "state": "running"}]);
+        bus_to.task["approval_decisions"] = json!([]);
+
+        // Within 30s grace: still waiting.
+        assert_eq!(host_to.drive_approvals(&mut bus_to, 1_500).await?.len(), 0);
+        assert_eq!(host_to.engine.decisions.len(), 0);
+        // Past 30s grace (1_500 + 30_000 = 31_500) with no signed packet -> fails closed!
+        let expired_events = host_to.drive_approvals(&mut bus_to, 31_500).await?;
+        assert!(matches!(
+            expired_events.as_slice(),
+            [EngineEvent::VisibleFailure { reason: EngineFailure::ApprovalUnavailable, .. }]
+        ));
+        assert_eq!(
+            host_to.engine.decisions,
+            vec![("conversation".into(), "decision-timeout-1".into(), false)]
+        );
+        assert_eq!(host_to.state.approvals.len(), 0);
+        assert_eq!(bus_to.task["state"], json!("failed"));
+
+        // Follow-up approval in the SAME conversation >30s later (with deadline_ms: None) after
+        // an abandoned earlier approval MUST receive a fresh 30s grace window rather than 0ms!
+        let mut no_deadline_a = approval("shell.exec");
+        no_deadline_a.deadline_ms = None;
+        host_to
+            .start_approval(
+                &mut bus_to,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-timeout-2a".into(),
+                    decision_id: "decision-timeout-2a".into(),
+                    approval: no_deadline_a.clone(),
+                    now_ms: 40_000,
+                },
+            )
+            .await?;
+        bus_to.task["version"] = json!(2);
+        bus_to.task["state"] = json!("running");
+        host_to.drive_approvals(&mut bus_to, 40_010).await?;
+        let first_bridge = host_to.state.approvals["conversation"].clone();
+        bus_to.task["version"] = json!(4);
+        bus_to.task["state"] = json!("running");
+        bus_to.task["steps"] =
+            json!([{"id": &first_bridge.step_id, "title": "shell.exec", "state": "running"}]);
+        bus_to.task["approval_decisions"] = json!([]);
+        assert_eq!(host_to.drive_approvals(&mut bus_to, 40_100).await?.len(), 0);
+        host_to
+            .abandon_approval("conversation", "msg-timeout-2a", "decision-timeout-2a", 40_200)
+            .await?;
+        host_to.state.approvals.remove("conversation");
+
+        // Second approval >30s later (at t=90_000) in the same conversation must still wait cleanly!
+        host_to
+            .start_approval(
+                &mut bus_to,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-timeout-2b".into(),
+                    decision_id: "decision-timeout-2b".into(),
+                    approval: no_deadline_a,
+                    now_ms: 90_000,
+                },
+            )
+            .await?;
+        bus_to.task["version"] = json!(2);
+        bus_to.task["state"] = json!("running");
+        host_to.drive_approvals(&mut bus_to, 90_010).await?;
+        let grace_bridge = host_to.state.approvals["conversation"].clone();
+        bus_to.task["version"] = json!(4);
+        bus_to.task["state"] = json!("running");
+        bus_to.task["steps"] =
+            json!([{"id": &grace_bridge.step_id, "title": "shell.exec", "state": "running"}]);
+        bus_to.task["approval_decisions"] = json!([]);
+        assert_eq!(
+            host_to.drive_approvals(&mut bus_to, 90_500).await?.len(),
+            0,
+            "subsequent decision_id in same conversation must receive a fresh arrival grace window"
+        );
+        assert!(host_to.state.approvals.contains_key("conversation"));
+
+        // 3. Negative control B: conflicting/mismatched decision row in `approval_decisions`
+        // fails closed immediately on the very first tick without waiting for deadline!
+        let (_dir_bad, mut host_bad) = host()?;
+        host_bad.engine.signed_bridge = true;
+        let mut bus_bad = TestBus::default();
+        host_bad
+            .start_approval(
+                &mut bus_bad,
+                ApprovalRequest {
+                    conversation_id: "conversation".into(),
+                    message_id: "msg-conflict-1".into(),
+                    decision_id: "decision-conflict-1".into(),
+                    approval: approval("shell.exec"),
+                    now_ms: 100,
+                },
+            )
+            .await?;
+        bus_bad.task["version"] = json!(2);
+        bus_bad.task["state"] = json!("running");
+        host_bad.drive_approvals(&mut bus_bad, 110).await?;
+        let bridge_bad = host_bad.state.approvals["conversation"].clone();
+        bus_bad.task["version"] = json!(4);
+        bus_bad.task["state"] = json!("running");
+        bus_bad.task["steps"] =
+            json!([{"id": &bridge_bad.step_id, "title": "shell.exec", "state": "running"}]);
+        bus_bad.task["approval_decisions"] = json!([{
+            "grant_id": "forged-wrong-grant-id",
+            "status": "approved",
+            "task_binding": {"task_id": &bridge_bad.task_id, "step_id": &bridge_bad.step_id}
+        }]);
+        let conflict_events = host_bad.drive_approvals(&mut bus_bad, 120).await?;
+        assert!(matches!(
+            conflict_events.as_slice(),
+            [EngineEvent::VisibleFailure { reason: EngineFailure::ApprovalUnavailable, .. }]
+        ));
+        assert_eq!(host_bad.state.approvals.len(), 0);
         Ok(())
     }
 }

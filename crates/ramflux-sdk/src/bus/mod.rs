@@ -69,7 +69,7 @@ pub(crate) mod own_device_copy;
 pub mod protocol;
 mod publication_wait;
 pub(crate) mod read_model;
-mod readers;
+pub(crate) mod readers;
 #[cfg(test)]
 pub(crate) use readers::test_account_reader_request_for;
 mod requests;

@@ -104,10 +104,31 @@ mod unsupported_view;
 
 #[cfg(test)]
 mod activation_guard_tests;
+#[cfg(test)]
+mod idle_pq_cache_tests;
 
 use crate::prelude::*;
 
 type HeldManifests = std::cell::RefCell<BTreeMap<String, crate::SdkDeviceManifestResponse>>;
+
+pub(crate) type OwnContactRoster = (u64, usize, String);
+pub(crate) type OwnContactRosterPair = (Option<OwnContactRoster>, Option<u64>);
+pub(crate) type OwnContactRosterSnapshot =
+    (ramflux_storage::WriterStamp, String, String, Option<OwnContactRoster>, Option<u64>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SteadyBackfillStamps {
+    pub backup_outbound_ready: Option<ramflux_storage::WriterStamp>,
+    pub self_sync_barrier: Option<(ramflux_storage::WriterStamp, self_sync::refresh::Generation)>,
+    pub self_sync_bootstrap: Option<(ramflux_storage::WriterStamp, String, String)>,
+    pub self_sync_publications: Option<(ramflux_storage::WriterStamp, String, String)>,
+    pub self_sync_empty_repairs:
+        Option<(ramflux_storage::WriterStamp, Option<self_sync::refresh::Generation>)>,
+    pub block_bootstrap: Option<(ramflux_storage::WriterStamp, i64, String, String)>,
+    pub history_bootstrap: Option<(ramflux_storage::WriterStamp, String, String)>,
+    pub own_contact_roster_snapshot: Option<OwnContactRosterSnapshot>,
+    pub own_contact_backfill_complete: Option<(ramflux_storage::WriterStamp, String, String)>,
+}
 
 pub struct RamfluxClient {
     pub(crate) ephemeral_seals: std::cell::RefCell<typing::EphemeralSeals>,
@@ -133,8 +154,9 @@ pub struct RamfluxClient {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) scaffold_seal_without_fetch: std::cell::Cell<bool>,
     pub(crate) verified_authority_cache:
-        std::cell::RefCell<identity_authority::VerifiedAuthorityCache>,
+        std::cell::RefCell<Box<identity_authority::VerifiedAuthorityCache>>,
     pub(crate) verified_durable_authority: std::cell::RefCell<crate::custody::PublicAuthorityCache>,
+    pub(crate) steady_backfill_stamps: std::cell::RefCell<Box<SteadyBackfillStamps>>,
     pub(crate) verified_envelope_signatures:
         std::cell::RefCell<Option<Box<routed::VerifiedEnvelopeCache>>>,
     pub(crate) born_v3_account: Option<Box<crate::custody::BornAccount>>,
@@ -204,6 +226,7 @@ impl Default for RamfluxClient {
             scaffold_seal_without_fetch: std::cell::Cell::new(true),
             verified_authority_cache: std::cell::RefCell::default(),
             verified_durable_authority: std::cell::RefCell::default(),
+            steady_backfill_stamps: std::cell::RefCell::default(),
             verified_envelope_signatures: std::cell::RefCell::default(),
             born_v3_account: None,
             born_v3_vault: None,

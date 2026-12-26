@@ -99,6 +99,9 @@ pub enum Error {
     /// PRX asked the host to wait. The job or owner decision is still outstanding.
     #[error("engine rate limit; retry after {retry_after_ms} ms")]
     RateLimited { retry_after_ms: u64 },
+    /// Task state resolved before the signed approval decision packet or local grant view landed.
+    #[error("signed approval decision packet or grant is still in flight")]
+    ApprovalAuthorityPending,
 }
 
 impl Error {

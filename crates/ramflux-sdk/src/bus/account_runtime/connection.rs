@@ -100,7 +100,7 @@ impl AccountRuntime {
             }
         }
         if let Some(pool) = self.readers.lock().map_err(|_| super::stopped())?.as_ref() {
-            pool.set_account_view(&self.state, &self.id)?;
+            let _ = pool.set_account_view_if_changed(&self.state, &self.id)?;
         }
         Ok(())
     }
@@ -452,7 +452,7 @@ impl AccountRuntime {
             super::super::sync_driver::wake_due_inbox_retries(account)?;
         }
         if let Some(pool) = self.readers.lock().map_err(|_| super::stopped())?.as_ref() {
-            pool.set_account_view(&self.state, &self.id)?;
+            let _ = pool.set_account_view_if_changed(&self.state, &self.id)?;
         }
         if publish_networking {
             let request = crate::LocalBusFrame::request(

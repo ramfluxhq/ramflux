@@ -6,8 +6,18 @@ use crate::client::identity_authority::HeadUse;
 use crate::{RamfluxClient, SdkError};
 impl RamfluxClient {
     pub(crate) fn require_backup_outbound_ready(&self) -> Result<(), SdkError> {
-        if self.account_db()?.load_actor_state::<bool>("backup/reestablishing")?.unwrap_or(false) {
+        let db = self.account_db()?;
+        let stamp = db.exclusive_writer_stamp();
+        if let Some(s) = stamp
+            && self.steady_backfill_stamps.borrow().backup_outbound_ready == Some(s)
+        {
+            return Ok(());
+        }
+        if db.load_actor_state::<bool>("backup/reestablishing")?.unwrap_or(false) {
             return Err(SdkError::InboundPending("re-establishing secure sessions".into()));
+        }
+        if let Some(s) = stamp {
+            self.steady_backfill_stamps.borrow_mut().backup_outbound_ready = Some(s);
         }
         Ok(())
     }

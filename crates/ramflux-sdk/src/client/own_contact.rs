@@ -104,6 +104,7 @@ impl RamfluxClient {
 
     pub(crate) fn mark_own_contact_backfill_dirty(&self) -> Result<(), SdkError> {
         let db = self.account_db()?;
+        self.steady_backfill_stamps.borrow_mut().own_contact_backfill_complete = None;
         let mut progress =
             db.load_actor_state::<Backfill>("own-contact/backfill")?.unwrap_or_default();
         progress.complete = false;
@@ -187,32 +188,63 @@ impl RamfluxClient {
             None,
         )
     }
-    fn own_contact_roster(&self) -> Result<Option<(u64, usize, String)>, SdkError> {
+    fn own_contact_roster_and_unreachable(&self) -> Result<super::OwnContactRosterPair, SdkError> {
         let own = self.read_device_identity()?.ok_or(SdkError::IdentityRootMissing)?;
-        let authority = self
-            .current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
+        let now = crate::custody::network_now()?;
+        let (authority, authority_hash) = self
+            .current_custody_authority_with_hash(own.root_commitment(), now)?
             .ok_or(SdkError::IdentityRootMissing)?;
+        let writer_stamp = self.account_db()?.exclusive_writer_stamp();
+        if let Some(stamp) = writer_stamp
+            && let Some((s, key, sig, roster, unreachable)) =
+                self.steady_backfill_stamps.borrow().own_contact_roster_snapshot.as_ref()
+            && *s == stamp
+            && key == own.storage_key()
+            && sig == &authority.envelope().signature
+        {
+            return Ok((roster.clone(), *unreachable));
+        }
         let principal = authority.envelope().body.principal_id.as_str();
-        self.custody_message_roster(own.root_commitment(), principal)?
-            .map(|roster| {
+        let computed = match self.custody_message_roster(own.root_commitment(), principal)? {
+            None => (None, None),
+            Some(roster) => {
                 // The tag also names the siblings the stored own manifest can address. A sibling
                 // is in the custody record as soon as it is approved, but the own-device copy
                 // reaches it only once its directory material is published; a copy drafted
                 // before that goes to the older siblings alone. A new tag restarts the backfill
                 // with new copy ids, so the late sibling still receives every contact.
                 let reachable = self.own_copy_reachable_siblings(&own, &roster.devices)?;
-                let authority =
-                    ramflux_protocol::custody::object_hash(roster.authority.envelope())?;
-                Ok((
-                    roster.authority.envelope().body.device_set_epoch,
-                    roster.devices.len(),
-                    ramflux_protocol::hash_base64url(
-                        "ramflux.sdk.own_contact.roster.v1",
-                        &ramflux_protocol::canonical_json_bytes(&(authority, reachable))?,
-                    ),
-                ))
-            })
-            .transpose()
+                let roster_authority_hash =
+                    if roster.authority.envelope().signature == authority.envelope().signature {
+                        authority_hash
+                    } else {
+                        ramflux_protocol::custody::object_hash(roster.authority.envelope())?
+                    };
+                let epoch = roster.authority.envelope().body.device_set_epoch;
+                let active = roster.devices.len();
+                let unreachable =
+                    (active >= 2 && reachable.len().saturating_add(1) < active).then_some(epoch);
+                let tag = ramflux_protocol::hash_base64url(
+                    "ramflux.sdk.own_contact.roster.v1",
+                    &ramflux_protocol::canonical_json_bytes(&(roster_authority_hash, reachable))?,
+                );
+                (Some((epoch, active, tag)), unreachable)
+            }
+        };
+        if let Some(stamp) = writer_stamp {
+            self.steady_backfill_stamps.borrow_mut().own_contact_roster_snapshot = Some((
+                stamp,
+                own.storage_key().to_owned(),
+                authority.envelope().signature.clone(),
+                computed.0.clone(),
+                computed.1,
+            ));
+        }
+        Ok(computed)
+    }
+
+    fn own_contact_roster(&self) -> Result<Option<(u64, usize, String)>, SdkError> {
+        Ok(self.own_contact_roster_and_unreachable()?.0)
     }
 
     /// True when local custody authority already lists an active message-capable sibling that is
@@ -225,27 +257,19 @@ impl RamfluxClient {
     /// Returns `Some(device_set_epoch)` when local custody authority lists an active
     /// message-capable sibling missing from the stored own manifest (`identity/manifest-root/<own>`).
     pub(crate) fn own_contact_unreachable_sibling_epoch(&self) -> Result<Option<u64>, SdkError> {
+        if self.read_device_identity()?.is_none() {
+            return Ok(None);
+        }
         let Some(own) = self.read_device_identity()? else {
             return Ok(None);
         };
-        let Some(authority) =
-            self.current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
-        else {
-            return Ok(None);
-        };
-        let principal = authority.envelope().body.principal_id.as_str();
-        let Some(roster) = self.custody_message_roster(own.root_commitment(), principal)? else {
-            return Ok(None);
-        };
-        if roster.devices.len() < 2 {
+        if self
+            .current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
+            .is_none()
+        {
             return Ok(None);
         }
-        let reachable = self.own_copy_reachable_siblings(&own, &roster.devices)?;
-        if reachable.len().saturating_add(1) < roster.devices.len() {
-            Ok(Some(roster.authority.envelope().body.device_set_epoch))
-        } else {
-            Ok(None)
-        }
+        Ok(self.own_contact_roster_and_unreachable()?.1)
     }
 
     /// Message-capable siblings that the stored own manifest lists, sorted.
@@ -325,15 +349,36 @@ impl RamfluxClient {
         if active < 2 {
             return Ok(true);
         }
-        Ok(self.account_db()?.load_actor_state::<Backfill>("own-contact/backfill")?.is_some_and(
-            |progress| {
+        let db = self.account_db()?;
+        if let (Some(stamp), Ok(Some(own))) =
+            (db.exclusive_writer_stamp(), self.read_device_identity())
+            && self
+                .steady_backfill_stamps
+                .borrow()
+                .own_contact_backfill_complete
+                .as_ref()
+                .is_some_and(|(s, key, tag)| {
+                    *s == stamp && key == own.storage_key() && tag == &roster_tag
+                })
+        {
+            return Ok(true);
+        }
+        let complete =
+            db.load_actor_state::<Backfill>("own-contact/backfill")?.is_some_and(|progress| {
                 progress.schema_version == 2
                     && progress.epoch == epoch
                     && progress.roster_tag == roster_tag
                     && progress.complete
                     && !progress.has_parked
-            },
-        ))
+            });
+        if complete
+            && let (Some(stamp), Ok(Some(own))) =
+                (db.exclusive_writer_stamp(), self.read_device_identity())
+        {
+            self.steady_backfill_stamps.borrow_mut().own_contact_backfill_complete =
+                Some((stamp, own.storage_key().to_owned(), roster_tag));
+        }
+        Ok(complete)
     }
     pub(crate) fn contact_backfill_local_work_ready(&self, now: i64) -> Result<bool, SdkError> {
         let Some((epoch, active, roster_tag)) = self.own_contact_roster()? else {
@@ -363,12 +408,25 @@ impl RamfluxClient {
         }
         Ok(progress.missing.as_ref().is_none_or(|missing| missing.attempts >= 5))
     }
+    fn is_own_contact_backfill_stamped(
+        &self,
+        own: &ramflux_crypto::RootQualifiedDeviceRef,
+        roster_tag: &str,
+    ) -> Result<bool, SdkError> {
+        let Some(stamp) = self.account_db()?.exclusive_writer_stamp() else {
+            return Ok(false);
+        };
+        Ok(self.steady_backfill_stamps.borrow().own_contact_backfill_complete.as_ref().is_some_and(
+            |(s, key, tag)| *s == stamp && key == own.storage_key() && tag == roster_tag,
+        ))
+    }
+
     fn stage_contact_backfill_batch_at(&self, now: i64) -> Result<usize, SdkError> {
         let own = self.owned_device_identity()?;
         let Some((epoch, active, roster_tag)) = self.own_contact_roster()? else {
             return Ok(0);
         };
-        if active < 2 {
+        if active < 2 || self.is_own_contact_backfill_stamped(&own, &roster_tag)? {
             return Ok(0);
         }
         let db = self.account_db()?;
@@ -392,6 +450,12 @@ impl RamfluxClient {
             };
         }
         if progress.complete {
+            if !progress.has_parked
+                && let Some(stamp) = db.exclusive_writer_stamp()
+            {
+                self.steady_backfill_stamps.borrow_mut().own_contact_backfill_complete =
+                    Some((stamp, own.storage_key().to_owned(), progress.roster_tag));
+            }
             return Ok(0);
         }
         let links =

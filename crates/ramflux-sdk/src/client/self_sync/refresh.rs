@@ -30,7 +30,9 @@ impl RamfluxClient {
     pub(super) fn self_sync_refresh_generation(&self) -> Result<Option<Generation>, SdkError> {
         let local = self.owned_device_identity()?;
         let now = crate::custody::network_now()?;
-        let Some(authority) = self.current_custody_authority(local.root_commitment(), now)? else {
+        let Some((authority, head)) =
+            self.current_custody_authority_with_hash(local.root_commitment(), now)?
+        else {
             return Ok(None);
         };
         let body = &authority.envelope().body;
@@ -40,11 +42,7 @@ impl RamfluxClient {
             .find(|entry| entry.device_id == local.device_id())
             .map(|entry| entry.device_epoch)
             .ok_or_else(|| parked("local device absent from the refreshed roster"))?;
-        Ok(Some(Generation {
-            device_set_epoch: body.device_set_epoch,
-            head: ramflux_protocol::custody::object_hash(authority.envelope())?,
-            local_epoch,
-        }))
+        Ok(Some(Generation { device_set_epoch: body.device_set_epoch, head, local_epoch }))
     }
 
     /// Enter the current generation before applying or emitting a register.
@@ -54,8 +52,16 @@ impl RamfluxClient {
             return Ok(None);
         };
         let db = self.account_db()?;
+        if let Some(stamp) = db.exclusive_writer_stamp()
+            && self.steady_backfill_stamps.borrow().self_sync_barrier.as_ref()
+                == Some(&(stamp, current.clone()))
+        {
+            return Ok(Some(current));
+        }
         let stored = db.load_actor_state::<Generation>(BARRIER)?;
         if stored.as_ref() == Some(&current) {
+            self.steady_backfill_stamps.borrow_mut().self_sync_barrier =
+                db.exclusive_writer_stamp().map(|stamp| (stamp, current.clone()));
             return Ok(Some(current));
         }
         if stored.as_ref().is_some_and(|stored| {

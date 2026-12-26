@@ -1176,19 +1176,25 @@ impl TaskChoice<'_> {
             return Err(Error::Unauthorized);
         }
         let status = if self.approved { "approved" } else { "denied" };
-        let row = self
+        let matching_binding = self
             .task
             .get("approval_decisions")
             .and_then(Value::as_array)
-            .and_then(|rows| {
-                rows.iter().find(|row| {
-                    row.get("status").and_then(Value::as_str) == Some(status)
-                        && row.pointer("/task_binding/task_id").and_then(Value::as_str)
-                            == Some(task_id.as_str())
-                        && row.pointer("/task_binding/step_id").and_then(Value::as_str)
-                            == Some("approval")
-                })
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row.pointer("/task_binding/task_id").and_then(Value::as_str)
+                    == Some(task_id.as_str())
+                    && row.pointer("/task_binding/step_id").and_then(Value::as_str)
+                        == Some("approval")
             })
+            .collect::<Vec<_>>();
+        if matching_binding.is_empty() {
+            return Err(Error::ApprovalAuthorityPending);
+        }
+        let row = matching_binding
+            .into_iter()
+            .find(|row| row.get("status").and_then(Value::as_str) == Some(status))
             .ok_or(Error::Unauthorized)?;
         let binding = GrantBinding {
             task: task_id,
@@ -1226,7 +1232,7 @@ impl TaskChoice<'_> {
                     row.get("grant_id").and_then(Value::as_str) == Some(binding.grant.as_str())
                 })
             })
-            .ok_or(Error::Unauthorized)?;
+            .ok_or(Error::ApprovalAuthorityPending)?;
         let record: ramflux_sdk::LocalMcpGrantRecord =
             serde_json::from_value(record.clone()).map_err(|_| Error::Unauthorized)?;
         Sender::from_grant(&record, binding, self.task, self.task_conversation, self.now_ms, hash)

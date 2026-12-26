@@ -105,6 +105,7 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
         self.install_own_copy_schema()?;
         self.install_relationship_reporting()?;
         self.reconcile_own_sibling_message_projections()?;
+        self.reconcile_nonchat_unsupported_projections()?;
         transaction.commit()?;
         Ok(())
     }
@@ -314,6 +315,82 @@ impl AccountDb {
                 )",
             params![self.principal_commitment],
         )?;
+        Ok(())
+    }
+
+    /// Removes historical non-chat `routed/unsupported/` ghost rows (`KIND_RECEIPT = 6`,
+    /// `KIND_TYPING = 7`, `KIND_CONTROL = 8` such as `CONTROL_A2I = 11`, `KIND_SELF_SYNC = 12`)
+    /// that entered `direct_message_projection` without `routed/generated-identity/` or
+    /// `runtime_message_content`, while keeping retained `raw_inner_copy` rows and upgradeable
+    /// chat/service unsupported candidates (`kind` 1..=5, 9..=11, >12) intact.
+    fn reconcile_nonchat_unsupported_projections(&self) -> Result<(), StorageError> {
+        let mut query = self.connection.prepare(
+            "SELECT m.message_id, u.state_json
+               FROM runtime_actor_state u
+               JOIN direct_message_projection m
+                 ON m.message_id = substr(u.state_kind, 20)
+              WHERE u.state_kind >= 'routed/unsupported/'
+                AND u.state_kind < 'routed/unsupported0'
+                AND length(m.encrypted_body) = 0
+                AND json_valid(CAST(u.state_json AS TEXT))
+                AND json_extract(CAST(u.state_json AS TEXT), '$.kind') IN (6, 7, 8, 12)
+                AND NOT EXISTS (
+                    SELECT 1 FROM runtime_message_content c
+                     WHERE c.message_id = m.message_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM runtime_actor_state gi
+                     WHERE gi.state_kind = 'routed/generated-identity/' || m.message_id
+                )",
+        )?;
+        let stale: Vec<(String, Vec<u8>)> = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (message_id, state_bytes) in stale {
+            let Ok(view) =
+                serde_json::from_slice::<ramflux_protocol::message::UnsupportedView>(&state_bytes)
+            else {
+                continue;
+            };
+            if !matches!(view.kind, 6 | 7 | 8 | 12) {
+                continue;
+            }
+            if !view.raw_handle.is_empty() {
+                let handle_key = format!(
+                    "routed/raw-handle/{}",
+                    ramflux_protocol::encode_base64url(&view.raw_handle)
+                );
+                self.connection.execute(
+                    "DELETE FROM message_copy_binding WHERE copy_id = ?1",
+                    params![format!("actor:{handle_key}")],
+                )?;
+                self.connection.execute(
+                    "DELETE FROM message_footprint WHERE kind = 'actor' AND locator = ?1",
+                    params![handle_key],
+                )?;
+                self.connection.execute(
+                    "DELETE FROM runtime_actor_state WHERE state_kind = ?1",
+                    params![handle_key],
+                )?;
+            }
+            let unsupported_key = format!("routed/unsupported/{message_id}");
+            self.connection.execute(
+                "DELETE FROM message_copy_binding WHERE copy_id = ?1",
+                params![format!("actor:{unsupported_key}")],
+            )?;
+            self.connection.execute(
+                "DELETE FROM message_footprint WHERE kind = 'actor' AND locator = ?1",
+                params![unsupported_key],
+            )?;
+            self.connection.execute(
+                "DELETE FROM runtime_actor_state WHERE state_kind = ?1",
+                params![unsupported_key],
+            )?;
+            self.connection.execute(
+                "DELETE FROM direct_message_projection WHERE message_id = ?1",
+                params![message_id],
+            )?;
+        }
         Ok(())
     }
 }
@@ -575,6 +652,164 @@ mod tests {
             !reopened.conversation_projection(conversation_id, Some(&reader))?.is_unread,
             "conversation_projection.is_unread must also be false when only own-sibling rows follow read cursor"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reopen_purges_identityless_peer_control_unsupported_projection_while_keeping_raw_copy_and_real_chat()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root_dir = crate::tests::temp_root("reopen-purges-peer-control-unsupported");
+        let index = AccountIndex::open(&root_dir)?;
+        let own_identity = ramflux_crypto::create_identity_root("human-oppo", [0x71; 32]);
+        let peer_identity = ramflux_crypto::create_identity_root("qa-bot-r4", [0x82; 32]);
+        let reader = ramflux_crypto::RootQualifiedDeviceRef::for_owned_account_device(
+            &own_identity,
+            "oppo-cph2701",
+        )?;
+        let peer_device = ramflux_crypto::RootQualifiedDeviceRef::for_owned_account_device(
+            &peer_identity,
+            "bot-host-1",
+        )?;
+        let own_anchor = reader.root_commitment().to_owned();
+        let peer_anchor = peer_device.root_commitment().to_owned();
+
+        index.create_account("acct", &own_anchor)?;
+        let key = AccountDbKey::derive("acct", b"warm-db-peer-control-secret");
+        let conversation_id = "dm-qa-bot-r4";
+        let (chat_msg_id, chat_identity) =
+            test_event_identity(conversation_id, &peer_anchor, "bot-host-1", 1, 100)?;
+        let (future_chat_id, future_chat_identity) =
+            test_event_identity(conversation_id, &peer_anchor, "bot-host-1", 2, 300)?;
+
+        {
+            let db = AccountDb::open(&index, "acct", &key)?;
+            // 1. Real peer chat message at t=100, already read by OPPO.
+            db.import_direct_message_projection(DirectMessageWrite {
+                conversation_id,
+                message_id: &chat_msg_id,
+                sender_id: "principal-qa-bot-r4",
+                encrypted_body: b"",
+                metadata: &MessageMetadata::default(),
+                created_at: 100,
+            })?;
+            db.persist_message_actor_state(
+                &chat_msg_id,
+                &format!("routed/generated-identity/{chat_msg_id}"),
+                &chat_identity,
+            )?;
+            db.mark_read(conversation_id, &reader, &chat_msg_id)?;
+
+            // 2. Historical ghost row from peer KIND_CONTROL=8 (CONTROL_A2I=11) at t=200:
+            // empty encrypted_body, no generated-identity, no runtime_message_content, has routed/unsupported/.
+            db.write_transaction(|| {
+                db.put_unsupported_raw_copy(RawInnerCopyWrite {
+                    owner_id: "ghost-peer-control-a2i",
+                    verified_source_anchor: &peer_anchor,
+                    copy_id: "copy-ghost-peer-control-a2i",
+                    kind: RawInnerCopyKind::OuterInner,
+                    bytes: b"\x08\x0b",
+                    bounded_metadata: b"{}",
+                })
+            })?;
+            let raw_handle = vec![0x42_u8; 16];
+            let ghost_view = ramflux_protocol::message::UnsupportedView {
+                layer: 1,
+                kind: 8,
+                raw_digest: vec![0x11; 32],
+                raw_length: 2,
+                raw_handle: raw_handle.clone(),
+                reason: "unsupported".into(),
+            };
+            db.persist_message_actor_state(
+                "ghost-peer-control-a2i",
+                &format!("routed/raw-handle/{}", ramflux_protocol::encode_base64url(&raw_handle)),
+                &"copy-ghost-peer-control-a2i",
+            )?;
+            db.persist_message_actor_state(
+                "ghost-peer-control-a2i",
+                "routed/unsupported/ghost-peer-control-a2i",
+                &ghost_view,
+            )?;
+            db.import_direct_message_projection(DirectMessageWrite {
+                conversation_id,
+                message_id: "ghost-peer-control-a2i",
+                sender_id: "principal-qa-bot-r4",
+                encrypted_body: b"",
+                metadata: &MessageMetadata::default(),
+                created_at: 200,
+            })?;
+
+            // Query-layer defense-in-depth must ALREADY hide the unaddressable ghost row even before reopen!
+            assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+            assert_eq!(
+                db.client_conversation_metadata(conversation_id, Some(&reader))?["unread_count"],
+                0
+            );
+            assert!(!db.conversation_projection(conversation_id, Some(&reader))?.is_unread);
+            assert_eq!(
+                db.latest_visible_message(conversation_id)?,
+                Some((chat_msg_id.clone(), 100)),
+                "unaddressable control ghost row must not clobber last chat preview"
+            );
+        }
+
+        // Reopen warm DB: ghost projection + unsupported view + raw-handle are purged, while
+        // raw_inner_copy and the real chat message remain intact!
+        let reopened = AccountDb::open(&index, "acct", &key)?;
+        assert!(reopened.direct_message_by_id("ghost-peer-control-a2i")?.is_none());
+        assert!(!reopened.actor_state_exists("routed/unsupported/ghost-peer-control-a2i")?);
+        assert!(
+            reopened.raw_inner_copy("copy-ghost-peer-control-a2i")?.is_some(),
+            "retained raw_inner_copy evidence must remain intact"
+        );
+        assert!(reopened.direct_message_by_id(&chat_msg_id)?.is_some());
+        assert_eq!(reopened.client_conversation_totals(Some(&reader))?.unread, 0);
+        assert_eq!(
+            reopened.latest_visible_message(conversation_id)?,
+            Some((chat_msg_id.clone(), 100))
+        );
+
+        // Negative control: a genuine future unsupported chat message WITH `routed/generated-identity/`
+        // at t=300 MUST remain visible, increment unread to 1, and be clearable via mark_read!
+        let future_view = ramflux_protocol::message::UnsupportedView {
+            layer: 99,
+            kind: 1,
+            raw_digest: vec![0x22; 32],
+            raw_length: 4,
+            raw_handle: vec![0x33; 16],
+            reason: "higher_layer".into(),
+        };
+        reopened.persist_message_actor_state(
+            &future_chat_id,
+            &format!("routed/generated-identity/{future_chat_id}"),
+            &future_chat_identity,
+        )?;
+        reopened.persist_message_actor_state(
+            &future_chat_id,
+            &format!("routed/unsupported/{future_chat_id}"),
+            &future_view,
+        )?;
+        reopened.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &future_chat_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: b"",
+            metadata: &MessageMetadata::default(),
+            created_at: 300,
+        })?;
+        assert_eq!(reopened.client_conversation_totals(Some(&reader))?.unread, 1);
+        assert_eq!(reopened.generated_message_identities(conversation_id)?.len(), 2);
+        drop(reopened);
+
+        let reopened_again = AccountDb::open(&index, "acct", &key)?;
+        assert!(
+            reopened_again.direct_message_by_id(&future_chat_id)?.is_some(),
+            "negative control: identity-bearing unsupported chat message must survive reopen"
+        );
+        assert_eq!(reopened_again.client_conversation_totals(Some(&reader))?.unread, 1);
+        reopened_again.mark_read(conversation_id, &reader, &future_chat_id)?;
+        assert_eq!(reopened_again.client_conversation_totals(Some(&reader))?.unread, 0);
         Ok(())
     }
 }

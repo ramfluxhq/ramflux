@@ -115,13 +115,31 @@ impl RamfluxClient {
         Ok(identity.storage_key().into())
     }
 
+    pub(crate) fn device_locally_revoked_fenced(
+        &self,
+        identity: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<bool, SdkError> {
+        let db = self.account_db()?;
+        let rev_key = Self::device_revocation_key(identity);
+        let stamp = db.exclusive_writer_stamp();
+        if let Some(s) = stamp
+            && self.verified_authority_cache.borrow().device_known_unrevoked(s, &rev_key)
+        {
+            return Ok(false);
+        }
+        let revoked = db.load_actor_state::<bool>(&rev_key)?.unwrap_or(false);
+        if !revoked && let Some(s) = stamp {
+            self.verified_authority_cache.borrow_mut().remember_device_unrevoked(s, rev_key);
+        }
+        Ok(revoked)
+    }
+
     pub(crate) fn require_cached_root_authority(
         &self,
         purpose: HeadUse,
         identity: &ramflux_crypto::RootQualifiedDeviceRef,
     ) -> Result<(), SdkError> {
-        let db = self.account_db()?;
-        if db.load_actor_state::<bool>(&Self::device_revocation_key(identity))?.unwrap_or(false) {
+        if self.device_locally_revoked_fenced(identity)? {
             return Err(invalid("device is locally fenced by a pending root revocation"));
         }
         let now = u64::try_from(crate::time::now_unix_timestamp())

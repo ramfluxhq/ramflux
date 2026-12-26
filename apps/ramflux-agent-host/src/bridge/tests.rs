@@ -1473,6 +1473,7 @@ fn denied_group_task(conv: &str, task_id: &str, arg_hash: &str, decider_principa
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn group_turn_approval_accepts_custodian_dm_decision_and_rejects_non_custodian_or_group_bound_task()
 -> TestResult {
     let (_dir, store) = store()?;
@@ -1521,6 +1522,36 @@ fn group_turn_approval_accepts_custodian_dm_decision_and_rejects_non_custodian_o
         ramflux_protocol::domain::MCP_GRANT,
         &ramflux_protocol::canonical_json_bytes(&arguments)?,
     );
+
+    // Negative control 1b: empty approval_decisions (packet still in flight) returns ApprovalAuthorityPending,
+    // while conflicting `"approved"` row when `approved=false` (or missing grant in grants list when `approved=true`)
+    // separates transient pending from permanent Unauthorized.
+    let pending_packet_task = json!({
+        "conversation_id": dm_id,
+        "task_id": expected_task_id,
+        "assignee": "agent_principal",
+        "approval_decisions": []
+    });
+    assert!(matches!(
+        journal.choose_task(
+            (group_id, "post1", decision_id),
+            true,
+            &pending_packet_task,
+            &json!({"grants": []}),
+            100_000
+        ),
+        Err(Error::ApprovalAuthorityPending)
+    ));
+    assert!(matches!(
+        journal.choose_task(
+            (group_id, "post1", decision_id),
+            true,
+            &denied_group_task(dm_id, &expected_task_id, &expected_arg_hash, "owner_principal_1"),
+            &json!({"grants": []}),
+            100_000
+        ),
+        Err(Error::Unauthorized)
+    ));
 
     // Negative control 2: non-custodian principal is rejected.
     let intruder_task =

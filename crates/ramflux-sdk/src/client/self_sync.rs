@@ -16,7 +16,7 @@ mod bootstrap;
 pub(crate) mod delivery;
 mod draft;
 mod fence;
-mod refresh;
+pub(crate) mod refresh;
 pub(crate) mod restore;
 mod retirement;
 

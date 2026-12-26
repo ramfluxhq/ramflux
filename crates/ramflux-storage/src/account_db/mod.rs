@@ -129,7 +129,26 @@ pub struct AccountDb {
 /// journal rows.
 pub type JournalWakeObserver = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+/// Monotonic stamp identifying an unchanged exclusive account-writer database snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriterStamp {
+    connection_id: u64,
+    account_generation: u64,
+    mutation_epoch: u64,
+}
+
 impl AccountDb {
+    /// Returns the live monotonic writer stamp when this handle is the exclusive account writer.
+    /// Read-only or erasure-authority handles return `None` so callers fall back to database reads.
+    #[must_use]
+    pub fn exclusive_writer_stamp(&self) -> Option<WriterStamp> {
+        if self.erasure_authority.is_some() {
+            return None;
+        }
+        let (connection_id, account_generation, mutation_epoch) = self.connection.writer_stamp()?;
+        Some(WriterStamp { connection_id, account_generation, mutation_epoch })
+    }
+
     /// Installs or clears the post-commit callback fired when a transaction inserts journal rows.
     pub fn set_journal_observer(&self, observer: Option<JournalWakeObserver>) {
         *self.journal_observer.borrow_mut() = observer;

@@ -452,7 +452,96 @@ impl RamfluxClient {
         anchor: &str,
         now: u64,
     ) -> Result<Option<VerifiedRecord>, SdkError> {
+        Ok(self.load_current_custody_authority(anchor, now, true)?.map(|(record, _)| record))
+    }
+
+    pub(crate) fn current_custody_authority_with_hash(
+        &self,
+        anchor: &str,
+        now: u64,
+    ) -> Result<Option<(VerifiedRecord, String)>, SdkError> {
         self.load_current_custody_authority(anchor, now, true)
+    }
+
+    fn try_cached_custody_authority(
+        &self,
+        anchor: &str,
+        now: u64,
+        allow_external: bool,
+        writer_stamp: Option<ramflux_storage::WriterStamp>,
+        raw_hash: Option<[u8; 32]>,
+    ) -> Result<Option<(VerifiedRecord, String)>, SdkError> {
+        if let Some(stamp) = writer_stamp
+            && raw_hash.is_none()
+        {
+            let l1 = {
+                let cache = self.verified_authority_cache.borrow();
+                cache.entry(anchor).and_then(|entry| {
+                    (entry.writer_stamp == Some(stamp)
+                        && now >= entry.verified_at
+                        && now <= entry.valid_until)
+                        .then(|| {
+                            (
+                                entry.custodian.is_some(),
+                                entry.pins.clone(),
+                                entry.record.clone(),
+                                entry.record_object_hash.clone(),
+                            )
+                        })
+                })
+            };
+            if let Some((has_custodian, pins, record, object_hash)) = l1 {
+                if has_custodian && !allow_external {
+                    return Err(invalid("human custodian cannot be externally chained"));
+                }
+                pins.require_current(&record)?;
+                #[cfg(test)]
+                self.verified_authority_cache.borrow_mut().note_l1_hit();
+                return Ok(Some((record, object_hash)));
+            }
+            return Ok(None);
+        }
+        let Some(raw_hash) = raw_hash else {
+            return Ok(None);
+        };
+        let l2_candidate = {
+            let cache = self.verified_authority_cache.borrow();
+            cache.entry(anchor).and_then(|entry| {
+                (entry.raw_hash == raw_hash && now >= entry.verified_at && now <= entry.valid_until)
+                    .then(|| {
+                        (
+                            entry.custodian.clone(),
+                            entry.pins.clone(),
+                            entry.record.clone(),
+                            entry.record_object_hash.clone(),
+                        )
+                    })
+            })
+        };
+        let Some((custodian, pins, record, object_hash)) = l2_candidate else {
+            return Ok(None);
+        };
+        let custodian_matches = match custodian {
+            None => true,
+            Some(_) if !allow_external => {
+                return Err(invalid("human custodian cannot be externally chained"));
+            }
+            Some((human_anchor, expected_human_hash)) => {
+                let (_, actual_human_hash) = self
+                    .load_current_custody_authority(&human_anchor, now, false)?
+                    .ok_or_else(|| invalid("current human custodian authority absent"))?;
+                actual_human_hash == expected_human_hash
+            }
+        };
+        if !custodian_matches {
+            return Ok(None);
+        }
+        pins.require_current(&record)?;
+        let mut cache = self.verified_authority_cache.borrow_mut();
+        cache.refresh_writer_stamp(anchor, writer_stamp);
+        #[cfg(test)]
+        cache.note_l2_hit();
+        Ok(Some((record, object_hash)))
     }
 
     fn load_current_custody_authority(
@@ -460,14 +549,36 @@ impl RamfluxClient {
         anchor: &str,
         now: u64,
         allow_external: bool,
-    ) -> Result<Option<VerifiedRecord>, SdkError> {
-        let Some(state) =
-            self.account_db()?.load_actor_state::<RetainedAuthority>(&key(anchor)?)?
-        else {
+    ) -> Result<Option<(VerifiedRecord, String)>, SdkError> {
+        let db = self.account_db()?;
+        let writer_stamp = db.exclusive_writer_stamp();
+        if let Some(hit) =
+            self.try_cached_custody_authority(anchor, now, allow_external, writer_stamp, None)?
+        {
+            return Ok(Some(hit));
+        }
+        let actor_key = key(anchor)?;
+        let Some(raw_bytes) = db.actor_state_raw(&actor_key)? else {
+            self.verified_authority_cache.borrow_mut().remove(anchor);
             return Ok(None);
         };
-        let publication =
-            state.publication.as_ref().ok_or_else(|| invalid("custody publication absent"))?;
+        let raw_hash = *blake3::hash(&raw_bytes).as_bytes();
+        if let Some(hit) = self.try_cached_custody_authority(
+            anchor,
+            now,
+            allow_external,
+            writer_stamp,
+            Some(raw_hash),
+        )? {
+            return Ok(Some(hit));
+        }
+        #[cfg(test)]
+        self.verified_authority_cache.borrow_mut().note_parse();
+        let state: RetainedAuthority = serde_json::from_slice(&raw_bytes)?;
+        let Some(publication) = state.publication.as_ref() else {
+            self.verified_authority_cache.borrow_mut().remove(anchor);
+            return Err(invalid("custody publication absent"));
+        };
         if publication.record.body.account_anchor != anchor {
             return Err(invalid("custody cache namespace mismatch"));
         }
@@ -488,39 +599,69 @@ impl RamfluxClient {
         } else {
             None
         };
-        let fingerprint = ramflux_crypto::blake3_256(
-            "ramflux.sdk.verified-authority-cache.v1",
-            // Private cache fingerprint: serialize every field without constructing a
-            // second canonical JSON tree. This is never a wire or signing transcript.
-            &serde_json::to_vec(&(&state, human.as_ref().map(VerifiedRecord::envelope)))?,
-        );
-        let cached = self.verified_authority_cache.borrow().get(anchor, now, &fingerprint);
-        let verified = if let Some(cached) = cached {
-            cached
-        } else {
-            let verified = ramflux_crypto::custody::verify_record(
-                &publication.record,
-                now,
-                publication.compacted_ids.as_deref(),
-                human.as_ref(),
-            )?;
-            self.verified_authority_cache.borrow_mut().remember(
-                anchor,
-                now,
-                fingerprint,
-                verified.clone(),
-            );
-            verified
-        };
+        #[cfg(test)]
+        self.verified_authority_cache.borrow_mut().note_verification();
+        let verified = ramflux_crypto::custody::verify_record(
+            &publication.record,
+            now,
+            publication.compacted_ids.as_deref(),
+            human.as_ref().map(|(record, _)| record),
+        )?;
         state.pins.require_current(&verified)?;
-        Ok(Some(verified))
+        let valid_until = match human.as_ref() {
+            Some((human_record, _)) => human_record
+                .authorization_deadline(&master.primary_device_ref, "register", now)?
+                .min(ramflux_protocol::MAX_SAFE_JSON_INTEGER),
+            None => ramflux_protocol::MAX_SAFE_JSON_INTEGER,
+        };
+        let record_object_hash = ramflux_protocol::custody::object_hash(verified.envelope())?;
+        let custodian = human
+            .map(|(_, human_hash)| (master.primary_device_ref.account_anchor.clone(), human_hash));
+        self.verified_authority_cache.borrow_mut().remember(
+            anchor,
+            super::verification_cache::CachedAuthority {
+                writer_stamp,
+                raw_hash,
+                pins: state.pins,
+                custodian,
+                verified_at: now,
+                valid_until,
+                record_object_hash: record_object_hash.clone(),
+                record: verified.clone(),
+            },
+        );
+        Ok(Some((verified, record_object_hash)))
     }
 
     pub(crate) fn custody_epoch_floor(&self, anchor: &str) -> Result<Option<u64>, SdkError> {
-        Ok(self
-            .account_db()?
-            .load_actor_state::<RetainedAuthority>(&key(anchor)?)?
-            .and_then(|state| state.pins.accepted_epoch_floor(anchor)))
+        let db = self.account_db()?;
+        let writer_stamp = db.exclusive_writer_stamp();
+        if let Some(stamp) = writer_stamp {
+            let cached = self.verified_authority_cache.borrow().entry(anchor).and_then(|entry| {
+                (entry.writer_stamp == Some(stamp)).then(|| entry.pins.accepted_epoch_floor(anchor))
+            });
+            if let Some(floor) = cached {
+                return Ok(floor);
+            }
+        }
+        let actor_key = key(anchor)?;
+        let Some(raw_bytes) = db.actor_state_raw(&actor_key)? else {
+            self.verified_authority_cache.borrow_mut().remove(anchor);
+            return Ok(None);
+        };
+        let raw_hash = *blake3::hash(&raw_bytes).as_bytes();
+        let cached = {
+            let cache = self.verified_authority_cache.borrow();
+            cache.entry(anchor).and_then(|entry| {
+                (entry.raw_hash == raw_hash).then(|| entry.pins.accepted_epoch_floor(anchor))
+            })
+        };
+        if let Some(floor) = cached {
+            self.verified_authority_cache.borrow_mut().refresh_writer_stamp(anchor, writer_stamp);
+            return Ok(floor);
+        }
+        let state: RetainedAuthority = serde_json::from_slice(&raw_bytes)?;
+        Ok(state.pins.accepted_epoch_floor(anchor))
     }
 
     pub(crate) fn retire_custody_directory_payload(&self, anchor: &str) -> Result<(), SdkError> {
@@ -584,15 +725,18 @@ impl RamfluxClient {
             Some(root) => root.as_path(),
             None => self.account_index()?.root(),
         };
-        let current = crate::custody::load_account_with_cache(
+        let (current, current_hash) = crate::custody::load_account_with_cache_and_hash(
             root,
             owned.local_account_id(),
             now,
             &mut self.verified_durable_authority.borrow_mut(),
         )?;
-        if ramflux_protocol::custody::object_hash(current.record())?
-            == ramflux_protocol::custody::object_hash(cached.envelope())?
-        {
+        let cached_hash =
+            match self.verified_authority_cache.borrow().object_hash_for(anchor, cached) {
+                Some(hash) => hash,
+                None => ramflux_protocol::custody::object_hash(cached.envelope())?,
+            };
+        if current_hash == cached_hash {
             return Ok(None);
         }
         self.manifest_demand.request_throttled(anchor);
@@ -634,61 +778,41 @@ impl RamfluxClient {
         let Some(cached) = self.current_custody_authority(identity.root_commitment(), now)? else {
             return Ok(false);
         };
-        let (verified, preloaded_row) = if let Some(durable) =
-            self.owned_custody_floor_mismatch(identity.root_commitment(), &cached, now)?
+        let (verified, preloaded_row) =
+            self.resolve_custody_device_floor(identity, &cached, now, allow_newer_own_floor)?;
+        // Freshness tracks the fetched directory head while any newer local floor stands in.
+        self.require_fresh_custody_head(purpose, identity.root_commitment(), cached.envelope())?;
+        let db = self.account_db()?;
+        let writer_stamp = db.exclusive_writer_stamp();
+        if preloaded_row.is_none()
+            && let Some(stamp) = writer_stamp
+            && let Some(device_epoch) =
+                self.verified_authority_cache.borrow().verified_device_epoch(
+                    stamp,
+                    identity.storage_key(),
+                    &verified.envelope().signature,
+                )
         {
-            if !allow_newer_own_floor
-                || durable.envelope().body.device_set_epoch
-                    <= cached.envelope().body.device_set_epoch
-            {
-                return Err(SdkError::InboundPending(
-                    "own custody cache is behind the durable authority floor".into(),
-                ));
-            }
-            if self
-                .account_db()?
-                .load_actor_state::<bool>(&Self::device_revocation_key(identity))?
-                .unwrap_or(false)
-            {
-                return Err(invalid("device is locally fenced by a pending root revocation"));
-            }
-            let Some(row) = self.account_db()?.client_record("device", identity.storage_key())?
-            else {
-                return Err(SdkError::InboundPending(
-                    "own custody cache is behind the durable authority floor".into(),
-                ));
-            };
             let reference = DeviceRef {
                 account_anchor: identity.root_commitment().into(),
                 device_id: identity.device_id().into(),
-                device_epoch: row["device_epoch"]
-                    .as_u64()
-                    .ok_or_else(|| invalid("custody device epoch absent"))?,
+                device_epoch,
             };
-            if durable.authorize(&reference, "message", now).is_err() {
-                return Err(SdkError::InboundPending(
-                    "own custody cache is behind the durable authority floor".into(),
-                ));
-            }
-            (durable, Some(row))
-        } else {
-            (cached.clone(), None)
-        };
-        // Freshness tracks the fetched directory head while any newer local floor stands in.
-        self.require_fresh_custody_head(purpose, identity.root_commitment(), cached.envelope())?;
+            verified.authorize(&reference, "message", now)?;
+            return Ok(true);
+        }
         let row = match preloaded_row {
             Some(row) => row,
-            None => self
-                .account_db()?
+            None => db
                 .client_record("device", identity.storage_key())?
                 .ok_or_else(|| invalid("custody device metadata absent"))?,
         };
+        let device_epoch =
+            row["device_epoch"].as_u64().ok_or_else(|| invalid("custody device epoch absent"))?;
         let reference = DeviceRef {
             account_anchor: identity.root_commitment().into(),
             device_id: identity.device_id().into(),
-            device_epoch: row["device_epoch"]
-                .as_u64()
-                .ok_or_else(|| invalid("custody device epoch absent"))?,
+            device_epoch,
         };
         let cert = verified.authorize(&reference, "message", now)?;
         let agreement: Vec<u8> = serde_json::from_value(row["x25519_identity_public"].clone())?;
@@ -701,7 +825,57 @@ impl RamfluxClient {
         {
             return Err(invalid("custody directory differs from signed authority"));
         }
+        if let Some(stamp) = writer_stamp {
+            self.verified_authority_cache.borrow_mut().remember_verified_device_epoch(
+                stamp,
+                identity.storage_key().to_owned(),
+                device_epoch,
+                verified.envelope().signature.clone(),
+            );
+        }
         Ok(true)
+    }
+
+    fn resolve_custody_device_floor(
+        &self,
+        identity: &RootQualifiedDeviceRef,
+        cached: &VerifiedRecord,
+        now: u64,
+        allow_newer_own_floor: bool,
+    ) -> Result<(VerifiedRecord, Option<serde_json::Value>), SdkError> {
+        let Some(durable) =
+            self.owned_custody_floor_mismatch(identity.root_commitment(), cached, now)?
+        else {
+            return Ok((cached.clone(), None));
+        };
+        if !allow_newer_own_floor
+            || durable.envelope().body.device_set_epoch <= cached.envelope().body.device_set_epoch
+        {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
+        }
+        if self.device_locally_revoked_fenced(identity)? {
+            return Err(invalid("device is locally fenced by a pending root revocation"));
+        }
+        let Some(row) = self.account_db()?.client_record("device", identity.storage_key())? else {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
+        };
+        let reference = DeviceRef {
+            account_anchor: identity.root_commitment().into(),
+            device_id: identity.device_id().into(),
+            device_epoch: row["device_epoch"]
+                .as_u64()
+                .ok_or_else(|| invalid("custody device epoch absent"))?,
+        };
+        if durable.authorize(&reference, "message", now).is_err() {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
+        }
+        Ok((durable, Some(row)))
     }
 }
 

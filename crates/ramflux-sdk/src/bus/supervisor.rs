@@ -66,6 +66,8 @@ pub(super) struct Supervisor {
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
     agent_host_settings: RefCell<Option<crate::prx_host::participant::Settings>>,
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    host_authority_caches: RefCell<BTreeMap<String, crate::custody::PublicAuthorityCache>>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
     agent_host_control: tokio::sync::Mutex<()>,
     restore_states: RefCell<BTreeMap<String, RestoreState>>,
     subscribers: Rc<RefCell<BTreeMap<u64, LocalBusSubscriber>>>,
@@ -127,6 +129,8 @@ impl Supervisor {
             agent_repairs: RefCell::new(None),
             #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
             agent_host_settings: RefCell::new(config.agent_host.clone()),
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+            host_authority_caches: RefCell::new(BTreeMap::new()),
             #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
             agent_hosts: RefCell::new(crate::prx_host::participant::Participants::default()),
             #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]

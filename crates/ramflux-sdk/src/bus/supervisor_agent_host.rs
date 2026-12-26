@@ -173,20 +173,48 @@ impl Supervisor {
         if !self.host_account_open(id)? {
             return Ok(None);
         }
-        let Some(owner) = crate::custody::stored_custodian_id(root, id)? else { return Ok(None) };
+        let now = super::super::custody_setup::now()?;
+        let (owner, anchor) = {
+            let mut caches = self.host_authority_caches.borrow_mut();
+            if !caches.contains_key(id) && caches.len() >= 32 {
+                caches.clear();
+            }
+            let cache = caches.entry(id.to_owned()).or_default();
+            let account = match crate::custody::load_account_with_cache(root, id, now, cache) {
+                Ok(account) => account,
+                Err(SdkError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(error) => {
+                    // Preserve exact pre-check refusal codes when an agent has no custodian or
+                    // is fenced before its full authority verifies.
+                    let Some(owner) = crate::custody::stored_custodian_id(root, id)? else {
+                        return Ok(None);
+                    };
+                    if !self.host_account_open(&owner)? {
+                        return Ok(None);
+                    }
+                    self.refuse_unusable_agent(id)?;
+                    require_agent_operable(root, id)?;
+                    return Err(error);
+                }
+            };
+            let Some(owner) = account.custodian_account_id().map(str::to_owned) else {
+                return Ok(None);
+            };
+            (owner, account.record().body.account_anchor.clone())
+        };
         if !self.host_account_open(&owner)? {
             return Ok(None);
         }
         self.refuse_unusable_agent(id)?;
         require_agent_operable(root, id)?;
-        let account = crate::custody::load_account(root, id, super::super::custody_setup::now()?)?;
-        let anchor = &account.record().body.account_anchor;
         if !root.join("custody_accounts").join(&owner).join("agent_creation").is_dir() {
             return Ok(None);
         }
         let store = AgentCreationStore::open(root, &owner)?;
         let Some(record) =
-            crate::agent_record::AgentRecordStore::at(store.agent_record_dir()).load(anchor)?
+            crate::agent_record::AgentRecordStore::at(store.agent_record_dir()).load(&anchor)?
         else {
             return Ok(None);
         };
@@ -198,7 +226,7 @@ impl Supervisor {
         Ok(Some(Launch {
             account: id.to_owned(),
             owner,
-            name: crate::prx_owner::name_from_anchor(anchor)?.as_str().to_owned(),
+            name: crate::prx_owner::name_from_anchor(&anchor)?.as_str().to_owned(),
         }))
     }
 

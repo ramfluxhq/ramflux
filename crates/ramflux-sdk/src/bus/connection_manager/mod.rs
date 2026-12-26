@@ -309,6 +309,12 @@ pub(crate) struct ConnectionHandle {
     finished: watch::Receiver<bool>,
 }
 
+impl ConnectionHandle {
+    pub(crate) fn instance_id(&self) -> usize {
+        Arc::as_ptr(&self.shared) as usize
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallClass {
     Priority,

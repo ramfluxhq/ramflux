@@ -858,10 +858,7 @@ impl RamfluxClient {
                 || scanned.kind == 8
                     && g::Control::decode(scanned.body)
                         .is_ok_and(|control| matches!(control.operation, 6 | 7 | 13 | 14 | 15)));
-        let nonchat = private
-            || scanned.kind == 8
-                && g::Control::decode(scanned.body)
-                    .is_ok_and(|control| matches!(control.operation, 3 | 4));
+        let nonchat = private || matches!(scanned.kind, 6 | 7 | 8 | 12);
         let (_, private_targets) = if private {
             mutation_erasure_targets(scanned.exact_inner)
         } else {

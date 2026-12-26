@@ -34,6 +34,8 @@ pub struct AgentHost<E> {
     pub(crate) catchup_head_seq: Option<u64>,
     /// First real epoch-ms observed after `start()`, fencing stale offline Gateway inbox backlog.
     pub(crate) session_started_ms: Option<u64>,
+    /// `(decision_id, first_seen_ms)` when a resolved task first awaited an in-flight signed packet.
+    pub(crate) resolved_awaiting_signature_ms: std::collections::BTreeMap<String, (String, u64)>,
 }
 struct IntentDelivery<'a> {
     conversation_id: &'a str,
@@ -101,6 +103,7 @@ impl<E: EngineProvider> AgentHost<E> {
             last_orphan_task_sweep_ms: None,
             catchup_head_seq: None,
             session_started_ms: None,
+            resolved_awaiting_signature_ms: std::collections::BTreeMap::new(),
         })
     }
 

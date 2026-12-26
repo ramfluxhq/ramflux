@@ -100,6 +100,7 @@ struct Worker {
     transaction_mode: Mutex<Option<TrackedTransaction>>,
     mls_commit: Mutex<Option<mls_commit::Pending>>,
     checkpoints: std::sync::Arc<BackgroundCheckpoint>,
+    mutation_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "itest-work-budget")]
     work_probe: Mutex<Option<crate::SqlWorkProbe>>,
     account_writer: Option<std::sync::Arc<crate::account_writer::AccountWriter>>,
@@ -148,6 +149,21 @@ impl Connection {
     pub(crate) fn owned_path(&self) -> &Path {
         &self.inner.path
     }
+    pub(crate) fn writer_stamp(&self) -> Option<(u64, u64, u64)> {
+        let owner = self.inner.account_writer.as_ref()?;
+        if self.inner.released.load(std::sync::atomic::Ordering::Acquire) || !owner.holds_lock() {
+            return None;
+        }
+        let live_generation = owner.generation.try_read().ok()?;
+        if *live_generation != self.inner.account_generation {
+            return None;
+        }
+        Some((
+            owner.id,
+            self.inner.account_generation,
+            owner.mutation_epoch.load(std::sync::atomic::Ordering::Acquire),
+        ))
+    }
     pub(crate) fn downgrade(&self) -> WeakConnection {
         let rebase = self.rebase.clone().or_else(|| {
             self.inner
@@ -172,6 +188,7 @@ impl Connection {
     ) -> Result<Self> {
         let lease = crate::account_generation::GenerationReadLease::acquire(path)
             .map_err(|_| Error::InvalidQuery)?;
+        writer.mutation_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
         Self::open_owned(path, OpenFlags::default(), Some(writer), Some(lease), statement_cache)
     }
 
@@ -200,12 +217,17 @@ impl Connection {
         let keeps_generation_lease = generation_reader.is_some();
         let path = path.to_path_buf();
         let connection_id = NEXT_CONNECTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mutation_epoch = writer.as_ref().map_or_else(
+            || std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            |owner| std::sync::Arc::clone(&owner.mutation_epoch),
+        );
         let started = park::start(
             path.clone(),
             flags,
             writer.clone(),
             account_generation,
             statement_cache.capacity(),
+            std::sync::Arc::clone(&mutation_epoch),
         )?;
         Ok(Self {
             rebase: None,
@@ -216,6 +238,7 @@ impl Connection {
                 transaction_mode: Mutex::new(None),
                 mls_commit: Mutex::new(None),
                 checkpoints: started.checkpoints,
+                mutation_epoch,
                 #[cfg(feature = "itest-work-budget")]
                 work_probe: Mutex::new(None),
                 account_writer: writer,
@@ -274,6 +297,7 @@ impl Connection {
         &self,
         f: impl FnOnce(&mut rusqlite::Connection) -> (Result<T>, bool) + Send + 'static,
     ) -> Result<T> {
+        self.inner.mutation_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
         let owner = self.inner.account_writer.clone().ok_or(Error::InvalidQuery)?;
         let epoch = self.inner.account_generation;
         if let Some(permit) = self.rebase.clone().or(generation_fence::current(&owner)?) {
@@ -383,6 +407,7 @@ impl Connection {
     }
 
     pub(crate) fn execute_batch(&self, sql: &str) -> Result<()> {
+        self.inner.mutation_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
         // PRAGMA key/rekey statements contain key material. The queued worker copy
         // must erase it too, rather than outliving the caller's Zeroizing buffer.
         let sql = zeroize::Zeroizing::new(sql.to_owned());
@@ -399,6 +424,7 @@ impl Connection {
     }
 
     pub(crate) fn execute(&self, sql: &str, params: impl Parameters) -> Result<usize> {
+        self.inner.mutation_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
         let sql = sql.to_owned();
         let values = params.values()?;
         #[cfg(any(test, feature = "durability-test-hooks"))]
@@ -491,6 +517,7 @@ impl Connection {
         &self,
         action: impl FnOnce(&rusqlite::Transaction<'_>) -> std::result::Result<T, E> + Send + 'static,
     ) -> Result<std::result::Result<T, E>> {
+        self.inner.mutation_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.call(move |db| {
             if !db.is_autocommit() {
                 return Err(Error::InvalidQuery);
