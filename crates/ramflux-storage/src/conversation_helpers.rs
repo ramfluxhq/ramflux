@@ -7,21 +7,16 @@ use crate::*;
 use ramflux_protocol::message::{EventIdentity, identity::EventOrder, identity::order_key};
 use rusqlite::{OptionalExtension, params};
 
-/// Excludes identity-less non-chat `routed/unsupported/` ghost rows (`KIND_RECEIPT = 6`,
-/// `KIND_TYPING = 7`, `KIND_CONTROL = 8`, `KIND_SELF_SYNC = 12`) that carry no `EventIdentity`
-/// and no `runtime_message_content`, which `generated_message_identities` never returns to
-/// `message.read` and which therefore cannot be acknowledged by read receipts.
+/// Excludes non-chat `routed/unsupported/` ghost rows (`KIND_RECEIPT = 6`,
+/// `KIND_TYPING = 7`, `KIND_CONTROL = 8`, `KIND_SELF_SYNC = 12`) that carry no
+/// `runtime_message_content`, regardless of whether `encrypted_body` or
+/// `routed/generated-identity/` was populated prior to unsupported retention.
 pub(crate) const ADDRESSABLE_PROJECTION_M_SQL: &str = "NOT (
-    length(m.encrypted_body) = 0
-    AND EXISTS (
+    EXISTS (
         SELECT 1 FROM runtime_actor_state u
          WHERE u.state_kind = 'routed/unsupported/' || m.message_id
            AND json_valid(CAST(u.state_json AS TEXT))
            AND json_extract(CAST(u.state_json AS TEXT), '$.kind') IN (6, 7, 8, 12)
-    )
-    AND NOT EXISTS (
-        SELECT 1 FROM runtime_actor_state gi
-         WHERE gi.state_kind = 'routed/generated-identity/' || m.message_id
     )
     AND NOT EXISTS (
         SELECT 1 FROM runtime_message_content c
@@ -29,14 +24,13 @@ pub(crate) const ADDRESSABLE_PROJECTION_M_SQL: &str = "NOT (
     )
 )";
 
-struct StoredProjectionRow {
-    message_id: String,
-    created_at: i64,
-    encrypted_len: i64,
-    order: Option<EventOrder>,
+pub(crate) struct StoredProjectionRow {
+    pub(crate) message_id: String,
+    pub(crate) created_at: i64,
+    pub(crate) order: Option<EventOrder>,
 }
 
-struct StoredMarker {
+pub(crate) struct StoredMarker {
     created_at: i64,
     message_id: String,
     order: Option<EventOrder>,
@@ -47,7 +41,7 @@ fn decode_stored_event_order(bytes: &[u8]) -> Result<EventOrder, StorageError> {
     order_key(&identity).map_err(|_| StorageError::AuthorizationRejected)
 }
 
-fn load_stored_marker(
+pub(crate) fn load_stored_marker(
     connection: &Connection,
     conversation_id: &str,
     marker_message_id: &str,
@@ -70,7 +64,7 @@ fn load_stored_marker(
     Ok(Some(StoredMarker { created_at, message_id: marker_message_id.to_owned(), order }))
 }
 
-fn row_is_at_or_before_marker(row: &StoredProjectionRow, marker: &StoredMarker) -> bool {
+pub(crate) fn row_is_at_or_before_marker(row: &StoredProjectionRow, marker: &StoredMarker) -> bool {
     match (&row.order, &marker.order) {
         (Some(row_order), Some(marker_order)) => row_order <= marker_order,
         _ => {
@@ -96,7 +90,7 @@ pub(crate) fn unread_messages_after_marker(
         None => None,
     };
     let mut statement = connection.prepare(&format!(
-        "SELECT m.message_id, m.created_at, length(m.encrypted_body), gi.state_json
+        "SELECT m.message_id, m.created_at, gi.state_json
            FROM direct_message_projection m
            LEFT JOIN runtime_actor_state gi
              ON gi.state_kind = 'routed/generated-identity/' || m.message_id
@@ -107,21 +101,19 @@ pub(crate) fn unread_messages_after_marker(
             AND {ADDRESSABLE_PROJECTION_M_SQL}"
     ))?;
     let rows = statement.query_map(params![conversation_id, cleared_at], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<Vec<u8>>>(3)?,
-        ))
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<Vec<u8>>>(2)?))
     })?;
     let mut count: u64 = 0;
     let mut first_generated: Option<(EventOrder, i64, String)> = None;
     let mut first_legacy: Option<(i64, String)> = None;
     for item in rows {
-        let (message_id, created_at, encrypted_len, gi_bytes) = item?;
+        let (message_id, created_at, gi_bytes) = item?;
         let order = gi_bytes.as_deref().map(decode_stored_event_order).transpose()?;
-        let row = StoredProjectionRow { message_id, created_at, encrypted_len, order };
+        let row = StoredProjectionRow { message_id, created_at, order };
         if marker.as_ref().is_some_and(|m| row_is_at_or_before_marker(&row, m)) {
+            continue;
+        }
+        if is_non_chat_unread_excluded_frame(connection, &row.message_id, row.order.as_ref())? {
             continue;
         }
         count = count.saturating_add(1);
@@ -194,14 +186,15 @@ pub(crate) fn has_unread_after_read(
     Ok(count > 0)
 }
 
-fn is_non_preview_state_frame(
+/// True when a projection row is a non-chat state/control frame (`KIND 6..=10 | 12`, bit-63
+/// own-only control sequence other than `CallSummary` `kind = 2`, or a non-chat / identity-less
+/// `routed/unsupported/<id>` placeholder) that must never inflate user-visible unread badges.
+fn is_non_chat_unread_excluded_frame(
     connection: &Connection,
     message_id: &str,
-    encrypted_len: i64,
+    order: Option<&EventOrder>,
 ) -> Result<bool, StorageError> {
-    if encrypted_len > 0 {
-        return Ok(false);
-    }
+    let is_bit63_own_seq = order.is_some_and(|o| o.device_sequence & (1_u64 << 63) != 0);
     let body: Option<Vec<u8>> = connection
         .query_row(
             "SELECT body FROM runtime_message_content WHERE message_id = ?1",
@@ -209,20 +202,77 @@ fn is_non_preview_state_frame(
             |row| row.get(0),
         )
         .optional()?;
-    let Some(body) = body else {
-        return Ok(false);
-    };
-    Ok(ramflux_protocol::message::validation::scan_inner(&body)
-        .is_ok_and(|scanned| matches!(scanned.kind, 6..=10 | 12)))
+    if let Some(body) = body {
+        if let Ok(scanned) = ramflux_protocol::message::validation::scan_inner(&body) {
+            if matches!(scanned.kind, 6..=10 | 12) {
+                return Ok(true);
+            }
+            if scanned.kind == 2 {
+                return Ok(false);
+            }
+        }
+        return Ok(is_bit63_own_seq);
+    }
+    if is_bit63_own_seq {
+        return Ok(true);
+    }
+    let unsupported_key = format!("routed/unsupported/{message_id}");
+    let unsupported_kind: Option<Option<i64>> = connection
+        .query_row(
+            "SELECT CASE
+                        WHEN json_valid(CAST(state_json AS TEXT))
+                        THEN CAST(json_extract(CAST(state_json AS TEXT), '$.kind') AS INTEGER)
+                        ELSE NULL
+                    END
+               FROM runtime_actor_state
+              WHERE state_kind = ?1",
+            params![unsupported_key],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?;
+    if let Some(kind_opt) = unsupported_kind {
+        if order.is_none() {
+            return Ok(true);
+        }
+        return Ok(match kind_opt {
+            Some(kind) => matches!(kind, 6..=10 | 12),
+            None => true,
+        });
+    }
+    Ok(false)
 }
 
-fn load_visible_rows_descending(
+fn is_non_preview_state_frame(
+    connection: &Connection,
+    message_id: &str,
+) -> Result<bool, StorageError> {
+    let body: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT body FROM runtime_message_content WHERE message_id = ?1",
+            params![message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(body) = body {
+        return Ok(ramflux_protocol::message::validation::scan_inner(&body)
+            .is_ok_and(|scanned| matches!(scanned.kind, 6..=10 | 12)));
+    }
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_actor_state WHERE state_kind = ?1)",
+            params![format!("routed/unsupported/{message_id}")],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(StorageError::from)
+}
+
+pub(crate) fn load_visible_rows_descending(
     connection: &Connection,
     conversation_id: &str,
     cleared_at: i64,
 ) -> Result<Vec<StoredProjectionRow>, StorageError> {
     let mut statement = connection.prepare(&format!(
-        "SELECT m.message_id, m.created_at, length(m.encrypted_body), gi.state_json
+        "SELECT m.message_id, m.created_at, gi.state_json
            FROM direct_message_projection m
            LEFT JOIN runtime_actor_state gi
              ON gi.state_kind = 'routed/generated-identity/' || m.message_id
@@ -232,19 +282,14 @@ fn load_visible_rows_descending(
             AND {ADDRESSABLE_PROJECTION_M_SQL}"
     ))?;
     let rows = statement.query_map(params![conversation_id, cleared_at], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<Vec<u8>>>(3)?,
-        ))
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<Vec<u8>>>(2)?))
     })?;
     let mut generated = Vec::new();
     let mut legacy = Vec::new();
     for item in rows {
-        let (message_id, created_at, encrypted_len, gi_bytes) = item?;
+        let (message_id, created_at, gi_bytes) = item?;
         let order = gi_bytes.as_deref().map(decode_stored_event_order).transpose()?;
-        let row = StoredProjectionRow { message_id, created_at, encrypted_len, order };
+        let row = StoredProjectionRow { message_id, created_at, order };
         if row.order.is_some() {
             generated.push(row);
         } else {
@@ -294,7 +339,7 @@ pub(crate) fn latest_visible_projection(
     let ordered = load_visible_rows_descending(connection, conversation_id, cleared_at)?;
     let fallback = ordered.first().map(|row| (row.message_id.clone(), row.created_at));
     for row in &ordered {
-        if !is_non_preview_state_frame(connection, &row.message_id, row.encrypted_len)? {
+        if !is_non_preview_state_frame(connection, &row.message_id)? {
             return Ok(Some((row.message_id.clone(), row.created_at)));
         }
     }
@@ -427,7 +472,7 @@ mod tests {
             conversation_id,
             message_id: &task_msg_id,
             sender_id: "principal-qa-bot-r4",
-            encrypted_body: b"",
+            encrypted_body: &task_inner,
             metadata: &MessageMetadata::default(),
             created_at: same_second,
         })?;
@@ -442,7 +487,7 @@ mod tests {
             conversation_id,
             message_id: &chat_msg_id,
             sender_id: "principal-qa-bot-r4",
-            encrypted_body: b"",
+            encrypted_body: &chat_inner,
             metadata: &MessageMetadata::default(),
             created_at: same_second,
         })?;
@@ -453,12 +498,12 @@ mod tests {
             &chat_identity,
         )?;
 
-        // Before reading: oldest unread in HLC order is task_msg_id, total unread = 2,
+        // Before reading: only the user-visible chat message counts toward unread (1),
         // and preview/last_message_id is chat_msg_id ('2...'), NOT task_msg_id ('o...')!
-        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 2);
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 1);
         assert_eq!(
             db.conversation_read_position(conversation_id, Some(&reader))?.first_unread_message_id,
-            Some(task_msg_id.clone())
+            Some(chat_msg_id.clone())
         );
         assert_eq!(
             db.latest_visible_message(conversation_id)?,
@@ -484,10 +529,10 @@ mod tests {
             None
         );
 
-        // Positive Control B: Even if a trailing KIND_TASK=10 or KIND_SURFACE=9 frame arrives
-        // AFTER `chat_msg_id` (newer HLC = 1798274769500) and is marked read, `latest_visible_message`,
-        // `conversation_projection.last_message_id`, and `conversation_summaries.last_message_id`
-        // must STILL preserve `chat_msg_id` instead of clobbering the chat preview with an empty state frame!
+        // Positive Control B: Even if a trailing wire-received KIND_TASK=10 frame (non-empty
+        // `encrypted_body`) or a bit-63 / control `routed/unsupported/<id>` frame arrives AFTER
+        // `chat_msg_id` WITHOUT `mark_read` advancing past `chat_msg_id`, unread MUST remain 0
+        // and `latest_visible_message` / `last_message_id` must preserve `chat_msg_id`!
         let mut raw_trailing_task = [0x33_u8; 32];
         raw_trailing_task[0] = 0xbc; // 'v...'
         let trailing_task_id = ramflux_protocol::encode_base64url(raw_trailing_task);
@@ -504,7 +549,7 @@ mod tests {
             conversation_id,
             message_id: &trailing_task_id,
             sender_id: "principal-qa-bot-r4",
-            encrypted_body: b"",
+            encrypted_body: &trailing_task_inner,
             metadata: &MessageMetadata::default(),
             created_at: same_second + 1,
         })?;
@@ -514,11 +559,53 @@ mod tests {
             &format!("routed/generated-identity/{trailing_task_id}"),
             &trailing_task_identity,
         )?;
-        db.mark_read(conversation_id, &reader, &trailing_task_id)?;
+
+        let raw_bit63_unsup = [0x66_u8; 32];
+        let bit63_unsup_id = ramflux_protocol::encode_base64url(raw_bit63_unsup);
+        let bit63_unsup_identity = synthetic_event_identity(
+            raw_bit63_unsup,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            0x8000_0000_0000_01d7,
+            1_798_274_769_700,
+        );
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &bit63_unsup_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: b"wire-sealed-control-bytes",
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 1,
+        })?;
+        db.persist_message_actor_state(
+            &bit63_unsup_id,
+            &format!("routed/generated-identity/{bit63_unsup_id}"),
+            &bit63_unsup_identity,
+        )?;
+        db.persist_message_actor_state(
+            &bit63_unsup_id,
+            &format!("routed/unsupported/{bit63_unsup_id}"),
+            &g::UnsupportedView {
+                layer: 99,
+                kind: 999,
+                raw_digest: vec![0x77; 32],
+                raw_length: 25,
+                raw_handle: Vec::new(),
+                reason: "higher_layer".into(),
+            },
+        )?;
+
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+        assert_eq!(
+            db.client_conversation_metadata(conversation_id, Some(&reader))?["unread_count"],
+            0
+        );
+        assert!(!db.conversation_projection(conversation_id, Some(&reader))?.is_unread);
         assert_eq!(
             db.latest_visible_message(conversation_id)?,
             Some((chat_msg_id.clone(), same_second)),
-            "trailing empty-body KIND_TASK=10 state frame must not clobber chat/voice preview"
+            "trailing wire-encrypted KIND_TASK=10 and bit-63 unsupported frames must not clobber chat/voice preview"
         );
         assert_eq!(
             db.conversation_projection(conversation_id, Some(&reader))?.last_message_id,
@@ -532,7 +619,58 @@ mod tests {
             Some(chat_msg_id.clone())
         );
 
-        // Negative Sensitivity Control: A genuinely NEWER HLC peer chat message in the same second
+        // Negative Sensitivity Control 1: A future-layer peer unknown CHAT unsupported frame
+        // (`kind = 900`, non-bit-63 `seq = 444`) MUST increment unread to 1, MUST NOT blank out
+        // the existing real chat preview `chat_msg_id`, and MUST clear back to 0 on `mark_read`!
+        let raw_future_chat = [0x77_u8; 32];
+        let future_chat_id = ramflux_protocol::encode_base64url(raw_future_chat);
+        let future_chat_identity = synthetic_event_identity(
+            raw_future_chat,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            444,
+            1_798_274_769_800,
+        );
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &future_chat_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: b"wire-future-chat-ciphertext",
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 1,
+        })?;
+        db.persist_message_actor_state(
+            &future_chat_id,
+            &format!("routed/generated-identity/{future_chat_id}"),
+            &future_chat_identity,
+        )?;
+        db.persist_message_actor_state(
+            &future_chat_id,
+            &format!("routed/unsupported/{future_chat_id}"),
+            &g::UnsupportedView {
+                layer: 99,
+                kind: 900,
+                raw_digest: vec![0x88; 32],
+                raw_length: 27,
+                raw_handle: Vec::new(),
+                reason: "higher_layer".into(),
+            },
+        )?;
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 1);
+        assert_eq!(
+            db.conversation_read_position(conversation_id, Some(&reader))?.first_unread_message_id,
+            Some(future_chat_id.clone())
+        );
+        assert_eq!(
+            db.latest_visible_message(conversation_id)?,
+            Some((chat_msg_id.clone(), same_second)),
+            "future unknown unsupported placeholder must not blank out an earlier real chat preview"
+        );
+        db.mark_read(conversation_id, &reader, &future_chat_id)?;
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+
+        // Negative Sensitivity Control 2: A genuinely NEWER HLC peer chat message in the same second
         // `same_second + 1` whose base64url ID starts with '0' ('0' < '2' and '0' < 'v'!) MUST be
         // detected as unread == 1 across ALL read models AND become the new preview!
         let mut raw_newer_chat = [0x44_u8; 32];
@@ -545,7 +683,7 @@ mod tests {
             conversation_id,
             &bot_anchor,
             "qa-bot-r4-host",
-            444,
+            445,
             1_798_274_769_900,
         );
         let newer_chat_inner = canonical_text_message_inner("Follow-up summary");
@@ -553,7 +691,7 @@ mod tests {
             conversation_id,
             message_id: &newer_chat_id,
             sender_id: "principal-qa-bot-r4",
-            encrypted_body: b"",
+            encrypted_body: &newer_chat_inner,
             metadata: &MessageMetadata::default(),
             created_at: same_second + 1,
         })?;
