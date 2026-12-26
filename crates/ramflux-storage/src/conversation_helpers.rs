@@ -206,14 +206,15 @@ fn is_non_chat_unread_excluded_frame(
         .optional()?;
     if let Some(body) = body {
         if let Ok(scanned) = ramflux_protocol::message::validation::scan_inner(&body) {
-            if matches!(scanned.kind, 2..=10 | 12) {
+            if matches!(scanned.kind, 2 | 4..=10 | 12) {
                 return Ok(true);
             }
-            if scanned.kind == 11 {
+            if matches!(scanned.kind, 1 | 3 | 11) {
                 return Ok(false);
             }
+            return Ok(is_bit63_own_seq);
         }
-        return Ok(is_bit63_own_seq);
+        return Ok(order.is_some() || is_bit63_own_seq);
     }
     if is_bit63_own_seq {
         return Ok(true);
@@ -241,9 +242,15 @@ fn is_non_chat_unread_excluded_frame(
             None => true,
         });
     }
-    // Body-free edited-history placeholders (`routed/original-header/<id>`) or rows whose stored
-    // projection `encrypted_body` directly scans as a non-chat frame (`KIND 2..=10 | 12`) are
-    // excluded from unread counts without affecting synthetic unit-test chat fixtures.
+    // Every user-visible generated chat/call message populates `runtime_message_content`, and
+    // every unread-eligible future-layer chat placeholder populates `routed/unsupported/<id>`.
+    // Any generated row (`order.is_some()`) lacking both is a body-free state/control/placeholder
+    // projection whose `direct_message_projection.encrypted_body` holds wire ciphertext (never
+    // plaintext `Inner` protobuf) and is omitted from `message.read`, so it must never inflate
+    // unread counts.
+    if order.is_some() {
+        return Ok(true);
+    }
     let has_original_header: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_actor_state WHERE state_kind = ?1)",
         params![format!("routed/original-header/{message_id}")],
@@ -262,7 +269,7 @@ fn is_non_chat_unread_excluded_frame(
     if let Some(enc) = encrypted_body.filter(|b| !b.is_empty())
         && let Ok(scanned) = ramflux_protocol::message::validation::scan_inner(&enc)
     {
-        return Ok(matches!(scanned.kind, 2..=10 | 12));
+        return Ok(matches!(scanned.kind, 2 | 4..=10 | 12));
     }
     Ok(false)
 }
@@ -270,7 +277,16 @@ fn is_non_chat_unread_excluded_frame(
 fn is_non_preview_state_frame(
     connection: &Connection,
     message_id: &str,
+    order: Option<&EventOrder>,
 ) -> Result<bool, StorageError> {
+    let has_unsupported: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_actor_state WHERE state_kind = ?1)",
+        params![format!("routed/unsupported/{message_id}")],
+        |row| row.get(0),
+    )?;
+    if has_unsupported {
+        return Ok(true);
+    }
     let body: Option<Vec<u8>> = connection
         .query_row(
             "SELECT body FROM runtime_message_content WHERE message_id = ?1",
@@ -281,12 +297,14 @@ fn is_non_preview_state_frame(
     let Some(body) = body else {
         // Any row lacking `runtime_message_content` (whether `routed/unsupported/<id>` exists or
         // not) renders as `PreviewClass::Unsupported` (blank preview) in `list_facts.rs`; skip it
-        // in favor of an earlier real chat/voice/call row (`latest_visible_projection` still falls
-        // back to `ordered.first()` if no content-bearing row exists).
+        // in favor of an earlier real chat/voice/attachment row (`latest_visible_projection` still
+        // falls back to `ordered.first()` if no content-bearing row exists).
         return Ok(true);
     };
-    Ok(ramflux_protocol::message::validation::scan_inner(&body)
-        .is_ok_and(|scanned| matches!(scanned.kind, 2..=10 | 12)))
+    match ramflux_protocol::message::validation::scan_inner(&body) {
+        Ok(scanned) => Ok(matches!(scanned.kind, 2 | 4..=12)),
+        Err(_) => Ok(order.is_some()),
+    }
 }
 
 pub(crate) fn load_visible_rows_descending(
@@ -362,7 +380,7 @@ pub(crate) fn latest_visible_projection(
     let ordered = load_visible_rows_descending(connection, conversation_id, cleared_at)?;
     let fallback = ordered.first().map(|row| (row.message_id.clone(), row.created_at));
     for row in &ordered {
-        if !is_non_preview_state_frame(connection, &row.message_id)? {
+        if !is_non_preview_state_frame(connection, &row.message_id, row.order.as_ref())? {
             return Ok(Some((row.message_id.clone(), row.created_at)));
         }
     }
@@ -398,8 +416,14 @@ mod tests {
         let (kind, body) = g::registry::encode_body(content)?;
         let layer = u8::try_from(g::registry::COMPILED_LAYER)?;
         let kind_u8 = u8::try_from(kind)?;
-        let len_u8 = u8::try_from(body.len())?;
-        let mut inner = vec![0x08, layer, 0x10, kind_u8, 0x22, len_u8];
+        let mut inner = vec![0x08, layer, 0x10, kind_u8, 0x22];
+        let len = body.len();
+        if len < 0x80 {
+            inner.push(u8::try_from(len)?);
+        } else {
+            inner.push(u8::try_from((len & 0x7f) | 0x80)?);
+            inner.push(u8::try_from(len >> 7)?);
+        }
         inner.extend_from_slice(&body);
         Ok(inner)
     }
@@ -419,6 +443,29 @@ mod tests {
                     }),
                     ..Default::default()
                 })),
+            })),
+        })
+    }
+
+    fn canonical_edit_inner(
+        conversation_id: &str,
+        target_raw_id: [u8; 32],
+        text: &str,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        wrap_inner(&g::Content {
+            value: Some(g::content::Value::Edit(g::Edit {
+                target: Some(g::MessageRef {
+                    id: target_raw_id.to_vec(),
+                    conversation_id: conversation_id.to_owned(),
+                    author_anchor: String::new(),
+                }),
+                revision: 1,
+                previous_content_digest: vec![0x33; 32],
+                replacement: Some(g::Message {
+                    text: text.to_owned(),
+                    erasure_nonce: vec![0x44; 32],
+                    ..Default::default()
+                }),
             })),
         })
     }
@@ -770,9 +817,11 @@ mod tests {
         db.mark_read(conversation_id, &reader, &newer_chat_id)?;
         assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
 
-        // Round 18C Positive Control C: Trailing KIND_SERVICE=2 frame AND trailing body-free
-        // generated projection row (no `runtime_message_content`, no `routed/unsupported/<id>`)
-        // must BOTH leave unread at 0 and preserve `newer_chat_id` preview!
+        // Round 18C/18D Positive Control C: Trailing KIND_SERVICE=2 frame, trailing body-free
+        // edited-header row, AND trailing generated-receive body-free row with opaque wire
+        // ciphertext (`encrypted_body` where `scan_inner` is proven `Err`, no `runtime_message_content`,
+        // no `routed/unsupported/`, no `routed/original-header/`) must ALL leave unread at 0 and
+        // preserve `newer_chat_id` preview!
         let raw_service = [0x81_u8; 32];
         let service_id = ramflux_protocol::encode_base64url(raw_service);
         let service_identity = synthetic_event_identity(
@@ -810,11 +859,16 @@ mod tests {
             447,
             1_798_274_770_200,
         );
+        let opaque_ciphertext: &[u8] = b"\xf9\x83\x1a\x00\xff\x4c\x92\xe1\x77\xb4\x2d\xc8\x13\x5e";
+        assert!(
+            g::validation::scan_inner(opaque_ciphertext).is_err(),
+            "precondition: wire ciphertext in direct_message_projection.encrypted_body must fail plaintext scan_inner"
+        );
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id,
             message_id: &bodyless_id,
             sender_id: "principal-qa-bot-r4",
-            encrypted_body: b"wire-placeholder",
+            encrypted_body: opaque_ciphertext,
             metadata: &MessageMetadata::default(),
             created_at: same_second + 2,
         })?;
@@ -823,17 +877,17 @@ mod tests {
             &format!("routed/generated-identity/{bodyless_id}"),
             &bodyless_identity,
         )?;
-        db.persist_message_actor_state(
-            &bodyless_id,
-            &format!("routed/original-header/{bodyless_id}"),
-            &serde_json::json!({"placeholder": true}),
-        )?;
 
         assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
         assert_eq!(
+            db.client_conversation_metadata(conversation_id, Some(&reader))?["unread_count"],
+            0
+        );
+        assert!(!db.conversation_projection(conversation_id, Some(&reader))?.is_unread);
+        assert_eq!(
             db.latest_visible_message(conversation_id)?,
             Some((newer_chat_id.clone(), same_second + 1)),
-            "trailing KIND_SERVICE=2 and body-free projection rows must not clobber chat preview"
+            "trailing KIND_SERVICE=2 and wire-ciphertext body-free generated rows must not clobber chat preview"
         );
 
         // Round 18C Negative Sensitivity Control 3: Genuine KIND_CALL=11 summary frame from peer
@@ -866,7 +920,119 @@ mod tests {
             &call_identity,
         )?;
         assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 1);
+        assert_eq!(
+            db.latest_visible_message(conversation_id)?,
+            Some((newer_chat_id.clone(), same_second + 1)),
+            "KIND_CALL=11 summary must not overwrite an existing chat/voice preview with textless PreviewClass::System"
+        );
         db.mark_read(conversation_id, &reader, &call_id)?;
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+
+        // Call-only conversation fallback: when Call=11 is the sole visible row, latest_visible_message
+        // still returns it via `ordered.first()` fallback.
+        let sole_call_conv = "dm-call-only";
+        let raw_sole_call = [0x85_u8; 32];
+        let sole_call_id = ramflux_protocol::encode_base64url(raw_sole_call);
+        let sole_call_identity = synthetic_event_identity(
+            raw_sole_call,
+            sole_call_conv,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            1,
+            1_798_274_770_320,
+        );
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id: sole_call_conv,
+            message_id: &sole_call_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &call_inner,
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 3,
+        })?;
+        db.store_message_content(sole_call_conv, &sole_call_id, &call_inner)?;
+        db.persist_message_actor_state(
+            &sole_call_id,
+            &format!("routed/generated-identity/{sole_call_id}"),
+            &sole_call_identity,
+        )?;
+        assert_eq!(
+            db.latest_visible_message(sole_call_conv)?,
+            Some((sole_call_id.clone(), same_second + 3))
+        );
+        db.mark_read(sole_call_conv, &reader, &sole_call_id)?;
+
+        // Negative Sensitivity Control 4:
+        // (a) An unread peer message edited in place (`runtime_message_content` overwritten with
+        // `KIND_EDIT = 3`) MUST remain unread == 1 and MUST serve as `latest_visible_message`!
+        // (b) A peer `KIND_MESSAGE = 1` with bit-63 set on `device_sequence` MUST still increment
+        // unread (cannot suppress unread badges via bit-63 spoofing)!
+        let raw_edited_chat = [0x86_u8; 32];
+        let edited_chat_id = ramflux_protocol::encode_base64url(raw_edited_chat);
+        let edited_chat_identity = synthetic_event_identity(
+            raw_edited_chat,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            449,
+            1_798_274_770_350,
+        );
+        let edited_inner =
+            canonical_edit_inner(conversation_id, raw_edited_chat, "Edited summary")?;
+        assert_eq!(g::validation::scan_inner(&edited_inner)?.kind, 3);
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &edited_chat_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &edited_inner,
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 3,
+        })?;
+        db.store_message_content(conversation_id, &edited_chat_id, &edited_inner)?;
+        db.persist_message_actor_state(
+            &edited_chat_id,
+            &format!("routed/generated-identity/{edited_chat_id}"),
+            &edited_chat_identity,
+        )?;
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 1);
+        assert_eq!(
+            db.latest_visible_message(conversation_id)?,
+            Some((edited_chat_id.clone(), same_second + 3)),
+            "in-place edited chat message (KIND_EDIT=3 in runtime_message_content) must remain preview-eligible"
+        );
+        db.mark_read(conversation_id, &reader, &edited_chat_id)?;
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+
+        let raw_bit63_chat = [0x87_u8; 32];
+        let bit63_chat_id = ramflux_protocol::encode_base64url(raw_bit63_chat);
+        let bit63_chat_identity = synthetic_event_identity(
+            raw_bit63_chat,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            0x8000_0000_0000_01c2,
+            1_798_274_770_380,
+        );
+        let bit63_chat_inner = canonical_text_message_inner("Bit-63 peer chat");
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &bit63_chat_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &bit63_chat_inner,
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 3,
+        })?;
+        db.store_message_content(conversation_id, &bit63_chat_id, &bit63_chat_inner)?;
+        db.persist_message_actor_state(
+            &bit63_chat_id,
+            &format!("routed/generated-identity/{bit63_chat_id}"),
+            &bit63_chat_identity,
+        )?;
+        assert_eq!(
+            db.client_conversation_totals(Some(&reader))?.unread,
+            1,
+            "peer KIND_MESSAGE=1 with bit-63 device_sequence must not suppress unread count"
+        );
+        db.mark_read(conversation_id, &reader, &bit63_chat_id)?;
         assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
 
         // Round 18C Positive Control D (Warm-DB Self-Healing): Historical sibling OwnSentAttestation

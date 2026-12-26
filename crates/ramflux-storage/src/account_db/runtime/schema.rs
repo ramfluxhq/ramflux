@@ -585,8 +585,10 @@ mod tests {
             // Mark conversation read through t=20 (all peer messages read).
             db.mark_read(conversation_id, &reader, &peer_spoofed_msg)?;
 
-            // 3. Historical pre-fix sibling unsupported task frame at t=30: sender_id is
-            // principal_id (!= own_anchor), is_own was left at 0, generated identity has own_anchor.
+            // 3. Historical pre-fix sibling future-layer chat unsupported frame at t=30:
+            // sender_id is principal_id (!= own_anchor), is_own was left at 0, generated identity
+            // has own_anchor, and routed/unsupported carries chat kind=1 so it inflates unread
+            // until warm-DB self-healing marks it `is_own = 1`.
             db.import_direct_message_projection(DirectMessageWrite {
                 conversation_id,
                 message_id: &own_task_msg,
@@ -599,6 +601,18 @@ mod tests {
                 &own_task_msg,
                 &format!("routed/generated-identity/{own_task_msg}"),
                 &own_task_event,
+            )?;
+            db.persist_message_actor_state(
+                &own_task_msg,
+                &format!("routed/unsupported/{own_task_msg}"),
+                &ramflux_protocol::message::UnsupportedView {
+                    layer: 99,
+                    kind: 1,
+                    raw_digest: vec![0x33; 32],
+                    raw_length: 12,
+                    raw_handle: Vec::new(),
+                    reason: "higher_layer".into(),
+                },
             )?;
 
             // 4. Historical pre-fix identity-less sibling unsupported raw copy at t=40:

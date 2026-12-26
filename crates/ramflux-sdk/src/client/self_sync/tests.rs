@@ -51,21 +51,31 @@ fn apply(client: &RamfluxClient, update: &g::SelfSync) -> Result<bool, SdkError>
 fn install_read_messages(client: &RamfluxClient) -> TestResult {
     let db = client.account_db()?;
     for (id, at) in [("m1", 1), ("m2", 2)] {
+        let msg_id = ramflux_protocol::encode_base64url(reference(id).id);
+        let identity = fixture_identity(id, u64::try_from(at)?);
+        let inner = RamfluxClient::encode_generated_inner(
+            identity.clone(),
+            &g::Content {
+                value: Some(g::content::Value::Message(g::Message {
+                    text: format!("msg-{id}"),
+                    erasure_nonce: vec![0x55; 32],
+                    ..Default::default()
+                })),
+            },
+        )?;
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id: "c",
-            message_id: &ramflux_protocol::encode_base64url(reference(id).id),
+            message_id: &msg_id,
             sender_id: "peer",
             encrypted_body: b"body",
             metadata: &MessageMetadata::default(),
             created_at: at,
         })?;
+        db.store_message_content("c", &msg_id, &inner)?;
         db.persist_message_actor_state(
-            &ramflux_protocol::encode_base64url(reference(id).id),
-            &format!(
-                "routed/generated-identity/{}",
-                ramflux_protocol::encode_base64url(reference(id).id)
-            ),
-            &fixture_identity(id, u64::try_from(at)?),
+            &msg_id,
+            &format!("routed/generated-identity/{msg_id}"),
+            &identity,
         )?;
     }
     Ok(())
@@ -533,6 +543,17 @@ fn seed_dm_messages_for_read_test(
         &json!({"kind": "direct", "participants": [principal, "peer"]}),
     )?;
     for (tag, id_str, at) in [("m1", &m1_id, 1_i64), ("m2", &m2_id, 2), ("m3", &m3_id, 3)] {
+        let identity = fixture_identity(tag, u64::try_from(at)?);
+        let inner = RamfluxClient::encode_generated_inner(
+            identity.clone(),
+            &g::Content {
+                value: Some(g::content::Value::Message(g::Message {
+                    text: format!("msg-{tag}"),
+                    erasure_nonce: vec![0x55; 32],
+                    ..Default::default()
+                })),
+            },
+        )?;
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id: conv,
             message_id: id_str,
@@ -541,10 +562,11 @@ fn seed_dm_messages_for_read_test(
             metadata: &MessageMetadata::default(),
             created_at: at,
         })?;
+        db.store_message_content(conv, id_str, &inner)?;
         db.persist_message_actor_state(
             id_str,
             &format!("routed/generated-identity/{id_str}"),
-            &fixture_identity(tag, u64::try_from(at)?),
+            &identity,
         )?;
     }
     Ok((m1_id, m2_id, m3_id))
