@@ -894,7 +894,10 @@ impl RamfluxClient {
         let provenance =
             self.generated_provenance(opened, entry, &source, &copy_id, origin_copy.clone())?;
         let db = self.account_db()?;
-        if !nonchat {
+        if !nonchat
+            && (opened.routing.kind == Kind::Direct
+                || source.root_commitment() != self.own_account_anchor()?)
+        {
             self.ensure_generated_direct_conversation(opened, entry)?;
         }
         if let (Some(origin), Some(origin_copy)) = (origin, origin_copy.as_ref()) {
@@ -935,6 +938,7 @@ impl RamfluxClient {
             metadata: &MessageMetadata::default(),
             created_at: entry.envelope.created_at,
         })?;
+        self.mark_projection_owned_by_own_author(&opened.routing.message_id, &source)?;
         self.stage_delivery_receipt(
             &opened.routing.conversation_id,
             &opened.routing.message_id,

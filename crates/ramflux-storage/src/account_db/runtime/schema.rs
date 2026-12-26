@@ -104,6 +104,7 @@ CREATE TRIGGER IF NOT EXISTS segment_reference_restored_sealed AFTER INSERT ON r
         self.connection.call(|db| super::super::message_footprint::install(db))?;
         self.install_own_copy_schema()?;
         self.install_relationship_reporting()?;
+        self.reconcile_own_sibling_message_projections()?;
         transaction.commit()?;
         Ok(())
     }
@@ -266,6 +267,314 @@ impl AccountDb {
         // Every reopened/restored account reconciles even if a backup carried an old ACK.
         self.connection
             .execute("DELETE FROM runtime_actor_state WHERE state_kind='relationship/ack'", [])?;
+        Ok(())
+    }
+
+    /// Reconciles historical own-account sibling message projections whose authenticated
+    /// `routed/generated-identity/<message_id>` (`$.author.accountAnchor`) or identity-less
+    /// `raw_inner_owner` (`source_anchor`) belongs to this account (`runtime_account_identity`),
+    /// healing stale `is_own = 0` rows on warm databases without touching peer projections.
+    fn reconcile_own_sibling_message_projections(&self) -> Result<(), StorageError> {
+        if self.principal_commitment.is_empty() {
+            return Ok(());
+        }
+        self.connection.execute(
+            "UPDATE direct_message_projection
+                SET is_own = 1
+              WHERE is_own = 0
+                AND deleted = 0
+                AND EXISTS (
+                    SELECT 1
+                      FROM runtime_account_identity
+                     WHERE singleton = 1
+                       AND principal_commitment = ?1
+                       AND length(principal_commitment) > 0
+                )
+                AND (
+                    EXISTS (
+                        SELECT 1
+                          FROM runtime_actor_state a
+                         WHERE a.state_kind = 'routed/generated-identity/' || direct_message_projection.message_id
+                           AND json_valid(CAST(a.state_json AS TEXT))
+                           AND json_extract(CAST(a.state_json AS TEXT), '$.author.accountAnchor') = ?1
+                    )
+                    OR (
+                        NOT EXISTS (
+                            SELECT 1
+                              FROM runtime_actor_state a
+                             WHERE a.state_kind = 'routed/generated-identity/' || direct_message_projection.message_id
+                        )
+                        AND EXISTS (
+                            SELECT 1
+                              FROM raw_inner_owner o
+                             WHERE o.owner_id = direct_message_projection.message_id
+                               AND o.source_anchor = ?1
+                        )
+                    )
+                )",
+            params![self.principal_commitment],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AccountDb, AccountDbKey, AccountIndex, DirectMessageWrite, MessageMetadata,
+        RawInnerCopyKind, RawInnerCopyWrite, StorageError,
+    };
+    use ramflux_protocol::message::{EventIdentity, QualifiedDevice, identity};
+
+    fn test_event_identity(
+        conversation_id: &str,
+        account_anchor: &str,
+        device_id: &str,
+        device_sequence: u64,
+        hlc_ms: u64,
+    ) -> Result<(String, EventIdentity), Box<dyn std::error::Error>> {
+        let author = QualifiedDevice {
+            account_anchor: account_anchor.to_owned(),
+            device_id: device_id.to_owned(),
+            device_epoch: 1,
+        };
+        let raw_id = identity::derive(&author, conversation_id, device_sequence)?;
+        let message_id = ramflux_protocol::encode_base64url(raw_id);
+        let event = EventIdentity {
+            id: raw_id.to_vec(),
+            conversation_id: conversation_id.to_owned(),
+            author: Some(author),
+            device_sequence,
+            hlc: hlc_ms << 16,
+        };
+        Ok((message_id, event))
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reopen_self_heals_own_sibling_projections_without_touching_peer_or_spoofed_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root_dir = crate::tests::temp_root("reopen-self-heal-own-sibling-projections");
+        let index = AccountIndex::open(&root_dir)?;
+        let own_identity = ramflux_crypto::create_identity_root("human-8dev", [0x51; 32]);
+        let peer_identity = ramflux_crypto::create_identity_root("qa-bot-r4", [0x62; 32]);
+        let reader = ramflux_crypto::RootQualifiedDeviceRef::for_owned_account_device(
+            &own_identity,
+            "oppo-cph2701",
+        )?;
+        let peer_device = ramflux_crypto::RootQualifiedDeviceRef::for_owned_account_device(
+            &peer_identity,
+            "bot-host-1",
+        )?;
+        let own_anchor = reader.root_commitment().to_owned();
+        let peer_anchor = peer_device.root_commitment().to_owned();
+
+        index.create_account("acct", &own_anchor)?;
+        let key = AccountDbKey::derive("acct", b"warm-db-reconcile-secret");
+        let conversation_id = "dm-qa-bot-r4";
+        let (peer_msg_1, peer_event_1) =
+            test_event_identity(conversation_id, &peer_anchor, "bot-host-1", 1, 10)?;
+        let (peer_spoofed_msg, peer_spoofed_event) =
+            test_event_identity(conversation_id, &peer_anchor, "bot-host-1", 2, 20)?;
+        let (own_task_msg, own_task_event) =
+            test_event_identity(conversation_id, &own_anchor, "qa-desktop-5", 3, 30)?;
+
+        {
+            let db = AccountDb::open(&index, "acct", &key)?;
+            // 1. Peer message at t=10 (legitimate unread before read cursor).
+            db.import_direct_message_projection(DirectMessageWrite {
+                conversation_id,
+                message_id: &peer_msg_1,
+                sender_id: "principal-qa-bot-r4",
+                encrypted_body: b"",
+                metadata: &MessageMetadata::default(),
+                created_at: 10,
+            })?;
+            db.persist_message_actor_state(
+                &peer_msg_1,
+                &format!("routed/generated-identity/{peer_msg_1}"),
+                &peer_event_1,
+            )?;
+
+            // 2. Negative control: peer message at t=20 whose outer sender_id string matches
+            // own_anchor, while authenticated generated identity author belongs to peer_anchor.
+            db.import_direct_message_projection(DirectMessageWrite {
+                conversation_id,
+                message_id: &peer_spoofed_msg,
+                sender_id: &own_anchor,
+                encrypted_body: b"",
+                metadata: &MessageMetadata::default(),
+                created_at: 20,
+            })?;
+            db.persist_message_actor_state(
+                &peer_spoofed_msg,
+                &format!("routed/generated-identity/{peer_spoofed_msg}"),
+                &peer_spoofed_event,
+            )?;
+
+            // Mark conversation read through t=20 (all peer messages read).
+            db.mark_read(conversation_id, &reader, &peer_spoofed_msg)?;
+
+            // 3. Historical pre-fix sibling unsupported task frame at t=30: sender_id is
+            // principal_id (!= own_anchor), is_own was left at 0, generated identity has own_anchor.
+            db.import_direct_message_projection(DirectMessageWrite {
+                conversation_id,
+                message_id: &own_task_msg,
+                sender_id: "principal-human-8dev",
+                encrypted_body: b"",
+                metadata: &MessageMetadata::default(),
+                created_at: 30,
+            })?;
+            db.persist_message_actor_state(
+                &own_task_msg,
+                &format!("routed/generated-identity/{own_task_msg}"),
+                &own_task_event,
+            )?;
+
+            // 4. Historical pre-fix identity-less sibling unsupported raw copy at t=40:
+            // raw_inner_owner records verified_source_anchor = own_anchor, is_own was left at 0.
+            db.write_transaction(|| {
+                db.put_unsupported_raw_copy(RawInnerCopyWrite {
+                    owner_id: "msg-own-sibling-raw-only",
+                    verified_source_anchor: &own_anchor,
+                    copy_id: "copy-own-sibling-raw-only",
+                    kind: RawInnerCopyKind::OuterInner,
+                    bytes: b"\x08\x01",
+                    bounded_metadata: b"{}",
+                })?;
+                db.import_direct_message_projection(DirectMessageWrite {
+                    conversation_id,
+                    message_id: "msg-own-sibling-raw-only",
+                    sender_id: "principal-human-8dev",
+                    encrypted_body: b"",
+                    metadata: &MessageMetadata::default(),
+                    created_at: 40,
+                })
+            })?;
+
+            // 5. Negative control: identity-less peer unsupported raw copy at t=50.
+            db.write_transaction(|| {
+                db.put_unsupported_raw_copy(RawInnerCopyWrite {
+                    owner_id: "msg-peer-raw-only",
+                    verified_source_anchor: &peer_anchor,
+                    copy_id: "copy-peer-raw-only",
+                    kind: RawInnerCopyKind::OuterInner,
+                    bytes: b"\x08\x02",
+                    bounded_metadata: b"{}",
+                })?;
+                db.import_direct_message_projection(DirectMessageWrite {
+                    conversation_id,
+                    message_id: "msg-peer-raw-only",
+                    sender_id: "principal-qa-bot-r4",
+                    encrypted_body: b"",
+                    metadata: &MessageMetadata::default(),
+                    created_at: 50,
+                })
+            })?;
+
+            // Precondition before reopen: both unhealed own-sibling rows + the t=50 peer row
+            // appear unread after the t=20 cursor (total = 3).
+            assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 3);
+        }
+
+        // Reopen the encrypted AccountDb in a fresh handle: self-heal runs automatically.
+        let reopened = AccountDb::open(&index, "acct", &key)?;
+        assert!(
+            reopened.direct_message_by_id(&own_task_msg)?.ok_or("missing own task row")?.is_own,
+            "own sibling unsupported task row with generated identity must heal to is_own = true"
+        );
+        assert!(
+            reopened
+                .direct_message_by_id("msg-own-sibling-raw-only")?
+                .ok_or("missing own raw-only row")?
+                .is_own,
+            "own sibling identity-less unsupported row with raw_inner_owner must heal to is_own = true"
+        );
+        assert!(
+            !reopened.direct_message_by_id(&peer_msg_1)?.ok_or("missing peer-1 row")?.is_own,
+            "negative control: peer row must remain is_own = false"
+        );
+        assert!(
+            !reopened
+                .direct_message_by_id(&peer_spoofed_msg)?
+                .ok_or("missing spoofed peer row")?
+                .is_own,
+            "negative control: peer row with spoofed sender_id == own_anchor must remain is_own = false"
+        );
+        assert!(
+            !reopened
+                .direct_message_by_id("msg-peer-raw-only")?
+                .ok_or("missing peer raw-only row")?
+                .is_own,
+            "negative control: peer raw-only row must remain is_own = false"
+        );
+
+        // Only the genuine t=50 peer row remains unread; both t=30 and t=40 own-sibling rows
+        // no longer contribute to unread!
+        assert_eq!(reopened.client_conversation_totals(Some(&reader))?.unread, 1);
+        assert!(
+            matches!(
+                reopened.mark_generated_message_owned("msg-peer-raw-only", &reader),
+                Err(StorageError::AuthorizationRejected)
+            ),
+            "negative control: mark_generated_message_owned must reject peer raw_inner_owner"
+        );
+        assert!(
+            matches!(
+                reopened.mark_generated_message_owned("msg-own-sibling-raw-only", &peer_device),
+                Err(StorageError::AuthorizationRejected)
+            ),
+            "negative control: mark_generated_message_owned must reject foreign caller identity"
+        );
+
+        // Also verify live mark_generated_message_owned on a fresh identity-less own raw copy.
+        reopened.write_transaction(|| {
+            reopened.put_unsupported_raw_copy(RawInnerCopyWrite {
+                owner_id: "msg-live-own-raw",
+                verified_source_anchor: &own_anchor,
+                copy_id: "copy-live-own-raw",
+                kind: RawInnerCopyKind::OuterInner,
+                bytes: b"\x08\x03",
+                bounded_metadata: b"{}",
+            })?;
+            reopened.import_direct_message_projection(DirectMessageWrite {
+                conversation_id,
+                message_id: "msg-live-own-raw",
+                sender_id: "principal-human-8dev",
+                encrypted_body: b"",
+                metadata: &MessageMetadata::default(),
+                created_at: 60,
+            })?;
+            reopened.mark_generated_message_owned("msg-live-own-raw", &reader)
+        })?;
+        assert!(
+            reopened
+                .direct_message_by_id("msg-live-own-raw")?
+                .ok_or("missing live own raw row")?
+                .is_own
+        );
+        // Remove the t=50 peer raw-only row via local delete; now the read cursor remains at
+        // t=20 (`peer_spoofed_msg`), while `own_task_msg` (t=30), `msg-own-sibling-raw-only`
+        // (t=40), and `msg-live-own-raw` (t=60) are ALL after t=20 and ALL own-account -> unread=0!
+        reopened.delete_direct_message(
+            conversation_id,
+            "msg-peer-raw-only",
+            "local",
+            &ramflux_protocol::encode_base64url([0x99; 32]),
+        )?;
+        assert_eq!(
+            reopened.client_conversation_totals(Some(&reader))?.unread,
+            0,
+            "own sibling rows after read cursor must contribute 0 unread"
+        );
+        assert_eq!(
+            reopened.client_conversation_metadata(conversation_id, Some(&reader))?["unread_count"],
+            0
+        );
+        assert!(
+            !reopened.conversation_projection(conversation_id, Some(&reader))?.is_unread,
+            "conversation_projection.is_unread must also be false when only own-sibling rows follow read cursor"
+        );
         Ok(())
     }
 }

@@ -63,7 +63,7 @@ pub(super) fn held(
         return Ok(Some(order::status_rate_limited(row.not_before.saturating_sub(now))));
     };
     let joined = ramflux_protocol::decode_base64url(&group)
-        .is_ok_and(|group_id| mls.status(&group_id).is_ok());
+        .is_ok_and(|group_id| mls.has_group(&group_id).unwrap_or(false));
     if joined {
         db.remove_actor_state(&key(scope))?;
         return Ok(None);

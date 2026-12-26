@@ -39,7 +39,7 @@ use parked::{
     parked_for_peer, parked_rows, peer_of,
 };
 pub(crate) use tick::TickThrottle;
-use tick::tick_scopes;
+use tick::{tick_scopes, tick_scopes_needs_session};
 #[path = "conversation_security_recovery.rs"]
 mod recovery;
 use recovery::local_scope_lost;
@@ -690,6 +690,10 @@ pub(crate) fn mark_recovery_marker(root: &Path, account_id: &str) -> Result<(), 
     }
     std::fs::write(path, b"1")?;
     Ok(())
+}
+
+fn has_recovery_marker(root: &Path, account_id: &str) -> bool {
+    marker_path(root, account_id).is_some_and(|path| path.exists())
 }
 
 fn take_recovery_marker(root: &Path, account_id: &str) -> bool {

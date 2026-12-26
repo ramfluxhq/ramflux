@@ -10,10 +10,10 @@
 use super::{
     CommitOutcome, ConvStore, DEVICE_ADD_PREFIX, DeviceAdd, DeviceAdder, FetchOutcome,
     LocalBusAccountState, RamfluxClient, ReconcileOutcome, Scope, SdkError, UpdateContext,
-    clear_custody, custody_changed, doomed_old, drain_pin_sync, drain_welcomes_cooperative,
-    evict_forgotten, fan_welcome, fetch_packages, hex, json, lifecycle, local_scope_lost,
-    mark_daily, member_json, membership, note_error, now_u64, now_unix_timestamp, open_kv, order,
-    quiet, reestablish_known_scope, scope_of_row, scopes, store_event, store_fork,
+    WELCOME_OUTBOX, clear_custody, custody_changed, doomed_old, drain_pin_sync,
+    drain_welcomes_cooperative, evict_forgotten, fan_welcome, fetch_packages, hex, json, lifecycle,
+    local_scope_lost, mark_daily, member_json, membership, note_error, now_u64, now_unix_timestamp,
+    open_kv, order, quiet, reestablish_known_scope, scope_of_row, scopes, store_event, store_fork,
 };
 use crate::bus::connection_manager::CooperativeYield;
 
@@ -22,21 +22,75 @@ use std::collections::BTreeMap;
 const MIN_SCOPE_SWEEP_SECONDS: u64 = 15;
 const MAX_SCOPE_SWEEP_SECONDS: u64 = 60;
 const SCOPE_SWEEP_SECONDS_PER_SCOPE: u64 = 3;
+const TOP_UP_STEADY_SWEEP_SECONDS: u64 = 60;
+const SELF_GROUP_STEADY_SWEEP_SECONDS: u64 = 60;
 const DEVICE_ADD_BASE_BACKOFF_SECONDS: u64 = 5;
 const SELF_GROUP_PENDING_BACKOFF_SECONDS: u64 = 2;
 const DEVICE_ADD_MAX_BACKOFF_SECONDS: u64 = 60;
 const DEVICE_ADD_BACKOFF_CAP: usize = 256;
+
+type ScopeEpoch = (Vec<u8>, Option<u64>);
+type SelfGroupSettled = (Option<u64>, Vec<ScopeEpoch>, u64);
 
 /// In-memory pacing and rate-limit backoff for periodic MLS scope ticks and device-Add retries.
 #[derive(Default)]
 pub(crate) struct TickThrottle {
     status_not_before: u64,
     last_scope_sweep: u64,
+    top_up_sufficient_at: u64,
+    self_group_settled: Option<SelfGroupSettled>,
     device_add_backoff: BTreeMap<(String, Vec<u8>), (u32, u64)>,
     uninitialized_backoff: BTreeMap<Vec<u8>, u64>,
 }
 
 impl TickThrottle {
+    pub(crate) fn reset_session(&mut self) {
+        self.top_up_sufficient_at = 0;
+        self.self_group_settled = None;
+    }
+
+    pub(super) fn top_up_due(&self, now: u64) -> bool {
+        self.top_up_sufficient_at == 0
+            || now < self.top_up_sufficient_at
+            || now.saturating_sub(self.top_up_sufficient_at) >= TOP_UP_STEADY_SWEEP_SECONDS
+    }
+
+    pub(super) fn note_top_up_sufficient(&mut self, now: u64) {
+        self.top_up_sufficient_at = now;
+    }
+
+    pub(super) fn clear_top_up_sufficient(&mut self) {
+        self.top_up_sufficient_at = 0;
+    }
+
+    pub(super) fn self_group_settled_for(
+        &self,
+        own_epoch: Option<u64>,
+        targets: &[ScopeEpoch],
+        now: u64,
+    ) -> bool {
+        let Some((settled_epoch, settled_targets, settled_at)) = &self.self_group_settled else {
+            return false;
+        };
+        *settled_epoch == own_epoch
+            && settled_targets.as_slice() == targets
+            && now >= *settled_at
+            && now.saturating_sub(*settled_at) < SELF_GROUP_STEADY_SWEEP_SECONDS
+    }
+
+    pub(super) fn note_self_group_settled(
+        &mut self,
+        own_epoch: Option<u64>,
+        targets: Vec<ScopeEpoch>,
+        now: u64,
+    ) {
+        self.self_group_settled = Some((own_epoch, targets, now));
+    }
+
+    pub(super) fn clear_self_group_settled(&mut self) {
+        self.self_group_settled = None;
+    }
+
     fn status_allowed(&self, now: u64) -> bool {
         now >= self.status_not_before
     }
@@ -56,7 +110,7 @@ impl TickThrottle {
         now.saturating_sub(self.last_scope_sweep) >= interval
     }
 
-    fn note_scope_sweep(&mut self, now: u64) {
+    pub(super) fn note_scope_sweep(&mut self, now: u64) {
         self.last_scope_sweep = now;
     }
 
@@ -115,6 +169,47 @@ impl TickThrottle {
 
 fn waiting_on_yield(yield_signal: Option<CooperativeYield<'_>>) -> bool {
     yield_signal.is_some_and(CooperativeYield::requested)
+}
+
+pub(super) fn tick_scopes_needs_session(
+    account: &mut LocalBusAccountState,
+    daily: bool,
+) -> Result<bool, SdkError> {
+    let now = now_u64();
+    quiet::sweep(&account.client, now)?;
+    if daily || custody_changed(&account.client)? {
+        return Ok(true);
+    }
+    let db = account.client.account_db()?;
+    if !db.actor_state_key_page(WELCOME_OUTBOX, 1)?.is_empty()
+        || !db.actor_state_keys(DEVICE_ADD_PREFIX)?.is_empty()
+    {
+        return Ok(true);
+    }
+    if !account.mls_tick.status_allowed(now) {
+        return Ok(false);
+    }
+    let rows = scopes(&account.client)?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    if account.mls_tick.scope_sweep_due(now, rows.len()) {
+        return Ok(true);
+    }
+    let kv = open_kv(&account.client)?;
+    let store = ConvStore::new(&kv);
+    for row in &rows {
+        let Some(scope) = scope_of_row(&account.client, row) else { continue };
+        if local_scope_lost(&account.client, &scope)? {
+            return Ok(true);
+        }
+        if account.mls_tick.uninitialized_due(&scope.conversation_id, now)
+            && store.get(&scope.conversation_id)?.is_none()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) async fn tick_scopes(
@@ -400,39 +495,56 @@ fn self_group_sole_member(client: &RamfluxClient, scope: &Scope) -> bool {
     runtime.mls().status(&state.group_id).is_ok_and(|status| status.members.len() <= 1)
 }
 
+fn collect_due_device_adds(
+    client: &crate::RamfluxClient,
+    add_keys: Vec<String>,
+    scope_rows: &[super::ScopeRow],
+    now: u64,
+    sole_self_group: &mut Option<bool>,
+) -> Result<Vec<(String, DeviceAdd)>, SdkError> {
+    let db = client.account_db()?;
+    let mut due = Vec::new();
+    for key in add_keys {
+        if let Some(row) = db.load_actor_state::<DeviceAdd>(&key)? {
+            let role = add_role(&row)?;
+            // The own-device group is the one scope where a sibling does not wait out the long
+            // backup delay: a member of it adds a missing own device on the approver's schedule.
+            let is_due = if lifecycle::add_due(role, row.missing_since, now, row.jitter) {
+                true
+            } else if role == DeviceAdder::OwnSibling {
+                let sole = *sole_self_group.get_or_insert_with(|| {
+                    scope_rows.iter().any(|scope_row| {
+                        scope_of_row(client, scope_row)
+                            .is_some_and(|scope| self_group_sole_member(client, &scope))
+                    })
+                });
+                lifecycle::add_due(self_group_adder(role, sole), row.missing_since, now, row.jitter)
+            } else {
+                false
+            };
+            if is_due {
+                due.push((key, row));
+            }
+        }
+    }
+    Ok(due)
+}
+
 async fn drain_device_adds(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
+    let add_keys = account.client.account_db()?.actor_state_keys(DEVICE_ADD_PREFIX)?;
+    if add_keys.is_empty() {
+        return Ok(());
+    }
     let now = now_u64();
     let mut scope_rows = scopes(&account.client)?;
     scope_rows.sort_by_key(|row| !lifecycle::add_eagerly(row.last_used, now));
-    let sole_self_group = scope_rows.iter().any(|row| {
-        scope_of_row(&account.client, row)
-            .is_some_and(|scope| self_group_sole_member(&account.client, &scope))
-    });
-    let db = account.client.account_db()?;
-    let mut due = Vec::new();
-    for key in db.actor_state_keys(DEVICE_ADD_PREFIX)? {
-        if let Some(row) = db.load_actor_state::<DeviceAdd>(&key)? {
-            let role = add_role(&row)?;
-            // The own-device group is the one scope where a sibling does not wait out the long
-            // backup delay: a member of it adds a missing own device on the approver's schedule.
-            // Otherwise a device that created the group before its siblings connected, or that
-            // joined it after approving a sibling, leaves that sibling out for the whole delay.
-            if lifecycle::add_due(role, row.missing_since, now, row.jitter)
-                || lifecycle::add_due(
-                    self_group_adder(role, sole_self_group),
-                    row.missing_since,
-                    now,
-                    row.jitter,
-                )
-            {
-                due.push((key, row));
-            }
-        }
-    }
+    let mut sole_self_group: Option<bool> = None;
+    let due =
+        collect_due_device_adds(&account.client, add_keys, &scope_rows, now, &mut sole_self_group)?;
     for (key, add) in due {
         if waiting_on_yield(yield_signal) {
             break;

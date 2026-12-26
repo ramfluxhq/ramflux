@@ -254,3 +254,251 @@ async fn read_model_splits_the_hlc_so_the_whole_view_stays_inside_the_ingress_gu
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::too_many_lines)]
+async fn sibling_unsupported_projection_marks_is_own_and_keeps_unread_at_zero_while_peer_counts_unread()
+-> Result<(), SdkError> {
+    let a = Box::pin(Fixture::native("alice", 227)).await?;
+    let mut b = Box::pin(Fixture::native("bob", 229)).await?;
+    let b_sibling = {
+        let Some(native) = b.native.as_mut() else {
+            return Err(invalid("primary native fixture missing"));
+        };
+        std::mem::swap(&mut b.client, &mut native.client);
+        let enrolled = Box::pin(native.enroll_sibling("bob_desktop", "bob_desktop_5")).await;
+        std::mem::swap(&mut b.client, &mut native.client);
+        let mut sibling_native =
+            enrolled.map_err(|error| invalid(&format!("enroll_sibling failed: {error}")))?;
+        let sibling_client = std::mem::take(&mut sibling_native.client);
+        Fixture {
+            root: sibling_native.root.0.clone(),
+            client: sibling_client,
+            id: "bob_desktop_5".to_owned(),
+            native: Some(Box::new(sibling_native)),
+        }
+    };
+
+    let a_manifest = a.manifest()?;
+    let b_manifest = b.manifest()?;
+    for local in [&b, &b_sibling] {
+        local.client.persist_observed_identity_directory_now(&b_manifest)?;
+        local.client.persist_observed_identity_directory_now(&a_manifest)?;
+        local.client.establish_friend_link(
+            "link",
+            &local.client.own_account_anchor()?,
+            &a.client.own_account_anchor()?,
+        )?;
+        let decoded = g::NativeDeviceManifest::decode(
+            local.client.encode_generated_task_manifest(&a_manifest)?.as_slice(),
+        )
+        .map_err(|_| invalid("native peer manifest"))?;
+        let link = local.client.account_db()?.friend_link("link")?;
+        local.client.receive_generated_own_contact(&g::OwnContactSync {
+            manifest: Some(decoded),
+            link: Some(g::FriendLinkRecord {
+                link_id: link.link_id,
+                requester_id: link.requester_id,
+                target_id: link.target_id,
+                state: link.state,
+                remove_scope: link.remove_scope,
+                blocked: link.blocked,
+                capability_revoked_at: link.capability_revoked_at,
+            }),
+            ..Default::default()
+        })?;
+    }
+    a.client.persist_observed_identity_directory_now(&b_manifest)?;
+    a.client.establish_friend_link(
+        "link",
+        &a.client.own_account_anchor()?,
+        &b.client.own_account_anchor()?,
+    )?;
+    let decoded_b = g::NativeDeviceManifest::decode(
+        a.client.encode_generated_task_manifest(&b_manifest)?.as_slice(),
+    )
+    .map_err(|_| invalid("native bob manifest"))?;
+    let link_a = a.client.account_db()?.friend_link("link")?;
+    a.client.receive_generated_own_contact(&g::OwnContactSync {
+        manifest: Some(decoded_b),
+        link: Some(g::FriendLinkRecord {
+            link_id: link_a.link_id,
+            requester_id: link_a.requester_id,
+            target_id: link_a.target_id,
+            state: link_a.state,
+            remove_scope: link_a.remove_scope,
+            blocked: link_a.blocked,
+            capability_revoked_at: link_a.capability_revoked_at,
+        }),
+        ..Default::default()
+    })?;
+
+    crate::client::native_test_support::mls::ensure_dm_cohort(
+        &b.client,
+        &[&b_sibling.client, &a.client],
+    )?;
+
+    let dm = g::dm_scope::derive(&a.client.own_account_anchor()?, &b.client.own_account_anchor()?)
+        .map_err(|_| invalid("derive canonical dm scope"))?;
+    let b_reader = b.client.owned_device_identity()?;
+
+    // 1. Negative control: peer unsupported generated frame increments unread to 1 and is_own=false.
+    let peer_author = {
+        let src = a.client.owned_device_identity()?;
+        g::QualifiedDevice {
+            account_anchor: src.root_commitment().into(),
+            device_id: src.device_id().into(),
+            device_epoch: 1,
+        }
+    };
+    let peer_identity = g::EventIdentity {
+        id: g::identity::derive(&peer_author, &dm, 11)
+            .map_err(|_| invalid("derive peer identity"))?
+            .to_vec(),
+        conversation_id: dm.clone(),
+        author: Some(peer_author),
+        device_sequence: 11,
+        hlc: 100 << 16,
+    };
+    let peer_msg_id = ramflux_protocol::encode_base64url(&peer_identity.id);
+    let peer_unknown = g::Inner {
+        layer: g::registry::PROFILE_FLOOR,
+        kind: 900,
+        identity: Some(peer_identity),
+        body: vec![0xff, 0x00, 0x80],
+    }
+    .encode_to_vec();
+    let mut peer_outbound = message(&peer_msg_id, &dm);
+    peer_outbound.source_principal_id = a.config()?.principal_id;
+    peer_outbound.sender_id = a.id.clone();
+    peer_outbound.created_at = 1_000;
+    let peer_entry = seal(&a, &b, peer_outbound, &peer_unknown)?;
+    apply(&mut b, &peer_entry).await?;
+
+    let peer_row = b
+        .client
+        .account_db()?
+        .direct_message_by_id(&peer_msg_id)?
+        .ok_or_else(|| invalid("peer unsupported row missing"))?;
+    assert!(!peer_row.is_own, "negative control: peer unsupported frame must stay is_own = false");
+    assert_eq!(b.client.account_db()?.client_conversation_totals(Some(&b_reader))?.unread, 1);
+
+    // Mark conversation read through peer_msg_id -> unread becomes 0.
+    b.client.account_db()?.mark_read(&dm, &b_reader, &peer_msg_id)?;
+    assert_eq!(b.client.account_db()?.client_conversation_totals(Some(&b_reader))?.unread, 0);
+
+    // 2. Positive control A: own-account sibling device sends a future-layer unsupported Task
+    // frame (`kind = 10`, `Route::control()` over self-group, matching task_transport) in the
+    // same DM after the read cursor -> must mark `is_own = true` and keep `unread = 0`!
+    let sibling_author = {
+        let src = b_sibling.client.owned_device_identity()?;
+        g::QualifiedDevice {
+            account_anchor: src.root_commitment().into(),
+            device_id: src.device_id().into(),
+            device_epoch: 1,
+        }
+    };
+    let sibling_task_identity = g::EventIdentity {
+        id: g::identity::derive(&sibling_author, &dm, 12)
+            .map_err(|_| invalid("derive sibling task identity"))?
+            .to_vec(),
+        conversation_id: dm.clone(),
+        author: Some(sibling_author.clone()),
+        device_sequence: 12,
+        hlc: 200 << 16,
+    };
+    let sibling_task_msg_id = ramflux_protocol::encode_base64url(&sibling_task_identity.id);
+    let sibling_task_unknown = g::Inner {
+        layer: g::registry::COMPILED_LAYER + 1,
+        kind: 10,
+        identity: Some(sibling_task_identity),
+        body: g::Task { payload: Some(g::task::Payload::Control(g::TaskControl::default())) }
+            .encode_to_vec(),
+    }
+    .encode_to_vec();
+    let mut sibling_task_outbound = message(&sibling_task_msg_id, &dm);
+    sibling_task_outbound.source_principal_id = b_sibling.config()?.principal_id;
+    sibling_task_outbound.sender_id = b_sibling.id.clone();
+    sibling_task_outbound.recipient_device_id = Some(b.id.clone());
+    sibling_task_outbound.created_at = 2_000;
+    let sibling_task_entry =
+        seal_as(&b_sibling, &b, sibling_task_outbound, &sibling_task_unknown, Route::control())?;
+    apply(&mut b, &sibling_task_entry).await?;
+
+    // 3. Positive control B: own-account sibling device sends a future-layer unsupported
+    // TaskApproval frame (`kind = 10`, `Route::control()` over self-group) -> must ALSO mark
+    // `is_own = true` and keep `unread = 0`!
+    let sibling_kind_identity = g::EventIdentity {
+        id: g::identity::derive(&sibling_author, &dm, 13)
+            .map_err(|_| invalid("derive sibling approval identity"))?
+            .to_vec(),
+        conversation_id: dm.clone(),
+        author: Some(sibling_author),
+        device_sequence: 13,
+        hlc: 300 << 16,
+    };
+    let sibling_msg_id = ramflux_protocol::encode_base64url(&sibling_kind_identity.id);
+    let sibling_unknown = g::Inner {
+        layer: g::registry::COMPILED_LAYER + 1,
+        kind: 10,
+        identity: Some(sibling_kind_identity),
+        body: g::Task {
+            payload: Some(g::task::Payload::Approval(g::TaskApprovalPacket::default())),
+        }
+        .encode_to_vec(),
+    }
+    .encode_to_vec();
+    let mut sibling_outbound = message(&sibling_msg_id, &dm);
+    sibling_outbound.source_principal_id = b_sibling.config()?.principal_id;
+    sibling_outbound.sender_id = b_sibling.id.clone();
+    sibling_outbound.recipient_device_id = Some(b.id.clone());
+    sibling_outbound.created_at = 3_000;
+    let sibling_entry =
+        seal_as(&b_sibling, &b, sibling_outbound, &sibling_unknown, Route::control())?;
+    apply(&mut b, &sibling_entry).await?;
+
+    let sibling_task_row = b
+        .client
+        .account_db()?
+        .direct_message_by_id(&sibling_task_msg_id)?
+        .ok_or_else(|| invalid("sibling task unsupported row missing"))?;
+    assert!(
+        sibling_task_row.is_own,
+        "own-account sibling unsupported Task frame must be marked is_own = true"
+    );
+
+    let sibling_row = b
+        .client
+        .account_db()?
+        .direct_message_by_id(&sibling_msg_id)?
+        .ok_or_else(|| invalid("sibling unsupported row missing"))?;
+    assert!(
+        sibling_row.is_own,
+        "own-account sibling unsupported frame must be marked is_own = true"
+    );
+    let page = b.client.generated_message_view_page(&dm, None, 100)?;
+    let sibling_view = page
+        .messages
+        .iter()
+        .find(|item| item.id == sibling_msg_id)
+        .ok_or_else(|| invalid("sibling unsupported view missing"))?;
+    assert!(sibling_view.is_own, "read-model view of sibling unsupported frame must be is_own");
+    assert_eq!(
+        b.client.account_db()?.client_conversation_totals(Some(&b_reader))?.unread,
+        0,
+        "sibling unsupported frame after read cursor must not increment unread total"
+    );
+    assert_eq!(
+        b.client.account_db()?.client_conversation_metadata(&dm, Some(&b_reader))?["unread_count"],
+        0,
+        "conversation metadata unread_count must remain 0 after sibling unsupported frame"
+    );
+    assert_eq!(
+        b.client
+            .account_db()?
+            .conversation_read_position(&dm, Some(&b_reader))?
+            .first_unread_message_id,
+        None
+    );
+    Ok(())
+}

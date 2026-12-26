@@ -72,7 +72,7 @@ pub(super) fn seal(
 ) -> Result<GatewayInboxEntry, SdkError> {
     seal_as(a, b, message, body, Route::direct())
 }
-fn seal_as(
+pub(super) fn seal_as(
     a: &Fixture,
     b: &Fixture,
     mut message: GatewayDirectMessage,

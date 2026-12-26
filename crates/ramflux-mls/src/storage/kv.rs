@@ -109,7 +109,16 @@ pub trait MlsKv {
     /// Backend failure.
     fn get(&self, label: &str, key: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, MlsKvError>;
 
-    /// Row statistics of `mls_kv` (the whole account, all labels).
+    /// Check whether one row exists without loading its payload when the backend supports an
+    /// indexed key-only probe.
+    ///
+    /// # Errors
+    /// Backend failure.
+    fn exists(&self, label: &str, key: &[u8]) -> Result<bool, MlsKvError> {
+        Ok(self.get(label, key)?.is_some())
+    }
+
+    /// Row statistics of `mls_kv` (the whole account, all labels; debug diagnostics only).
     ///
     /// # Errors
     /// Backend failure.
@@ -255,6 +264,19 @@ impl<'k, K: MlsKv> RowStore<'k, K> {
             RowState::Value(value) => Ok(Some(value)),
             RowState::Deleted => Ok(None),
             RowState::Untouched => self.kv.get(label, key),
+        }
+    }
+
+    /// Check whether a row exists (overlay first) without loading the stored payload from the
+    /// backend when untouched.
+    ///
+    /// # Errors
+    /// Backend failure or poisoned overlay.
+    pub fn exists(&self, label: &str, key: &[u8]) -> Result<bool, MlsKvError> {
+        match self.overlay()?.lookup(label, key) {
+            RowState::Value(_) => Ok(true),
+            RowState::Deleted => Ok(false),
+            RowState::Untouched => self.kv.exists(label, key),
         }
     }
 

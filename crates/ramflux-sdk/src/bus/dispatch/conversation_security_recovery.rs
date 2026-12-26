@@ -11,17 +11,21 @@ use super::{
 use crate::bus::connection_manager::CooperativeYield;
 
 pub(super) fn local_scope_lost(client: &RamfluxClient, scope: &Scope) -> Result<bool, SdkError> {
-    let runtime = crate::mls::MlsRuntime::open_for(client, &[])?;
-    let store = ConvStore::new(runtime.mls().kv());
+    let kv = open_kv(client)?;
+    let store = ConvStore::new(&kv);
     let Some(state) = store.get(&scope.conversation_id)? else { return Ok(false) };
     if state.removed {
         return Ok(false);
     }
-    match runtime.mls().status(&state.group_id) {
-        Ok(_) => Ok(false),
-        Err(ramflux_mls::MlsError::NotFound(_)) => Ok(true),
-        Err(error) => Err(error.into()),
-    }
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    Ok(!runtime.mls().has_group(&state.group_id)?)
+}
+
+pub(super) fn has_marked_recovery(account: &LocalBusAccountState) -> Result<bool, SdkError> {
+    let root = account.client.account_index()?.root();
+    let id = &account.client.account_db()?.local_account_id;
+    Ok(super::has_recovery_marker(root, id))
 }
 
 /// Re-establish only an existing, locally admitted scope; new devices wait for their Welcome.

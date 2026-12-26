@@ -53,7 +53,8 @@ impl AccountDb {
         self.insert_direct_message_projection(message)
     }
 
-    /// Mark a verified generated author from this account as the owner of its projection.
+    /// Mark a verified generated or retained-unsupported author from this account as the owner of
+    /// its projection.
     /// # Errors
     /// Refuses a missing/deleted projection, a foreign account or mismatched generated author.
     pub fn mark_generated_message_owned(
@@ -65,10 +66,18 @@ impl AccountDb {
             "UPDATE direct_message_projection SET is_own=1
              WHERE message_id=?1 AND deleted=0
                AND EXISTS(SELECT 1 FROM runtime_account_identity WHERE singleton=1 AND principal_commitment=?2)
-               AND EXISTS(SELECT 1 FROM runtime_actor_state
+               AND (
+                   EXISTS(SELECT 1 FROM runtime_actor_state
                           WHERE state_kind='routed/generated-identity/'||?1
                             AND json_valid(CAST(state_json AS TEXT))
-                            AND json_extract(CAST(state_json AS TEXT),'$.author.accountAnchor')=?2)",
+                            AND json_extract(CAST(state_json AS TEXT),'$.author.accountAnchor')=?2)
+                   OR (
+                       NOT EXISTS(SELECT 1 FROM runtime_actor_state
+                                  WHERE state_kind='routed/generated-identity/'||?1)
+                       AND EXISTS(SELECT 1 FROM raw_inner_owner
+                                  WHERE owner_id=?1 AND source_anchor=?2)
+                   )
+               )",
             params![message_id, owner.root_commitment()],
         )?;
         if changed != 1 {

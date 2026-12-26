@@ -256,6 +256,10 @@ impl RamfluxClient {
             created_at: summary.created_at,
         })?;
         db.persist_actor_state(&format!("routed/generated-identity/{id}"), identity)?;
+        if sender.account_anchor == self.own_account_anchor()? {
+            let owner = self.owned_device_identity()?;
+            self.mark_projection_owned_by_own_author(&id, &owner)?;
+        }
         db.replace_call_summary_body(&identity.conversation_id, &id, &item.exact_inner)?;
         crate::client::call::history::persist_summary_identity(self, &summary.call_id, identity)?;
         let row = self.direct_message_by_id(&id)?.ok_or(EvidenceError::OriginCommitmentMismatch)?;

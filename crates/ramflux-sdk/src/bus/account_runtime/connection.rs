@@ -248,6 +248,7 @@ impl AccountRuntime {
         if let Some(account) = self.state.accounts.get_mut(&self.id) {
             account.connection = None;
             account.sent_read_receipts.clear();
+            account.mls_tick.reset_session();
         }
     }
 
