@@ -1242,14 +1242,6 @@ pub(super) fn load_human_data_account(
     Ok((account.record().body.principal_kind == ramflux_protocol::PrincipalKind::Human)
         .then_some(account))
 }
-pub(crate) fn load_account_with_cache(
-    root: &Path,
-    id: &str,
-    now: u64,
-    cache: &mut PublicAuthorityCache,
-) -> Result<BornAccount, SdkError> {
-    Ok(load_account_with_cache_and_hash(root, id, now, cache)?.0)
-}
 pub(crate) fn load_account_with_cache_and_hash(
     root: &Path,
     id: &str,

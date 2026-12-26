@@ -180,25 +180,26 @@ impl Supervisor {
                 caches.clear();
             }
             let cache = caches.entry(id.to_owned()).or_default();
-            let account = match crate::custody::load_account_with_cache(root, id, now, cache) {
-                Ok(account) => account,
-                Err(SdkError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(None);
-                }
-                Err(error) => {
-                    // Preserve exact pre-check refusal codes when an agent has no custodian or
-                    // is fenced before its full authority verifies.
-                    let Some(owner) = crate::custody::stored_custodian_id(root, id)? else {
-                        return Ok(None);
-                    };
-                    if !self.host_account_open(&owner)? {
+            let account =
+                match crate::custody::load_account_with_cache_and_hash(root, id, now, cache) {
+                    Ok((account, _)) => account,
+                    Err(SdkError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                         return Ok(None);
                     }
-                    self.refuse_unusable_agent(id)?;
-                    require_agent_operable(root, id)?;
-                    return Err(error);
-                }
-            };
+                    Err(error) => {
+                        // Preserve exact pre-check refusal codes when an agent has no custodian or
+                        // is fenced before its full authority verifies.
+                        let Some(owner) = crate::custody::stored_custodian_id(root, id)? else {
+                            return Ok(None);
+                        };
+                        if !self.host_account_open(&owner)? {
+                            return Ok(None);
+                        }
+                        self.refuse_unusable_agent(id)?;
+                        require_agent_operable(root, id)?;
+                        return Err(error);
+                    }
+                };
             let Some(owner) = account.custodian_account_id().map(str::to_owned) else {
                 return Ok(None);
             };
