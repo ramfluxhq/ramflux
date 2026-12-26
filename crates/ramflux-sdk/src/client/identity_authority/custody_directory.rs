@@ -494,7 +494,7 @@ impl RamfluxClient {
                 if has_custodian && !allow_external {
                     return Err(invalid("human custodian cannot be externally chained"));
                 }
-                pins.require_current(&record)?;
+                pins.require_current_with_object_hash(&record, &object_hash)?;
                 #[cfg(test)]
                 self.verified_authority_cache.borrow_mut().note_l1_hit();
                 return Ok(Some((record, object_hash)));
@@ -536,7 +536,7 @@ impl RamfluxClient {
         if !custodian_matches {
             return Ok(None);
         }
-        pins.require_current(&record)?;
+        pins.require_current_with_object_hash(&record, &object_hash)?;
         let mut cache = self.verified_authority_cache.borrow_mut();
         cache.refresh_writer_stamp(anchor, writer_stamp);
         #[cfg(test)]
@@ -607,14 +607,14 @@ impl RamfluxClient {
             publication.compacted_ids.as_deref(),
             human.as_ref().map(|(record, _)| record),
         )?;
-        state.pins.require_current(&verified)?;
+        let record_object_hash = ramflux_protocol::custody::object_hash(verified.envelope())?;
+        state.pins.require_current_with_object_hash(&verified, &record_object_hash)?;
         let valid_until = match human.as_ref() {
             Some((human_record, _)) => human_record
                 .authorization_deadline(&master.primary_device_ref, "register", now)?
                 .min(ramflux_protocol::MAX_SAFE_JSON_INTEGER),
             None => ramflux_protocol::MAX_SAFE_JSON_INTEGER,
         };
-        let record_object_hash = ramflux_protocol::custody::object_hash(verified.envelope())?;
         let custodian = human
             .map(|(_, human_hash)| (master.primary_device_ref.account_anchor.clone(), human_hash));
         self.verified_authority_cache.borrow_mut().remember(
@@ -775,13 +775,15 @@ impl RamfluxClient {
         now: u64,
         allow_newer_own_floor: bool,
     ) -> Result<bool, SdkError> {
-        let Some(cached) = self.current_custody_authority(identity.root_commitment(), now)? else {
+        let Some((cached, cached_hash)) =
+            self.current_custody_authority_with_hash(identity.root_commitment(), now)?
+        else {
             return Ok(false);
         };
         let (verified, preloaded_row) =
             self.resolve_custody_device_floor(identity, &cached, now, allow_newer_own_floor)?;
         // Freshness tracks the fetched directory head while any newer local floor stands in.
-        self.require_fresh_custody_head(purpose, identity.root_commitment(), cached.envelope())?;
+        self.require_fresh_custody_head_hash(purpose, identity.root_commitment(), &cached_hash)?;
         let db = self.account_db()?;
         let writer_stamp = db.exclusive_writer_stamp();
         if preloaded_row.is_none()

@@ -331,6 +331,8 @@ fn media_ref(
         height: input.row.metadata.height,
         duration_ms: input.row.metadata.duration_ms,
         animated: input.row.metadata.animated,
+        voice_note: input.row.metadata.voice_note,
+        waveform: input.row.metadata.waveform.clone(),
         inline_thumbnail: input.row.thumbnail.as_ref().map(super::thumbnail::to_canonical),
         object_id: ramflux_protocol::encode_base64url(
             input.row.object_id.ok_or(Refusal::new(CODE_SEAL_FAILED))?,

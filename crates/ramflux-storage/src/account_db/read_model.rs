@@ -131,23 +131,11 @@ impl AccountDb {
             params![id],
             |row| row.get(0),
         )?;
-        let unread_sql = format!(
-            "SELECT count(*)
-               FROM direct_message_projection m
-              WHERE m.conversation_id=?1 AND m.deleted=0 AND m.is_own=0
-                AND {addressable}
-                AND m.created_at>?3
-                AND NOT EXISTS (
-                    SELECT 1 FROM conversation_read_state r
-                    JOIN direct_message_projection last ON last.message_id=r.read_through_message_id
-                   WHERE r.conversation_id=?1 AND r.reader_id=?2
-                     AND (m.created_at<last.created_at OR (m.created_at=last.created_at AND m.message_id<=last.message_id))
-                )"
-        );
-        let unread: u64 = self.connection.query_row(
-            &unread_sql,
-            params![id, reader, state.cleared_at.unwrap_or(i64::MIN)],
-            |row| row.get(0),
+        let (unread, _) = crate::conversation_helpers::unread_messages_after_read(
+            &self.connection,
+            id,
+            reader,
+            state.cleared_at.unwrap_or(i64::MIN),
         )?;
         let (muted, mute_until) = self.conversation_mute_fields(state.mute_until);
         let disappearing = self.disappearing_policy(id)?.map(|policy| {

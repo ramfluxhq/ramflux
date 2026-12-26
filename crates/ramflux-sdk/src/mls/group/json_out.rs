@@ -18,7 +18,7 @@ use super::join;
 use super::members;
 use super::post::{self, Outbound};
 use super::routes;
-use super::store::{GroupFileRef, GroupRow, HistoryRow, RosterEntry, Store};
+use super::store::{GroupRow, HistoryRow, RosterEntry, Store};
 use super::{GroupEngine, Parts, SendState};
 use crate::SdkError;
 use crate::gateway::GatewaySessionConfig;
@@ -559,16 +559,32 @@ impl GroupEngine<'_> {
         super::media::install(&staged, expected, bundle)?;
         staged.commit_projection()?;
         let group = super::commit::load_group(&store, &expected.group_id)?;
-        let roster = store.roster(&expected.group_id)?;
         if let Some(row) = store
             .history(&expected.group_id)?
             .iter()
             .find(|row| row.post_id == b64(&expected.post_id))
         {
-            let value = history_value(self, &roster, row, display::our_p(&group.owner_seed));
+            let value = self.history_row_value(&group, row)?;
             self.push_events(vec![events::post_event(&expected.group_id, value)]);
         }
         Ok(())
+    }
+
+    pub(crate) fn history_row_value(
+        &self,
+        group: &GroupRow,
+        row: &HistoryRow,
+    ) -> Result<Value, SdkError> {
+        let store = self.store_handle()?;
+        let roster = store.roster(&group.group_id)?;
+        history_value(
+            self,
+            &store,
+            &group.group_id,
+            &roster,
+            row,
+            display::our_p(&group.owner_seed),
+        )
     }
 
     pub(crate) fn media_handle_gate(
@@ -718,7 +734,7 @@ impl GroupEngine<'_> {
             .iter()
             .map(|row| match row {
                 members::TimelineRow::Post(row) => {
-                    let mut value = history_value(self, &roster, row, mine);
+                    let mut value = history_value(self, &store, group_id, &roster, row, mine)?;
                     if row.kind == "card" {
                         let projected = super::card_surface::project_group_card_row(
                             self.client,
@@ -849,7 +865,9 @@ impl GroupEngine<'_> {
     }
 
     pub(crate) fn fence_media_post(&self, group: &[u8; 32], post: &str) -> Result<(), SdkError> {
-        super::media::fence_post(&self.store_handle()?, group, &super::host::b64_fixed(post)?)
+        let post_bytes = super::host::b64_fixed(post)?;
+        super::media::fence_post(&self.store_handle()?, group, &post_bytes)?;
+        crate::client::voice_played::clear_group_post_deferred(self.client, group, &post_bytes)
     }
 
     pub(crate) async fn leave(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
@@ -1412,14 +1430,22 @@ fn own_post(row: &HistoryRow, mine_anchor: &str) -> bool {
 
 fn history_value(
     engine: &GroupEngine<'_>,
+    store: &Store,
+    group_id: &[u8; 32],
     roster: &[RosterEntry],
     row: &HistoryRow,
     mine: [u8; 32],
-) -> Value {
+) -> Result<Value, SdkError> {
     let mine_anchor = own_anchor(roster, mine);
     let is_me = own_post(row, mine_anchor);
     let author = author_value(engine, roster, &row.author_p, is_me, mine);
-    json!({
+    let voice_played = row
+        .attachments
+        .iter()
+        .any(|item| item.voice_note == Some(true))
+        .then(|| crate::client::voice_played::is_group_post_played(store, group_id, &row.post_id))
+        .transpose()?;
+    Ok(json!({
         "log_seq": row.log_seq,
         "appended_at": row.appended_at,
         "kind": row.kind,
@@ -1428,13 +1454,17 @@ fn history_value(
         "body": row.body,
         "mentions": row.mentions,
         "reply_to": row.reply_to,
-        "attachments": row.attachments.iter().map(attachment_value).collect::<Vec<_>>(),
+        "attachments": row
+            .attachments
+            .iter()
+            .map(|item| crate::client::voice_played::group_attachment_value(item, voice_played))
+            .collect::<Vec<_>>(),
         "state": history_state(&row.state),
         "send": row.send.as_ref().map(send_value),
         "revision": row.revision,
         "edited_at": row.edited_at,
         "reactions": super::mutation::reaction_summary(row, mine_anchor),
-    })
+    }))
 }
 
 /// A queued row exposes only the documented queue reasons, whatever raw reason was stored.
@@ -1453,17 +1483,6 @@ fn history_state(state: &str) -> &str {
         "sent" => "visible",
         other => other,
     }
-}
-
-fn attachment_value(item: &GroupFileRef) -> Value {
-    json!({
-        "attachment_id": item.attachment_id,
-        "name": item.name,
-        "mime": item.mime,
-        "size": item.size,
-        "thumb": item.thumb,
-        "state": if item.state == "expired" { "expired" } else { "available" },
-    })
 }
 
 fn author_value(
@@ -1498,20 +1517,15 @@ fn last_post(
     roster: &[RosterEntry],
 ) -> Result<Option<Value>, SdkError> {
     let mut rows = engine.store_handle()?.visible_history(&group.group_id)?;
-    rows.retain(|row| row.kind == "text" && row.log_seq.is_some());
+    rows.retain(|row| (row.kind == "text" || row.kind == "attachment") && row.log_seq.is_some());
     rows.sort_by_key(|left| std::cmp::Reverse(left.log_seq));
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let snippet: String = row.body.chars().take(100).collect();
     let mine = display::our_p(&group.owner_seed);
-    Ok(Some(json!({
-        "log_seq": row.log_seq,
-        "kind": "text",
-        "author": author_value(engine, roster, &row.author_p, own_post(row, own_anchor(roster, mine)), mine),
-        "snippet": snippet,
-        "appended_at": row.appended_at,
-    })))
+    let author =
+        author_value(engine, roster, &row.author_p, own_post(row, own_anchor(roster, mine)), mine);
+    Ok(Some(crate::client::voice_played::group_last_post_value(row, &author)))
 }
 
 pub(super) fn unread_counts(

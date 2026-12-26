@@ -411,16 +411,27 @@ fn apply_verified(
     }
     let manifest = outcome?;
     crate::client::identity_authority::verify_manifest_authority(&manifest, root)?;
-    account.client.persist_fetched_identity_directory_at(&manifest, fetched_after)?;
+    let persisted_hash =
+        account.client.persist_fetched_identity_directory_at_with_hash(&manifest, fetched_after)?;
     let ready = if let Some(native) = &manifest.custody {
-        account
-            .client
-            .require_fresh_custody_head(
-                crate::client::identity_authority::HeadUse::NewAuthorization,
-                root,
-                &native.publication.record,
-            )
-            .is_ok()
+        match persisted_hash.as_deref() {
+            Some(hash) => account
+                .client
+                .require_fresh_custody_head_hash(
+                    crate::client::identity_authority::HeadUse::NewAuthorization,
+                    root,
+                    hash,
+                )
+                .is_ok(),
+            None => account
+                .client
+                .require_fresh_custody_head(
+                    crate::client::identity_authority::HeadUse::NewAuthorization,
+                    root,
+                    &native.publication.record,
+                )
+                .is_ok(),
+        }
     } else {
         // Verified legacy authority has no native observation clock to satisfy.
         true

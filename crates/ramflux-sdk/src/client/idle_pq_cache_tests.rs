@@ -396,3 +396,121 @@ async fn eight_device_steady_state_self_sync_and_contact_backfill_execute_zero_w
     })
     .await?
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::too_many_lines)]
+async fn eight_device_cached_pins_and_steady_manifest_refresh_execute_zero_writes_and_detect_mutations()
+-> TestResult {
+    watchdog::within(async {
+        let (primary, _siblings) = multi_device_fixture("manifest-dedup-8dev", 7).await?;
+        let peer = Box::pin(Fixture::new("manifest-dedup-8dev-peer")).await?;
+        let own_root = primary.client.owned_device_identity()?.root_commitment().to_owned();
+        let peer_root = peer.manifest.principal_commitment.clone();
+        let t0 = crate::custody::network_now()?;
+
+        // 1. Precomputed object_hash pin check positive + negative control.
+        let (own_verified, own_hash) = primary
+            .client
+            .current_custody_authority_with_hash(&own_root, t0)?
+            .ok_or("own verified authority")?;
+        let mut pins = ramflux_crypto::custody::AuthorityPins::default();
+        pins.observe(&own_verified)?;
+        pins.require_current_with_object_hash(&own_verified, &own_hash)?;
+        assert!(
+            pins.require_current_with_object_hash(&own_verified, "tampered-object-hash").is_err(),
+            "negative control: mismatched precomputed object_hash must fail closed"
+        );
+
+        // 2. Initial manifest observation & acceptance populates DB + 30s freshness window.
+        let first_instant = std::time::Instant::now();
+        let stamped_own = primary.manifest.clone().fetched_from(first_instant);
+        let _ = primary.client.accept_fetched_device_manifest(
+            stamped_own,
+            &own_root,
+            "own_device_message",
+        )?;
+        let stamped_peer = peer.manifest.clone().fetched_from(first_instant);
+        let _ = primary.client.accept_fetched_device_manifest(
+            stamped_peer,
+            &peer_root,
+            "head_refresh",
+        )?;
+
+        let db = primary.client.account_db()?;
+        let stamp_before = db.exclusive_writer_stamp().ok_or("writer stamp")?;
+
+        // Positive Control: Repeated own + peer manifest acceptance & head-refresh persistence
+        // within the 30s freshness window must execute ZERO SQLite commits, preserve WriterStamp
+        // (keeping L1 caches hot), and still advance in-memory `observed_since`!
+        let later_instant = std::time::Instant::now();
+        let (dedup_res, dedup_commits) = db.reject_next_sqlite_commit(|| -> Result<(), SdkError> {
+            for _ in 0..10 {
+                let _ = primary.client.accept_fetched_device_manifest(
+                    primary.manifest.clone().fetched_from(later_instant),
+                    &own_root,
+                    "own_device_message",
+                )?;
+                primary.client.persist_fetched_identity_directory_at(
+                    &peer.manifest,
+                    later_instant,
+                )?;
+            }
+            Ok(())
+        })?;
+        dedup_res?;
+        assert_eq!(
+            dedup_commits, 0,
+            "steady-state unchanged manifest refreshes within 30s must execute 0 SQLite commits"
+        );
+        assert_eq!(db.exclusive_writer_stamp(), Some(stamp_before));
+        assert!(
+            primary
+                .client
+                .native_head_freshness
+                .borrow()
+                .observed_since(&peer_root, later_instant),
+            "deduplicated head refresh must still advance process-local observed_since clock"
+        );
+
+        // Negative Control A: Expiring/clearing the 30s persisted dedup window forces a real DB
+        // persistence transaction on the next refresh.
+        primary.client.native_head_freshness.borrow_mut().clear_persisted_for_test();
+        primary.client.persist_fetched_identity_directory_at(
+            &peer.manifest,
+            std::time::Instant::now(),
+        )?;
+        let stamp_after_expiry = db.exclusive_writer_stamp().ok_or("writer stamp after expiry")?;
+        assert_ne!(
+            stamp_before, stamp_after_expiry,
+            "negative control: expired 30s dedup window must run full persistence and advance WriterStamp"
+        );
+
+        // Negative Control B: Enrolling a new sibling on `peer` changes the manifest bytes and
+        // epoch; even inside the 30s window, `persist_fetched_identity_directory_at` MUST detect
+        // the change, persist the new 2-device manifest, and advance WriterStamp!
+        let mut peer_mut = peer;
+        let _peer_sib =
+            Box::pin(peer_mut.enroll_sibling("manifest-dedup-peer-sib", "tablet")).await?;
+        let stamp_before_peer_change =
+            db.exclusive_writer_stamp().ok_or("writer stamp before peer change")?;
+        primary.client.persist_fetched_identity_directory_at(
+            &peer_mut.manifest,
+            std::time::Instant::now(),
+        )?;
+        let stamp_after_peer_change =
+            db.exclusive_writer_stamp().ok_or("writer stamp after peer change")?;
+        assert_ne!(
+            stamp_before_peer_change, stamp_after_peer_change,
+            "negative control: changed peer manifest within 30s must immediately persist"
+        );
+        let stored_peer = db
+            .load_actor_state::<crate::prekey::SdkDeviceManifestResponse>(&format!(
+                "identity/manifest-root/{peer_root}"
+            ))?
+            .ok_or("stored peer manifest")?;
+        assert_eq!(stored_peer.devices.len(), 2);
+
+        Ok(())
+    })
+    .await?
+}

@@ -764,7 +764,13 @@ impl RamfluxClient {
             if self.account_db()?.message_is_deleted(message_id)? {
                 return Ok(());
             }
-            self.account_db()?.store_message_content(conversation_id, message_id, plaintext)?;
+            let db = self.account_db()?;
+            db.store_message_content(conversation_id, message_id, plaintext)?;
+            crate::client::voice_played::promote_early_dm_if_voice_note(
+                db,
+                conversation_id,
+                message_id,
+            )?;
             let already_projected = self
                 .direct_message_by_id(message_id)?
                 .is_some_and(|message| message.conversation_id == conversation_id);

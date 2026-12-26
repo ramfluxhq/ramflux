@@ -134,13 +134,37 @@ impl RamfluxClient {
         super::identity_authority::verify_manifest_authority(&manifest, principal_commitment)?;
         self.persist_fetched_identity_directory(&manifest)?;
         let verified_at = now_unix_timestamp();
+        let dedup_secs =
+            i64::try_from(super::identity_authority::PERSIST_DEDUP_FOR.as_secs()).unwrap_or(30);
+        let db = self.account_db()?;
+        let mut stale_devices = Vec::new();
         for device in &manifest.devices {
-            self.account_db()?.upsert_device_directory_entry(
-                &device.device_id,
+            let qualified = ramflux_protocol::qualified_device_id(
                 &manifest.principal_commitment,
-                source,
-                verified_at,
+                &device.device_id,
             )?;
+            let fresh = db.device_directory_entry(&qualified)?.is_some_and(|existing| {
+                existing.principal_commitment == manifest.principal_commitment
+                    && existing.source == source
+                    && verified_at >= existing.verified_at
+                    && verified_at.saturating_sub(existing.verified_at) < dedup_secs
+            });
+            if !fresh {
+                stale_devices.push(device.device_id.as_str());
+            }
+        }
+        if !stale_devices.is_empty() {
+            db.write_transaction(|| -> Result<(), SdkError> {
+                for device_id in stale_devices {
+                    db.upsert_device_directory_entry(
+                        device_id,
+                        &manifest.principal_commitment,
+                        source,
+                        verified_at,
+                    )?;
+                }
+                Ok(())
+            })?;
         }
         Ok(manifest)
     }

@@ -15,7 +15,7 @@ pub(crate) mod custody_directory;
 mod verification_cache;
 pub(crate) use verification_cache::VerifiedAuthorityCache;
 mod custody_freshness;
-pub(crate) use custody_freshness::NativeHeadFreshness;
+pub(crate) use custody_freshness::{NativeHeadFreshness, PERSIST_DEDUP_FOR};
 mod custody_lifecycle;
 mod custody_scopes;
 pub(crate) use custody_scopes::NativeOperation;

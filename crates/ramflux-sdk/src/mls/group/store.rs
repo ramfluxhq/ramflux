@@ -123,6 +123,18 @@ pub(crate) struct GroupFileRef {
     pub size: u64,
     pub expires_at: u64,
     pub thumb: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_note: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,7 +306,7 @@ impl Store {
         Self { kv, overlay: None, owner: None }
     }
 
-    pub(super) fn with_owner(kv: MlsKvStore, owner: String) -> Self {
+    pub(crate) fn with_owner(kv: MlsKvStore, owner: String) -> Self {
         Self { kv, overlay: None, owner: Some(owner) }
     }
 
@@ -527,7 +539,7 @@ impl Store {
     }
 
     /// Presentation-only tombstones never alter canonical ordered replay state.
-    pub(super) fn visible_history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
+    pub(crate) fn visible_history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
         let mut rows = self.history(group)?;
         for row in &mut rows {
             if super::media::deleted_seq(self, group, &row.post_id)?.is_some() {
@@ -548,7 +560,8 @@ impl Store {
     ) -> Result<(), SdkError> {
         let max_seq = rows.iter().filter_map(|item| item.log_seq).max().unwrap_or(0);
         self.write(HISTORY_MAX_SEQ, group, &max_seq)?;
-        self.write(HISTORY, group, &rows)
+        self.write(HISTORY, group, &rows)?;
+        crate::client::voice_played::promote_early_group_posts(self, group, rows)
     }
 
     pub(crate) fn pending(&self) -> Result<Vec<PendingRow>, SdkError> {
@@ -633,7 +646,7 @@ impl Store {
         Ok(value)
     }
 
-    pub(super) fn read<T: for<'de> Deserialize<'de>>(
+    pub(crate) fn read<T: for<'de> Deserialize<'de>>(
         &self,
         label: &str,
         key: &[u8],
@@ -649,7 +662,7 @@ impl Store {
         }
     }
 
-    pub(super) fn write<T: Serialize>(
+    pub(crate) fn write<T: Serialize>(
         &self,
         label: &str,
         key: &[u8],
@@ -770,7 +783,7 @@ impl Store {
         Ok(drawn)
     }
 
-    pub(super) fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {
+    pub(crate) fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {
         if let Some(overlay) = &self.overlay {
             overlay
                 .borrow_mut()

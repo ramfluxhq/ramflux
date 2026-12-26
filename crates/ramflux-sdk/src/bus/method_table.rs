@@ -188,6 +188,7 @@ methods! {
         "message.focus", "message.delete",
         "message.receipt.delivered",
         "message.receipt.read",
+        "message.voice_played",
         "object.get.finish",
         "object.get.read",
         "object.put.begin",
@@ -330,6 +331,7 @@ methods! {
     ];
     LocalMutation(Always) => Actor: [
         "group.mark_read",
+        "group.voice_played",
     ];
     NeedsNetwork(Always) => Actor: [
         "group.avatar.set",

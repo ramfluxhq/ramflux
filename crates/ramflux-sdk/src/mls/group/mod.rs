@@ -39,7 +39,7 @@ mod join_result;
 mod json_out;
 mod leave;
 mod lifecycle;
-mod media;
+pub(crate) mod media;
 mod members;
 mod mutation;
 mod mutation_privacy;
@@ -63,7 +63,7 @@ pub(super) mod roster;
 mod rotation;
 mod routes;
 pub(crate) mod session;
-mod store;
+pub(crate) mod store;
 mod sweep;
 mod tokens;
 pub(crate) mod transport_cause;
@@ -141,7 +141,7 @@ pub(crate) struct Parts<'a> {
 }
 
 pub(crate) struct GroupEngine<'a> {
-    client: &'a RamfluxClient,
+    pub(crate) client: &'a RamfluxClient,
     runtime: &'a MlsRuntime,
     events: RefCell<Vec<GroupEvent>>,
     media_due: RefCell<std::collections::BTreeSet<[u8; 32]>>,
@@ -384,13 +384,20 @@ impl<'a> GroupEngine<'a> {
             )?;
             crate::attachment_send::group_journal::fence_group(self.client, group_id)?;
             read_sync::clear_deferred(self.client, group_id)?;
+            crate::client::voice_played::clear_deferred_group(self.client, group_id)?;
         } else if result.is_ok() && media::has_pending(&store, group_id)? {
             self.media_due.borrow_mut().insert(*group_id);
         }
         if let Ok(events) = &result {
             for event in events.iter().filter(|event| event.kind == "post_deleted") {
                 if let Some(post) = &event.post_id {
-                    crate::attachment_send::fence_group_post(group_id, &parse_id16(post)?);
+                    let post_bytes = parse_id16(post)?;
+                    crate::attachment_send::fence_group_post(group_id, &post_bytes);
+                    crate::client::voice_played::clear_group_post_deferred(
+                        self.client,
+                        group_id,
+                        &post_bytes,
+                    )?;
                 }
             }
         }

@@ -376,6 +376,9 @@ fn flush_deferred_under_headroom(account: &LocalBusAccountState, now: i64) -> Re
         crate::mls::group::flush_deferred_read_sync(&account.client)?;
     }
     if has_stage_headroom(&account.client)? {
+        crate::client::voice_played::flush_deferred(&account.client)?;
+    }
+    if has_stage_headroom(&account.client)? {
         account.client.flush_deferred_read_through()?;
     }
     if has_stage_headroom(&account.client)? {

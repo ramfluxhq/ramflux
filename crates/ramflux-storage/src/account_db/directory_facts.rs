@@ -82,26 +82,13 @@ impl AccountDb {
         &self,
         conversation_id: &str,
     ) -> Result<Option<(String, i64)>, StorageError> {
-        use crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
         let cleared =
             self.read_conversation_list_state(conversation_id)?.cleared_at.unwrap_or(i64::MIN);
-        self.connection
-            .query_row(
-                &format!(
-                    "SELECT m.message_id, m.created_at
-                       FROM direct_message_projection m
-                      WHERE m.conversation_id = ?1
-                        AND m.deleted = 0
-                        AND m.created_at > ?2
-                        AND {ADDRESSABLE_PROJECTION_M_SQL}
-                      ORDER BY m.created_at DESC, m.message_id DESC
-                      LIMIT 1"
-                ),
-                params![conversation_id, cleared],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(StorageError::from)
+        crate::conversation_helpers::latest_visible_projection(
+            &self.connection,
+            conversation_id,
+            cleared,
+        )
     }
 
     /// Approved plaintext only when its stored length is within `max_bytes`.
@@ -130,30 +117,28 @@ impl AccountDb {
     }
 
     fn unread_total(&self, reader_id: Option<&str>) -> Result<u64, StorageError> {
-        use crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
-        let sql = format!(
-            "SELECT coalesce(sum(unread), 0) FROM (
-                SELECT (
-                    SELECT count(*) FROM direct_message_projection m
-                     WHERE m.conversation_id = ids.id AND m.deleted = 0 AND m.is_own = 0
-                       AND {ADDRESSABLE_PROJECTION_M_SQL}
-                       AND m.created_at > coalesce(
-                            (SELECT cleared_at FROM conversation_list_state
-                              WHERE conversation_id = ids.id), ?1)
-                       AND NOT EXISTS (
-                            SELECT 1 FROM conversation_read_state r
-                            JOIN direct_message_projection last
-                              ON last.message_id = r.read_through_message_id
-                           WHERE r.conversation_id = ids.id AND r.reader_id = ?2
-                             AND (m.created_at < last.created_at
-                                  OR (m.created_at = last.created_at
-                                      AND m.message_id <= last.message_id))
-                       )
-                ) AS unread FROM ({CONVERSATION_IDS}) AS ids)"
-        );
-        self.connection
-            .query_row(&sql, params![i64::MIN, reader_id], |row| row.get(0))
-            .map_err(StorageError::from)
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT ids.id, coalesce(ls.cleared_at, ?1)
+               FROM ({CONVERSATION_IDS}) AS ids
+               LEFT JOIN conversation_list_state ls
+                 ON ls.conversation_id = ids.id"
+        ))?;
+        let conversations = statement
+            .query_map(params![i64::MIN], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut total: u64 = 0;
+        for (conversation_id, cleared_at) in conversations {
+            let (unread, _) = crate::conversation_helpers::unread_messages_after_read(
+                &self.connection,
+                &conversation_id,
+                reader_id,
+                cleared_at,
+            )?;
+            total = total.saturating_add(unread);
+        }
+        Ok(total)
     }
 
     fn attention_total(&self) -> Result<u64, StorageError> {
@@ -216,31 +201,12 @@ impl AccountDb {
         reader_id: Option<&str>,
         cleared_at: i64,
     ) -> Result<Option<String>, StorageError> {
-        use crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
-        self.connection
-            .query_row(
-                &format!(
-                    "SELECT m.message_id
-                       FROM direct_message_projection m
-                      WHERE m.conversation_id = ?1 AND m.deleted = 0 AND m.is_own = 0
-                        AND {ADDRESSABLE_PROJECTION_M_SQL}
-                        AND m.created_at > ?2
-                        AND NOT EXISTS (
-                             SELECT 1 FROM conversation_read_state r
-                             JOIN direct_message_projection last
-                               ON last.message_id = r.read_through_message_id
-                            WHERE r.conversation_id = ?1 AND r.reader_id = ?3
-                              AND (m.created_at < last.created_at
-                                   OR (m.created_at = last.created_at
-                                       AND m.message_id <= last.message_id))
-                        )
-                      ORDER BY m.created_at ASC, m.message_id ASC
-                      LIMIT 1"
-                ),
-                params![conversation_id, cleared_at, reader_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(StorageError::from)
+        Ok(crate::conversation_helpers::unread_messages_after_read(
+            &self.connection,
+            conversation_id,
+            reader_id,
+            cleared_at,
+        )?
+        .1)
     }
 }

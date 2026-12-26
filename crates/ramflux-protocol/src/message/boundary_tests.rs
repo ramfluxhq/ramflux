@@ -32,10 +32,10 @@ fn every_interleaved_oneof_has_a_field_order_encoder() -> TestResult {
     let pool = descriptors()?;
     assert_eq!(
         pool.all_messages().filter(|message| !message.is_map_entry()).count(),
-        236,
-        "descriptor inventory: account-private group owner commands, BlockDecision, BlockDecisionSync, OwnDeviceLabel, AvatarAuthor, OwnGroupDeviceExchange, OwnGroupReadThrough"
+        237,
+        "descriptor inventory: account-private group owner commands, BlockDecision, BlockDecisionSync, OwnDeviceLabel, AvatarAuthor, OwnGroupDeviceExchange, OwnGroupReadThrough, OwnVoiceNotePlayed"
     );
-    assert_eq!(pool.all_messages().count(), 237, "v3 descriptor inventory includes the map entry");
+    assert_eq!(pool.all_messages().count(), 238, "v3 descriptor inventory includes the map entry");
     let mut interleaved = Vec::new();
     for message in pool.all_messages() {
         for choice in message.oneofs().filter(|choice| !choice.is_synthetic()) {
@@ -355,6 +355,29 @@ fn own_message_copy_uses_tag_order_for_both_arms() -> TestResult {
         copy.clear();
         assert_eq!(copy, OwnMessageCopy::default());
     }
+    Ok(())
+}
+
+#[test]
+fn own_group_control_uses_tag_order_including_voice_played() -> TestResult {
+    let mut control = OwnGroupControl {
+        delivery_nonce: vec![0xaa, 0xbb, 0xcc, 0xdd],
+        packet: Some(own_group_control::Packet::VoicePlayed(OwnVoiceNotePlayed {
+            conversation_id: "dm:peer".into(),
+            message_id: "msg-voice-1".into(),
+            group_id: Vec::new(),
+            post_id: Vec::new(),
+            played_at: 1_700_000_123_000,
+        })),
+    };
+    let bytes = control.encode_to_vec();
+    assert_eq!(bytes[0], 0x1a, "tag 3 delivery_nonce must precede tag 6 voice_played");
+    assert_eq!(control.encoded_len(), bytes.len());
+    assert_eq!(scan_message("OwnGroupControl", &bytes, 2), Ok(ScanOutcome::Unsupported));
+    assert_eq!(scan_message("OwnGroupControl", &bytes, COMPILED_LAYER), Ok(ScanOutcome::Supported));
+    assert_eq!(OwnGroupControl::decode(bytes.as_slice())?, control);
+    control.clear();
+    assert_eq!(control, OwnGroupControl::default());
     Ok(())
 }
 

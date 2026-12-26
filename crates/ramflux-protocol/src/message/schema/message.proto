@@ -147,6 +147,8 @@ message MediaRef {
   optional uint32 height = 10;
   optional uint64 duration_ms = 11;
   optional bool animated = 12;
+  optional bool voice_note = 13;
+  optional bytes waveform = 14;
 }
 message Message {
   string text = 1;
@@ -286,11 +288,19 @@ message OwnGroupControl {
     // Private per-group KeyPackage exchange between current devices of one account.
     OwnGroupDeviceExchange device_exchange = 4;
     OwnGroupReadThrough read_through = 5;
+    OwnVoiceNotePlayed voice_played = 6;
   }
 }
 message OwnGroupReadThrough {
   bytes group_id = 1;
   uint64 log_seq = 2;
+}
+message OwnVoiceNotePlayed {
+  string conversation_id = 1;
+  string message_id = 2;
+  bytes group_id = 3;
+  bytes post_id = 4;
+  int64 played_at = 5;
 }
 enum OwnGroupDevicePhase {
   OWN_GROUP_DEVICE_PHASE_UNSPECIFIED = 0;

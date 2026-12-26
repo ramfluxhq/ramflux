@@ -61,10 +61,13 @@ impl RamfluxClient {
             return Ok(Some(manifest));
         }
         let local = self.owned_device_identity()?;
-        let current = self
-            .current_custody_authority(local.root_commitment(), crate::custody::network_now()?)?
+        let (_, current_hash) = self
+            .current_custody_authority_with_hash(
+                local.root_commitment(),
+                crate::custody::network_now()?,
+            )?
             .ok_or(SdkError::NetworkingPending)?;
-        let epoch = json!(ramflux_protocol::custody::object_hash(current.envelope())?);
+        let epoch = json!(current_hash);
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         let old = db.load_actor_state::<serde_json::Value>("own-device/manifest-refresh")?;

@@ -130,8 +130,7 @@ crates/ramflux-storage/src/account_db/task.rs | unindexed_task_histories | 1 | E
 crates/ramflux-storage/src/account_db/voice.rs | voice_call_rows | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-storage/src/account_index/operations.rs | lookup_supervisor_operation | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-storage/src/account_index/operations.rs | reserve_supervisor_operation | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-storage/src/conversation_helpers.rs | generated_unread_after_read | 1 | E | excluded=typed identity, relationship or register metadata; no Envelope/Ack/Nack is admitted and restore validates its floors before merge
-crates/ramflux-storage/src/conversation_helpers.rs | generated_unread_after_read | 2 | E | excluded=typed identity, relationship or register metadata; no Envelope/Ack/Nack is admitted and restore validates its floors before merge
+crates/ramflux-storage/src/conversation_helpers.rs | decode_stored_event_order | 1 | E | excluded=typed identity, relationship or register metadata; no Envelope/Ack/Nack is admitted and restore validates its floors before merge
 crates/ramflux-storage/src/row_mappers.rs | pending_recovery_approval_from_row | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-storage/src/row_mappers.rs | pending_recovery_from_row | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-storage/src/row_mappers.rs | pending_recovery_from_row | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -145,3 +144,4 @@ crates/ramflux-storage/src/account_db/backup_media.rs | backup_media_state | 2 |
 crates/ramflux-storage/src/account_db/backup_account_reach.rs | decode | 1 | E | excluded=account reach policy or local message intent metadata; no message Envelope/Ack/Nack admission
 crates/ramflux-storage/src/account_db/pairing/issued_revision.rs | decode | 1 | E | excluded=closed bounded range and issued revision floor; never admits an Envelope/Ack/Nack
 crates/ramflux-storage/src/account_db/runtime/operations.rs | pending_operation_responses | 1 | E | excluded=bounded internal account operation progress outside Envelope/Ack/Nack containment closure
+crates/ramflux-storage/src/account_db/runtime/schema.rs | reconcile_nonchat_unsupported_projections | 1 | E | excluded=durable SQLCipher UnsupportedView kind probe during startup reconciliation outside Envelope/Ack/Nack containment closure

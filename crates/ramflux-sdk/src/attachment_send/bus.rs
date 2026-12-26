@@ -120,6 +120,9 @@ fn finish(
     let store = open_store(&account.client, request_account_id(request)?)?;
     let digest =
         decode_hex(&body.plaintext_digest).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    if body.voice_note == Some(false) && body.waveform.is_some() {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+    }
     let (width, height) = if body.width == Some(0) && body.height == Some(0) {
         (None, None)
     } else {
@@ -136,6 +139,8 @@ fn finish(
                 height,
                 duration_ms: body.duration_ms.filter(|ms| *ms > 0),
                 animated: body.animated,
+                voice_note: body.voice_note.filter(|flag| *flag),
+                waveform: body.waveform,
             },
             thumbnail: body.thumbnail.map(super::thumbnail::Input::decode).transpose()?,
         },
@@ -550,6 +555,10 @@ struct FinishBody {
     #[serde(default, deserialize_with = "super::metadata::duration::deserialize")]
     duration_ms: Option<u64>,
     animated: Option<bool>,
+    #[serde(default)]
+    voice_note: Option<bool>,
+    #[serde(default, deserialize_with = "super::metadata::waveform::deserialize")]
+    waveform: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize)]

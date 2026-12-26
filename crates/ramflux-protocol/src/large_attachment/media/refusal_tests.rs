@@ -39,6 +39,8 @@ fn media_nested_messages_refuse_unknown_duplicate_and_oversized_fields() {
         height: None,
         duration_ms: None,
         animated: None,
+        voice_note: None,
+        waveform: None,
         mime_type: "application/octet-stream".into(),
         size: manifest.plaintext_length,
         key_slots: manifest.key_slots.clone(),

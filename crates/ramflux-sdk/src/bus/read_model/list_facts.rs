@@ -96,6 +96,14 @@ fn preview(client: &RamfluxClient, conversation: &str) -> Result<Value, SdkError
     }
     let class = classify_body(client, &message_id)?;
     let mut value = preview_value(class.kind(), class.text(), at);
+    if let PreviewClass::VoiceNote { duration_ms, duration_text, caption, .. } = &class {
+        value["voice_note"] = json!(true);
+        value["duration_ms"] = json!(duration_ms);
+        value["duration_text"] = json!(duration_text);
+        if let Some(caption) = caption {
+            value["caption"] = json!(caption);
+        }
+    }
     if !matches!(class, PreviewClass::Unsupported) {
         value["author"] = serde_json::to_value(client.original_message_author(&message_id)?)?;
     }
@@ -146,6 +154,24 @@ fn classify_content(content: &g::Content) -> PreviewClass {
 
 fn classify_message(message: &g::Message) -> PreviewClass {
     if !message.media.is_empty() {
+        if let Some(voice) = message.media.iter().find(|media| media.voice_note == Some(true)) {
+            let duration_ms = voice.duration_ms.unwrap_or(0);
+            let default_label = g::media_metadata::default_voice_note_preview_label(
+                (duration_ms > 0).then_some(duration_ms),
+            );
+            let trimmed = message.text.trim();
+            let (text, caption) = if trimmed.is_empty() {
+                (default_label, None)
+            } else {
+                (bound_text(&format!("{default_label} · {trimmed}")), Some(bound_text(trimmed)))
+            };
+            return PreviewClass::VoiceNote {
+                duration_ms,
+                duration_text: g::media_metadata::format_voice_duration(duration_ms),
+                text,
+                caption,
+            };
+        }
         return PreviewClass::Attachment;
     }
     PreviewClass::Text(bound_text(&message.text))
@@ -153,6 +179,7 @@ fn classify_message(message: &g::Message) -> PreviewClass {
 
 enum PreviewClass {
     Text(String),
+    VoiceNote { duration_ms: u64, duration_text: String, text: String, caption: Option<String> },
     Attachment,
     System,
     Unsupported,
@@ -162,6 +189,7 @@ impl PreviewClass {
     fn kind(&self) -> &'static str {
         match self {
             Self::Text(_) => "text",
+            Self::VoiceNote { .. } => "voice_note",
             Self::Attachment => "attachment",
             Self::System => "system",
             Self::Unsupported => "unsupported",
@@ -170,7 +198,7 @@ impl PreviewClass {
 
     fn text(&self) -> Option<&str> {
         match self {
-            Self::Text(text) => Some(text),
+            Self::Text(text) | Self::VoiceNote { text, .. } => Some(text),
             Self::Attachment | Self::System | Self::Unsupported => None,
         }
     }

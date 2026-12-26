@@ -177,6 +177,7 @@ async fn complete(
         group_id,
     )?;
     super::read_sync::clear_deferred(client, group_id)?;
+    crate::client::voice_played::clear_deferred_group(client, group_id)?;
     group.log_seq = group.log_seq.max(receipt.log_seq);
     pending.put_group_progress(&group)?;
     let retired = parts.mls.delete_group(group_id)?;

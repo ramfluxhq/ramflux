@@ -523,6 +523,8 @@ pub(crate) mod tests {
             height: None,
             duration_ms: None,
             animated: None,
+            voice_note: None,
+            waveform: None,
             mime_type: "application/octet-stream".into(),
             file_name: Some("three-bytes.bin".into()),
             inline_thumbnail: None,

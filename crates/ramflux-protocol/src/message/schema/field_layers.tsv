@@ -880,3 +880,11 @@ OwnGroupDeviceExchange	phase	8	7
 OwnGroupDeviceExchange	key_package	9	7
 OwnGroupDeviceExchange	roster	10	7
 OwnGroupDeviceExchange	join_request	11	7
+MediaRef	voice_note	13	5
+MediaRef	waveform	14	5
+OwnGroupControl	voice_played	6	7
+OwnVoiceNotePlayed	conversation_id	1	7
+OwnVoiceNotePlayed	message_id	2	7
+OwnVoiceNotePlayed	group_id	3	7
+OwnVoiceNotePlayed	post_id	4	7
+OwnVoiceNotePlayed	played_at	5	7

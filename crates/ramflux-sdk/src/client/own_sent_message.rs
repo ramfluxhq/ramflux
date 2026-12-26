@@ -411,6 +411,7 @@ impl RamfluxClient {
             return Ok(true);
         }
         db.store_message_content(conversation, &id, &body)?;
+        crate::client::voice_played::promote_early_dm_if_voice_note(db, conversation, &id)?;
         self.record_own_sent_projection(
             source,
             OwnSentInput {

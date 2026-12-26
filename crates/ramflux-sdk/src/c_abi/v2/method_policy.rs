@@ -247,6 +247,7 @@ policies! {
     "group.leave" => ("group", true, true, false, false),
     "group.list" => ("group", false, true, false, false),
     "group.mark_read" => ("group", true, true, false, false),
+    "group.voice_played" => ("group", true, true, false, false),
     "group.member.ban" => ("group", true, true, false, false),
     "group.member.remove" => ("group", true, true, false, false),
     "group.member.unban" => ("group", true, true, false, false),
@@ -281,6 +282,7 @@ policies! {
     "message.read" => ("message", false, true, false, false),
     "message.receipt.delivered" => ("message", true, true, false, false),
     "message.receipt.read" => ("message", true, true, false, false),
+    "message.voice_played" => ("message", true, true, false, false),
     "message.receive" => ("message", true, true, false, false),
     "message.submit" => ("raw_message", true, true, false, false),
     "conversation.send" => ("conversation", true, true, false, false),
@@ -391,7 +393,7 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "4aefdd7925ec36548184d3533c2225b2858831ae90a183a18dd016f4feff1e7b";
+    "64477ea209817c6fc4bc2c48a94fa24ef82a8dc5d3acbe51e021cd3cee8ef39e";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
 pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "e5341cd53cfbfa05763519154444cd8666270e7d";
 

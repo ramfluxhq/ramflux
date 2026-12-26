@@ -507,18 +507,32 @@ async fn sibling_unsupported_projection_marks_is_own_and_keeps_unread_at_zero_wh
     // `routed/unsupported/` ghost row, MUST keep `latest_visible_message` on `sibling_msg_id`, and
     // MUST keep `unread_count` at 0!
     let raw_before = b.client.account_db()?.unsupported_raw_quota(None)?.owners;
+    let peer_ctrl_author = {
+        let src = a.client.owned_device_identity()?;
+        g::QualifiedDevice {
+            account_anchor: src.root_commitment().into(),
+            device_id: src.device_id().into(),
+            device_epoch: 1,
+        }
+    };
+    let peer_ctrl_identity = g::EventIdentity {
+        id: g::identity::derive(&peer_ctrl_author, &dm, 14)
+            .map_err(|_| invalid("derive peer control identity"))?
+            .to_vec(),
+        conversation_id: dm.clone(),
+        author: Some(peer_ctrl_author),
+        device_sequence: 14,
+        hlc: 400 << 16,
+    };
+    let peer_ctrl_msg_id = ramflux_protocol::encode_base64url(&peer_ctrl_identity.id);
     let peer_a2i_control = g::Inner {
         layer: g::registry::COMPILED_LAYER + 1,
         kind: 8,
-        identity: None,
-        body: g::Control {
-            operation: g::ControlOperation::ControlA2i as i32,
-            payload: Some(g::control::Payload::A2i(g::A2iControlEvent::default())),
-        }
-        .encode_to_vec(),
+        identity: Some(peer_ctrl_identity),
+        body: g::Control { operation: 99, payload: None }.encode_to_vec(),
     }
     .encode_to_vec();
-    let mut peer_ctrl_outbound = message("peer-trailing-a2i-control", &dm);
+    let mut peer_ctrl_outbound = message(&peer_ctrl_msg_id, &dm);
     peer_ctrl_outbound.source_principal_id = a.config()?.principal_id;
     peer_ctrl_outbound.sender_id = a.id.clone();
     peer_ctrl_outbound.created_at = 5_000;
@@ -531,11 +545,11 @@ async fn sibling_unsupported_projection_marks_is_own_and_keeps_unread_at_zero_wh
         "peer unsupported KIND_CONTROL frame must still retain its raw_inner_copy"
     );
     assert!(
-        db.direct_message_by_id("peer-trailing-a2i-control")?.is_none(),
+        db.direct_message_by_id(&peer_ctrl_msg_id)?.is_none(),
         "peer KIND_CONTROL=8 (operation=11) frame must never enter direct_message_projection"
     );
     assert!(
-        !db.actor_state_exists("routed/unsupported/peer-trailing-a2i-control")?,
+        !db.actor_state_exists(&format!("routed/unsupported/{peer_ctrl_msg_id}"))?,
         "peer non-chat KIND_CONTROL=8 frame must not publish a chat unsupported view"
     );
     assert_eq!(

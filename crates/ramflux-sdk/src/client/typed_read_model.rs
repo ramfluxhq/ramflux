@@ -60,6 +60,18 @@ pub struct ReactionView {
     pub actors: Vec<PersonMarker>,
 }
 
+/// Structured Voice Note summary surfaced on `MessageView` when a message carries a voice note.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VoiceNoteView {
+    pub object_id: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub duration_ms: u64,
+    pub duration_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<Vec<u8>>,
+}
+
 /// A device sequence rendered as a zero-padded 20-digit decimal string.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PaddedSequence(pub u64);
@@ -163,6 +175,10 @@ pub struct MessageView {
     pub edited: bool,
     pub reactions: Vec<ReactionView>,
     pub receipts: Vec<ramflux_storage::MessageReceiptState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_note: Option<VoiceNoteView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_played: Option<bool>,
 }
 
 /// Newest-first bounded page.
@@ -554,6 +570,8 @@ impl RamfluxClient {
             edited: false,
             reactions: Vec::new(),
             receipts: Vec::new(),
+            voice_note: None,
+            voice_played: None,
         };
         match update.state {
             Some(g::message_update::State::Tombstone(delete)) => {
@@ -579,6 +597,24 @@ impl RamfluxClient {
                     let (mentions, reply_author) = person_markers(self, body)?;
                     view.mentions = mentions;
                     view.reply_author = reply_author;
+                    if let Some(voice) =
+                        body.media.iter().find(|media| media.voice_note == Some(true))
+                    {
+                        let duration_ms = voice.duration_ms.unwrap_or(0);
+                        view.voice_note = Some(VoiceNoteView {
+                            object_id: voice.object_id.clone(),
+                            mime_type: voice.mime_type.clone(),
+                            size: voice.size,
+                            duration_ms,
+                            duration_text: g::media_metadata::format_voice_duration(duration_ms),
+                            waveform: voice.waveform.clone(),
+                        });
+                        view.voice_played = Some(crate::client::voice_played::is_dm_played(
+                            self.account_db()?,
+                            &view.conversation_id,
+                            &id,
+                        )?);
+                    }
                 }
                 if let Some(direction) = crate::client::call::history::present(self, &mut content) {
                     view.text = Some(direction);

@@ -986,6 +986,8 @@ fn edit_media_reference(target: &Fixture, index: u8) -> Result<g::MediaRef, SdkE
         height: None,
         duration_ms: None,
         animated: None,
+        voice_note: None,
+        waveform: None,
         mime_type: "image/jpeg".into(),
         file_name: Some(format!("old-media-{index}-canary")),
         inline_thumbnail: Some(large::Thumbnail {

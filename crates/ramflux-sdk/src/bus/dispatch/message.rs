@@ -43,6 +43,14 @@ pub(crate) async fn dispatch_message_bus_request(
             let account = local_bus_account_mut(state, account_id)?;
             dispatch_message_receipt_read(request, account).await
         }
+        "message.voice_played" => {
+            let account_id = request_account_id(request)?;
+            let account = local_bus_account_mut(state, account_id)?;
+            Ok(local_bus_ok(crate::client::voice_played::mark_dm_voice_played_json(
+                &account.client,
+                &request.body,
+            )?))
+        }
         "message.read" => {
             let account_id = request_account_id(request)?;
 

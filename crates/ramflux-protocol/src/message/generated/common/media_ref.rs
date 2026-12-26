@@ -31,6 +31,10 @@ pub struct MediaRef {
     pub duration_ms: ::core::option::Option<u64>,
     #[prost(bool, optional, tag = "12")]
     pub animated: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "13")]
+    pub voice_note: ::core::option::Option<bool>,
+    #[prost(bytes = "vec", optional, tag = "14")]
+    pub waveform: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 impl serde::Serialize for MediaRef {
     #[allow(deprecated)]
@@ -74,6 +78,12 @@ impl serde::Serialize for MediaRef {
             len += 1;
         }
         if self.animated.is_some() {
+            len += 1;
+        }
+        if self.voice_note.is_some() {
+            len += 1;
+        }
+        if self.waveform.is_some() {
             len += 1;
         }
         let mut struct_ser = serializer.serialize_struct("ramflux.message.v1.MediaRef", len)?;
@@ -122,6 +132,14 @@ impl serde::Serialize for MediaRef {
         if let Some(v) = self.animated.as_ref() {
             struct_ser.serialize_field("animated", v)?;
         }
+        if let Some(v) = self.voice_note.as_ref() {
+            struct_ser.serialize_field("voiceNote", v)?;
+        }
+        if let Some(v) = self.waveform.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("waveform", pbjson::private::base64::encode(&v).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -152,6 +170,9 @@ impl<'de> serde::Deserialize<'de> for MediaRef {
             "duration_ms",
             "durationMs",
             "animated",
+            "voice_note",
+            "voiceNote",
+            "waveform",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -167,6 +188,8 @@ impl<'de> serde::Deserialize<'de> for MediaRef {
             Height,
             DurationMs,
             Animated,
+            VoiceNote,
+            Waveform,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -204,6 +227,8 @@ impl<'de> serde::Deserialize<'de> for MediaRef {
                             "height" => Ok(GeneratedField::Height),
                             "durationMs" | "duration_ms" => Ok(GeneratedField::DurationMs),
                             "animated" => Ok(GeneratedField::Animated),
+                            "voiceNote" | "voice_note" => Ok(GeneratedField::VoiceNote),
+                            "waveform" => Ok(GeneratedField::Waveform),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -233,6 +258,8 @@ impl<'de> serde::Deserialize<'de> for MediaRef {
                 let mut height__ = None;
                 let mut duration_ms__ = None;
                 let mut animated__ = None;
+                let mut voice_note__ = None;
+                let mut waveform__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -333,6 +360,24 @@ impl<'de> serde::Deserialize<'de> for MediaRef {
                             }
                             animated__ = map_.next_value()?;
                         }
+                        GeneratedField::VoiceNote => {
+                            if voice_note__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("voiceNote"));
+                            }
+                            voice_note__ = map_.next_value()?;
+                        }
+                        GeneratedField::Waveform => {
+                            if waveform__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("waveform"));
+                            }
+                            waveform__ = map_
+                                .next_value::<
+                                    ::std::option::Option<
+                                        ::pbjson::private::BytesDeserialize<_>,
+                                    >,
+                                >()?
+                                .map(|x| x.0);
+                        }
                     }
                 }
                 Ok(MediaRef {
@@ -348,6 +393,8 @@ impl<'de> serde::Deserialize<'de> for MediaRef {
                     height: height__,
                     duration_ms: duration_ms__,
                     animated: animated__,
+                    voice_note: voice_note__,
+                    waveform: waveform__,
                 })
             }
         }

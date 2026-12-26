@@ -150,7 +150,7 @@ impl Store {
     ) -> Result<Row, Refusal> {
         let mut row = self.owned(prepare_id, generation, now)?;
         let super::metadata::Finished { digest, thumbnail, metadata } = finished;
-        metadata.validate()?;
+        metadata.validate_for(&row.mime, thumbnail.is_some())?;
         super::thumbnail::validate(thumbnail.as_ref())?;
         if length > MAX_PLAINTEXT {
             return Err(Refusal::new(CODE_FILE_TOO_LARGE));

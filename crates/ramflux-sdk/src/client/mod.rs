@@ -101,11 +101,14 @@ pub mod typed_messages;
 pub mod typed_read_model;
 pub mod typing;
 mod unsupported_view;
+pub(crate) mod voice_played;
 
 #[cfg(test)]
 mod activation_guard_tests;
 #[cfg(test)]
 mod idle_pq_cache_tests;
+#[cfg(test)]
+mod voice_note_tests;
 
 use crate::prelude::*;
 

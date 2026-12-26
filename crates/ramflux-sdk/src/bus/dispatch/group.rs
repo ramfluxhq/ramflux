@@ -164,6 +164,7 @@ async fn drive(
         crate::attachment_send::fence_group(&group);
         crate::attachment_send::group_journal::fence_group(&account.client, &group)?;
         crate::mls::group::clear_deferred_read_sync(&account.client, &group)?;
+        crate::client::voice_played::clear_deferred_group(&account.client, &group)?;
         if network && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
             tracing::warn!(%error, "group attachment cleanup deferred");
         }
@@ -266,6 +267,9 @@ async fn invoke(
         )?,
         "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
         "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
+        "group.voice_played" => {
+            crate::client::voice_played::dispatch_group_voice_played(engine, body)?
+        }
         "group.message.edit" => engine.edit_json(&gid(body)?, body, now_ms).await?,
         "group.message.react" => engine.react_json(&gid(body)?, body, now_ms).await?,
         "group.message.delete" => {
@@ -275,17 +279,9 @@ async fn invoke(
             engine.leave(&gid(body)?, now_ms).await?;
             json!({ "state": "left" })
         }
-        "group.member.remove" => {
-            let intent = super::super::mutation_intent::MutationIntent::new(request)?;
-            committed(
-                engine
-                    .remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms, intent.key)
-                    .await?,
-            )
+        "group.member.remove" | "group.member.ban" => {
+            member_remove_or_ban(engine, request, now_ms).await?
         }
-        "group.member.ban" => committed(
-            engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms, None).await?,
-        ),
         "group.member.unban" => {
             engine.unban_json(&gid(body)?, req_str(body, "anchor")?, now_ms).await?
         }
@@ -294,13 +290,8 @@ async fn invoke(
         }
         "group.settings.set" => engine.settings_json(&gid(body)?, body, config, now_ms).await?,
         "group.catch_up" => {
-            engine
-                .catch_up_json(
-                    &gid(body)?,
-                    body.get("skip").and_then(Value::as_bool).unwrap_or(false),
-                    now_ms,
-                )
-                .await?
+            let skip = body.get("skip").and_then(Value::as_bool).unwrap_or(false);
+            engine.catch_up_json(&gid(body)?, skip, now_ms).await?
         }
         "group.void" => {
             let epoch = engine.void_head(&gid(body)?, req_u64(body, "log_seq")?).await?;
@@ -308,6 +299,18 @@ async fn invoke(
         }
         _ => return Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
     })
+}
+
+async fn member_remove_or_ban(
+    engine: &GroupEngine<'_>,
+    request: &LocalBusFrame,
+    now_ms: u64,
+) -> Result<Value, SdkError> {
+    let body = &request.body;
+    let ban = request.method == "group.member.ban";
+    let key =
+        if ban { None } else { super::super::mutation_intent::MutationIntent::new(request)?.key };
+    Ok(committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, ban, now_ms, key).await?))
 }
 
 fn committed(log_seq: u64) -> Value {

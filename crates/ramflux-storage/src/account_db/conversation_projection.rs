@@ -281,36 +281,18 @@ impl AccountDb {
             params![conversation_id, cleared_at],
             |row| row.get::<_, u64>(0),
         )?;
-        let last_message_id = self
-            .connection
-            .query_row(
-                &format!(
-                    "SELECT m.message_id
-                       FROM direct_message_projection m
-                      WHERE m.conversation_id = ?1 AND m.deleted = 0 AND m.created_at > ?2
-                        AND {addressable}
-                      ORDER BY m.created_at DESC, m.message_id DESC
-                      LIMIT 1"
-                ),
-                params![conversation_id, cleared_at],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let last_message_created_at = self
-            .connection
-            .query_row(
-                &format!(
-                    "SELECT m.created_at
-                       FROM direct_message_projection m
-                      WHERE m.conversation_id = ?1 AND m.deleted = 0
-                        AND {addressable}
-                      ORDER BY m.created_at DESC, m.message_id DESC
-                      LIMIT 1"
-                ),
-                params![conversation_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
+        let last_message_id = crate::conversation_helpers::latest_visible_projection(
+            &self.connection,
+            conversation_id,
+            cleared_at,
+        )?
+        .map(|(id, _)| id);
+        let last_message_created_at = crate::conversation_helpers::latest_any_projection(
+            &self.connection,
+            conversation_id,
+            i64::MIN,
+        )?
+        .map(|(_, created_at)| created_at);
         // NULLIF turns a cleared '' cursor into SQL NULL. That is absence.
         let read_through_message_id = self
             .connection

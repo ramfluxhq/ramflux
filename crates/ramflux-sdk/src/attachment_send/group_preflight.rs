@@ -40,7 +40,7 @@ pub(super) fn measure(
     let mut size = 1024_usize.saturating_add(caption_size);
     for row in rows {
         super::thumbnail::validate(row.thumbnail.as_ref())?;
-        row.metadata.validate()?;
+        row.metadata.validate_for(&row.mime, row.thumbnail.is_some())?;
         let length = row.plaintext_length.ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
         let (segments, _) =
             SegmentLayout { plaintext_length: length, network_chunk_bytes: 524_288 }
