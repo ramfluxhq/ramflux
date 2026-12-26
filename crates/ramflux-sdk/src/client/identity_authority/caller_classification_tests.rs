@@ -242,31 +242,39 @@ fn caller_classification_is_exhaustive() -> Result<(), Box<dyn std::error::Error
     scan_historical_consumers(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(),
     )?;
-    let names = [
-        "trusted_device",
-        "require_cached_root_authority",
-        "require_custody_device",
-        "require_fresh_custody_head",
+    let method_groups: &[&[&str]; 4] = &[
+        &["trusted_device"],
+        &["require_cached_root_authority"],
+        &["require_custody_device"],
+        &["require_fresh_custody_head", "require_fresh_custody_head_hash"],
     ];
     for (path, source, counts) in SOURCES {
-        for (name, expected) in names.iter().zip(counts) {
-            let needle = format!(".{name}(");
-            assert_eq!(source.matches(&needle).count(), *expected, "classify new caller in {path}");
-            for (offset, _) in source.match_indices(&needle) {
-                let arguments = source[offset + needle.len()..].trim_start();
-                if arguments.starts_with("HeadUse::HistoricalRead") {
+        for (names, expected) in method_groups.iter().zip(counts) {
+            let mut actual = 0;
+            for name in *names {
+                let needle = format!(".{name}(");
+                actual += source.matches(&needle).count();
+                for (offset, _) in source.match_indices(&needle) {
+                    let arguments = source[offset + needle.len()..].trim_start();
+                    if arguments.starts_with("HeadUse::HistoricalRead") {
+                        assert!(
+                            historical_consumer_allowed(
+                                std::path::Path::new(path),
+                                source,
+                                offset
+                            )?,
+                            "unreviewed historical consumer in {path}"
+                        );
+                    }
                     assert!(
-                        historical_consumer_allowed(std::path::Path::new(path), source, offset)?,
-                        "unreviewed historical consumer in {path}"
+                        arguments.starts_with("HeadUse::NewAuthorization")
+                            || arguments.starts_with("HeadUse::HistoricalRead")
+                            || arguments.starts_with("purpose,"),
+                        "unclassified {path}: {name}"
                     );
                 }
-                assert!(
-                    arguments.starts_with("HeadUse::NewAuthorization")
-                        || arguments.starts_with("HeadUse::HistoricalRead")
-                        || arguments.starts_with("purpose,"),
-                    "unclassified {path}: {name}"
-                );
             }
+            assert_eq!(actual, *expected, "classify new caller in {path}");
         }
     }
     Ok(())

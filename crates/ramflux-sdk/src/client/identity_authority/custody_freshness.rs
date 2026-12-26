@@ -188,12 +188,41 @@ impl RamfluxClient {
         }
         if let Some(own) = &self.born_v3_account
             && own.record().body.account_anchor == manifest.principal_commitment
-            && (own.branch_pending()
-                || own.authority_blocked()
-                || own.record().signature != incoming_env.signature
-                || db.authority_refresh_pending()?)
         {
-            return Ok(None);
+            if own.branch_pending()
+                || own.authority_blocked()
+                || own.record() != incoming_env
+                || db.authority_refresh_pending()?
+            {
+                return Ok(None);
+            }
+            let root = self.account_index()?.root();
+            if own.pairing_adoption_required() {
+                let authority = ramflux_protocol::custody::CustodyAuthority {
+                    publication: native.publication.clone(),
+                    custodian_publication: native.custodian_publication.clone(),
+                };
+                let admitted = if self.born_v3_vault.is_some() {
+                    self.unchanged_admitted_paired_authority(root, own, &authority, now_net)?
+                } else {
+                    crate::custody::pairing::ordinary_session_admitted(
+                        self,
+                        own.local_account_id(),
+                    )?
+                };
+                if !admitted {
+                    return Ok(None);
+                }
+            } else if self
+                .owned_custody_floor_mismatch(
+                    &manifest.principal_commitment,
+                    &current_record,
+                    now_net,
+                )?
+                .is_some()
+            {
+                return Ok(None);
+            }
         }
         let mut candidate = manifest.clone();
         candidate.send_cost = None;
@@ -249,9 +278,17 @@ impl RamfluxClient {
         record: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
     ) -> Result<(), SdkError> {
         let hash = ramflux_protocol::custody::object_hash(record)?;
-        self.require_fresh_custody_head_hash(purpose, root, &hash)
+        self.check_fresh_custody_head_hash(purpose, root, &hash)
     }
     pub(crate) fn require_fresh_custody_head_hash(
+        &self,
+        purpose: HeadUse,
+        root: &str,
+        hash: &str,
+    ) -> Result<(), SdkError> {
+        self.check_fresh_custody_head_hash(purpose, root, hash)
+    }
+    fn check_fresh_custody_head_hash(
         &self,
         purpose: HeadUse,
         root: &str,

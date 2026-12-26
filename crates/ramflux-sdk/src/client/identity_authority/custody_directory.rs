@@ -374,7 +374,7 @@ impl RamfluxClient {
     /// when the observed own authority is byte-identical to the already-admitted in-memory head
     /// and no refresh or install handover is pending. Any changed record, full-generation
     /// handover, or pending marker falls back to full `refresh_owner::observe` verification.
-    fn unchanged_admitted_paired_authority(
+    pub(super) fn unchanged_admitted_paired_authority(
         &self,
         root: &std::path::Path,
         own: &crate::custody::BornAccount,
