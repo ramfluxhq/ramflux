@@ -1338,9 +1338,9 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "4aefdd7925ec36548184d3533c2225b2858831ae90a183a18dd016f4feff1e7b",
+      "message_descriptor_blake3": "64477ea209817c6fc4bc2c48a94fa24ef82a8dc5d3acbe51e021cd3cee8ef39e",
       "name": "contact.verify",
-      "product_pin": "e5341cd53cfbfa05763519154444cd8666270e7d",
+      "product_pin": "a5547b0fa3b249604513a82f8a2254df0d86ce41",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
@@ -1954,6 +1954,15 @@
       "bridge_allowed": true,
       "capability": "group",
       "key_export": false,
+      "name": "group.voice_played",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
       "name": "group.member.ban",
       "secret_input": true,
       "secret_output": true,
@@ -2252,6 +2261,15 @@
       "capability": "message",
       "key_export": false,
       "name": "message.receipt.read",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "message",
+      "key_export": false,
+      "name": "message.voice_played",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
