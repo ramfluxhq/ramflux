@@ -272,11 +272,12 @@ impl AccountDb {
     }
 
     /// Reconciles historical own-account sibling message projections whose authenticated
-    /// `routed/generated-identity/<message_id>` (`$.author.accountAnchor` / `$.author.account_anchor`),
-    /// `raw_inner_owner` (`source_anchor`), or `routed/own-sent-attestation/<message_id>/...`
-    /// belongs to this account (`runtime_account_identity`), healing stale `is_own = 0` rows
-    /// (including `OwnSentAttestation` unsupported projections) on warm databases without
-    /// touching peer projections.
+    /// `routed/generated-identity/<message_id>` (`$.author.accountAnchor` / `$.author.account_anchor`)
+    /// or — strictly when no `routed/generated-identity/<message_id>` exists — identity-less
+    /// `raw_inner_owner` (`source_anchor`) / self-owned `routed/own-sent-attestation/<id>/<id>`
+    /// belongs to this account (`runtime_account_identity`), healing stale `is_own = 0` rows on
+    /// warm databases without ever touching peer projections (including peer messages carrying
+    /// sibling reaction attestations `routed/own-sent-attestation/<peer_msg>/<reaction_event>`).
     fn reconcile_own_sibling_message_projections(&self) -> Result<(), StorageError> {
         if self.principal_commitment.is_empty() {
             return Ok(());
@@ -304,18 +305,29 @@ impl AccountDb {
                                    json_extract(CAST(a.state_json AS TEXT), '$.author.account_anchor')
                                ) = ?1
                     )
-                    OR EXISTS (
-                        SELECT 1
-                          FROM raw_inner_owner o
-                         WHERE o.owner_id = direct_message_projection.message_id
-                           AND o.source_anchor = ?1
-                    )
-                    OR EXISTS (
-                        SELECT 1
-                          FROM raw_inner_copy c
-                         WHERE c.owner_id = direct_message_projection.message_id
-                           AND c.copy_id >= 'routed/own-sent-attestation/' || direct_message_projection.message_id || '/'
-                           AND c.copy_id <  'routed/own-sent-attestation/' || direct_message_projection.message_id || '0'
+                    OR (
+                        NOT EXISTS (
+                            SELECT 1
+                              FROM runtime_actor_state a
+                             WHERE a.state_kind = 'routed/generated-identity/' || direct_message_projection.message_id
+                        )
+                        AND (
+                            EXISTS (
+                                SELECT 1
+                                  FROM raw_inner_owner o
+                                 WHERE o.owner_id = direct_message_projection.message_id
+                                   AND o.source_anchor = ?1
+                            )
+                            OR EXISTS (
+                                SELECT 1
+                                  FROM raw_inner_copy c
+                                 WHERE c.owner_id = direct_message_projection.message_id
+                                   AND c.copy_id IN (
+                                           'routed/own-sent-attestation/' || direct_message_projection.message_id || '/' || direct_message_projection.message_id,
+                                           'routed/own-sent-attestation/' || direct_message_projection.message_id || '/' || direct_message_projection.message_id || '/inner'
+                                       )
+                            )
+                        )
                     )
                 )",
             params![self.principal_commitment],
@@ -539,6 +551,20 @@ mod tests {
                 &format!("routed/generated-identity/{peer_msg_1}"),
                 &peer_event_1,
             )?;
+            // Negative control (`[R2-BLOCK-01]`): own sibling device reacted to `peer_msg_1`,
+            // binding an `OwnSentAttestation` raw copy with `owner_id = peer_msg_1` and
+            // `verified_source_anchor = own_anchor` (`copy_id = routed/own-sent-attestation/<peer>/<reaction>`).
+            // Reopening `AccountDb` must NEVER flip `peer_msg_1` to `is_own = 1`!
+            db.write_transaction(|| {
+                db.put_unsupported_raw_copy(RawInnerCopyWrite {
+                    owner_id: &peer_msg_1,
+                    verified_source_anchor: &own_anchor,
+                    copy_id: &format!("routed/own-sent-attestation/{peer_msg_1}/reaction-event-1"),
+                    kind: RawInnerCopyKind::SupportedOwnAttestation,
+                    bytes: b"{\"reaction\":\"thumbs_up\"}",
+                    bounded_metadata: b"{}",
+                })
+            })?;
 
             // 2. Negative control: peer message at t=20 whose outer sender_id string matches
             // own_anchor, while authenticated generated identity author belongs to peer_anchor.

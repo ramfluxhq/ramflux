@@ -241,10 +241,30 @@ fn is_non_chat_unread_excluded_frame(
             None => true,
         });
     }
-    // A generated-identity projection row with neither `runtime_message_content` nor
-    // `routed/unsupported/<id>` is a body-free structural placeholder and never a peer chat unread;
-    // legacy storage-only rows (`order.is_none()`) remain countable for raw projection tests.
-    Ok(order.is_some())
+    // Body-free edited-history placeholders (`routed/original-header/<id>`) or rows whose stored
+    // projection `encrypted_body` directly scans as a non-chat frame (`KIND 2..=10 | 12`) are
+    // excluded from unread counts without affecting synthetic unit-test chat fixtures.
+    let has_original_header: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_actor_state WHERE state_kind = ?1)",
+        params![format!("routed/original-header/{message_id}")],
+        |row| row.get(0),
+    )?;
+    if has_original_header {
+        return Ok(true);
+    }
+    let encrypted_body: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT encrypted_body FROM direct_message_projection WHERE message_id = ?1",
+            params![message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(enc) = encrypted_body.filter(|b| !b.is_empty())
+        && let Ok(scanned) = ramflux_protocol::message::validation::scan_inner(&enc)
+    {
+        return Ok(matches!(scanned.kind, 2..=10 | 12));
+    }
+    Ok(false)
 }
 
 fn is_non_preview_state_frame(
@@ -802,6 +822,11 @@ mod tests {
             &bodyless_id,
             &format!("routed/generated-identity/{bodyless_id}"),
             &bodyless_identity,
+        )?;
+        db.persist_message_actor_state(
+            &bodyless_id,
+            &format!("routed/original-header/{bodyless_id}"),
+            &serde_json::json!({"placeholder": true}),
         )?;
 
         assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
