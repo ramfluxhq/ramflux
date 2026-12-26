@@ -237,6 +237,15 @@ impl RamfluxClient {
         {
             return Ok(None);
         }
+        for device in &manifest.devices {
+            let qualified = ramflux_protocol::qualified_device_id(
+                &manifest.principal_commitment,
+                &device.device_id,
+            )?;
+            if db.client_record("device", &qualified)?.is_none() {
+                return Ok(None);
+            }
+        }
         Ok(Some(current_hash))
     }
 

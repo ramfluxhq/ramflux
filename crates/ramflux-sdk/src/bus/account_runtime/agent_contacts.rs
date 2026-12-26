@@ -82,10 +82,15 @@ impl AccountRuntime {
             || db.contact_request(anchor, "inbound")?.is_some())
     }
 
-    fn load_verified_published_agent_profile(
+    fn read_published_agent_profile_raw(
         &self,
     ) -> Option<(Vec<u8>, ramflux_protocol::agent_profile::AgentProfileEnvelope)> {
         use std::io::Read as _;
+        let account = self.state.accounts.get(&self.id)?;
+        let born = account.client.born_v3_account.as_ref()?;
+        if born.record().body.principal_kind != ramflux_protocol::PrincipalKind::HeadlessAi {
+            return None;
+        }
         let path = self
             .state
             .config
@@ -102,101 +107,265 @@ impl AccountRuntime {
             return None;
         }
         let envelope = ramflux_protocol::agent_profile::decode_agent_profile(&bytes).ok()?;
-        let now = super::super::custody_setup::now().ok()?;
-        let account = self.state.accounts.get(&self.id)?;
-        let born = account.client.born_v3_account.as_ref()?;
-        if born.record().body.principal_kind != ramflux_protocol::PrincipalKind::HeadlessAi
-            || born.record().body.account_anchor != envelope.body.agent_anchor
-        {
+        if born.record().body.account_anchor != envelope.body.agent_anchor {
             return None;
         }
+        Some((bytes, envelope))
+    }
+
+    fn verify_published_agent_profile(
+        &self,
+        bytes: &[u8],
+        envelope: &ramflux_protocol::agent_profile::AgentProfileEnvelope,
+    ) -> bool {
+        let Ok(now) = super::super::custody_setup::now() else {
+            return false;
+        };
+        let Some(account) = self.state.accounts.get(&self.id) else {
+            return false;
+        };
+        let Some(born) = account.client.born_v3_account.as_ref() else {
+            return false;
+        };
         let human_verified = if let Ok(Some(verified)) =
             account.client.current_custody_authority(&envelope.body.custodian_anchor, now)
         {
             verified
         } else {
-            let custodian_id = born.custodian_account_id()?;
-            load_account(&self.state.config.data_root, custodian_id, now).ok()?.verified().clone()
+            let Some(custodian_id) = born.custodian_account_id() else {
+                return false;
+            };
+            let Ok(loaded) = load_account(&self.state.config.data_root, custodian_id, now) else {
+                return false;
+            };
+            loaded.verified().clone()
         };
         ramflux_crypto::agent_profile::verify_agent_profile(
-            &bytes,
+            bytes,
             born.verified(),
             &human_verified,
             now,
         )
-        .ok()?;
-        Some((bytes, envelope))
+        .is_ok()
     }
 
     async fn fanout_published_agent_profile(&mut self) {
-        let Some((bytes, envelope)) = self.load_verified_published_agent_profile() else {
+        let Some((bytes, envelope)) = self.read_published_agent_profile_raw() else {
             return;
         };
+        let profile_b3_hex = blake3::hash(&bytes).to_hex().to_string();
+        let state_key =
+            format!("{PROFILE_FANOUT_TARGETS_PREFIX}{}", envelope.body.agent_custody_hash);
+        let now_unix = crate::time::now_unix_timestamp();
+        let (peers, initial_state, mut fanout_state) = {
+            let Some(account) = self.state.accounts.get(&self.id) else { return };
+            let Ok(db) = account.client.account_db() else { return };
+            let stored = db.load_actor_state::<ProfileFanoutState>(&state_key).ok().flatten();
+            let Some(mut state) = resolve_profile_fanout_state(
+                stored.as_ref(),
+                envelope.body.profile_epoch,
+                &profile_b3_hex,
+            ) else {
+                return;
+            };
+            let peers = accepted_agent_profile_peers(&account.client, &envelope.body.agent_anchor);
+            prune_profile_fanout_state(&mut state, &peers);
+            if peers.is_empty()
+                || !has_due_profile_fanout_work(&account.client, &peers, &state, now_unix)
+            {
+                return;
+            }
+            (peers, stored, state)
+        };
+        if !self.verify_published_agent_profile(&bytes, &envelope) {
+            return;
+        }
         let Some(account) = self.state.accounts.get_mut(&self.id) else { return };
-        let state_key = format!("agent-profile/fanout-epoch/{}", envelope.body.agent_custody_hash);
-        let already = account
-            .client
-            .account_db()
-            .ok()
-            .and_then(|db| db.load_actor_state::<u64>(&state_key).ok().flatten())
-            .unwrap_or(0);
-        if envelope.body.profile_epoch <= already {
-            return;
-        }
-        let own_anchor = envelope.body.agent_anchor.clone();
-        let Ok(links) = account.client.account_db().and_then(|db| Ok(db.friend_links()?)) else {
-            return;
-        };
-        let peers: Vec<String> = links
-            .into_iter()
-            .filter(|link| link.state == "accepted" && !link.blocked)
-            .filter_map(|link| {
-                if link.requester_id == own_anchor && link.target_id != own_anchor {
-                    Some(link.target_id)
-                } else if link.target_id == own_anchor && link.requester_id != own_anchor {
-                    Some(link.requester_id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if peers.is_empty() {
-            return;
-        }
-        let Ok(mut engine) = account.session_client().await else { return };
+        let Ok(engine) = account.live_session_client() else { return };
+        let mut engine = engine.with_class(crate::bus::connection_manager::CallClass::Priority);
         let Ok(control) = crate::client::generated_control::control_from_payload(
             ramflux_protocol::message::control::Payload::Avatar(
                 ramflux_protocol::message::AvatarAuthor { signed_record_json: bytes },
             ),
         ) else {
+            account.apply_session_metadata(engine);
             return;
         };
         let content = ramflux_protocol::message::Content {
             value: Some(ramflux_protocol::message::content::Value::Control(control)),
         };
-        let Ok(own_device) = account.client.owned_device_identity() else { return };
-        let mut all_ok = true;
+        let Ok(own_device) = account.client.owned_device_identity() else {
+            account.apply_session_metadata(engine);
+            return;
+        };
+        let overall_deadline = tokio::time::Instant::now() + PROFILE_FANOUT_TICK_BUDGET;
         for friend in &peers {
-            if !send_agent_profile_to_friend(
+            if tokio::time::Instant::now() >= overall_deadline {
+                break;
+            }
+            send_agent_profile_to_friend(
                 account,
                 &mut engine,
                 &own_device,
                 friend,
                 &envelope,
                 &content,
+                (&mut fanout_state, overall_deadline, now_unix),
             )
-            .await
-            {
-                all_ok = false;
-            }
+            .await;
         }
         account.apply_session_metadata(engine);
-        if all_ok && let Ok(db) = account.client.account_db() {
-            let _ = db.persist_actor_state(&state_key, &envelope.body.profile_epoch);
+        prune_profile_fanout_state(&mut fanout_state, &peers);
+        if initial_state.as_ref() != Some(&fanout_state)
+            && let Ok(db) = account.client.account_db()
+        {
+            if let Ok(keys) = db.actor_state_keys(PROFILE_FANOUT_TARGETS_PREFIX) {
+                for key in keys {
+                    if key != state_key {
+                        let _ = db.remove_actor_state(&key);
+                    }
+                }
+            }
+            let _ = db.persist_actor_state(&state_key, &fanout_state);
         }
     }
 }
 
+const PROFILE_FANOUT_TARGETS_PREFIX: &str = "agent-profile/fanout-targets/";
+const PROFILE_TARGET_RETRY_SECS: i64 = 30;
+const PROFILE_FANOUT_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+const PROFILE_PER_TARGET_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+const MAX_PROFILE_FANOUT_TARGETS: usize = 4096;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ProfileFanoutState {
+    profile_epoch: u64,
+    #[serde(default)]
+    profile_b3_hex: String,
+    #[serde(default)]
+    manifest_checked_friends: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    delivered_devices: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    retry_after_unix: std::collections::BTreeMap<String, i64>,
+}
+
+fn resolve_profile_fanout_state(
+    stored: Option<&ProfileFanoutState>,
+    profile_epoch: u64,
+    profile_b3_hex: &str,
+) -> Option<ProfileFanoutState> {
+    match stored {
+        Some(prior) if profile_epoch < prior.profile_epoch => None,
+        Some(prior) if profile_epoch == prior.profile_epoch => {
+            if prior.profile_b3_hex == profile_b3_hex {
+                Some(prior.clone())
+            } else {
+                tracing::warn!(
+                    profile_epoch,
+                    "refusing equivocated published agent profile at identical epoch"
+                );
+                None
+            }
+        }
+        _ => Some(ProfileFanoutState {
+            profile_epoch,
+            profile_b3_hex: profile_b3_hex.to_owned(),
+            ..ProfileFanoutState::default()
+        }),
+    }
+}
+
+fn manifest_retry_key(friend: &str) -> String {
+    format!("manifest:{friend}")
+}
+
+fn prune_profile_fanout_state(state: &mut ProfileFanoutState, peers: &[String]) {
+    let active: std::collections::BTreeSet<&str> = peers.iter().map(String::as_str).collect();
+    state.manifest_checked_friends.retain(|friend| active.contains(friend.as_str()));
+    state
+        .delivered_devices
+        .retain(|key| key.split_once(':').is_some_and(|(friend, _)| active.contains(friend)));
+    state.retry_after_unix.retain(|key, _| {
+        key.strip_prefix("manifest:").is_some_and(|friend| active.contains(friend))
+            || key.split_once(':').is_some_and(|(friend, _)| active.contains(friend))
+    });
+    while state.delivered_devices.len() > MAX_PROFILE_FANOUT_TARGETS {
+        let _ = state.delivered_devices.pop_first();
+    }
+    while state.retry_after_unix.len() > MAX_PROFILE_FANOUT_TARGETS {
+        let _ = state.retry_after_unix.pop_first();
+    }
+}
+
+fn profile_fanout_target_key(
+    friend: &str,
+    device: &crate::prekey::SdkDeviceManifestEntry,
+) -> String {
+    format!("{friend}:{}:{}", device.device_id, device.device_epoch)
+}
+
+fn accepted_agent_profile_peers(client: &RamfluxClient, own_anchor: &str) -> Vec<String> {
+    let Ok(db) = client.account_db() else { return Vec::new() };
+    let Ok(links) = db.friend_links() else { return Vec::new() };
+    links
+        .into_iter()
+        .filter(|link| link.state == "accepted" && !link.blocked)
+        .filter_map(|link| {
+            if link.requester_id == own_anchor && link.target_id != own_anchor {
+                Some(link.target_id)
+            } else if link.target_id == own_anchor && link.requester_id != own_anchor {
+                Some(link.requester_id)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn has_due_profile_fanout_work(
+    client: &RamfluxClient,
+    peers: &[String],
+    state: &ProfileFanoutState,
+    now_unix: i64,
+) -> bool {
+    let Ok(db) = client.account_db() else { return false };
+    for friend in peers {
+        let manifest_key = manifest_retry_key(friend);
+        if !state.manifest_checked_friends.contains(friend) {
+            if state.retry_after_unix.get(&manifest_key).is_none_or(|&until| now_unix >= until) {
+                return true;
+            }
+            continue;
+        }
+        let Ok(Some(manifest)) = db.load_actor_state::<crate::prekey::SdkDeviceManifestResponse>(
+            &format!("identity/manifest-root/{friend}"),
+        ) else {
+            if state.retry_after_unix.get(&manifest_key).is_none_or(|&until| now_unix >= until) {
+                return true;
+            }
+            continue;
+        };
+        if manifest.devices.is_empty() {
+            if state.retry_after_unix.get(&manifest_key).is_none_or(|&until| now_unix >= until) {
+                return true;
+            }
+            continue;
+        }
+        for device in &manifest.devices {
+            let key = profile_fanout_target_key(friend, device);
+            if state.delivered_devices.contains(&key) {
+                continue;
+            }
+            if state.retry_after_unix.get(&key).is_none_or(|&until| now_unix >= until) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments, reason = "internal per-friend profile fanout pass")]
 async fn send_agent_profile_to_friend(
     account: &LocalBusAccountState,
     engine: &mut crate::bus::connection_manager::SessionClient,
@@ -204,36 +373,110 @@ async fn send_agent_profile_to_friend(
     friend: &str,
     envelope: &ramflux_protocol::agent_profile::AgentProfileEnvelope,
     content: &ramflux_protocol::message::Content,
-) -> bool {
-    let Ok(manifest) = account
-        .client
-        .cache_verified_device_manifest(&engine.config, friend, "agent-profile")
-        .await
+    progress: (&mut ProfileFanoutState, tokio::time::Instant, i64),
+) {
+    let (state, overall_deadline, now_unix) = progress;
+    let manifest_key = manifest_retry_key(friend);
+    if state.retry_after_unix.get(&manifest_key).is_some_and(|&until| now_unix < until) {
+        return;
+    }
+    let Ok(Ok(manifest)) = tokio::time::timeout_at(
+        overall_deadline,
+        account.client.cache_verified_device_manifest(&engine.config, friend, "agent-profile"),
+    )
+    .await
     else {
-        return false;
+        state
+            .retry_after_unix
+            .insert(manifest_key, now_unix.saturating_add(PROFILE_TARGET_RETRY_SECS));
+        return;
     };
-    let mut ok = true;
-    for device in &manifest.devices {
+    state.manifest_checked_friends.insert(friend.to_owned());
+    if manifest.devices.is_empty() {
+        state
+            .retry_after_unix
+            .insert(manifest_key, now_unix.saturating_add(PROFILE_TARGET_RETRY_SECS));
+        return;
+    }
+    state.retry_after_unix.remove(&manifest_key);
+    ensure_manifest_devices_imported(&account.client, friend, &manifest);
+    let mut devices: Vec<&crate::prekey::SdkDeviceManifestEntry> =
+        manifest.devices.iter().collect();
+    devices.sort_by_key(|device| {
+        let key = profile_fanout_target_key(friend, device);
+        u8::from(state.retry_after_unix.contains_key(&key))
+    });
+    for device in devices {
+        let target_key = profile_fanout_target_key(friend, device);
+        if state.delivered_devices.contains(&target_key) {
+            continue;
+        }
+        if state.retry_after_unix.get(&target_key).is_some_and(|&until| now_unix < until) {
+            continue;
+        }
+        let now_instant = tokio::time::Instant::now();
+        if now_instant >= overall_deadline {
+            return;
+        }
         let message =
             match build_agent_profile_direct_message(account, own_device, friend, device, envelope)
             {
-                Ok(Some(message)) => message,
-                Ok(None) => continue,
-                Err(_) => {
-                    ok = false;
+                Ok(message) => message,
+                Err(error) => {
+                    tracing::debug!(
+                        %friend,
+                        device_id = %device.device_id,
+                        %error,
+                        "agent profile target not yet addressable; scheduled retry"
+                    );
+                    state
+                        .retry_after_unix
+                        .insert(target_key, now_unix.saturating_add(PROFILE_TARGET_RETRY_SECS));
                     continue;
                 }
             };
-        if account
-            .client
-            .send_generated_content_via_gateway(engine, message, content)
-            .await
-            .is_err()
-        {
-            ok = false;
+        let target_deadline = (now_instant + PROFILE_PER_TARGET_SEND_TIMEOUT).min(overall_deadline);
+        let Ok(next_engine) = account.live_session_client() else {
+            return;
+        };
+        *engine = next_engine
+            .with_class(crate::bus::connection_manager::CallClass::Priority)
+            .with_deadline(target_deadline);
+        match account.client.send_generated_content_via_gateway(engine, message, content).await {
+            Ok(_) => {
+                state.delivered_devices.insert(target_key.clone());
+                state.retry_after_unix.remove(&target_key);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %friend,
+                    device_id = %device.device_id,
+                    %error,
+                    "agent profile direct delivery deferred on target; isolated"
+                );
+                state
+                    .retry_after_unix
+                    .insert(target_key, now_unix.saturating_add(PROFILE_TARGET_RETRY_SECS));
+            }
         }
     }
-    ok
+}
+
+fn ensure_manifest_devices_imported(
+    client: &RamfluxClient,
+    friend: &str,
+    manifest: &crate::prekey::SdkDeviceManifestResponse,
+) {
+    let missing_any = manifest.devices.iter().any(|device| {
+        ramflux_protocol::qualified_device_id(friend, &device.device_id)
+            .ok()
+            .and_then(|qualified| client.device_identity(&qualified).ok())
+            .and_then(|peer_dev| client.generated_direct_conversation_id(&peer_dev).ok())
+            .is_none()
+    });
+    if missing_any {
+        let _ = client.persist_fetched_identity_directory(manifest);
+    }
 }
 
 fn build_agent_profile_direct_message(
@@ -242,16 +485,10 @@ fn build_agent_profile_direct_message(
     friend: &str,
     device: &crate::prekey::SdkDeviceManifestEntry,
     envelope: &ramflux_protocol::agent_profile::AgentProfileEnvelope,
-) -> Result<Option<crate::gateway::engine::GatewayDirectMessage>, SdkError> {
-    let Ok(qualified) = ramflux_protocol::qualified_device_id(friend, &device.device_id) else {
-        return Ok(None);
-    };
-    let Ok(peer_dev) = account.client.device_identity(&qualified) else {
-        return Ok(None);
-    };
-    let Ok(conversation) = account.client.generated_direct_conversation_id(&peer_dev) else {
-        return Ok(None);
-    };
+) -> Result<crate::gateway::engine::GatewayDirectMessage, SdkError> {
+    let qualified = ramflux_protocol::qualified_device_id(friend, &device.device_id)?;
+    let peer_dev = account.client.device_identity(&qualified)?;
+    let conversation = account.client.generated_direct_conversation_id(&peer_dev)?;
     let token = ramflux_protocol::encode_base64url(
         blake3::hash(
             format!(
@@ -262,7 +499,7 @@ fn build_agent_profile_direct_message(
         )
         .as_bytes(),
     );
-    Ok(Some(crate::gateway::engine::GatewayDirectMessage {
+    Ok(crate::gateway::engine::GatewayDirectMessage {
         conversation_id: conversation,
         message_id: token,
         envelope_id: String::new(),
@@ -274,7 +511,7 @@ fn build_agent_profile_direct_message(
         encrypted_body: Vec::new(),
         created_at: crate::time::now_unix_timestamp(),
         ttl: account.client.content_ttl()?,
-    }))
+    })
 }
 
 fn ensure_owner_home_pinned_in_state(
@@ -415,5 +652,204 @@ mod tests {
             Ok::<(), Box<dyn std::error::Error>>(())
         })
         .await?
+    }
+
+    fn dummy_profile_envelope_for_test(
+        agent_anchor: &str,
+        custody_hash: &str,
+        friend_anchor: &str,
+        primary_device_id: &str,
+    ) -> ramflux_protocol::agent_profile::AgentProfileEnvelope {
+        use ramflux_protocol::agent_profile::AgentProfileV1;
+        use ramflux_protocol::custody::{DeviceRef, Envelope};
+
+        Envelope {
+            body: AgentProfileV1 {
+                schema: ramflux_protocol::domain::AGENT_PROFILE.into(),
+                version: 1,
+                agent_anchor: agent_anchor.into(),
+                agent_custody_hash: custody_hash.into(),
+                custodian_anchor: friend_anchor.into(),
+                custodian_primary: DeviceRef {
+                    account_anchor: friend_anchor.into(),
+                    device_id: primary_device_id.into(),
+                    device_epoch: 1,
+                },
+                kind: "headless_ai".into(),
+                profile_epoch: 4,
+                responsibility: "assistant".into(),
+                provider: "local".into(),
+                model: "prx".into(),
+                persona_version: 1,
+                persona_hash: "b3-persona".into(),
+                voice_call_capable: Some(true),
+            },
+            signature: "sig".into(),
+        }
+    }
+
+    fn assert_profile_fanout_backoff_quiescence_and_pruning(
+        client: &RamfluxClient,
+        friend_anchor: &str,
+        primary_entry: &crate::prekey::SdkDeviceManifestEntry,
+        secondary_entry: &crate::prekey::SdkDeviceManifestEntry,
+        fanout_state: &mut ProfileFanoutState,
+    ) {
+        let peers = vec![friend_anchor.to_owned()];
+        fanout_state.retry_after_unix.insert(manifest_retry_key(friend_anchor), 1_030);
+        assert!(
+            !has_due_profile_fanout_work(client, &peers, fanout_state, 1_010),
+            "failed manifest fetch must obey 30s retry backoff instead of spinning every tick"
+        );
+        assert!(
+            has_due_profile_fanout_work(client, &peers, fanout_state, 1_030),
+            "expired manifest retry backoff must wake fanout"
+        );
+        fanout_state.retry_after_unix.remove(&manifest_retry_key(friend_anchor));
+        fanout_state.manifest_checked_friends.insert(friend_anchor.to_owned());
+
+        let primary_key = profile_fanout_target_key(friend_anchor, primary_entry);
+        let secondary_key = profile_fanout_target_key(friend_anchor, secondary_entry);
+        fanout_state.delivered_devices.insert(primary_key);
+        fanout_state.retry_after_unix.insert(secondary_key.clone(), 1_030);
+        assert!(
+            !has_due_profile_fanout_work(client, &peers, fanout_state, 1_010),
+            "steady-state idle check must not spin while undelivered sibling is in retry backoff"
+        );
+        assert!(
+            has_due_profile_fanout_work(client, &peers, fanout_state, 1_030),
+            "expired retry backoff on secondary must wake fanout without dropping epoch 4"
+        );
+        fanout_state.retry_after_unix.remove(&secondary_key);
+        fanout_state.delivered_devices.insert(secondary_key);
+        assert!(
+            !has_due_profile_fanout_work(client, &peers, fanout_state, 1_031),
+            "once both devices are delivered, steady-state fanout must short-circuit to zero work"
+        );
+        assert!(
+            !has_due_profile_fanout_work(client, &peers, fanout_state, 100_000),
+            "steady-state idle fanout must remain permanently quiescent past 60s+ when roster is unchanged"
+        );
+
+        fanout_state.delivered_devices.insert("removed-friend:dev:1".into());
+        fanout_state.retry_after_unix.insert("manifest:removed-friend".into(), 2_000);
+        prune_profile_fanout_state(fanout_state, &peers);
+        assert!(
+            !fanout_state.delivered_devices.contains("removed-friend:dev:1")
+                && !fanout_state.retry_after_unix.contains_key("manifest:removed-friend"),
+            "pruning must evict removed friends from ProfileFanoutState"
+        );
+    }
+
+    #[test]
+    fn profile_fanout_tracks_per_device_delivery_repairs_missing_device_records_and_ignores_legacy_coarse_epoch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::native_test_support::people::{
+            install_native_directories, native_person, native_sibling,
+        };
+
+        let agent = native_person("hosted-agent-fanout", "agent-host")?;
+        let mut owner_primary = native_person("warm-owner-primary", "desktop")?;
+        install_native_directories(&[&agent, &owner_primary])?;
+
+        let owner_secondary = native_sibling(&mut owner_primary, "warm-owner-secondary", "oppo")?;
+        install_native_directories(&[&owner_primary, &owner_secondary])?;
+
+        let friend_anchor = owner_primary.client.own_account_anchor()?;
+        let agent_anchor = agent.client.own_account_anchor()?;
+        let primary_dev = owner_primary.client.owned_device_identity()?;
+        let secondary_dev = owner_secondary.client.owned_device_identity()?;
+        let own_agent_dev = agent.client.owned_device_identity()?;
+
+        let mut friend_manifest: crate::prekey::SdkDeviceManifestResponse = owner_primary
+            .client
+            .account_db()?
+            .load_actor_state(&format!("identity/manifest-root/{friend_anchor}"))?
+            .ok_or("test: owner_primary must hold updated 2-device manifest")?;
+        friend_manifest.fetched_after = crate::prekey::FetchStamp(Some(std::time::Instant::now()));
+        assert_eq!(friend_manifest.devices.len(), 2, "friend must expose both active devices");
+
+        let custody_hash = "b3-agent-custody-hash-test";
+        agent
+            .client
+            .account_db()?
+            .persist_actor_state(&format!("agent-profile/fanout-epoch/{custody_hash}"), &4_u64)?;
+        let mut fanout_state = ProfileFanoutState {
+            profile_epoch: 4,
+            profile_b3_hex: "deadbeef".into(),
+            ..ProfileFanoutState::default()
+        };
+        assert!(
+            resolve_profile_fanout_state(Some(&fanout_state), 4, "different-hash").is_none(),
+            "negative control: same-epoch profile hash equivocation must be refused"
+        );
+        assert!(
+            resolve_profile_fanout_state(Some(&fanout_state), 3, "older").is_none(),
+            "negative control: stale profile epoch rollback must be refused"
+        );
+
+        let dummy_envelope = dummy_profile_envelope_for_test(
+            &agent_anchor,
+            custody_hash,
+            &friend_anchor,
+            primary_dev.device_id(),
+        );
+        let secondary_entry = friend_manifest
+            .devices
+            .iter()
+            .find(|d| d.device_id == secondary_dev.device_id())
+            .ok_or("test: secondary device entry missing from manifest")?
+            .clone();
+        let primary_entry = friend_manifest
+            .devices
+            .iter()
+            .find(|d| d.device_id == primary_dev.device_id())
+            .ok_or("test: primary device entry missing from manifest")?
+            .clone();
+
+        assert!(
+            build_agent_profile_direct_message(
+                &agent,
+                &own_agent_dev,
+                &friend_anchor,
+                &secondary_entry,
+                &dummy_envelope,
+            )
+            .is_err(),
+            "negative control: unimported secondary device must return Err rather than silent skip"
+        );
+
+        ensure_manifest_devices_imported(&agent.client, &friend_anchor, &friend_manifest);
+        assert!(
+            has_due_profile_fanout_work(
+                &agent.client,
+                std::slice::from_ref(&friend_anchor),
+                &fanout_state,
+                1_000,
+            ),
+            "warm DB with legacy fanout-epoch=4 must still schedule per-device fanout"
+        );
+        let repaired_msg = build_agent_profile_direct_message(
+            &agent,
+            &own_agent_dev,
+            &friend_anchor,
+            &secondary_entry,
+            &dummy_envelope,
+        )?;
+        assert_eq!(
+            repaired_msg.recipient_device_id.as_deref(),
+            Some(secondary_dev.device_id()),
+            "ensure_manifest_devices_imported must import secondary device from verified manifest"
+        );
+        assert!(repaired_msg.ttl > 0, "profile direct message must carry positive content_ttl");
+
+        assert_profile_fanout_backoff_quiescence_and_pruning(
+            &agent.client,
+            &friend_anchor,
+            &primary_entry,
+            &secondary_entry,
+            &mut fanout_state,
+        );
+        Ok(())
     }
 }

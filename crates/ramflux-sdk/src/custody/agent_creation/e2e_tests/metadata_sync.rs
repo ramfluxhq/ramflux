@@ -381,6 +381,15 @@ fn agent_set_voice_fans_out_per_sibling_resigns_profile_preserves_creation_recor
         })
         .await?;
 
+        verify_warm_256_backlog_startup_self_heal(
+            &mut pair,
+            &router,
+            desk_vault.as_ref(),
+            &agent_anchor,
+            at + 10,
+        )
+        .await?;
+
         drop(steps);
         node.finish().await
     })))
@@ -511,5 +520,119 @@ async fn verify_external_contact_profile_fanout_and_replay(
         bob.client.apply_signed_agent_profile_from(check.agent_source, check.profile_v2);
     assert!(matches!(stale_replay, Err(SdkError::InboundRejected(_))));
     assert!(!bob.client.principal_voice_call_capable(check.agent_anchor, Some(check.agent_anchor)));
+    Ok(())
+}
+
+fn reset_warm_targeted_rows_and_stamps(client: &RamfluxClient, agent_anchor: &str) -> TestResult {
+    use crate::bus::own_device_copy::MAX_PENDING;
+
+    let laptop_db = client.account_db()?;
+    for key in laptop_db.actor_state_keys("own-device/send/")? {
+        if !key.is_empty()
+            && laptop_db.own_copy_actor_usage("own-device/send/")?.0 > u64::from(MAX_PENDING)
+        {
+            let val: serde_json::Value = laptop_db.load_actor_state(&key)?.unwrap_or_default();
+            if val.get("audience").is_some_and(|aud| !aud.is_null()) {
+                if let Some(cid) =
+                    val.get("intent").and_then(|i| i.get("copy_id")).and_then(|c| c.as_str())
+                {
+                    laptop_db.remove_actor_state(&format!("own-device/status/{cid}"))?;
+                }
+                laptop_db.remove_actor_state(&key)?;
+            }
+        }
+    }
+    laptop_db.remove_actor_state(&format!("agent-record/broadcast/{agent_anchor}"))?;
+    laptop_db.remove_actor_state(&format!("agent-profile/copy-broadcast/{agent_anchor}"))?;
+    for key in
+        laptop_db.actor_state_keys(&format!("agent-profile/copy-broadcast/{agent_anchor}/"))?
+    {
+        laptop_db.remove_actor_state(&key)?;
+    }
+    assert_eq!(laptop_db.own_copy_actor_usage("own-device/send/")?.0, u64::from(MAX_PENDING));
+    Ok(())
+}
+
+async fn verify_warm_256_backlog_startup_self_heal(
+    pair: &mut Pair,
+    router: &OwnRouter,
+    desk_vault: &dyn crate::custody::PrimaryVault,
+    agent_anchor: &str,
+    at: u64,
+) -> TestResult {
+    use crate::bus::own_device_copy::{self, MAX_PENDING};
+    use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
+    use ramflux_protocol::agent_profile::decode_agent_profile;
+
+    let laptop_db = pair.laptop.client.account_db()?;
+    for key in laptop_db.actor_state_keys("own-device/send/")? {
+        laptop_db.remove_actor_state(&key)?;
+    }
+    let backlog_ts = i64::try_from(at)?;
+    for slot in 0..MAX_PENDING {
+        let id = format!("warm-offline-backlog-{slot}");
+        own_device_copy::stage(
+            &pair.laptop.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::RawInner,
+                id: &id,
+                created_at: backlog_ts - 10,
+                conversation: "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4",
+                body: b"historical-offline-sibling-packet",
+            },
+            None,
+        )?;
+        let key = own_device_copy::send_key(&pair.laptop.client, &id)?;
+        own_device_copy::mark_key_sealed_for_test(&pair.laptop.client, &key)?;
+    }
+    assert!(!own_device_copy::has_stage_headroom(&pair.laptop.client)?);
+    assert!(
+        !pair.phone.client.principal_voice_call_capable(agent_anchor, Some(agent_anchor)),
+        "negative baseline: secondary phone starts with voice_call_capable=false from epoch 3"
+    );
+
+    let current = pair.laptop.client.agent_record_get(agent_anchor)?;
+    let author = pair.laptop.client.own_device_ref()?;
+    let warm_rec = crate::agent_record::edit_record(
+        &pair.laptop.client.agent_record_store()?,
+        agent_anchor,
+        &current.identity,
+        &author,
+        at,
+        |r| {
+            r.voice_enabled = Some(true);
+            r.voice_preset = Some("aura-warm".into());
+        },
+    )?;
+    let _ = pair
+        .laptop
+        .client
+        .resign_and_stage_agent_profile(desk_vault, &warm_rec, at)?
+        .ok_or("test: resign_and_stage_agent_profile must sign epoch 4")?;
+    reset_warm_targeted_rows_and_stamps(&pair.laptop.client, agent_anchor)?;
+
+    let record_dir = pair.laptop.client.agent_creation_store()?.agent_record_dir();
+    let staged = pair.laptop.client.broadcast_own_agent_records(record_dir, at + 1)?;
+    assert_eq!(
+        staged, 2,
+        "warm-startup reconciliation must stage both AgentMetadata and Control::Avatar into targeted headroom"
+    );
+    router.route_next_due(&mut pair.laptop, &mut pair.phone, 40).await?;
+    router.route_next_due(&mut pair.laptop, &mut pair.phone, 41).await?;
+    assert_eq!(
+        pair.laptop.client.account_db()?.own_copy_actor_usage("own-device/send/")?.0,
+        u64::from(MAX_PENDING),
+        "all 256 sealed offline-sibling rows remain queued while both prioritized targeted controls completed in 2 passes"
+    );
+
+    assert!(stored(&pair.phone.client, agent_anchor)?.voice_call_capable());
+    assert!(pair.phone.client.principal_voice_call_capable(agent_anchor, Some(agent_anchor)));
+    let phone_profile_v4: Vec<u8> = pair
+        .phone
+        .client
+        .account_db()?
+        .load_actor_state(&format!("identity/agent-profile/{agent_anchor}"))?
+        .ok_or("test: phone must store warm-healed epoch 4 profile")?;
+    assert_eq!(decode_agent_profile(&phone_profile_v4)?.body.profile_epoch, 4);
     Ok(())
 }

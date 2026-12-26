@@ -24,6 +24,8 @@ use ramflux_protocol::message::{AgentAccessPolicy, AgentPersona, EventIdentity};
 /// Domain of the local message id of one metadata packet.
 const SEND_DOMAIN: &str = "ramflux.sdk.agent_metadata_packet.v1";
 const PROFILE_SEND_DOMAIN: &str = "ramflux.sdk.agent_profile_packet.v1";
+const TARGETED_METADATA_ID_PREFIX: &str = "agent-metadata:";
+const TARGETED_PROFILE_ID_PREFIX: &str = "agent-profile:";
 
 /// Filename written under `<data_root>/custody_accounts/<agent_account_id>/` when the hosting
 /// desktop re-signs an updated `AgentProfileEnvelope` (e.g. toggling `voice_enabled`).
@@ -52,7 +54,10 @@ fn targeted_metadata_id(body: &[u8], sibling_key: &str) -> String {
     id_input.extend_from_slice(body);
     id_input.push(b':');
     id_input.extend_from_slice(sibling_key.as_bytes());
-    ramflux_protocol::hash_base64url(SEND_DOMAIN, &id_input)
+    format!(
+        "{TARGETED_METADATA_ID_PREFIX}{}",
+        ramflux_protocol::hash_base64url(SEND_DOMAIN, &id_input)
+    )
 }
 
 fn targeted_profile_id(body: &[u8], sibling_key: &str) -> String {
@@ -61,7 +66,10 @@ fn targeted_profile_id(body: &[u8], sibling_key: &str) -> String {
     id_input.extend_from_slice(body);
     id_input.push(b':');
     id_input.extend_from_slice(sibling_key.as_bytes());
-    ramflux_protocol::hash_base64url(PROFILE_SEND_DOMAIN, &id_input)
+    format!(
+        "{TARGETED_PROFILE_ID_PREFIX}{}",
+        ramflux_protocol::hash_base64url(PROFILE_SEND_DOMAIN, &id_input)
+    )
 }
 
 fn qualified(device: &DeviceRef) -> g::QualifiedDevice {
@@ -361,11 +369,21 @@ impl RamfluxClient {
         };
         let mut staged = 0_usize;
         for (sibling_key, target) in &targets {
-            if delivered.contains(sibling_key) {
+            let id = targeted_metadata_id(&body, sibling_key);
+            if delivered.contains(sibling_key) && own_device_copy::status(self, &id)? != "failed" {
                 continue;
             }
-            own_device_copy::drop_unsealed_targeted_control(self, &scope, target)?;
-            let id = targeted_metadata_id(&body, sibling_key);
+            if own_device_copy::coalesce_targeted_control_topic(
+                self,
+                &scope,
+                TARGETED_METADATA_ID_PREFIX,
+                &id,
+                target,
+                &body,
+            )? {
+                delivered.insert(sibling_key.clone());
+                continue;
+            }
             own_device_copy::clear_failed_status(self, &id)?;
             match self.stage_agent_metadata_to(record, sibling_key, target, now) {
                 Ok(()) => {
@@ -373,7 +391,13 @@ impl RamfluxClient {
                     staged = staged.saturating_add(1);
                 }
                 Err(SdkError::InboundPending(_)) => {}
-                Err(error) if own_device_copy::is_capacity_exceeded(&error) => {}
+                Err(error) if own_device_copy::is_capacity_exceeded(&error) => {
+                    tracing::warn!(
+                        agent_anchor = %record.agent_anchor,
+                        sibling = %sibling_key,
+                        "targeted agent metadata copy deferred at total queue ceiling"
+                    );
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -395,8 +419,9 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let (scope, body) = self.metadata_packet_bytes(record)?;
         let id = targeted_metadata_id(&body, sibling_key);
-        let created_at =
-            i64::try_from(now).map_err(|_| SdkError::AgentCreationRefused("clock_range"))?;
+        let created_at = i64::try_from(now)
+            .map_err(|_| SdkError::AgentCreationRefused("clock_range"))?
+            .min(crate::time::now_unix_timestamp());
         own_device_copy::stage_to(
             self,
             OwnMessageInput {
@@ -490,22 +515,28 @@ impl RamfluxClient {
                     }
                     _ => std::collections::BTreeSet::new(),
                 };
-                if targets.iter().all(|(sibling_key, _)| delivered.contains(sibling_key))
-                    && matches!(
-                        previous,
-                        Some(BroadcastStamp::Audience { change_seq, .. })
-                            if change_seq == record.change_seq
-                    )
-                {
-                    continue;
-                }
-                let (_, body) = self.metadata_packet_bytes(&record)?;
+                let (scope, body) = self.metadata_packet_bytes(&record)?;
                 let mut updated = false;
                 for (sibling_key, target) in &targets {
-                    if delivered.contains(sibling_key) {
+                    let id = targeted_metadata_id(&body, sibling_key);
+                    if delivered.contains(sibling_key)
+                        && own_device_copy::status(self, &id)? != "failed"
+                    {
                         continue;
                     }
-                    let id = targeted_metadata_id(&body, sibling_key);
+                    if own_device_copy::coalesce_targeted_control_topic(
+                        self,
+                        &scope,
+                        TARGETED_METADATA_ID_PREFIX,
+                        &id,
+                        target,
+                        &body,
+                    )? {
+                        if delivered.insert(sibling_key.clone()) {
+                            updated = true;
+                        }
+                        continue;
+                    }
                     own_device_copy::clear_failed_status(self, &id)?;
                     match self.stage_agent_metadata_to(&record, sibling_key, target, now) {
                         Ok(()) => {
@@ -514,7 +545,13 @@ impl RamfluxClient {
                             updated = true;
                         }
                         Err(SdkError::InboundPending(_)) => {}
-                        Err(error) if own_device_copy::is_capacity_exceeded(&error) => {}
+                        Err(error) if own_device_copy::is_capacity_exceeded(&error) => {
+                            tracing::warn!(
+                                agent_anchor = %record.agent_anchor,
+                                sibling = %sibling_key,
+                                "agent metadata broadcast deferred at total queue ceiling"
+                            );
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -527,6 +564,11 @@ impl RamfluxClient {
                         },
                     )?;
                 }
+                staged = staged.saturating_add(self.reconcile_stored_agent_profile_copies(
+                    &record.agent_anchor,
+                    &targets,
+                    now,
+                )?);
             }
             match next {
                 Some(after) => cursor = Some(after),
@@ -637,7 +679,13 @@ impl RamfluxClient {
                 &profile_bytes,
             );
         }
-        self.stage_resigned_agent_profile_copies(&record.agent_anchor, &profile_bytes, now)?;
+        let _ = self.stage_resigned_agent_profile_copies(
+            &record.agent_anchor,
+            &signed.body.agent_custody_hash,
+            &profile_bytes,
+            next_epoch,
+            now,
+        )?;
         Ok(Some(profile_bytes))
     }
 
@@ -704,12 +752,68 @@ impl RamfluxClient {
         }))
     }
 
+    fn reconcile_stored_agent_profile_copies(
+        &self,
+        agent_anchor: &str,
+        targets: &[(String, ramflux_crypto::RootQualifiedDeviceRef)],
+        now: u64,
+    ) -> Result<usize, SdkError> {
+        let db = self.account_db()?;
+        let Some(profile_bytes) =
+            db.load_actor_state::<Vec<u8>>(&format!("identity/agent-profile/{agent_anchor}"))?
+        else {
+            return Ok(0);
+        };
+        let Ok(decoded) = ramflux_protocol::agent_profile::decode_agent_profile(&profile_bytes)
+        else {
+            return Ok(0);
+        };
+        if decoded.body.agent_anchor != agent_anchor || decoded.body.profile_epoch == 0 {
+            return Ok(0);
+        }
+        if let Some(current_agent) = self.current_custody_authority(agent_anchor, now)? {
+            let Ok(expected_hash) =
+                ramflux_protocol::custody::object_hash(current_agent.envelope())
+            else {
+                return Ok(0);
+            };
+            if decoded.body.agent_custody_hash != expected_hash {
+                return Ok(0);
+            }
+        }
+        self.fanout_agent_profile_copies_to_targets(
+            agent_anchor,
+            &decoded.body.agent_custody_hash,
+            &profile_bytes,
+            decoded.body.profile_epoch,
+            targets,
+            now,
+        )
+    }
+
     fn stage_resigned_agent_profile_copies(
         &self,
         agent_anchor: &str,
+        agent_custody_hash: &str,
         profile_bytes: &[u8],
+        profile_epoch: u64,
         now: u64,
-    ) -> Result<(), SdkError> {
+    ) -> Result<usize, SdkError> {
+        let targets = match self.own_sync_sibling_targets() {
+            Ok(targets) => targets,
+            Err(SdkError::NetworkingPending) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if !targets.is_empty() {
+            return self.fanout_agent_profile_copies_to_targets(
+                agent_anchor,
+                agent_custody_hash,
+                profile_bytes,
+                profile_epoch,
+                &targets,
+                now,
+            );
+        }
         let control_bytes = control_from_payload(g::control::Payload::Avatar(g::AvatarAuthor {
             signed_record_json: profile_bytes.to_vec(),
         }))?
@@ -717,28 +821,78 @@ impl RamfluxClient {
         let profile_scope = format!("agent-profile:{agent_anchor}");
         let created_at =
             i64::try_from(now).map_err(|_| SdkError::AgentCreationRefused("clock_range"))?;
-        if let Ok(targets) = self.own_sync_sibling_targets()
-            && !targets.is_empty()
-        {
-            for (sibling_key, target) in &targets {
-                own_device_copy::drop_unsealed_targeted_control(self, &profile_scope, target)?;
-                let id = targeted_profile_id(&control_bytes, sibling_key);
-                own_device_copy::clear_failed_status(self, &id)?;
-                let _ = own_device_copy::stage_to(
-                    self,
-                    OwnMessageInput {
-                        payload_kind: OwnPayloadKind::Control,
-                        id: &id,
-                        created_at,
-                        conversation: &profile_scope,
-                        body: &control_bytes,
-                    },
-                    target,
-                );
+        let id = ramflux_protocol::hash_base64url(PROFILE_SEND_DOMAIN, &control_bytes);
+        match own_device_copy::stage_coalesced(
+            self,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: &id,
+                created_at,
+                conversation: &profile_scope,
+                body: &control_bytes,
+            },
+            None,
+        ) {
+            Ok(()) => Ok(1),
+            Err(error) if own_device_copy::is_capacity_exceeded(&error) => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal per-custody-hash profile sibling fanout"
+    )]
+    fn fanout_agent_profile_copies_to_targets(
+        &self,
+        agent_anchor: &str,
+        agent_custody_hash: &str,
+        profile_bytes: &[u8],
+        profile_epoch: u64,
+        targets: &[(String, ramflux_crypto::RootQualifiedDeviceRef)],
+        now: u64,
+    ) -> Result<usize, SdkError> {
+        let control_bytes = control_from_payload(g::control::Payload::Avatar(g::AvatarAuthor {
+            signed_record_json: profile_bytes.to_vec(),
+        }))?
+        .encode_to_vec();
+        let profile_scope = format!("agent-profile:{agent_anchor}");
+        let created_at = i64::try_from(now)
+            .map_err(|_| SdkError::AgentCreationRefused("clock_range"))?
+            .min(crate::time::now_unix_timestamp());
+        let stamp_prefix = format!("agent-profile/copy-broadcast/{agent_anchor}/");
+        let stamp_key = format!("{stamp_prefix}{agent_custody_hash}");
+        let db = self.account_db()?;
+        let mut delivered = match db.load_actor_state::<BroadcastStamp>(&stamp_key)? {
+            Some(BroadcastStamp::Audience { change_seq, siblings })
+                if change_seq == profile_epoch =>
+            {
+                siblings
             }
-        } else {
-            let id = ramflux_protocol::hash_base64url(PROFILE_SEND_DOMAIN, &control_bytes);
-            let _ = own_device_copy::stage_coalesced(
+            _ => std::collections::BTreeSet::new(),
+        };
+        let mut staged = 0_usize;
+        let mut updated = false;
+        for (sibling_key, target) in targets {
+            let id = targeted_profile_id(&control_bytes, sibling_key);
+            if delivered.contains(sibling_key) && own_device_copy::status(self, &id)? != "failed" {
+                continue;
+            }
+            if own_device_copy::coalesce_targeted_control_topic(
+                self,
+                &profile_scope,
+                TARGETED_PROFILE_ID_PREFIX,
+                &id,
+                target,
+                &control_bytes,
+            )? {
+                if delivered.insert(sibling_key.clone()) {
+                    updated = true;
+                }
+                continue;
+            }
+            own_device_copy::clear_failed_status(self, &id)?;
+            match own_device_copy::stage_to(
                 self,
                 OwnMessageInput {
                     payload_kind: OwnPayloadKind::Control,
@@ -747,10 +901,37 @@ impl RamfluxClient {
                     conversation: &profile_scope,
                     body: &control_bytes,
                 },
-                None,
-            );
+                target,
+            ) {
+                Ok(()) => {
+                    delivered.insert(sibling_key.clone());
+                    staged = staged.saturating_add(1);
+                    updated = true;
+                }
+                Err(SdkError::InboundPending(_)) => {}
+                Err(error) if own_device_copy::is_capacity_exceeded(&error) => {
+                    tracing::warn!(
+                        agent_anchor = %agent_anchor,
+                        sibling = %sibling_key,
+                        "targeted agent profile copy deferred at total queue ceiling"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok(())
+        if updated {
+            for old_key in db.actor_state_keys(&stamp_prefix)? {
+                if old_key != stamp_key {
+                    db.remove_actor_state(&old_key)?;
+                }
+            }
+            db.remove_actor_state(&format!("agent-profile/copy-broadcast/{agent_anchor}"))?;
+            db.persist_actor_state(
+                &stamp_key,
+                &BroadcastStamp::Audience { change_seq: profile_epoch, siblings: delivered },
+            )?;
+        }
+        Ok(staged)
     }
 
     /// One page of the agent records of this root (contract 2 `AgentList`).
