@@ -597,6 +597,15 @@
     },
     {
       "bridge_allowed": true,
+      "capability": "aura",
+      "key_export": false,
+      "name": "aura.host.manage",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
       "capability": "agent",
       "key_export": false,
       "name": "agent.list",
@@ -960,6 +969,15 @@
       "capability": "call",
       "key_export": false,
       "name": "call.media.set_muted",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.media.set_translation",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -1338,9 +1356,9 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "64477ea209817c6fc4bc2c48a94fa24ef82a8dc5d3acbe51e021cd3cee8ef39e",
+      "message_descriptor_blake3": "259d7ae9b7a927f3d4ca1c200a23b275cdc8eb913ba7f17e5fff6bf3cfefe622",
       "name": "contact.verify",
-      "product_pin": "a5547b0fa3b249604513a82f8a2254df0d86ce41",
+      "product_pin": "6ad6dc634d80910de62657e0d9a160b8782e2af8",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
       "secret_input": true,
