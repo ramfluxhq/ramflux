@@ -76,20 +76,46 @@ impl CommandAdmission {
 
     pub(super) async fn response(
         &self,
-        mut response: oneshot::Receiver<Result<ActorResponse, SdkError>>,
+        response: oneshot::Receiver<Result<ActorResponse, SdkError>>,
     ) -> Result<ActorResponse, SdkError> {
+        self.wait_response(
+            response,
+            |expired| {
+                #[cfg(test)]
+                if let Some(retained) = &self.expired_replies {
+                    retained.retain(expired);
+                }
+                #[cfg(not(test))]
+                drop(expired);
+            },
+            || unavailable("account command cancelled"),
+        )
+        .await
+    }
+
+    pub(super) async fn private_response<T>(
+        &self,
+        response: oneshot::Receiver<Result<T, SdkError>>,
+        on_closed: fn() -> SdkError,
+    ) -> Result<T, SdkError> {
+        self.wait_response(response, |_| {}, on_closed).await
+    }
+
+    async fn wait_response<T>(
+        &self,
+        mut response: oneshot::Receiver<Result<T, SdkError>>,
+        on_expired: impl FnOnce(oneshot::Receiver<Result<T, SdkError>>),
+        on_closed: fn() -> SdkError,
+    ) -> Result<T, SdkError> {
         match timeout_at(self.residence_deadline, &mut response).await {
-            Ok(result) => return result.map_err(|_| unavailable("account command cancelled"))?,
+            Ok(result) => return result.map_err(|_| on_closed())?,
             Err(_)
                 if self
                     .state
                     .compare_exchange(QUEUED, EXPIRED, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok() =>
             {
-                #[cfg(test)]
-                if let Some(retained) = &self.expired_replies {
-                    retained.retain(response);
-                }
+                on_expired(response);
                 // Still queued when the residence budget ends. This is queue
                 // backpressure, including when the connection itself is live.
                 return Err(SdkError::AccountCommandBackpressure);
@@ -99,7 +125,7 @@ impl CommandAdmission {
         // A supervisor-owned receipt must observe the actual result after claim.
         // The queue residence fence above still rejects work that never started.
         if self.retain_completion {
-            return response.await.map_err(|_| unavailable("account command cancelled"))?;
+            return response.await.map_err(|_| on_closed())?;
         }
         timeout_at(self.post_claim_deadline, response)
             .await
@@ -110,11 +136,11 @@ impl CommandAdmission {
                     unavailable("account command deadline expired")
                 }
             })?
-            .map_err(|_| unavailable("account command cancelled"))?
+            .map_err(|_| on_closed())?
     }
 }
 
-pub(super) fn unavailable(message: &'static str) -> SdkError {
+pub(crate) fn unavailable(message: &'static str) -> SdkError {
     ramflux_transport::TransportError::Io(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         message,
@@ -123,7 +149,7 @@ pub(super) fn unavailable(message: &'static str) -> SdkError {
 }
 
 tokio::task_local! {
-    pub(super) static COMMAND_CONTEXT: Instant;
+    pub(crate) static COMMAND_CONTEXT: Instant;
     pub(super) static RETAIN_COMPLETION: ();
 }
 pub(super) fn current_deadline() -> Option<Instant> {

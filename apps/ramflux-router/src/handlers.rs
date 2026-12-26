@@ -1625,6 +1625,10 @@ fn is_identity_manifest_path(path: &str) -> bool {
     path.starts_with("/mvp1/device-manifest/")
 }
 
+fn manifest_device_count(manifest: &ramflux_node_core::DeviceManifestResponse) -> usize {
+    manifest.custody.as_ref().map_or(manifest.devices.len(), |custody| custody.devices.len())
+}
+
 fn handle_mvp1_device_manifest_fetch(
     path: &str,
     state: &ramflux_node_core::RouterCore,
@@ -1638,7 +1642,7 @@ fn handle_mvp1_device_manifest_fetch(
     )?;
     tracing::info!(
         found = response.is_some(),
-        device_count = response.as_ref().map_or(0, |manifest| manifest.devices.len()),
+        device_count = response.as_ref().map_or(0, manifest_device_count),
         "router mvp1 device manifest fetch outcome"
     );
     tracing::debug!(principal_commitment, "router mvp1 device manifest fetch ids");
@@ -1661,12 +1665,12 @@ fn handle_mvp1_inbox_fetch(
         }
     }
     // Reads filter by deadline only; the periodic sweep owns deletion.
-    let response = state.mvp1_inbox_at(
+    let response = state.try_mvp1_inbox_at(
         target_delivery_id,
         after_inbox_seq,
         limit,
         i64::try_from(ramflux_node_core::now_unix_seconds())?,
-    );
+    )?;
     tracing::info!(
         after_inbox_seq,
         limit,
@@ -2104,6 +2108,151 @@ mod tests {
             ack_response(Err(anyhow::anyhow!("ack_backpressure_retry"))).is_err(),
             "only a typed refusal may take the retry branch"
         );
+        Ok(())
+    }
+
+    fn test_custody_manifest(
+        anchor: &str,
+        root_public_key: &str,
+        device_ids: &[&str],
+    ) -> ramflux_protocol::custody::CustodyManifest {
+        use ramflux_protocol::PrincipalKind;
+        use ramflux_protocol::custody::{
+            CustodyKind, CustodyManifest, CustodyManifestDevice, DeviceRef, DeviceSet, Envelope,
+            MasterCertificate, Profile, Publication, SectionHashes,
+        };
+
+        let devices = device_ids
+            .iter()
+            .map(|device_id| CustodyManifestDevice {
+                device_ref: DeviceRef {
+                    account_anchor: anchor.to_owned(),
+                    device_id: (*device_id).to_owned(),
+                    device_epoch: 1,
+                },
+                target_delivery_id: format!("target-{device_id}"),
+                prekey_bundle: serde_json::Value::Null,
+                message_layer: None,
+            })
+            .collect();
+        CustodyManifest {
+            publication: Publication {
+                record: Envelope {
+                    body: DeviceSet {
+                        schema: "ramflux.custody.device_set.v3".to_owned(),
+                        version: 3,
+                        principal_id: "alice".to_owned(),
+                        account_anchor: anchor.to_owned(),
+                        principal_kind: PrincipalKind::Human,
+                        origin: "native".to_owned(),
+                        custody_mode: "local".to_owned(),
+                        device_set_epoch: 1,
+                        previous_record_hash: None,
+                        issued_at: 1,
+                        master_certificate: Envelope {
+                            body: MasterCertificate {
+                                schema: "ramflux.custody.master_cert.v3".to_owned(),
+                                version: 3,
+                                account_anchor: anchor.to_owned(),
+                                principal_id: "alice".to_owned(),
+                                principal_kind: PrincipalKind::Human,
+                                master_public_key: root_public_key.to_owned(),
+                                self_signing_public_key: root_public_key.to_owned(),
+                                primary_device_ref: DeviceRef {
+                                    account_anchor: anchor.to_owned(),
+                                    device_id: "d1".to_owned(),
+                                    device_epoch: 1,
+                                },
+                                custody_kind: CustodyKind::LocalHuman,
+                                scopes: Vec::new(),
+                                range_index: 0,
+                                issued_at: 1,
+                                cert_id: "cert".to_owned(),
+                                legacy_binding_hash: None,
+                                previous_certificate_hash: None,
+                            },
+                            signature: "sig".to_owned(),
+                        },
+                        legacy_binding: None,
+                        profile: Profile {
+                            kind: PrincipalKind::Human,
+                            display_name: "Alice".to_owned(),
+                            custodian: None,
+                        },
+                        devices: Vec::new(),
+                        delegations: Vec::new(),
+                        revoked_delegation_ids: Vec::new(),
+                        migration: None,
+                        revoked_device_checkpoint: None,
+                        section_hashes: SectionHashes {
+                            profile: "p".to_owned(),
+                            devices: "d".to_owned(),
+                            delegations: "dl".to_owned(),
+                            revoked_delegation_ids: "rd".to_owned(),
+                            migration: "m".to_owned(),
+                            revoked_device_checkpoint: "rc".to_owned(),
+                        },
+                    },
+                    signature: "sig".to_owned(),
+                },
+                compacted_ids: None,
+            },
+            custodian_publication: None,
+            devices,
+        }
+    }
+
+    #[test]
+    fn manifest_device_count_prefers_custody_devices_and_falls_back_to_legacy() -> anyhow::Result<()>
+    {
+        let (_path, state, store) = crate::router_runtime::tests::test_router("manifest-count")?;
+        let root_seed = ramflux_crypto::blake3_256("ramflux.test.registration_root.v1", b"alice");
+        let root = ramflux_crypto::create_identity_root("alice", root_seed);
+        let anchor = ramflux_crypto::identity_root_commitment(&root.signing_key.verifying_key());
+        let mut legacy = state
+            .ordinary_device_manifest(&anchor, 1_760_000_011, &store)?
+            .ok_or_else(|| anyhow::anyhow!("missing legacy manifest"))?;
+        assert!(legacy.custody.is_none());
+        assert_eq!(manifest_device_count(&legacy), 0);
+
+        let registered = crate::router_runtime::tests::register_test_device_at(
+            &state,
+            "alice",
+            "alice_tablet",
+            "target_alice_2",
+            2,
+            1_760_000_012,
+        )?;
+        let device = ramflux_crypto::create_device_branch("alice", "alice_tablet", 1, [7_u8; 32]);
+        let key = ramflux_crypto::X25519KeyPair::from_seed([9_u8; 32]);
+        let bundle =
+            ramflux_crypto::create_prekey_bundle(&device, &key, "spk-1", &key, None, None)?;
+        legacy.devices.push(ramflux_node_core::DeviceManifestEntry {
+            principal_id: "alice".to_owned(),
+            principal_commitment: anchor.clone(),
+            device_id: "alice_tablet".to_owned(),
+            device_epoch: 1,
+            branch_public_key: registered.branch_public_key,
+            target_delivery_id: "target_alice_2".to_owned(),
+            branch_proof: registered.proof,
+            prekey_bundle: bundle,
+            branch_authorized_event_id: "evt-1".to_owned(),
+        });
+        assert_eq!(manifest_device_count(&legacy), 1);
+
+        let mut native = legacy.clone();
+        native.devices.clear();
+        native.custody =
+            Some(Box::new(test_custody_manifest(&anchor, &legacy.root_public_key, &["d1", "d2"])));
+        assert_eq!(manifest_device_count(&native), 2);
+
+        let mut native_with_legacy = legacy;
+        native_with_legacy.custody = Some(Box::new(test_custody_manifest(
+            &anchor,
+            &native_with_legacy.root_public_key,
+            &["d1", "d2"],
+        )));
+        assert_eq!(manifest_device_count(&native_with_legacy), 2);
         Ok(())
     }
 

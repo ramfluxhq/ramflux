@@ -233,24 +233,39 @@ fn response_key(reply: &ResyncReply) -> Result<String, SdkError> {
 async fn rpc_rate_cap_and_expired_ledger_entries_bound_work_without_surface_mutation() -> TestResult
 {
     let f = Fixture::new().await?;
+    assert_eq!(super::rpc::CALLS_PER_MINUTE, 6_000);
     let before = f.human.surface_list("thread", "", 100)?;
+    for index in 0..16 {
+        let id = format!("unthrottled-{index}");
+        assert!(
+            f.deliver(&f.carrier(&Fixture::call(None, &id), &id)?)?.accepted,
+            "interactive surface RPC clicks beyond the legacy 8/min cap must succeed"
+        );
+    }
+    let db = f.human.account_db()?;
+    db.remove_actor_state(&super::key("rpc-rate", "agent"))?;
+    let prefix = super::key("rpc-ledger", "agent") + "/";
+    for candidate in db.actor_state_key_page(&prefix, 257)? {
+        db.remove_actor_state(&candidate)?;
+    }
+    let small = super::rpc::small_rpc_calls_per_minute(8);
     let first = f.carrier(&Fixture::call(None, "first"), "first")?;
     assert!(f.deliver(&first)?.accepted, "first call must be answered");
     let original_key = ledger_key(&first, "first")?;
-    let db = f.human.account_db()?;
     let entry = db.load_actor_state::<Value>(&original_key)?.ok_or("first ledger entry")?;
     for index in 1..8 {
         let id = format!("rate-{index}");
         assert!(
             f.deliver(&f.carrier(&Fixture::call(None, &id), &id)?)?.accepted,
-            "eight calls per author per minute are permitted"
+            "calls within the configured window budget are permitted"
         );
     }
     assert!(
         !f.deliver(&f.carrier(&Fixture::call(None, "excess"), "excess")?)?.accepted,
-        "the ninth call is silently dropped"
+        "calls exceeding the anti-DoS window cap are silently dropped"
     );
-    assert_eq!(f.replies()?.len(), 8, "excess calls cannot queue responses");
+    assert_eq!(f.replies()?.len(), 24, "excess calls cannot queue responses");
+    drop(small);
     db.remove_actor_state(&super::key("rpc-rate", "agent"))?;
     let prefix = super::key("rpc-ledger", "agent") + "/";
     for candidate in db.actor_state_key_page(&prefix, 257)? {

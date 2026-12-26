@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{oneshot, watch};
 
 use super::{GroupEngine, JoinOutcome, Parts, events, host, join, session, store::Store};
-use crate::bus::connection_manager::AccountWork;
+use crate::bus::connection_manager::{AccountWork, CooperativeYield};
 use crate::bus::state::LocalBusAccountState;
 use crate::{RamfluxClient, SdkError};
 
@@ -171,6 +171,8 @@ async fn background(
         };
         tokio::select! { biased; _ = cancel.changed() => break, result = sender.send(work) => if result.is_err() { break; } }
         tokio::select! { biased; _ = cancel.changed() => break, _ = done => {} }
+        let wait_mono = std::time::Instant::now();
+        let wait_wall = now_ms().ok();
         foreground = tokio::select! {
             biased;
             _ = cancel.changed() => break,
@@ -181,6 +183,14 @@ async fn background(
                 false
             }
         };
+        let mono_ms = u64::try_from(wait_mono.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let skew_ms = ramflux_crypto::large_group::SKEW_MS;
+        let wall_slept = wait_wall.zip(now_ms().ok()).is_some_and(|(before, after)| {
+            after.saturating_sub(before) > mono_ms.saturating_add(skew_ms)
+        });
+        if mono_ms > POLL_SECONDS.saturating_mul(1000).saturating_add(skew_ms) || wall_slept {
+            session::mark_resumed(&root, &account).await;
+        }
     }
 }
 
@@ -188,14 +198,26 @@ pub(crate) async fn poll_account(
     account: &mut LocalBusAccountState,
     notices: Vec<[u8; 32]>,
     foreground: bool,
+    command_waiting: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
-    Box::pin(super::pacing::background(poll_background(account, notices, foreground))).await
+    Box::pin(super::pacing::background(poll_background(
+        account,
+        notices,
+        foreground,
+        command_waiting,
+    )))
+    .await
+}
+
+fn interactive_waiting(command_waiting: Option<CooperativeYield<'_>>) -> bool {
+    command_waiting.is_some_and(CooperativeYield::requested)
 }
 
 async fn poll_background(
     account: &mut LocalBusAccountState,
     notices: Vec<[u8; 32]>,
     foreground: bool,
+    command_waiting: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     if let Err(error) = super::revocation::require_not_revoked(&account.client) {
         let db = account.client.account_db()?;
@@ -208,27 +230,55 @@ async fn poll_background(
     let engine = GroupEngine::new(&account.client, runtime);
     let now = now_ms()?;
     engine.drain_owner_controls(now).await?;
-    if let Err(error) = engine.poll_device_exchanges(now).await {
+    if !interactive_waiting(command_waiting)
+        && let Err(error) = engine.poll_device_exchanges(now).await
+    {
         super::device_exchange::warn_failure(&error, 0, now);
     }
-    let outcome = Box::pin(engine.poll(notices, foreground, now)).await;
+    let outcome =
+        Box::pin(engine.poll_cooperative(notices, foreground, now, command_waiting)).await;
     journal_events(&account.client, &engine.take_events())?;
     let media_due = std::mem::take(&mut *engine.media_due.borrow_mut());
     for group in media_due {
-        if let Err(error) =
-            crate::attachment_send::group_import::hydrate(account, &group, now_ms()?).await
+        if interactive_waiting(command_waiting) {
+            break;
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::attachment_send::group_import::hydrate(account, &group, now_ms()?),
+        )
+        .await
         {
-            tracing::debug!(%error, "group metadata fetch deferred");
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "group metadata fetch deferred"),
+            Err(_) => tracing::debug!("group metadata fetch timed out; deferred"),
         }
     }
-    if let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
-        tracing::debug!(%error, "group attachment cleanup deferred");
+    if !interactive_waiting(command_waiting) {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::attachment_send::group_cleanup::sweep(account),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "group attachment cleanup deferred"),
+            Err(_) => tracing::debug!("group attachment cleanup timed out; deferred"),
+        }
     }
     outcome
 }
 
 fn now_ms() -> Result<u64, SdkError> {
     crate::push_keyset::unix_millis_now().ok_or_else(|| host::fail("internal", "clock"))
+}
+
+struct ReplayTurn<'a> {
+    ids: Vec<[u8; 32]>,
+    due: &'a [[u8; 32]],
+    foreground: bool,
+    now_ms: u64,
+    command_waiting: Option<CooperativeYield<'a>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -298,8 +348,12 @@ impl GroupEngine<'_> {
         store: &Store,
         ids: &mut Vec<[u8; 32]>,
         now_ms: u64,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         for row in store.pending()? {
+            if interactive_waiting(command_waiting) {
+                break;
+            }
             let outcome = match self.welcome_poll(&row.group_id, now_ms).await {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -321,6 +375,10 @@ impl GroupEngine<'_> {
                         for code in ["rejoin_needed", "undecryptable", "head_commit_rejected"] {
                             super::presentation::clear_warning(&mut group, code);
                         }
+                        let _ = super::presentation::maybe_heal_host_unusual(
+                            store, &mut group, now_ms, true,
+                        )?;
+                        super::unconfirmed::clear(store, &mut group)?;
                         store.put_group_progress(&group)?;
                     }
                     ids.push(group_id);
@@ -333,15 +391,25 @@ impl GroupEngine<'_> {
 
     pub(crate) async fn poll(
         &self,
+        ids: Vec<[u8; 32]>,
+        foreground: bool,
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        self.poll_cooperative(ids, foreground, now_ms, None).await
+    }
+
+    pub(crate) async fn poll_cooperative(
+        &self,
         mut ids: Vec<[u8; 32]>,
         foreground: bool,
         now_ms: u64,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         let store = self.store_handle()?;
         let caught_up_before = caught_up_groups(&store)?;
         let scanned = super::revocation::scan(self.client, &store, now_ms)?;
         ids.extend(scanned.iter().copied());
-        self.poll_welcomes(&store, &mut ids, now_ms).await?;
+        self.poll_welcomes(&store, &mut ids, now_ms, command_waiting).await?;
         // A turn reads only groups that were notified, are behind, have local work waiting, or
         // belong to the current sweep slice (`sweep.rs`). It never reads every held group.
         let mut maintain: Vec<[u8; 32]> = scanned;
@@ -400,24 +468,31 @@ impl GroupEngine<'_> {
             caught_up = caught_up_before.len(),
             "group poll turn"
         );
-        self.apply_ids(&store, ids.clone(), &due, now_ms).await?;
-        self.poll_request_desks(&store, &ids, now_ms).await?;
+        self.apply_ids(
+            &store,
+            ReplayTurn { ids: ids.clone(), due: &due, foreground, now_ms, command_waiting },
+        )
+        .await?;
+        if !interactive_waiting(command_waiting) {
+            self.poll_request_desks(&store, &ids, now_ms, command_waiting).await?;
+        }
+        if interactive_waiting(command_waiting) {
+            return Ok(());
+        }
         let caught_up_before: Vec<_> = caught_up_before
             .into_iter()
             .filter(|(id, _)| maintain.binary_search(id).is_ok())
             .collect();
-        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms)).await
+        Box::pin(self.maintain_groups(&store, caught_up_before, now_ms, command_waiting)).await
     }
 
     /// Replays every group read this turn; a read refused by the gateway backoff stays due.
-    async fn apply_ids(
-        &self,
-        store: &Store,
-        ids: Vec<[u8; 32]>,
-        due: &[[u8; 32]],
-        now_ms: u64,
-    ) -> Result<(), SdkError> {
-        for id in ids {
+    async fn apply_ids(&self, store: &Store, turn: ReplayTurn<'_>) -> Result<(), SdkError> {
+        let ReplayTurn { ids, due, foreground, now_ms, command_waiting } = turn;
+        for (idx, id) in ids.into_iter().enumerate() {
+            if (idx > 0 || !foreground) && interactive_waiting(command_waiting) {
+                break;
+            }
             match self.apply(&id, now_ms).await {
                 Ok(events) => {
                     if due.binary_search(&id).is_ok() {
@@ -472,8 +547,12 @@ impl GroupEngine<'_> {
         store: &Store,
         ids: &[[u8; 32]],
         now_ms: u64,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         for id in ids {
+            if interactive_waiting(command_waiting) {
+                break;
+            }
             let Some(group) = store.group(id)? else { continue };
             if !group.member || group.removed || group.dissolved_seq.is_some() {
                 continue;
@@ -495,14 +574,17 @@ impl GroupEngine<'_> {
         store: &Store,
         caught_up_before: Vec<([u8; 32], u64)>,
         now_ms: u64,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         // Admission is distinct from replay: it runs on any turn (timer, push or client-demanded),
         // but only on groups whose replay cursor was already at the head before this turn.
         // A client that keeps issuing group commands makes every turn a foreground turn, so
         // gating on `!foreground` would starve admission while the UI is in use.
         session::close_departed(&join::data_root(self.client)?, store).await?;
-        self.maintain_caught_up(store, caught_up_before, now_ms).await?;
-        super::leave::poll(self, store, now_ms).await?;
+        self.maintain_caught_up(store, caught_up_before, now_ms, command_waiting).await?;
+        if !interactive_waiting(command_waiting) {
+            super::leave::poll(self, store, now_ms, command_waiting).await?;
+        }
         session::close_departed(&join::data_root(self.client)?, store).await?;
         Ok(())
     }
@@ -511,10 +593,14 @@ impl GroupEngine<'_> {
         store: &Store,
         caught_up_before: Vec<([u8; 32], u64)>,
         now_ms: u64,
+        command_waiting: Option<CooperativeYield<'_>>,
     ) -> Result<(), SdkError> {
         let active =
             session::held_groups(&join::data_root(self.client)?, store.session_owner()?).await;
         for (id, before) in caught_up_before {
+            if interactive_waiting(command_waiting) {
+                break;
+            }
             if !active.contains(&id) {
                 continue;
             }
@@ -571,4 +657,99 @@ fn caught_up_groups(store: &Store) -> Result<Vec<([u8; 32], u64)>, SdkError> {
         }
     }
     Ok(caught_up_before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mls::group::store::GroupRow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn admin_group(group_id: [u8; 32]) -> GroupRow {
+        GroupRow {
+            group_id,
+            name: "Cooperative Poll Group".to_owned(),
+            host_node_id: "127.0.0.1:9".to_owned(),
+            approval: true,
+            created_at_ms: 1_700_000_000_000,
+            joined_at_ms: 1_700_000_000_000,
+            owner_seed: [1_u8; 32],
+            owner_p: [2_u8; 32],
+            authority_hash: group_id,
+            ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+            dissolved_seq: None,
+            join_pk: vec![3_u8; 32],
+            join_sk: [4_u8; 32],
+            mention_key: [5_u8; 32],
+            epoch: 1,
+            log_seq: 1,
+            applied_seq: 1,
+            te: 1,
+            floor_seq: 1,
+            leaf_count: 1,
+            own_leaf: 0,
+            admin: true,
+            read_log_seq: 1,
+            genesis: Vec::new(),
+            token_root_pk: [6_u8; 32],
+            warnings: Vec::new(),
+            open_per_day: 0,
+            open_spent: 0,
+            member: true,
+            removed: false,
+            last_commit_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_request_desks_yields_immediately_when_interactive_command_is_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::client::native_test_support::Fixture::with_device(
+            "group-cooperative-poll",
+            "local",
+        )
+        .await?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let gid = [91_u8; 32];
+        store.put_group(&admin_group(gid))?;
+        let now = 1_700_000_050_000_u64;
+
+        let waiting = AtomicUsize::new(1);
+        let urgent = AtomicUsize::new(0);
+        engine
+            .poll_request_desks(&store, &[gid], now, Some(CooperativeYield::new(&waiting, &urgent)))
+            .await?;
+        assert_eq!(
+            store.read::<u64>("rf/lg/requests-polled-at", &gid)?,
+            None,
+            "background request-desk poll must yield before starting RPC when interactive command waits"
+        );
+
+        waiting.store(0, Ordering::Release);
+        urgent.store(1, Ordering::Release);
+        engine
+            .poll_request_desks(&store, &[gid], now, Some(CooperativeYield::new(&waiting, &urgent)))
+            .await?;
+        assert_eq!(
+            store.read::<u64>("rf/lg/requests-polled-at", &gid)?,
+            None,
+            "background request-desk poll must yield when urgent receive work waits even with command_waiting == 0"
+        );
+
+        urgent.store(0, Ordering::Release);
+        engine
+            .poll_request_desks(&store, &[gid], now, Some(CooperativeYield::new(&waiting, &urgent)))
+            .await?;
+        assert_eq!(
+            store.read::<u64>("rf/lg/requests-polled-at", &gid)?,
+            Some(now),
+            "when idle, poll_request_desks must proceed to poll_requests"
+        );
+        drop(fixture);
+        Ok(())
+    }
 }

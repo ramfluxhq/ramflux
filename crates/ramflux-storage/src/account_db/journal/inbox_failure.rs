@@ -276,6 +276,17 @@ impl AccountDb {
             .execute("DELETE FROM runtime_inbox_retry WHERE envelope_key=?1", params![key])?;
         self.cleanup_inbox_policy()
     }
+    /// Advances normal backoff retry deadlines to `at` so freshly healed prerequisites drain
+    /// waiting inbound entries immediately while leaving `i64::MAX` expiry-parked rows untouched.
+    /// # Errors
+    /// Returns SQLite errors.
+    pub fn nudge_inbox_retries(&self, at: i64) -> Result<usize, StorageError> {
+        Ok(self.connection.execute(
+            "UPDATE runtime_inbox_retry SET next_at=?1 \
+             WHERE next_at>?1 AND next_at<9223372036854775807",
+            params![at],
+        )?)
+    }
     /// Returns whether the packet has pending retry work.
     /// # Errors
     /// Returns SQLite errors.

@@ -35,9 +35,9 @@ fn entry_admission_all_origins_native_custody() -> Result {
                     ),
                 );
             }
-            envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+            envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
                 &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?,
-                [12; 32],
+                &driver.branch,
             );
             let action =
                 CustodySessionAction::Submit { envelope: Box::new(envelope), send_cost: None };

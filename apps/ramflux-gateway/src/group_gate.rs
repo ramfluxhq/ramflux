@@ -21,7 +21,7 @@ const WINDOW_MS: u64 = 60_000;
 
 /// Bound aggregate group-session buffers independently of the number of sources.
 /// At most 1 GiB of partially read 1 MiB frames can be held by admitted sessions.
-pub(crate) const TOTAL_LIVE_MAX: u32 = 1_024;
+pub(crate) const TOTAL_LIVE_MAX: u32 = 4_096;
 /// Sources counted at once; at the bound a new source is refused until an old one is idle.
 const SOURCES_MAX: usize = 65_536;
 
@@ -247,11 +247,11 @@ mod tests {
     #[test]
     fn opens_per_window_are_bounded_and_isolated() {
         let gate = Arc::new(SourceGate::default());
-        for _ in 0..959 {
-            drop(gate.begin("a", 5).expect("test: opens through 959 accepted"));
+        for _ in 0..(OPENS_PER_WINDOW - 1) {
+            drop(gate.begin("a", 5).expect("test: opens below cap accepted"));
         }
-        drop(gate.begin("a", 5).expect("test: open 960 accepted"));
-        assert_eq!(gate.begin("a", 6).err(), Some("rate_limited"), "open 961 refused");
+        drop(gate.begin("a", 5).expect("test: open at cap accepted"));
+        assert_eq!(gate.begin("a", 6).err(), Some("rate_limited"), "open past cap refused");
         assert!(gate.begin("b", 6).is_ok(), "another source has its own open window");
         assert_eq!(
             gate.begin("a", WINDOW_MS - 1).err(),

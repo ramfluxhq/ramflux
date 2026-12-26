@@ -20,7 +20,7 @@
     },
     "UsernameOperationBody": {
       "fields": "action:Action,operation_id:String,principal_commitment:String,expected_epoch:u64,next_epoch:u64,expected_profile:ProfileRef,profile:ProfileRef,old_name:Option<String>,binding:Option<UsernameBinding>,discoverable:bool,issued_at:u64,expires_at:u64",
-      "limit": 4096
+      "limit": 16384
     },
     "DirectoryReceiptBody": {
       "fields": "center_id:String,operation_id:String,operation_hash:String,principal_commitment:String,epoch:u64,state:ReceiptState,binding_hash:Option<String>,profile:ProfileRef,discoverable:bool,committed_at:u64,expires_at:u64",
@@ -36,7 +36,7 @@
     },
     "RootRow": {
       "fields": "epoch:u64,name:Option<String>,node:String,discoverable:bool,deleted:bool,profile:ProfileRef,binding_hash:Option<String>,current_binding:Option<UsernameBinding>,receipt_decision:Option<ReceiptDecision>,last_operation_id:Option<String>,last_operation_hash:Option<String>,pending_operation_id:Option<String>,changes:Vec<u64>,hold_deadlines:Vec<u64>",
-      "limit": 2048
+      "limit": 16384
     },
     "NameRow": {
       "fields": "root:String,state:IndexState,operation_id:Option<String>",
@@ -60,7 +60,7 @@
     },
     "OperationRow": {
       "fields": "operation:UsernameOperation,operation_hash:String,state:ReceiptState,reserved_at:u64,reservation_expires_at:u64,finished_at:Option<u64>,retain_until:Option<u64>",
-      "limit": 8192
+      "limit": 32768
     },
     "OperationOwnerRow": {
       "fields": "root:String,operation_hash:String",
@@ -76,11 +76,11 @@
     },
     "CheckpointDelta": {
       "fields": "kind:DeltaKind,tx_id:String,writer_incarnation:String,clock_floor:u64,operation:Option<UsernameOperation>,rows:Vec<Replacement>",
-      "limit": 65536
+      "limit": 348160
     },
     "Checkpoint": {
       "fields": "center_id:String,generation:u64,lsn:u64,previous_digest:String,delta:CheckpointDelta",
-      "limit": 67584
+      "limit": 350208
     },
     "HomeRevalidateRequest": {
       "fields": "root:String,known_directory_epoch:u64,operation_id:Option<String>,nonce:String",
@@ -88,7 +88,7 @@
     },
     "HomeRevalidateResult": {
       "fields": "root:String,nonce:String,current_binding:Option<UsernameBinding>,current_receipt:Option<DirectoryReceipt>,pending_receipt:Option<DirectoryReceipt>,lookup_allowed:bool,issued_at:u64,expires_at:u64",
-      "limit": 8192
+      "limit": 16384
     },
     "DirectoryFailure": {
       "fields": "code:DirectoryCode,retry_after_ms:Option<u64>",
@@ -100,7 +100,7 @@
     },
     "DeletePreemptingPending": {
       "fields": "tx_id:String,operation:UsernameOperation,expected_head:ExpectedHead,requested_time:u64",
-      "limit": 2048
+      "limit": 32768
     },
     "BatchResult": {
       "fields": "abort_digest:String,delete_digest:String,clock_floor:u64",
@@ -304,20 +304,20 @@
       1000,
       60000
     ],
-    "delta_bytes": 65536,
-    "checkpoint_bytes": 67584,
+    "delta_bytes": 348160,
+    "checkpoint_bytes": 350208,
     "depth": 12,
     "string_bytes": 2048
   },
   "maxima": {
-    "root": 1449,
-    "binding": 510,
+    "root": 5861,
+    "binding": 4922,
     "receipt_decision": 33,
-    "operation": 1191,
-    "operation_row": 1424,
-    "home_revalidate_result": 2482,
-    "delta_gc32": 65282,
-    "checkpoint_gc32": 65677,
-    "delta_gc33": 67301
+    "operation": 10015,
+    "operation_row": 10248,
+    "home_revalidate_result": 6894,
+    "delta_gc32": 347650,
+    "checkpoint_gc32": 348045,
+    "delta_gc33": 358493
   }
 }

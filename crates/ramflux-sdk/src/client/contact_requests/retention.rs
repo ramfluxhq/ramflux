@@ -205,23 +205,7 @@ impl RamfluxClient {
         }
         Ok(())
     }
-    pub(super) fn check_retained_outbound_contact_cooldown(
-        &self,
-        root: &str,
-    ) -> Result<(), SdkError> {
-        if self.account_db()?.client_record("contact_request_status", root)?.is_some_and(|status| {
-            status["state"] == "declined"
-                && now_unix_timestamp()
-                    < status["updated_at"]
-                        .as_i64()
-                        .unwrap_or(0)
-                        .saturating_add(super::DECLINE_COOLDOWN_SECONDS)
-        }) {
-            return Err(invalid("contact request is cooling down"));
-        }
-        Ok(())
-    }
-    pub(super) fn record_outbound_contact_state(
+    pub(in crate::client) fn record_outbound_contact_state(
         &self,
         root: &str,
         state: &str,

@@ -99,7 +99,7 @@ fn enroll_sibling(
     let primary = primary_key(fixture)?;
     let current =
         ramflux_crypto::custody::verify_record(&native.publication.record, issued, None, None)?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &fixture.manifest.principal_id,
         device_id,
         1,
@@ -114,8 +114,11 @@ fn enroll_sibling(
         .clone();
     certificate.device_id = device_id.into();
     certificate.device_epoch = 1;
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+    certificate.capabilities = ramflux_protocol::custody::LINKED_SECONDARY_BRANCH_CAPABILITIES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(&agreement.public);
     certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
@@ -208,7 +211,7 @@ fn sign_layer_raw(
         &declaration,
     )?;
     Ok(SignedLayerDeclaration {
-        branch_signature: ramflux_crypto::sign_canonical_bytes_with_device_branch(&bytes, branch),
+        branch_signature: branch.hybrid_signing_key()?.try_sign_base64url(&bytes)?,
         declaration,
     })
 }
@@ -237,7 +240,8 @@ fn resign_publication_raw(fixture: &Fixture, native: &mut CustodyManifest) -> Te
     )?;
     native.publication.record.body = body;
     native.publication.record.signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&bytes, *primary.vault_seed());
+        ramflux_crypto::custody::HybridSigningKey::from_seed(&primary.vault_seed())?
+            .try_sign_base64url(&bytes)?;
     Ok(())
 }
 
@@ -493,7 +497,10 @@ async fn forged_declaration_is_classified_stale() -> TestResult {
             .find(|row| row.device_id == "laptop")
             .ok_or("laptop")?;
         let signed = device.message_layer.as_mut().ok_or("layer")?;
-        signed.branch_signature = ramflux_protocol::encode_base64url([7_u8; 64]);
+        signed.branch_signature = ramflux_protocol::encode_base64url(vec![
+            7_u8;
+            ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES
+        ]);
         Ok(())
     })?;
     classify_unverified_stale(
@@ -603,7 +610,7 @@ async fn attacker_branch_key_swapped_in_is_classified_stale() -> TestResult {
     let own = Fixture::new("p05-attacker-branch").await?;
     let issued = wall_now()? + 1;
     let native = native_of(&own_roster(&own, &[("laptop", issued, issued + 3_600)], issued)?)?;
-    let attacker = ramflux_crypto::create_device_branch(
+    let attacker = ramflux_crypto::create_custody_device_branch(
         &own.manifest.principal_id,
         "attacker",
         1,
@@ -619,8 +626,7 @@ async fn attacker_branch_key_swapped_in_is_classified_stale() -> TestResult {
             .find(|row| row.device_id == "laptop")
             .ok_or("laptop")?;
         let certificate = device.branch_certificate.as_mut().ok_or("cert")?;
-        certificate.body.branch_signing_public_key =
-            ramflux_protocol::encode_base64url(attacker.signing_key.verifying_key().as_bytes());
+        certificate.body.branch_signing_public_key = attacker.hybrid_public_key()?;
         let epoch = device.device_epoch;
         device.message_layer = Some(sign_layer_raw(
             &attacker,

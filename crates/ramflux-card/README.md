@@ -171,7 +171,7 @@ or path data (4 KiB/1024 commands/finite coordinates), never an SVG document.
 
 ## Sandbox and packages
 
-QuickJS-NG 0.16.2 / rquickjs 0.14.0 is interpreter-only. The sole bridge is
+QuickJS-NG 0.18.0 / rquickjs 0.15.0 is interpreter-only. The sole bridge is
 immutable `__rf_commit`; eval compilation, module loading, network and storage
 are absent. The host bootstrap freezes reachable intrinsics before the signed
 library loads. Signature/policy checks precede bytecode loading. Trust keys and
@@ -189,7 +189,7 @@ documented in [card sessions](../../docs/card_session.md).
 The offline `card-pack` tool signs the linted `library/form.js` from a 32-byte
 Ed25519 seed (`SigningKey::from_bytes`) plus release metadata. The seed is an
 operator file and is never committed. The SDK bundles the ABI 5 development
-package at release 1:4; its seed was generated outside the repository and removed
+package at release 1:5; its seed was generated outside the repository and removed
 after packaging. Only the public verification key is committed. Do not ship that
 development key in a release. Production custody is an owner decision: an offline
 seed, used only by `card-pack`.
@@ -201,10 +201,13 @@ Release 1:3 and its development key are retired. Its descriptor pin
 `0b50eae6d66a57455d21b3854e2de6d58da90740bd4303db60d7f427b984792d`
 (host ABI 5, catalog digest
 `1c0aad5a05bd59bd14faf0750b3bfb778d06fa10bdbba588ca9c0abb5bb35d1b`) is not
-admitted. SDK `include/card/policy.json` `exact_descriptor_sha256` admits only the
-release 1:4 descriptor
-`08d7a320300221428e029c1b170faee9b5c38c13007e9065da44d04d11530391` (catalog
-digest `3aea60db3411681cf9381f19d1e85c5030847d322b0e29b896efe1ea703913a0`).
+admitted. Release 1:4 and its development key are retired. Its descriptor pin
+`08d7a320300221428e029c1b170faee9b5c38c13007e9065da44d04d11530391`
+(QuickJS-NG 0.16.2 / rquickjs 0.14.0) is not admitted. SDK
+`include/card/policy.json` `exact_descriptor_sha256` admits only the release 1:5
+descriptor `054c117ce21e1d25fec536b0c1ebc716a550db18d6b5bf400ab7ae11a363c431`
+(catalog digest
+`3aea60db3411681cf9381f19d1e85c5030847d322b0e29b896efe1ea703913a0`).
 ABI 5 requires fresh artifacts; old artifacts fail admission.
 `card-render PACKAGE_PREFIX ENVELOPE [UPDATED]`
 loads `.qjb`, `.descriptor.json`, `.sig`, `.pub` and the independently pinned

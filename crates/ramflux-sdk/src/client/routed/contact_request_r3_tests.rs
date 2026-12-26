@@ -270,7 +270,10 @@ async fn contact02_r3_pruned_decline_fences_session_control_and_outbound_retries
         &target,
         &json!({"state":"declined","updated_at":now_unix_timestamp()-7200}),
     )?;
-    assert!(!sender.contact_request_retryable(&target)?);
+    assert!(
+        sender.contact_request_retryable(&target)?,
+        "declined contact request must be immediately retryable without a 24h cooldown"
+    );
     let peer = directory
         .records
         .lock()
@@ -278,10 +281,7 @@ async fn contact02_r3_pruned_decline_fences_session_control_and_outbound_retries
         .get(1)
         .cloned()
         .ok_or_else(|| invalid("peer manifest"))?;
-    assert!(
-        sender.stage_contact_request(&peer, "re-add", None).is_err(),
-        "pruned declined status must prevent re-add before cooldown"
-    );
+    sender.stage_contact_request(&peer, "re-add", None)?;
     Ok(())
 }
 #[tokio::test]

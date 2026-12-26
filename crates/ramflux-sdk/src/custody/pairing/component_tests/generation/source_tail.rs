@@ -204,7 +204,6 @@ mod tests {
         ClockHold, bootstrap_full_rig, finish_owned_stream, install_live_generation, publication,
     };
     use super::*;
-    use ed25519_dalek::Signer as _;
     use ramflux_protocol::custody::pairing::{PairingWire, full_transfer::ManifestKind};
 
     #[tokio::test(start_paused = true)]
@@ -375,9 +374,7 @@ mod tests {
             account.local_device_id()?,
             now,
         )?;
-        let signature = encode_base64url(
-            branch.signing.signing_key.sign(&draft.manifest().signing_bytes()?).to_bytes(),
-        );
+        let signature = branch.signing.sign_hybrid(&draft.manifest().signing_bytes()?)?;
         drop(branch);
         let signed = draft.signed_manifest(signature)?;
         let hash = encode_base64url(
@@ -506,13 +503,8 @@ mod tests {
             account.local_device_id()?,
             now,
         )?;
-        let signature = encode_base64url(
-            branch
-                .signing
-                .signing_key
-                .sign(&application.packet().data_verified_signing_bytes()?)
-                .to_bytes(),
-        );
+        let signature =
+            branch.signing.sign_hybrid(&application.packet().data_verified_signing_bytes()?)?;
         drop(branch);
         let packet = application.signed_packet(signature)?;
         endpoint.record_applied_receipt(&application, &packet, now)?;

@@ -282,12 +282,7 @@ impl PairingWire for SourceManifest {
     const LIMIT: usize = MANIFEST_BYTES;
     fn validate(&self) -> Result<()> {
         self.manifest.validate()?;
-        let signature = crate::decode_base64url(&self.source_signature)
-            .map_err(|_| WireError::Field("source_signature"))?;
-        require(
-            signature.len() == 64 && crate::encode_base64url(&signature) == self.source_signature,
-            "source_signature",
-        )?;
+        super::hybrid_sig(&self.source_signature, "source_signature")?;
         budget(self, Self::LIMIT)
     }
 }

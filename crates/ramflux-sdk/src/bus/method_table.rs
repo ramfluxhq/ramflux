@@ -49,7 +49,13 @@ macro_rules! methods {
 }
 
 methods! {
-    NeedsNetwork(Always) => Supervisor: ["agent.group.join", "agent.group.leave"];
+    NeedsNetwork(Always) => Supervisor: [
+        "agent.group.join",
+        "agent.group.leave",
+        "account.delete",
+        "account.delete_with_recovery",
+        "device.unlink_self",
+    ];
     LocalRead(Always) => Actor: ["debug.call.key_state"];
     LocalRead(Always) => Reader: ["search.query", "search.index.status"];
     LocalRead(Always) => Supervisor: ["search.cancel", "search.cursor.close", "search.index.rebuild.cancel"];
@@ -63,7 +69,7 @@ methods! {
     LocalMutation(Always) => Supervisor: ["attachment.transfer.pause", "attachment.transfer.resume"];
     LocalMutation(Always) => Actor: ["search.index.rebuild"];
     LocalRead(Always) => Actor: ["account.config.get", "diag.residue", "call.media.status", "conversation.send.status"];
-    LocalMutation(Always) => Actor: ["call.media.open", "call.media.set_muted", "call.media.set_video", "call.media.audio_active", "call.media.audio_route", "call.media.close"];
+    LocalMutation(Always) => Actor: ["call.media.open", "call.media.set_muted", "call.media.set_video", "call.media.set_translation", "call.media.audio_active", "call.media.audio_route", "call.media.close"];
     LocalRead(Always) => Actor: ["call.transport.status", "call.settings.get"];
     LocalMutation(Always) => Actor: ["call.settings.set"];
     LocalMutation(Always) => Supervisor: ["call.transport.video_submit", "call.transport.video_take"];
@@ -127,6 +133,7 @@ methods! {
         "conversation.mute",
         "device.pair.begin",
         "device.pair.join",
+        "device.pair.join_qr.accept",
         "device.pair.approve",
         "device.pair.cancel",
         "device.transfer.begin",
@@ -181,6 +188,7 @@ methods! {
         "message.focus", "message.delete",
         "message.receipt.delivered",
         "message.receipt.read",
+        "message.voice_played",
         "object.get.finish",
         "object.get.read",
         "object.put.begin",
@@ -201,6 +209,9 @@ methods! {
         "account.remove_local",
         "account.switch",
         "daemon.stop",
+        "device.pair.join_qr",
+        "device.pair.join_qr.cancel",
+        "network.changed",
         "node.confirm",
         "node.remove",
         "node.set_default",
@@ -251,6 +262,7 @@ methods! {
         "account.app_lock.state",
         "account.list",
         "daemon.status",
+        "device.pair.join_qr.status",
         "node.list",
     ];
     NeedsNetwork(Always) => Actor: [
@@ -305,8 +317,7 @@ methods! {
         "node.add",
         "node.probe",
     ];
-    LocalRead(Always) => Actor: [
-        "group.avatar.get",
+    LocalRead(Always) => Reader: [
         "group.bans.list",
         "group.history",
         "group.info",
@@ -315,8 +326,12 @@ methods! {
         "group.list",
         "group.members",
     ];
+    LocalRead(Always) => Actor: [
+        "group.avatar.get",
+    ];
     LocalMutation(Always) => Actor: [
         "group.mark_read",
+        "group.voice_played",
     ];
     NeedsNetwork(Always) => Actor: [
         "group.avatar.set",
@@ -446,6 +461,7 @@ mod pairing_tests {
         for name in [
             "device.pair.begin",
             "device.pair.join",
+            "device.pair.join_qr.accept",
             "device.pair.approve",
             "device.pair.confirm",
             "device.pair.cancel",

@@ -8,7 +8,7 @@
 //! It stays usable when this account's own layer declaration is absent or expired.
 
 mod budget;
-mod bus;
+pub(crate) mod bus;
 mod group_avatar;
 pub(crate) use group_avatar::avatar_prepare;
 mod chunks;
@@ -32,7 +32,7 @@ mod import_job;
 pub(crate) mod import_journal;
 pub(crate) mod limits;
 #[cfg(test)]
-mod listener;
+pub(crate) mod listener;
 mod meta;
 mod metadata;
 mod owner_wire;

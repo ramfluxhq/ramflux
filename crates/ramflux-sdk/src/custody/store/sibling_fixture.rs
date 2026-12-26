@@ -53,11 +53,7 @@ pub(crate) fn install_sibling_fixture(setup: SiblingSetup<'_>) -> Result<(), Sdk
         branch,
     )?;
     let certified = verified.authorize(&reference, "message", now)?;
-    if certified.branch_signing_public_key
-        != ramflux_protocol::encode_base64url(
-            credentials.signing.signing_key.verifying_key().as_bytes(),
-        )
-    {
+    if certified.branch_signing_public_key != credentials.signing.hybrid_public_key()? {
         return Err(invalid());
     }
     let mut pins = AuthorityPins::default();

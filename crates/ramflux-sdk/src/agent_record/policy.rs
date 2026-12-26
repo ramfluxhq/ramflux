@@ -45,5 +45,8 @@ pub(crate) fn check_persona(persona: &AgentPersona) -> Result<(), SdkError> {
     {
         return Err(refused());
     }
+    if super::config::is_reserved_agent_name(&persona.name) {
+        return Err(SdkError::AgentCreationRefused("field_invalid"));
+    }
     Ok(())
 }

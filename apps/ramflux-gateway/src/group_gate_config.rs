@@ -6,9 +6,9 @@ use std::ffi::{OsStr, OsString};
 
 use ramflux_node_core::NodeCoreError;
 
-pub(crate) const DEFAULT_OPENS_PER_WINDOW: u32 = 960;
-pub(crate) const DEFAULT_OPS_PER_WINDOW: u32 = 4_800;
-pub(crate) const DEFAULT_LIVE_MAX: u32 = 1_024;
+pub(crate) const DEFAULT_OPENS_PER_WINDOW: u32 = 60_000;
+pub(crate) const DEFAULT_OPS_PER_WINDOW: u32 = 600_000;
+pub(crate) const DEFAULT_LIVE_MAX: u32 = 4_096;
 const OPENS: &str = "RAMFLUX_GATEWAY_GROUP_OPENS_PER_SOURCE_PER_MINUTE";
 const OPERATIONS: &str = "RAMFLUX_GATEWAY_GROUP_OPERATIONS_PER_SOURCE_PER_MINUTE";
 const SESSIONS: &str = "RAMFLUX_GATEWAY_GROUP_MAX_SESSIONS_PER_SOURCE";
@@ -85,7 +85,7 @@ mod tests {
         let config = Config::from_lookup(|_| None).expect("test: missing settings use defaults");
         assert_eq!(
             (config.opens_per_window, config.ops_per_window, config.live_max),
-            (960, 4_800, 1_024),
+            (60_000, 600_000, 4_096),
             "shipped defaults must fund shared sources"
         );
         for key in [OPENS, OPERATIONS, SESSIONS] {
@@ -104,7 +104,7 @@ mod tests {
         assert!(
             setting(
                 SESSIONS,
-                Some(OsStr::new("1025")),
+                Some(OsStr::new("4097")),
                 DEFAULT_LIVE_MAX,
                 super::super::group_gate::TOTAL_LIVE_MAX
             )

@@ -591,7 +591,7 @@ fn decode_context(
         initiator: ramflux_protocol::custody::pairing::context_v3::RoleContextV3,
         responder: ramflux_protocol::custody::pairing::context_v3::RoleContextV3,
     }
-    bounded(bytes, 57_344, "context")?;
+    bounded(bytes, 98_304, "context")?;
     let header: Header = parse_i_json(bytes).map_err(|_| field("context"))?;
     if header.initiator.schema == "ramflux.pairing.RoleContext.v3" {
         let context: FullContext = parse_i_json(bytes).map_err(|_| field("context"))?;

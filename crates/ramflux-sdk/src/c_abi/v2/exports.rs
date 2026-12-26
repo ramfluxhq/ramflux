@@ -39,8 +39,8 @@ struct Registry {
 }
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
-/// Minor 2 makes video call controls and the remote encoded-frame path available.
-const ABI_V2_MINOR: u32 = 2;
+/// Minor 3 adds host network-change notifications (`ramflux_v2_network_changed`).
+const ABI_V2_MINOR: u32 = 3;
 
 #[derive(zeroize::ZeroizeOnDrop)]
 pub(super) struct Config {
@@ -550,7 +550,7 @@ pub extern "C" fn ramflux_v2_execute(
         }
         let mut subscribed = client.shared.subscription.lock().map_err(|_| internal())?;
         if subscription && subscribed.is_some() {
-            return Err(busy());
+            release_stale_subscription_or_busy(&client, &mut subscribed)?;
         }
         operations.insert(id, Arc::clone(&operation));
         if let Err(error) = send_command(
@@ -576,6 +576,31 @@ pub extern "C" fn ramflux_v2_execute(
         RamfluxV2Status::Closed as i32
     } else {
         status
+    }
+}
+
+fn release_stale_subscription_or_busy(
+    client: &super::runtime::Client,
+    subscribed: &mut Option<u64>,
+) -> Result<(), CAbiError> {
+    let stale = {
+        let mut events = client.shared.events.lock().map_err(|_| internal())?;
+        if events.resync || !events.active {
+            events.active = false;
+            events.queue.clear();
+            events.bytes = 0;
+            events.resync = false;
+            true
+        } else {
+            false
+        }
+    };
+    if stale {
+        *subscribed = None;
+        client.shared.close_bus_subscription();
+        Ok(())
+    } else {
+        Err(busy())
     }
 }
 
@@ -724,11 +749,15 @@ pub extern "C" fn ramflux_v2_event_poll(handle: u64, out: *mut *mut RamfluxBuffe
         super::super::clear_out_ptr(out)?;
         let client = client(handle)?;
         let mut deliver = || {
-            if let Some(bytes) = client.shared.pop_control().map_err(|_| internal())? {
+            if let Some(bytes) = client.shared.pop_global_control().map_err(|_| internal())? {
                 super::buffer::write_buffer(out, bytes.to_vec())?;
                 return Ok(());
             }
             if let Some(bytes) = client.shared.pop_session() {
+                super::buffer::write_buffer(out, bytes.to_vec())?;
+                return Ok(());
+            }
+            if let Some(bytes) = client.shared.pop_control().map_err(|_| internal())? {
                 super::buffer::write_buffer(out, bytes.to_vec())?;
                 return Ok(());
             }
@@ -799,7 +828,82 @@ fn hierarchy_code(name: &str) -> Option<i32> {
 }
 
 pub(super) fn error_code(name: &str) -> i32 {
-    hierarchy_code(name).or_else(|| open_account_status(name)).unwrap_or_else(|| status_code(name))
+    hierarchy_code(name)
+        .or_else(|| open_account_status(name))
+        .or_else(|| account_delete_status(name))
+        .or_else(|| agent_approval_status(name))
+        .unwrap_or_else(|| status_code(name))
+}
+
+fn agent_approval_status(name: &str) -> Option<i32> {
+    use RamfluxErrorCode as E;
+    match name {
+        "model_capabilities_unknown"
+        | "prx_command"
+        | "home_missing"
+        | "memory_missing"
+        | "provider_missing"
+        | "runtime_invalid"
+        | "runtime_mode"
+        | "input_invalid"
+        | "input_missing"
+        | "prx_spawn"
+        | "approval_decided"
+        | "approval_already_decided"
+        | "approval_unknown"
+        | "approval_not_found"
+        | "approval_expired"
+        | "approval_run_mismatch"
+        | "agent_unknown"
+        | "agent_retired"
+        | "access_policy_invalid"
+        | "owner_missing"
+        | "owner_scope_unavailable"
+        | "TaskInvalid"
+        | "TaskStateConflict"
+        | "TaskVersionConflict"
+        | "TaskNotFound"
+        | "TaskDecisionConsumed"
+        | "TaskDuplicateProposal"
+        | "TaskTerminal"
+        | "SurfaceInvalid"
+        | "SurfaceUnknown"
+        | "SurfaceStale"
+        | "SurfaceLimitReached"
+        | "operation_conflict"
+        | "stale" => Some(E::InvalidArgument as i32),
+        "owner_required"
+        | "group_invite_forbidden"
+        | "presence_required"
+        | "agent_turn_stop_refused"
+        | "TaskNotAuthorized"
+        | "SurfaceNotPermitted"
+        | "NotPermitted" => Some(E::PermissionDenied as i32),
+        "InboundPending" | "owner_not_open" | "owner_copy_failed" | "host_unreachable"
+        | "upload_parked" => Some(E::TransportUnavailable as i32),
+        "account_command_backpressure" | "queued" | "catch_up" | "catch_up_running" => {
+            Some(E::RateLimited as i32)
+        }
+        _ => None,
+    }
+}
+
+fn account_delete_status(name: &str) -> Option<i32> {
+    use RamfluxErrorCode as E;
+    match name {
+        "confirmation_required" | "invalid_recovery_phrase" => Some(E::InvalidArgument as i32),
+        "home_node_unreachable" => Some(E::TransportUnavailable as i32),
+        "unlock_attempts_exhausted"
+        | "mobile_client_required"
+        | "account_delete_mobile_primary_required"
+        | "primary_device_cannot_unlink_self" => Some(E::PermissionDenied as i32),
+        "unlock_retry_later" => Some(E::RateLimited as i32),
+        "PairingRefused" | "DeviceLimitReached" | "primary_mobile_or_recovery_phrase_required" => {
+            Some(E::PairingRefused as i32)
+        }
+        "PairingStale" => Some(E::PairingStale as i32),
+        _ => None,
+    }
 }
 
 fn open_account_status(name: &str) -> Option<i32> {
@@ -828,21 +932,7 @@ fn status_code(name: &str) -> i32 {
         | "target_deleted"
         | "edit_conflict"
         | "field_invalid"
-        | "confirmation_required"
-        | "model_capabilities_unknown"
-        | "prx_command"
-        | "home_missing"
-        | "memory_missing"
-        | "provider_missing"
-        | "runtime_invalid"
-        | "runtime_mode"
-        | "input_invalid"
-        | "input_missing"
-        | "prx_spawn"
-        | "approval_decided"
-        | "approval_unknown"
-        | "approval_expired"
-        | "approval_run_mismatch"
+        | "ConfirmationRequired"
         | "authority_unavailable"
         | "layout_invalid"
         | "recipient_empty"
@@ -944,13 +1034,24 @@ pub extern "C" fn ramflux_v2_buffer_free(buffer: *mut RamfluxBuffer) {
 pub extern "C" fn ramflux_v2_event_reset(handle: u64, subscription_generation: u64) -> i32 {
     call(|| {
         let client = client(handle)?;
+        let mut subscribed = client.shared.subscription.lock().map_err(|_| internal())?;
         let mut events = client.shared.events.lock().map_err(|_| internal())?;
         if events.generation != subscription_generation {
             return Err(invalid("stale subscription generation"));
         }
+        let was_resync = events.resync;
         events.queue.clear();
         events.bytes = 0;
         events.resync = false;
+        if was_resync {
+            events.active = false;
+            let released = subscribed.take().is_some();
+            drop(events);
+            drop(subscribed);
+            if released {
+                client.shared.close_bus_subscription();
+            }
+        }
         Ok(())
     })
 }
@@ -1040,6 +1141,11 @@ pub extern "C" fn ramflux_v2_set_credential_provider(
 #[cfg(test)]
 pub(super) fn test_shared(handle: u64) -> Arc<super::state::Shared> {
     Arc::clone(&client(handle).expect("test: live client").shared)
+}
+
+#[cfg(test)]
+pub(super) fn test_network_monitor(handle: u64) -> crate::NetworkMonitor {
+    client(handle).expect("test: live client").network_monitor.clone()
 }
 
 impl super::input::Decode for Request {
@@ -1136,6 +1242,70 @@ mod open_account_status_tests {
         assert_eq!(
             error_code("recipient_policy_unavailable"),
             RamfluxErrorCode::TransportUnavailable as i32
+        );
+    }
+
+    #[test]
+    fn account_delete_sealed_tokens_map_to_rfc_v2_status_codes() {
+        assert_eq!(error_code("confirmation_required"), RamfluxErrorCode::InvalidArgument as i32);
+        assert_eq!(error_code("ConfirmationRequired"), RamfluxErrorCode::InvalidArgument as i32);
+        assert_eq!(error_code("invalid_recovery_phrase"), RamfluxErrorCode::InvalidArgument as i32);
+        for auth in [
+            "credential_unavailable",
+            "wrong_passphrase",
+            "recovery_anchor_not_found",
+            "stale_authority_epoch",
+        ] {
+            assert_eq!(error_code(auth), RamfluxErrorCode::AuthFailed as i32, "{auth}");
+        }
+        assert_eq!(
+            error_code("home_node_unreachable"),
+            RamfluxErrorCode::TransportUnavailable as i32
+        );
+        assert_eq!(error_code("Timeout"), RamfluxErrorCode::Timeout as i32);
+        for perm in [
+            "mobile_client_required",
+            "account_delete_mobile_primary_required",
+            "primary_device_cannot_unlink_self",
+            "unlock_attempts_exhausted",
+            "UnlockAttemptsExhausted",
+        ] {
+            assert_eq!(error_code(perm), RamfluxErrorCode::PermissionDenied as i32, "{perm}");
+        }
+        assert_eq!(error_code("unlock_retry_later"), RamfluxErrorCode::RateLimited as i32);
+        assert_eq!(error_code("UnlockRetryLater"), RamfluxErrorCode::RateLimited as i32);
+        assert_eq!(
+            error_code("primary_mobile_or_recovery_phrase_required"),
+            RamfluxErrorCode::PairingRefused as i32
+        );
+        assert_eq!(error_code("PairingRefused"), RamfluxErrorCode::PairingRefused as i32);
+        assert_eq!(error_code("PairingStale"), RamfluxErrorCode::PairingStale as i32);
+    }
+
+    #[test]
+    fn approval_and_agent_host_refusals_map_to_invalid_argument() {
+        for code in [
+            "approval_decided",
+            "approval_already_decided",
+            "approval_unknown",
+            "approval_not_found",
+            "approval_expired",
+            "approval_run_mismatch",
+            "model_capabilities_unknown",
+            "prx_command",
+            "runtime_invalid",
+            "prx_spawn",
+        ] {
+            assert_eq!(
+                error_code(code),
+                RamfluxErrorCode::InvalidArgument as i32,
+                "expected InvalidArgument mapping for {code}"
+            );
+        }
+        assert_eq!(
+            error_code("unmapped_unknown_refusal_code"),
+            RamfluxErrorCode::Internal as i32,
+            "unknown refusal codes must stay mapped to Internal"
         );
     }
 }

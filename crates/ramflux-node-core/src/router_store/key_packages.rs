@@ -29,19 +29,13 @@ pub const KEY_PACKAGE_MAX_BYTES: usize = 64 * 1024;
 pub const KEY_PACKAGE_MAX_AGE_SECS: u64 = 28 * 86_400;
 /// `status` asks the device to top up below this many one-time key packages.
 pub const TOP_UP_BELOW: usize = 20;
-/// One-time pops per target device per hour.
-pub const POPS_PER_HOUR: usize = 10;
-/// One-time pops per target device per day.
-pub const POPS_PER_DAY: usize = 100;
-/// Fetches per source address per 10 minutes.
-pub const FETCHES_PER_IP_10_MIN: usize = 60;
-/// Fetches per authenticated anchor per 10 minutes.
-pub const FETCHES_PER_ANCHOR_10_MIN: usize = 120;
+/// Fetches per source address per 10 minutes (anti-DoS ceiling only).
+pub const FETCHES_PER_IP_10_MIN: usize = 60_000;
+/// Fetches per authenticated anchor per 10 minutes (anti-DoS ceiling only).
+pub const FETCHES_PER_ANCHOR_10_MIN: usize = 60_000;
 /// Devices answered by one fetch.
-pub const FETCH_DEVICES_MAX: usize = 64;
+pub const FETCH_DEVICES_MAX: usize = 16;
 const FETCH_WINDOW_SECS: u64 = 600;
-const HOUR_SECS: u64 = 3_600;
-const DAY_SECS: u64 = 86_400;
 const FETCH_KEYS_MAX: usize = 16_384;
 const DEVICE_ID_MAX: usize = 128;
 /// Anchors are 43 base64url characters.
@@ -296,14 +290,6 @@ fn last_resort_live<T: ReadableTable<&'static [u8], &'static [u8]>>(
     Ok(value.get(8..).map(<[u8]>::to_vec))
 }
 
-/// Pop timestamps of a device, newest last, as 8-byte big-endian values.
-fn decode_pops(bytes: &[u8]) -> Result<Vec<u64>, NodeCoreError> {
-    if !bytes.len().is_multiple_of(8) || bytes.len() > POPS_PER_DAY * 8 {
-        return Err(corrupt());
-    }
-    Ok(bytes.as_chunks::<8>().0.iter().map(|chunk| u64::from_be_bytes(*chunk)).collect())
-}
-
 impl RouterRedbStore {
     /// Store a device's key packages (authenticated session of that device).
     ///
@@ -319,6 +305,9 @@ impl RouterRedbStore {
         let Some(device) = device_key(anchor, device_id) else {
             return Ok(KeyPackagePublishOutcome::Refused { code: KeyPackageRefusal::BadDevice });
         };
+        if self.is_account_deleted_in_db(anchor)? {
+            return Ok(KeyPackagePublishOutcome::Refused { code: KeyPackageRefusal::BadDevice });
+        }
         if request.one_time.len() > PUBLISH_ONE_TIME_MAX
             || (request.one_time.is_empty() && request.last_resort.is_none())
         {
@@ -393,8 +382,9 @@ impl RouterRedbStore {
         Ok(status_of(live.len(), last_resort_live(&last_resort, &device, now)?.is_some()))
     }
 
-    /// Hand out one key package per device of `anchor`: the oldest one-time one is popped; when the
-    /// device's pop budget (10/h, 100/day) is spent or it has none, its last-resort one is given.
+    /// Hand out one key package per device of `anchor`: the oldest live one-time one is always
+    /// popped when present; only when a device has no live one-time key packages is its
+    /// last-resort key package returned.
     ///
     /// # Errors
     /// Database failures.
@@ -403,7 +393,7 @@ impl RouterRedbStore {
         anchor: &str,
         now: u64,
     ) -> Result<KeyPackageFetchResponse, NodeCoreError> {
-        if anchor.len() != ANCHOR_BYTES {
+        if anchor.len() != ANCHOR_BYTES || self.is_account_deleted_in_db(anchor)? {
             return Ok(KeyPackageFetchResponse::default());
         }
         let txn = self.begin_write()?;
@@ -411,7 +401,6 @@ impl RouterRedbStore {
         {
             let mut one_time = txn.open_table(ONE_TIME).map_err(error)?;
             let last_resort = txn.open_table(LAST_RESORT).map_err(error)?;
-            let mut pops = txn.open_table(POPS).map_err(error)?;
             let mut devices = device_keys(&one_time, &last_resort, anchor)?;
             devices.truncate(FETCH_DEVICES_MAX);
             for device in devices {
@@ -420,29 +409,17 @@ impl RouterRedbStore {
                 for key in dead {
                     one_time.remove(key.as_slice()).map_err(error)?;
                 }
-                let history = match pops.get(device.as_slice()).map_err(error)? {
-                    Some(row) => decode_pops(row.value())?,
-                    None => Vec::new(),
-                };
-                let day: Vec<u64> =
-                    history.into_iter().filter(|at| at.saturating_add(DAY_SECS) > now).collect();
-                let hour = day.iter().filter(|at| at.saturating_add(HOUR_SECS) > now).count();
-                let budget = hour < POPS_PER_HOUR && day.len() < POPS_PER_DAY;
                 let popped = match live.first() {
-                    Some((key, _)) if budget => {
+                    Some((key, _)) => {
                         let blob = one_time
                             .remove(key.as_slice())
                             .map_err(error)?
                             .map(|row| row.value().get(8..).map(<[u8]>::to_vec))
                             .ok_or_else(corrupt)?
                             .ok_or_else(corrupt)?;
-                        let mut day = day;
-                        day.push(now);
-                        let bytes: Vec<u8> = day.iter().flat_map(|at| at.to_be_bytes()).collect();
-                        pops.insert(device.as_slice(), bytes.as_slice()).map_err(error)?;
                         Some(blob)
                     }
-                    _ => None,
+                    None => None,
                 };
                 if let Some(blob) = popped {
                     answer.push(FetchedKeyPackage {
@@ -500,4 +477,46 @@ pub(super) fn initialize(txn: &redb::WriteTransaction) -> Result<(), NodeCoreErr
         txn.open_table(table).map_err(error)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_package_fetch_pops_every_one_time_package_without_hourly_budget_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = ramflux_test_support::TestPath::new()
+            .expect("test: allocate fixture directory")
+            .child(format!(
+                "rf-kp-unthrottled-{}.redb",
+                ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)
+            ));
+        let store = RouterRedbStore::open_without_wal(&path)?;
+        let anchor = ramflux_protocol::encode_base64url([0x42; 32]);
+        let one_time: Vec<Vec<u8>> = (0_u8..25).map(|i| vec![i + 1; 32]).collect();
+        let outcome = store.key_package_publish(
+            &anchor,
+            "dev-1",
+            &KeyPackagePublishRequest {
+                one_time: one_time.clone(),
+                last_resort: Some(vec![0xFF; 32]),
+            },
+            1_000,
+        )?;
+        assert!(matches!(outcome, KeyPackagePublishOutcome::Stored { .. }));
+
+        for expected in &one_time {
+            let fetched = store.key_package_fetch(&anchor, 1_001)?;
+            assert_eq!(fetched.key_packages.len(), 1);
+            assert!(!fetched.key_packages[0].last_resort);
+            assert_eq!(&fetched.key_packages[0].key_package, expected);
+        }
+
+        let fallback = store.key_package_fetch(&anchor, 1_001)?;
+        assert_eq!(fallback.key_packages.len(), 1);
+        assert!(fallback.key_packages[0].last_resort);
+        assert_eq!(fallback.key_packages[0].key_package, vec![0xFF; 32]);
+        Ok(())
+    }
 }

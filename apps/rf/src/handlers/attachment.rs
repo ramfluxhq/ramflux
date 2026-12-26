@@ -228,14 +228,37 @@ fn media_type(path: &Path) -> Result<&'static str, RfError> {
     let mut file = std::fs::File::open(path)?;
     let mut header = [0_u8; 64];
     let read = std::io::Read::read(&mut file, &mut header)?;
-    Ok(sniffed_media_type(&header[..read]))
+    Ok(sniffed_media_type_for_path(path, header.get(..read).unwrap_or(&header)))
 }
 
-fn sniffed_media_type(header: &[u8]) -> &'static str {
+fn sniffed_media_type_for_path(path: &Path, header: &[u8]) -> &'static str {
     image_type(header)
         .or_else(|| audio_type(header))
         .or_else(|| video_type(header))
+        .or_else(|| document_type(path, header))
         .unwrap_or("application/octet-stream")
+}
+
+fn document_type(path: &Path, header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    let ext = path.extension().and_then(|ext| ext.to_str())?;
+    if ext.eq_ignore_ascii_case("csv") && is_clean_utf8_text_prefix(header) {
+        return Some("text/csv");
+    }
+    None
+}
+
+fn is_clean_utf8_text_prefix(header: &[u8]) -> bool {
+    if header.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(header) {
+        Ok(_) => true,
+        // A 64-byte sample may split a valid trailing multi-byte UTF-8 codepoint.
+        Err(error) => error.error_len().is_none(),
+    }
 }
 
 fn image_type(header: &[u8]) -> Option<&'static str> {
@@ -278,6 +301,9 @@ fn audio_type(header: &[u8]) -> Option<&'static str> {
     }
     if header.starts_with(b"RIFF") && header.len() >= 12 && &header[8..12] == b"WAVE" {
         return Some("audio/wav");
+    }
+    if matches!(ftyp_brand(header), Some(b"M4A " | b"M4B ")) {
+        return Some("audio/mp4");
     }
     if header.len() >= 2 && header[0] == 0xFF && header[1] & 0xE0 == 0xE0 {
         return Some(if header[1] & 0x06 == 0 { "audio/aac" } else { "audio/mpeg" });
@@ -754,5 +780,58 @@ mod tests {
         staged.publish()?;
         assert_eq!(std::fs::read(&target)?, b"new bytes", "the finished import is published");
         Ok(())
+    }
+
+    #[test]
+    fn media_type_detects_pdf_csv_and_m4a_while_rejecting_spoofed_extensions() {
+        use super::sniffed_media_type_for_path;
+        use std::path::Path;
+
+        // Positive controls: PDF magic, UTF-8 CSV (ASCII + multibyte boundary), and M4A ftyp brand.
+        assert_eq!(
+            sniffed_media_type_for_path(Path::new("doc.pdf"), b"%PDF-1.7\n1 0 obj\n"),
+            "application/pdf"
+        );
+        assert_eq!(
+            sniffed_media_type_for_path(
+                Path::new("table.CSV"),
+                "name,amount\ncaf\u{00E9},42\u{20AC}\n".as_bytes()
+            ),
+            "text/csv"
+        );
+        let multibyte_boundary = format!("{}\u{20AC}", "a".repeat(63));
+        let truncated_utf8 = multibyte_boundary.as_bytes().get(..64).unwrap_or(&[]);
+        assert_eq!(sniffed_media_type_for_path(Path::new("split.csv"), truncated_utf8), "text/csv");
+        assert_eq!(
+            sniffed_media_type_for_path(
+                Path::new("voice.m4a"),
+                b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00"
+            ),
+            "audio/mp4"
+        );
+        assert_eq!(
+            sniffed_media_type_for_path(
+                Path::new("clip.mp4"),
+                b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00"
+            ),
+            "video/mp4"
+        );
+
+        // Negative controls: binary/magic mismatch never masquerades as PDF or CSV.
+        assert_eq!(
+            sniffed_media_type_for_path(Path::new("spoof.pdf"), b"not a pdf header"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sniffed_media_type_for_path(Path::new("binary.csv"), b"col1,col2\x00binary"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sniffed_media_type_for_path(
+                Path::new("image.csv"),
+                &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+            ),
+            "image/png"
+        );
     }
 }

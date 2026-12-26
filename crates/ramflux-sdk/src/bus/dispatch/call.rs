@@ -33,7 +33,7 @@ pub(crate) async fn dispatch(
         return call_transport::dispatch(account, request).await;
     }
     if request.method.starts_with("call.media.") {
-        return call_media::dispatch(account, request);
+        return call_media::dispatch(account, request).await;
     }
     let now = now_unix_timestamp();
     if request.method == "call.list" {
@@ -51,7 +51,9 @@ pub(crate) async fn dispatch(
         false
     };
     if request.method == "call.answer" {
-        account.client.reserve_call_audio(id)?;
+        require_call_agent_operable(account).await?;
+        let carrier = crate::bus::media::account_carrier(account);
+        account.client.reserve_call_audio_with_carrier(id, carrier)?;
     }
     let mut next =
         account.client.voice_calls.get(id).cloned().ok_or_else(|| invalid("call not live"))?;
@@ -150,7 +152,8 @@ async fn invite(
         crate::client::trust_pins::store_terminal(&account.client, operation, root, now)?;
         return Err(crate::client::trust_pins::identity_pending(root));
     }
-    account.client.reserve_call_audio(&id)?;
+    let carrier = crate::bus::media::account_carrier(account);
+    account.client.reserve_call_audio_with_carrier(&id, carrier)?;
     let mut call = LiveCall::outgoing(
         id.clone(),
         conversation.into(),

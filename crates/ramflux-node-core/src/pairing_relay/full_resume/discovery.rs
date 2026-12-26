@@ -82,7 +82,7 @@ impl FullResumeServer {
                             source: item.source_key.clone(),
                             destination: hello.hpke_key.clone(),
                         };
-                        keys.validate().map_err(|error| wire(&error))?;
+                        keys.validate_hpke().map_err(|error| wire(&error))?;
                         item.template = Some(ResumeProof {
                             schema: "ramflux.pairing.full_transfer.resume_proof.v1".into(),
                             version: 1,

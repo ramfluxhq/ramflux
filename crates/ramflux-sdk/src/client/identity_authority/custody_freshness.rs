@@ -10,9 +10,11 @@ use std::{
 };
 const MAX_HEADS: usize = 512;
 const FRESH_FOR: Duration = Duration::from_secs(300);
+pub(crate) const PERSIST_DEDUP_FOR: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(crate) struct NativeHeadFreshness {
     heads: BTreeMap<String, (String, Instant)>,
+    persisted: BTreeMap<String, (String, Instant)>,
     /// A root became current that was not (absent, other head or expired). Work that refused
     /// with `FreshHeadRequired` can proceed now; the account runtime wakes the couriers once.
     newly_fresh: bool,
@@ -26,6 +28,26 @@ impl NativeHeadFreshness {
     /// (even seconds earlier) can never authorize it.
     pub(crate) fn observed_since(&self, root: &str, since: Instant) -> bool {
         self.heads.get(root).is_some_and(|(_, at)| *at >= since)
+    }
+    fn remember_persisted(&mut self, root: &str, hash: String, at: Instant) {
+        if !self.persisted.contains_key(root) && self.persisted.len() >= MAX_HEADS {
+            let oldest =
+                self.persisted.iter().min_by_key(|(_, (_, at))| *at).map(|(root, _)| root.clone());
+            if let Some(oldest) = oldest {
+                self.persisted.remove(&oldest);
+            }
+        }
+        self.persisted.insert(root.to_owned(), (hash, at));
+    }
+    fn recently_persisted(&self, root: &str, hash: &str, now: Instant) -> bool {
+        self.persisted.get(root).is_some_and(|(persisted_hash, at)| {
+            persisted_hash == hash
+                && now.checked_duration_since(*at).is_some_and(|age| age < PERSIST_DEDUP_FOR)
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn clear_persisted_for_test(&mut self) {
+        self.persisted.clear();
     }
     fn remember(&mut self, root: &str, hash: String, at: Instant) {
         if self.heads.get(root).is_some_and(|(seen, observed)| seen == &hash && *observed > at) {
@@ -82,16 +104,140 @@ impl RamfluxClient {
         manifest: &SdkDeviceManifestResponse,
         observed_at: Instant,
     ) -> Result<(), SdkError> {
-        self.persist_identity_directory(manifest)?;
-        if let Some(native) = &manifest.custody {
-            let hash = ramflux_protocol::custody::object_hash(&native.publication.record)?;
+        let _ = self.persist_fetched_identity_directory_at_with_hash(manifest, observed_at)?;
+        Ok(())
+    }
+
+    pub(crate) fn persist_fetched_identity_directory_at_with_hash(
+        &self,
+        manifest: &SdkDeviceManifestResponse,
+        observed_at: Instant,
+    ) -> Result<Option<String>, SdkError> {
+        let now_instant = Instant::now();
+        if let Some(current_hash) =
+            self.unchanged_recently_persisted_directory_hash(manifest, now_instant)?
+        {
             self.native_head_freshness.borrow_mut().remember(
                 &manifest.principal_commitment,
-                hash,
+                current_hash.clone(),
                 observed_at,
             );
+            return Ok(Some(current_hash));
         }
-        Ok(())
+        self.persist_identity_directory(manifest)?;
+        if let Some(native) = &manifest.custody {
+            let hash = match crate::custody::network_now()
+                .ok()
+                .and_then(|now| {
+                    self.current_custody_authority_with_hash(&manifest.principal_commitment, now)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|(record, _)| {
+                    record.envelope().signature == native.publication.record.signature
+                        && record.envelope().body.device_set_epoch
+                            == native.publication.record.body.device_set_epoch
+                        && record.envelope().body.account_anchor
+                            == native.publication.record.body.account_anchor
+                }) {
+                Some((_, hash)) => hash,
+                None => ramflux_protocol::custody::object_hash(&native.publication.record)?,
+            };
+            let mut freshness = self.native_head_freshness.borrow_mut();
+            freshness.remember_persisted(&manifest.principal_commitment, hash.clone(), now_instant);
+            freshness.remember(&manifest.principal_commitment, hash.clone(), observed_at);
+            return Ok(Some(hash));
+        }
+        Ok(None)
+    }
+
+    fn unchanged_recently_persisted_directory_hash(
+        &self,
+        manifest: &SdkDeviceManifestResponse,
+        now_instant: Instant,
+    ) -> Result<Option<String>, SdkError> {
+        let Some(native) = &manifest.custody else {
+            return Ok(None);
+        };
+        if manifest.devices.is_empty() {
+            return Ok(None);
+        }
+        let Some(db) = self.active_account_db.as_ref() else {
+            return Ok(None);
+        };
+        let now_net = crate::custody::network_now()?;
+        let Some((current_record, current_hash)) =
+            self.current_custody_authority_with_hash(&manifest.principal_commitment, now_net)?
+        else {
+            return Ok(None);
+        };
+        let current_env = current_record.envelope();
+        let incoming_env = &native.publication.record;
+        if current_env.signature != incoming_env.signature
+            || current_env.body.device_set_epoch != incoming_env.body.device_set_epoch
+            || current_env.body.account_anchor != incoming_env.body.account_anchor
+        {
+            return Ok(None);
+        }
+        if !self.native_head_freshness.borrow().recently_persisted(
+            &manifest.principal_commitment,
+            &current_hash,
+            now_instant,
+        ) {
+            return Ok(None);
+        }
+        if let Some(own) = &self.born_v3_account
+            && own.record().body.account_anchor == manifest.principal_commitment
+        {
+            if own.branch_pending()
+                || own.authority_blocked()
+                || own.record() != incoming_env
+                || db.authority_refresh_pending()?
+            {
+                return Ok(None);
+            }
+            let root = self.account_index()?.root();
+            if own.pairing_adoption_required() {
+                let authority = ramflux_protocol::custody::CustodyAuthority {
+                    publication: native.publication.clone(),
+                    custodian_publication: native.custodian_publication.clone(),
+                };
+                let admitted = if self.born_v3_vault.is_some() {
+                    self.unchanged_admitted_paired_authority(root, own, &authority, now_net)?
+                } else {
+                    crate::custody::pairing::ordinary_session_admitted(
+                        self,
+                        own.local_account_id(),
+                    )?
+                };
+                if !admitted {
+                    return Ok(None);
+                }
+            } else if self
+                .owned_custody_floor_mismatch(
+                    &manifest.principal_commitment,
+                    &current_record,
+                    now_net,
+                )?
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let mut candidate = manifest.clone();
+        candidate.send_cost = None;
+        candidate.reach = None;
+        let candidate_bytes = serde_json::to_vec(&candidate)?;
+        let root_key = format!("identity/manifest-root/{}", manifest.principal_commitment);
+        if db.actor_state_raw(&root_key)?.as_deref() != Some(candidate_bytes.as_slice()) {
+            return Ok(None);
+        }
+        if !db.actor_state_exists(&format!("identity/manifest/{}", manifest.principal_id))?
+            || db.client_record("identity", &manifest.principal_id)?.is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(current_hash))
     }
 
     /// True once after any root became current since the last call (see `newly_fresh`).
@@ -119,6 +265,9 @@ impl RamfluxClient {
             if cache.heads.get(root).is_some_and(|(old, _)| old != hash) {
                 cache.heads.remove(root);
             }
+            if cache.persisted.get(root).is_some_and(|(old, _)| old != hash) {
+                cache.persisted.remove(root);
+            }
         }
         self.forget_device_manifest_on_head(root, hash);
     }
@@ -129,8 +278,24 @@ impl RamfluxClient {
         record: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
     ) -> Result<(), SdkError> {
         let hash = ramflux_protocol::custody::object_hash(record)?;
+        self.check_fresh_custody_head_hash(purpose, root, &hash)
+    }
+    pub(crate) fn require_fresh_custody_head_hash(
+        &self,
+        purpose: HeadUse,
+        root: &str,
+        hash: &str,
+    ) -> Result<(), SdkError> {
+        self.check_fresh_custody_head_hash(purpose, root, hash)
+    }
+    fn check_fresh_custody_head_hash(
+        &self,
+        purpose: HeadUse,
+        root: &str,
+        hash: &str,
+    ) -> Result<(), SdkError> {
         if purpose == HeadUse::HistoricalRead
-            || self.native_head_freshness.borrow().contains(root, &hash, Instant::now())
+            || self.native_head_freshness.borrow().contains(root, hash, Instant::now())
         {
             Ok(())
         } else {

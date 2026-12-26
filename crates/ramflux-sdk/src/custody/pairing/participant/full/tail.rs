@@ -3,12 +3,8 @@
 
 //! Original branch signatures admitted only by the current local installed tail endpoint.
 use crate::{SdkError, custody::pairing::LocalPairingParticipant};
-use ed25519_dalek::Signer as _;
 use ramflux_crypto::custody::VerifiedRecord;
-use ramflux_protocol::{
-    custody::pairing::full_transfer::{DataPacket, SourceManifest},
-    encode_base64url,
-};
+use ramflux_protocol::custody::pairing::full_transfer::{DataPacket, SourceManifest};
 use ramflux_storage::{AccountDb, FullSourceDeltaDraft};
 
 /// A fresh native observation and exact local operation for one short tail action.
@@ -42,8 +38,7 @@ impl LocalPairingParticipant {
             &draft.manifest().source_ref,
             draft.expected_branch_key(),
             |branch| {
-                let signature =
-                    encode_base64url(branch.signing.signing_key.sign(&bytes).to_bytes());
+                let signature = branch.signing.sign_hybrid(&bytes)?;
                 Ok(draft.signed_manifest(signature)?)
             },
         )?;
@@ -79,8 +74,7 @@ impl LocalPairingParticipant {
                     .packet()
                     .data_verified_signing_bytes()
                     .map_err(|_| SdkError::PairingCode("WrongContext"))?;
-                let signature =
-                    encode_base64url(branch.signing.signing_key.sign(&bytes).to_bytes());
+                let signature = branch.signing.sign_hybrid(&bytes)?;
                 Ok(application.signed_packet(signature)?)
             },
         )?;

@@ -43,6 +43,14 @@ pub(crate) async fn dispatch_message_bus_request(
             let account = local_bus_account_mut(state, account_id)?;
             dispatch_message_receipt_read(request, account).await
         }
+        "message.voice_played" => {
+            let account_id = request_account_id(request)?;
+            let account = local_bus_account_mut(state, account_id)?;
+            Ok(local_bus_ok(crate::client::voice_played::mark_dm_voice_played_json(
+                &account.client,
+                &request.body,
+            )?))
+        }
         "message.read" => {
             let account_id = request_account_id(request)?;
 
@@ -602,7 +610,7 @@ async fn dispatch_message_receipt_delivered(
     Ok(local_bus_ok(response))
 }
 
-async fn dispatch_message_receipt_read(
+pub(crate) async fn dispatch_message_receipt_read(
     request: &LocalBusFrame,
     account: &mut LocalBusAccountState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
@@ -651,8 +659,20 @@ async fn dispatch_message_receipt_read(
         "scope": "local_projection",
     });
     if let Some((receipt_id, message)) = route {
-        let mut engine = account.session_client().await?;
         let read_at = body.read_at.or(retained_at).unwrap_or(read_at);
+        if retained_at == Some(read_at)
+            && !account.client.account_db()?.message_is_deleted(&body.message_id)?
+            && let Some((cached_at, cached_entry)) = account.sent_read_receipts.get(&receipt_id)
+            && *cached_at == read_at
+        {
+            response["scope"] = serde_json::Value::String("network_e2ee".to_owned());
+            response["entry"] = serde_json::to_value(cached_entry)?;
+            return Ok(local_bus_ok(response));
+        }
+        let mut engine = account
+            .session_client()
+            .await?
+            .with_class(crate::bus::connection_manager::CallClass::Priority);
         let event = SdkReceiptEventEnvelope {
             schema: "ramflux.sdk.receipt_event.v1".to_owned(),
             version: 1,
@@ -671,8 +691,16 @@ async fn dispatch_message_receipt_read(
         let entry =
             account.client.send_receipt_event_via_gateway(&mut engine, message, event).await;
         account.apply_session_metadata(engine);
+        let entry = entry?;
+        if account.sent_read_receipts.len() >= 128
+            && !account.sent_read_receipts.contains_key(&receipt_id)
+            && let Some(oldest) = account.sent_read_receipts.keys().next().cloned()
+        {
+            account.sent_read_receipts.remove(&oldest);
+        }
+        account.sent_read_receipts.insert(receipt_id, (read_at, entry.clone()));
         response["scope"] = serde_json::Value::String("network_e2ee".to_owned());
-        response["entry"] = serde_json::to_value(entry?)?;
+        response["entry"] = serde_json::to_value(entry)?;
     }
     Ok(local_bus_ok(response))
 }
@@ -884,7 +912,9 @@ pub(crate) async fn dispatch_message_receive_request(
         .iter()
         .map(|entry| entry.envelope.envelope_id.clone())
         .collect::<BTreeSet<_>>();
-    if !crate::bus::push_receiver::apply_w1::receive_executor_bound(account)? {
+    if crate::bus::push_receiver::apply_w1::receive_executor_bound(account)? {
+        super::super::sync_driver::wake_due_inbox_retries(account)?;
+    } else {
         super::super::sync_driver::run(account).await?;
     }
     if body.auto_fetch_attachments {
@@ -910,9 +940,29 @@ pub(crate) async fn dispatch_message_receive_request(
             serde_json::json!({"entries":fresh}),
         )
     });
+    if let Some(acc) = state.accounts.get_mut(account_id) {
+        super::task_approval::apply_pending_inbound_decisions(acc);
+    }
+    if super::agent_approval::has_pending_predecisions(state, account_id) {
+        let live_or_inline = state
+            .accounts
+            .get(account_id)
+            .is_some_and(|acc| acc.engine.is_some() || acc.live_session_client().is_ok());
+        if live_or_inline {
+            if let Err(error) = super::agent_approval::settle_preapproved(state, account_id).await {
+                tracing::debug!(
+                    account_id = %account_id,
+                    %error,
+                    "predecided bridge settlement deferred"
+                );
+            }
+        } else if let Some(acc) = state.accounts.get(account_id) {
+            acc.signal_task_courier();
+        }
+    }
     let response_body = serde_json::json!({
         "durable_reader": "message.read",
-        "snapshot_sequence": account.client.account_db()?.journal_bounds()?.head_seq,
+        "snapshot_sequence": local_bus_account(state, account_id)?.client.account_db()?.journal_bounds()?.head_seq,
     });
     Ok(LocalBusDispatchResult { response_body, event, owner_copy: None })
 }

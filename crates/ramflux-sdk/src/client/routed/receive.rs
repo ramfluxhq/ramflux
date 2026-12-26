@@ -164,6 +164,11 @@ impl RamfluxClient {
             opened.routing.message_id = self.projection_id(entry)?;
         }
         self.confirm_routed_context(&opened.routing, entry)?;
+        if matches!(opened.routing.kind, Kind::Direct | Kind::Control)
+            && let Some((peer, _)) = ramflux_protocol::parse_qualified_device_id(&reference)?
+        {
+            let _ = self.settle_custodian_outbound_on_authenticated_traffic(&peer);
+        }
         Ok(opened)
     }
 

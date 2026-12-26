@@ -245,7 +245,7 @@ impl RamfluxClient {
                 if share.len() != 32 {
                     return Err(content("guardian share length"));
                 }
-                ramflux_crypto::verify_canonical_signature(
+                ramflux_crypto::verify_device_transport_signature(
                     &invite_transcript(&native)?,
                     &native.signed.signature,
                     &key,
@@ -276,7 +276,7 @@ impl RamfluxClient {
                 {
                     return Err(authority("guardian accept differs from the issued invite"));
                 }
-                ramflux_crypto::verify_canonical_signature(
+                ramflux_crypto::verify_device_transport_signature(
                     &accept_transcript(&native)?,
                     &native.signed.signature,
                     &key,
@@ -415,7 +415,7 @@ impl RamfluxClient {
         {
             return Err(authority("pending guardian authority expired or changed"));
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &invite_transcript(invite)?,
             &invite.signed.signature,
             &signing_key,

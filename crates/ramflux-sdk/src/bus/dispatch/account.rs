@@ -72,6 +72,10 @@ pub(crate) async fn dispatch_account_bus_request(
         "account.unlock" => {
             let account_id = request_account_id(request)?.to_owned();
             if crate::custody::account_exists(&state.config.data_root, &account_id)? {
+                if crate::custody::pairing_setup_in_progress(&state.config.data_root, &account_id)?
+                {
+                    return Err(SdkError::PairingCode("PublicationPending"));
+                }
                 if let Some(reason) =
                     crate::custody::failed_setup(&state.config.data_root, &account_id)?
                 {

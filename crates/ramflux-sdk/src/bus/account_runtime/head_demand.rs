@@ -57,33 +57,82 @@ fn is_head_refresh(work: &AccountWork) -> bool {
     )
 }
 
-/// A demanded head Apply, then deferred generic work, then the shared queue.
+/// Maximum non-urgent background items parked in `deferred` while urgent receive/session
+/// items jump ahead. Bounded well above the single-in-flight session children (~8).
+pub(super) const URGENT_DEFERRED_CAP: usize = 32;
+
+fn pop_first_urgent(deferred: &mut std::collections::VecDeque<AccountWork>) -> Option<AccountWork> {
+    let idx = deferred.iter().position(AccountWork::is_urgent)?;
+    deferred.remove(idx)
+}
+
+fn scan_incoming_for_urgent(
+    deferred: &mut std::collections::VecDeque<AccountWork>,
+    incoming: &mut tokio::sync::mpsc::Receiver<AccountWork>,
+) -> Option<AccountWork> {
+    while deferred.len() < URGENT_DEFERRED_CAP {
+        let Ok(work) = incoming.try_recv() else {
+            break;
+        };
+        if work.is_urgent() {
+            return Some(work);
+        }
+        deferred.push_back(work);
+    }
+    None
+}
+
+/// A demanded head Apply, then—whenever paused work has parked items in `deferred`—any ready
+/// urgent work (`deferred` FIFO before `incoming`, including unblocking a full 2-slot channel),
+/// then `deferred` FIFO, and finally the shared queue in natural FIFO arrival order.
 ///
 /// Popping a queued item returns immediately, so a cancelled `select` cannot
-/// lose it: the pop and the `Ready` happen in the same poll. The runtime keeps
-/// the completion sender; a closed slot must not starve the shared queue.
+/// lose it: the pop and the `Ready` happen in the same poll, and any skipped
+/// non-urgent item is stored directly in `deferred` before any yield point.
 pub(super) async fn recv(
     deferred: &mut std::collections::VecDeque<AccountWork>,
     completion: &mut tokio::sync::mpsc::Receiver<AccountWork>,
     incoming: &mut tokio::sync::mpsc::Receiver<AccountWork>,
+    urgent_waiting: &AtomicUsize,
 ) -> Option<AccountWork> {
-    match completion.try_recv() {
+    let completion_closed = match completion.try_recv() {
         Ok(work) => return Some(work),
-        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-            if let Some(work) = deferred.pop_front() {
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => true,
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => false,
+    };
+    if !deferred.is_empty() {
+        if let Some(work) = pop_first_urgent(deferred) {
+            return Some(work);
+        }
+        if let Some(work) = scan_incoming_for_urgent(deferred, incoming) {
+            return Some(work);
+        }
+        if urgent_waiting.load(Ordering::Acquire) > 0 {
+            // Freeing channel slots above lets a sender blocked in `WorkSender::send` push its
+            // urgent item on the next poll; no popped item is held on this stack frame across await.
+            tokio::task::yield_now().await;
+            if !completion_closed && let Ok(work) = completion.try_recv() {
                 return Some(work);
             }
-            return incoming.recv().await;
+            if let Some(work) = pop_first_urgent(deferred) {
+                return Some(work);
+            }
+            if let Some(work) = scan_incoming_for_urgent(deferred, incoming) {
+                return Some(work);
+            }
         }
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+        if let Some(work) = deferred.pop_front() {
+            return Some(work);
+        }
     }
-    if let Some(work) = deferred.pop_front() {
-        return Some(work);
-    }
-    tokio::select! {
-        biased;
-        work = completion.recv() => work,
-        work = incoming.recv() => work,
+    if completion_closed {
+        incoming.recv().await
+    } else {
+        tokio::select! {
+            biased;
+            work = completion.recv() => work,
+            work = incoming.recv() => work,
+        }
     }
 }
 
@@ -170,7 +219,14 @@ impl AccountRuntime {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn recv_connection_work(&mut self) -> Option<AccountWork> {
-        recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work).await
+        recv(
+            &mut self.deferred,
+            &mut self.head_rx,
+            &mut self.connection_work,
+            self.connection_sender.urgent_waiting(),
+        )
+        .await
+        .map(|work| work.take_stamp().0)
     }
 
     #[cfg(test)]
@@ -178,8 +234,15 @@ impl AccountRuntime {
         &mut self,
     ) -> Result<AccountWork, tokio::sync::mpsc::error::TryRecvError> {
         match self.head_rx.try_recv() {
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => self.connection_work.try_recv(),
-            other => other,
+            Ok(work) => Ok(work.take_stamp().0),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                if let Some(work) = self.deferred.pop_front() {
+                    Ok(work.take_stamp().0)
+                } else {
+                    self.connection_work.try_recv().map(|work| work.take_stamp().0)
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 

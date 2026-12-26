@@ -154,13 +154,23 @@ impl LocalPairingParticipant {
             &current.envelope().body.principal_id,
             &scope.install.recipient_ref,
         )?;
-        if encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-            != context.responder.branch_key
+        if branch.signing.hybrid_public_key()? != context.responder.branch_key
             || encode_base64url(branch.agreement.public) != context.responder.agreement_key
         {
             return Err(wrong());
         }
         let fresh_destination = if common.recipient_mode == "new" {
+            let mut capabilities = common.capabilities.clone();
+            if current.envelope().body.principal_kind == ramflux_protocol::PrincipalKind::Human
+                && crate::custody::mobile_primary_build_allowed()
+                && !capabilities
+                    .iter()
+                    .any(|cap| cap == ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE)
+            {
+                capabilities
+                    .push(ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE.to_owned());
+                capabilities.sort();
+            }
             Some(BranchCertificate {
                 schema: ramflux_protocol::domain::CUSTODY_BRANCH_CERTIFICATE.into(),
                 version: 1,
@@ -171,7 +181,7 @@ impl LocalPairingParticipant {
                 principal_kind: current.envelope().body.principal_kind,
                 branch_signing_public_key: context.responder.branch_key.clone(),
                 agreement_identity_public_key: context.responder.agreement_key.clone(),
-                capabilities: common.capabilities.clone(),
+                capabilities,
                 not_before: common.lease_not_before,
                 expires_at: common.lease_expires_at,
                 cert_id: encode_base64url(ramflux_crypto::random_32()?),

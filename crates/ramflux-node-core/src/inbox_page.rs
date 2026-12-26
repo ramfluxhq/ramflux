@@ -133,12 +133,13 @@ impl ResumePage {
     }
     fn push_entry(
         &mut self,
-        entry: &InboxEntry,
+        entry: std::borrow::Cow<'_, InboxEntry>,
         deadline: i64,
         header: usize,
         size: &mut usize,
     ) -> Result<bool, PageError> {
-        let record_size = measured(&BorrowedRecord { entry, retain_until: deadline })?;
+        let record_size =
+            measured(&BorrowedRecord { entry: entry.as_ref(), retain_until: deadline })?;
         if header + record_size > PAGE_BYTE_CAP {
             self.oversize_next = Some(entry.inbox_seq);
             return Ok(false);
@@ -148,7 +149,7 @@ impl ResumePage {
             return Ok(false);
         }
         *size += added;
-        self.entries.push(PageEntryRecord { entry: entry.clone(), retain_until: deadline });
+        self.entries.push(PageEntryRecord { entry: entry.into_owned(), retain_until: deadline });
         Ok(true)
     }
     fn worst_header_size(&self) -> Result<usize, PageError> {
@@ -254,6 +255,7 @@ impl OpaqueDeviceInbox {
         let start = page.covered_through_seq;
         let mut pending = seek_rows(self.pending.get(target), start);
         let mut dead = seek_rows(self.dead_letter_index.get(target), start);
+        let mut cache = crate::router_wal::RouterWalFileCache::default();
         let mut visits = 0;
         let mut p = next_counted(&mut pending, &mut visits);
         let mut d = next_counted(&mut dead, &mut visits);
@@ -284,12 +286,14 @@ impl OpaqueDeviceInbox {
             page.covered_through_seq = page.covered_through_seq.max(seq - 1);
             let mut end = seq;
             let mut loss = None;
-            if let Some((_, entry)) = p.item().filter(|(k, _)| k.0 == seq) {
-                let deadline = self.retain_until(entry);
+            if let Some((_, row)) = p.item().filter(|(k, _)| k.0 == seq) {
+                let deadline = self.retain_until_row(row);
                 if deadline > now {
                     if page.entries.len() == limit.min(256) {
                         break;
                     }
+                    let entry =
+                        row.resolve_cached(&mut cache).map_err(|_| PageError::Serialization)?;
                     if !page.push_entry(entry, deadline, header_size, &mut size)? {
                         break;
                     }

@@ -44,7 +44,8 @@ impl AccountDb {
             || key.starts_with("task/view/")
             || key.starts_with("task/receipt/")
             || key.starts_with("task/message/")
-            || key.starts_with("task/committed_decision/"))
+            || key.starts_with("task/committed_decision/")
+            || key.starts_with("task/courier_delivered/"))
         {
             return Err(StorageError::AuthorizationRejected);
         }
@@ -186,6 +187,7 @@ impl AccountDb {
                 | "task/ack_sent/"
                 | "task/ack_quarantine/"
                 | "task/courier_dead/"
+                | "task/courier_delivered/"
                 | "task/courier_failure/"
                 | "task/import_skip/"
                 | "task/message/"

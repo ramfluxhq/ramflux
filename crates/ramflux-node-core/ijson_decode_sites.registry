@@ -4,7 +4,7 @@ crates/ramflux-node-core/src/custody_authority/directory.rs | custody_prekey_res
 crates/ramflux-node-core/src/custody_authority/forwarded.rs | authenticated_native_forwarded_source_from_peer | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-node-core/src/custody_authority/forwarded.rs | foreign_custody_state | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-node-core/src/custody_authority/forwarded/budget.rs | protected | 1 | D | admitted-before-persist; stored row is not an ingress decoder
-crates/ramflux-node-core/src/device_namespace.rs | resolve_device_selector | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
+crates/ramflux-node-core/src/device_namespace.rs | resolve_device_selector_at | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/device_source.rs | forwarded_envelope_source | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/federation_store.rs | deserialize_inbound_forward_seen_record | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/federation_store.rs | deserialize_spool_entry | 1 | D | admitted-before-persist; stored row is not an ingress decoder
@@ -78,11 +78,8 @@ crates/ramflux-node-core/src/router_store/custody.rs | observe_custody_node | 1 
 crates/ramflux-node-core/src/router_store/custody.rs | observe_custody_node | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/custody_accounts.rs | check_custody_new_principal_budget | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/custody_accounts.rs | custody_publication_budgets | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-node-core/src/router_store/custody_accounts.rs | load_custody_accounts | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-node-core/src/router_store/custody_accounts.rs | record_custody_account_in_tx | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/custody_accounts.rs | record_custody_account_in_tx | 2 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-node-core/src/router_store/custody_accounts.rs | record_custody_account_in_tx | 3 | D | admitted-before-persist; stored row is not an ingress decoder
-crates/ramflux-node-core/src/router_store/custody_accounts.rs | record_custody_account_in_tx | 4 | E | excluded=bounded durable notification authority metadata; outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/custody_history.rs | custody_historical_publication | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-node-core/src/router_store/custody_history.rs | prune_custody_history | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/custody_history.rs | retain | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -102,11 +99,6 @@ crates/ramflux-node-core/src/router_store/incarnation_state.rs | import | 1 | E 
 crates/ramflux-node-core/src/router_store/migration_barrier.rs | initialize_snapshot_index | 1 | D | admitted-before-persist; stored row is not an ingress decoder
 crates/ramflux-node-core/src/router_store/migration_barrier.rs | initialize_wal_view | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/migration_barrier.rs | migration_backlog_barrier | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
-crates/ramflux-node-core/src/router_store/notify_owner.rs | account | 1 | E | excluded=bounded durable notification authority metadata; outside Envelope/Ack/Nack containment closure
-crates/ramflux-node-core/src/router_store/notify_owner.rs | enroll_notify_owner | 1 | E | excluded=bounded durable notification authority metadata; outside Envelope/Ack/Nack containment closure
-crates/ramflux-node-core/src/router_store/notify_owner.rs | enroll_notify_owner | 2 | E | excluded=bounded durable notification authority metadata; outside Envelope/Ack/Nack containment closure
-crates/ramflux-node-core/src/router_store/notify_owner.rs | notify_owner_read | 1 | E | excluded=bounded durable notification authority metadata; outside Envelope/Ack/Nack containment closure
-crates/ramflux-node-core/src/router_store/notify_owner.rs | notify_owner_read | 2 | E | excluded=bounded durable notification authority metadata; outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/publication/persistence.rs | abort_batch | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/publication/persistence.rs | prune_ranges | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/router_store/publication/persistence.rs | publication_core | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
@@ -165,16 +157,16 @@ crates/ramflux-node-core/src/username_directory/reporting.rs | prune | 1 | E | e
 crates/ramflux-node-core/src/username_directory/schema.rs | read_head | 1 | E | excluded=closed username public intent, profile, floor or checkpoint metadata outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/username_directory/home.rs | begin | 1 | E | excluded=closed username intent and due-index metadata outside Envelope/Ack/Nack containment closure
 crates/ramflux-node-core/src/username_directory/home.rs | update | 2 | E | excluded=closed username intent and due-index metadata outside Envelope/Ack/Nack containment closure
-crates/ramflux-node-core/src/router_store/agent_publish/owner_continuity.rs | account_owner | 1 | D | admitted-before-persist; custody authority row from router account table
 crates/ramflux-node-core/src/router_store/agent_publish/owner_continuity.rs | host_owner | 1 | D | admitted-before-persist; validated agent-host binding from router host table
 crates/ramflux-node-core/src/notify/route_authority.rs | registered_owner | 1 | E | excluded=decode is not an ingress admission; no signed envelope is admitted here
 crates/ramflux-node-core/src/username_directory/home/reach.rs | decode | 1 | E | excluded=account reach policy or local message intent metadata; no message Envelope/Ack/Nack admission
 crates/ramflux-node-core/src/push_handoff.rs | exchange_handoff | 1 | A | strict=parse_i_json; admission=local push handoff socket reply, bounded frame
 crates/ramflux-node-core/src/push_handoff.rs | read_push_central_state | 1 | E | excluded=node-owned push central state file written by this node, not signed-envelope ingress
-crates/ramflux-node-core/src/router_store/custody_accounts.rs | custody_account_state | 1 | D | admitted-before-persist: bounded custody state was verified before durable expected-state publication; no ingress decoder
 crates/ramflux-node-core/src/router_store/open_account_policy.rs | open_account_policy | 1 | D | storage=bounded committed router policy bytes, not network admission
 crates/ramflux-node-core/src/router_store/open_account_policy.rs | put_open_account_policy | 1 | D | storage=bounded committed previous revision used only for monotonic storage comparison
 crates/ramflux-node-core/src/username_directory/home/open_account_projection.rs | decode | 1 | D | storage=bounded home redb values sampled under the same mutation write transaction or exact committed outbox replay; never fresh network admission
 crates/ramflux-node-core/src/username_directory/home/reach_grants.rs | decode | 1 | D | storage=bounded owner-authenticated reach permission and projection records in home redb; no network admission
 crates/ramflux-node-core/src/username_directory/home/relationship.rs | decode | 1 | D | storage=bounded home relationship row with retained original BLOCK-PERSIST ordering
 crates/ramflux-node-core/src/username_directory/home/relationship.rs | reply_peers | 1 | D | storage=committed conversation-scoped owner permission in home redb
+crates/ramflux-node-core/src/router_store/account_delete.rs | decode_stored_json_row | 1 | B | strict=parse_i_json; admission=bounded internal router redb account-delete outbox/tombstone row before exact wire-subtree verification
+crates/ramflux-node-core/src/router_store/account_delete.rs | decode_stored_json_row | 2 | C | admission=crates/ramflux-node-core/src/router_store/account_delete.rs#decode_stored_json_row#1

@@ -19,6 +19,12 @@ struct Ack<'a> {
     record_hash: &'a str,
     device_set_epoch: u64,
 }
+pub(crate) struct PrepareOptions<'a> {
+    pub current: &'a CustodyAuthority,
+    pub now: u64,
+    pub drained: &'a refresh_owner::DrainedRefreshOwner,
+    pub allow_mobile_upgrade: bool,
+}
 fn pending() -> SdkError {
     SdkError::PairingCode("PublicationPending")
 }
@@ -32,61 +38,70 @@ fn local_ref(account: &custody::BornAccount) -> Result<DeviceRef, SdkError> {
         device_epoch: row.device_epoch,
     })
 }
+fn existing_renewal_head(
+    db: &AccountDb,
+    account: &custody::BornAccount,
+    current: &CustodyAuthority,
+    now: u64,
+) -> Result<Option<Publication>, SdkError> {
+    let Some(head) = db.pairing_head()? else {
+        return Ok(None);
+    };
+    if !matches!(head.kind.as_str(), "head_update" | "layer_update" | "revoke" | "branch_renewal") {
+        return Err(pending());
+    }
+    let candidate = decode_head_candidate(&head.candidate)?;
+    let current_hash = object_hash(&current.publication.record)?;
+    if head.kind == "branch_renewal"
+        && (head.base_record_hash == current_hash || head.candidate_hash == current_hash)
+        && ramflux_crypto::custody::verify_record(
+            &candidate.record,
+            now,
+            candidate.compacted_ids.as_deref(),
+            None,
+        )?
+        .authorize(&local_ref(account)?, "register", now)
+        .is_ok()
+    {
+        return Ok(Some(candidate));
+    }
+    // Another usable current candidate keeps priority. A never-submitted expired layer
+    // or an unknown expired publication is retained by the supersession slot instead.
+    if head.kind != "branch_renewal"
+        && candidate
+            .record
+            .body
+            .devices
+            .iter()
+            .find(|d| d.device_id == account.local_device_id().unwrap_or(""))
+            .and_then(|d| d.branch_certificate.as_ref())
+            .is_some_and(|c| c.body.expires_at > now)
+    {
+        return Err(pending());
+    }
+    Ok(None)
+}
 /// Prepare one immutable replacement, persisting the signing floor before signing and the
 /// source continuity owner before retiring any old journal. No network runs under these locks.
 pub(crate) fn prepare(
     root: &Path,
     db: &AccountDb,
     vault: &dyn PrimaryVault,
-    current: &CustodyAuthority,
-    now: u64,
-    drained: &refresh_owner::DrainedRefreshOwner,
+    options: &PrepareOptions<'_>,
 ) -> Result<Publication, SdkError> {
+    let current = options.current;
+    let now = options.now;
     let generations = crate::bus::backup_jobs::generation_lock::GenerationLocks::for_root(root)?;
     let _generation = generations.try_acquire(&db.local_account_id)?.ok_or_else(pending)?;
     let _lock = activate::authority_lock(root, &db.local_account_id)?;
-    drained.require(root, db)?;
+    options.drained.require(root, db)?;
     let account = custody::load_data_account(root, &db.local_account_id, now)?;
     refresh_owner::prepare_marker_capacity(root, db, now)?;
     let source = refresh_owner::validate_maintenance_source(root, db, &account, vault, now)?;
     let verified = account.renewal_base(&source, current, vault, now)?;
     let lease = account.renewal_primary_lease(vault, &source)?;
-    if let Some(head) = db.pairing_head()? {
-        if !matches!(
-            head.kind.as_str(),
-            "head_update" | "layer_update" | "revoke" | "branch_renewal"
-        ) {
-            return Err(pending());
-        }
-        let candidate = decode_head_candidate(&head.candidate)?;
-        let current_hash = object_hash(&current.publication.record)?;
-        if head.kind == "branch_renewal"
-            && (head.base_record_hash == current_hash || head.candidate_hash == current_hash)
-            && ramflux_crypto::custody::verify_record(
-                &candidate.record,
-                now,
-                candidate.compacted_ids.as_deref(),
-                None,
-            )?
-            .authorize(&local_ref(&account)?, "register", now)
-            .is_ok()
-        {
-            return Ok(candidate);
-        }
-        // Another usable current candidate keeps priority. A never-submitted expired layer
-        // or an unknown expired publication is retained by the supersession slot instead.
-        if head.kind != "branch_renewal"
-            && candidate
-                .record
-                .body
-                .devices
-                .iter()
-                .find(|d| d.device_id == account.local_device_id().unwrap_or(""))
-                .and_then(|d| d.branch_certificate.as_ref())
-                .is_some_and(|c| c.body.expires_at > now)
-        {
-            return Err(pending());
-        }
+    if let Some(candidate) = existing_renewal_head(db, &account, current, now)? {
+        return Ok(candidate);
     }
     let (range, mut accepted) = decode_epoch(verified.envelope().body.device_set_epoch)?;
     if let Some(head) = db.pairing_head()? {
@@ -104,7 +119,13 @@ pub(crate) fn prepare(
         range,
         accepted,
     )?;
-    let record = lease.renew_branches(&verified, now, revision)?;
+    let record = if options.allow_mobile_upgrade
+        && custody::primary_lacks_mobile_delete_capability(verified.envelope())
+    {
+        lease.upgrade_mobile_primary_delete_capability_at_revision(&verified, now, revision)?
+    } else {
+        lease.renew_branches(&verified, now, revision)?
+    };
     let publication =
         Publication { record, compacted_ids: current.publication.compacted_ids.clone() };
     let reference = local_ref(&account)?;

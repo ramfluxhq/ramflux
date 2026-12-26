@@ -100,7 +100,9 @@ impl FullTransferStage<'_> {
         Ok(DataPacket::Rebind {
             manifest_hash: record.base_manifest_hash,
             new_base_record_hash: hash,
-            source_signature: encode_base64url([0; 64]),
+            source_signature: encode_base64url(
+                [0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES],
+            ),
         })
     }
     /// Recover only this original source's exact retained Rebind for its own current head.
@@ -127,7 +129,7 @@ impl FullTransferStage<'_> {
             return Err(changed());
         }
         let bytes: Option<Vec<u8>> = self.connection.query_row(
-            "SELECT CASE WHEN length(packet)<=4096 THEN packet ELSE NULL END FROM rebound_head WHERE hash=?1",
+            "SELECT CASE WHEN length(packet)<=16384 THEN packet ELSE NULL END FROM rebound_head WHERE hash=?1",
             params![hash], |row| row.get(0),
         ).optional()?;
         let Some(bytes) = bytes else {
@@ -142,7 +144,7 @@ impl FullTransferStage<'_> {
         if manifest_hash != &record.base_manifest_hash || new_base_record_hash != &hash {
             return Err(changed());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &packet.rebind_signing_bytes().map_err(|_| changed())?,
             source_signature,
             &record.grant.branch_keys.source,
@@ -188,7 +190,7 @@ impl FullTransferStage<'_> {
         {
             return Err(changed());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &packet.rebind_signing_bytes().map_err(|_| changed())?,
             source_signature,
             &record.grant.branch_keys.source,

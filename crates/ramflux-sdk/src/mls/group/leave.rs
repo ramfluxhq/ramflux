@@ -12,6 +12,7 @@ use super::host::{b64, fail};
 use super::session::{ident_call, reply_bytes};
 use super::store::{RosterEntry, Store};
 use super::{GroupEngine, Parts, admin, commit, routes};
+use crate::bus::connection_manager::CooperativeYield;
 use crate::{RamfluxClient, SdkError};
 
 pub(super) const INTENT: &str = "rf/lg/leave-intent";
@@ -58,8 +59,12 @@ pub(super) async fn poll(
     engine: &GroupEngine<'_>,
     store: &Store,
     now_ms: u64,
+    command_waiting: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     for id in store.index_ids()? {
+        if command_waiting.is_some_and(CooperativeYield::requested) {
+            break;
+        }
         let Some(intent) = store.read::<Intent>(INTENT, &id)? else { continue };
         let Some(group) = store.group(&id)? else {
             store.remove(INTENT, &id)?;
@@ -125,7 +130,6 @@ async fn complete(
     }
     // Resolve attribution before sibling removals, route deletion or the signed Leave.
     let subject = super::presentation::subject(parts.store, &group, &our_p(&group.owner_seed))?;
-    require_pacing(&group, &before, local.root_commitment(), now_ms)?;
     // A member may remove its own sibling leaves using the existing OwnSibling
     // policy. The final signed Leave then removes the calling leaf as usual.
     let ours = our_p(&group.owner_seed);
@@ -172,6 +176,8 @@ async fn complete(
         &Parts { mls: parts.mls, store: &pending, root: parts.root.clone() },
         group_id,
     )?;
+    super::read_sync::clear_deferred(client, group_id)?;
+    crate::client::voice_played::clear_deferred_group(client, group_id)?;
     group.log_seq = group.log_seq.max(receipt.log_seq);
     pending.put_group_progress(&group)?;
     let retired = parts.mls.delete_group(group_id)?;
@@ -179,29 +185,6 @@ async fn complete(
         super::departure::stage(client, &group, &intent.before, now_ms)?;
         pending.commit_staged(parts.mls, group_id, retired)
     })?;
-    Ok(())
-}
-
-fn require_pacing(
-    group: &super::store::GroupRow,
-    before: &[RosterEntry],
-    anchor: &str,
-    now_ms: u64,
-) -> Result<(), SdkError> {
-    if before.iter().any(|row| row.anchor == anchor && row.p != our_p(&group.owner_seed)) {
-        let gap = if group.admin {
-            ramflux_crypto::large_group::ADMIN_COMMIT_GAP_MS
-        } else {
-            ramflux_crypto::large_group::MEMBER_COMMIT_GAP_MS
-        };
-        let retry_at = group.last_commit_ms.saturating_add(gap);
-        if now_ms < retry_at {
-            return Err(fail(
-                "rate_limited",
-                format!("commit:{}", (retry_at - now_ms).div_ceil(1000)),
-            ));
-        }
-    }
     Ok(())
 }
 

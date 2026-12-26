@@ -21,8 +21,16 @@ impl IdentityRegistry {
         root: &str,
         name: &str,
     ) -> Option<RootQualifiedDeviceRef> {
+        self.device_identity_for_root_at(root, name, crate::now_unix_seconds())
+    }
+    pub(crate) fn device_identity_for_root_at(
+        &self,
+        root: &str,
+        name: &str,
+        now: u64,
+    ) -> Option<RootQualifiedDeviceRef> {
         if self.custody_anchor_known(root) {
-            return self.custody_device_identity(root, name);
+            return self.custody_device_identity_at(root, name, now);
         }
         let public = ramflux_crypto::verifying_key_from_base64url(
             self.root_public_keys_by_commitment.get(root)?,
@@ -36,14 +44,22 @@ impl IdentityRegistry {
         principal: &str,
         name: &str,
     ) -> Option<RootQualifiedDeviceRef> {
+        self.device_identity_for_principal_at(principal, name, crate::now_unix_seconds())
+    }
+    pub(crate) fn device_identity_for_principal_at(
+        &self,
+        principal: &str,
+        name: &str,
+        now: u64,
+    ) -> Option<RootQualifiedDeviceRef> {
         if let Some(anchor) = self.custody_anchor_for_principal(principal) {
-            return self.custody_device_identity(anchor, name);
+            return self.custody_device_identity_at(anchor, name, now);
         }
         let public =
             ramflux_crypto::verifying_key_from_base64url(self.root_public_keys.get(principal)?)
                 .ok()?;
         let root = ramflux_crypto::identity_root_commitment(&public);
-        let device = self.device_identity_for_root(&root, name)?;
+        let device = self.device_identity_for_root_at(&root, name, now)?;
         (self.signed_device_sets.get(&root)?.principal_id == principal).then_some(device)
     }
     pub(crate) fn device_identity_for_session(
@@ -74,13 +90,20 @@ impl IdentityRegistry {
     }
     /// Parse an external selector; an unqualified name never selects authenticated authority.
     pub(crate) fn resolve_device_selector(&self, selector: &str) -> Option<RootQualifiedDeviceRef> {
+        self.resolve_device_selector_at(selector, crate::now_unix_seconds())
+    }
+    pub(crate) fn resolve_device_selector_at(
+        &self,
+        selector: &str,
+        now: u64,
+    ) -> Option<RootQualifiedDeviceRef> {
         if let Some(encoded) = selector.strip_prefix("principal~") {
             let bytes = ramflux_protocol::decode_base64url(encoded).ok()?;
             let (principal, name): (String, String) = serde_json::from_slice(&bytes).ok()?;
-            return self.device_identity_for_principal(&principal, &name);
+            return self.device_identity_for_principal_at(&principal, &name, now);
         }
         let (root, name) = ramflux_protocol::parse_qualified_device_id(selector).ok()??;
-        self.device_identity_for_root(&root, &name)
+        self.device_identity_for_root_at(&root, &name, now)
     }
     pub(crate) fn storage_key_for_record(&self, record: &IdentityDeviceRecord) -> Option<String> {
         Some(Self::device_storage_key(

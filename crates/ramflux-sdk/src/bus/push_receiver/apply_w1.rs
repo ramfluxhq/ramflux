@@ -15,7 +15,8 @@ use crate::bus::sync_driver::source::failure::SourceFailure;
 use crate::client::application_outbox::{Admit, AdmitRequest, ApplicationOutbox};
 use crate::client::inbox_failure::{
     MlsDisposition, SENDER_LEASE_EXPIRED, deterministic, expired_lease_policy,
-    is_sender_lease_expired, is_sender_withdrawn, verified_failure_policy, wire_signature_error,
+    is_sender_lease_expired, is_sender_withdrawn, verified_failure_policy_for_kind,
+    wire_signature_error,
 };
 use crate::client::reply_outbox::{MARKER, ReplyOutbox};
 use crate::prelude::*;
@@ -738,6 +739,7 @@ fn cover_or_retire_retry(
         return Ok(());
     };
     tx.account().remove_inbox_retry(&key)?;
+    expiry_hold::clear(&key);
     if turn.compat {
         return Ok(());
     }
@@ -811,11 +813,10 @@ fn admit_failure(
         None
     };
     let upgrade = lease_hold.is_some();
+    let device_id = &account.gateway_config.device_id;
     let policy = match lease_hold {
         Some(policy) => policy,
-        None => {
-            verified_failure_policy(&account.client, &account.gateway_config.device_id, entry, at)?
-        }
+        None => verified_failure_policy_for_kind(&account.client, device_id, entry, at, kind)?,
     };
     // A trusted source's parked entry waits up to the envelope's own expiry, as a history page
     // does; an untrusted source keeps the generic bound.
@@ -878,15 +879,16 @@ fn admit_failure(
                 }
                 expiry_hold::raise(tx, &key, wire_expiry, at)?;
                 if tx.account().has_inbox_retry(&key)? {
-                    return Ok(Some(key));
+                    return Ok(Some(expiry_hold::PlannedRest::Full(key)));
                 }
             }
-            let rest = waiting && expiry_hold::rests(tx, client, entry, &key, kind, at)?;
-            Ok(rest.then_some(key))
+            if waiting {
+                return expiry_hold::plan_waiting_rest(tx, client, entry, &key, kind, at)
+                    .map_err(SdkError::from);
+            }
+            Ok(None)
         })?;
-    if let Some(key) = resting {
-        expiry_hold::rest(&key, at);
-    }
+    expiry_hold::apply_planned(resting, at);
     Ok(())
 }
 
@@ -1129,14 +1131,7 @@ fn closed_sender(
         }
         Err(error) => return Err(error),
     };
-    if client.friend_rejection_reason(&root)?.is_some() {
-        return Ok(true);
-    }
-    match client.contact_request_admission(entry) {
-        Ok(()) | Err(SdkError::InboundPending(_)) => Ok(false),
-        Err(SdkError::InboundRejected(_)) => Ok(true),
-        Err(error) => Err(error),
-    }
+    client.stranger_sender_permanently_closed(&root)
 }
 
 /// The device itself is not ready (session, store, lock, writer, network registration,
@@ -1181,6 +1176,7 @@ fn local_condition(error: &SdkError) -> bool {
                 | SdkError::CustodyVaultUnavailable
                 | SdkError::CustodyVault(_)
                 | SdkError::CustodyRandomUnavailable
+                | SdkError::PairingCode("Busy")
                 | SdkError::LocalBusRefused { .. }
                 | SdkError::LocalBusPermissionDenied
                 | SdkError::PrxCall(_)
@@ -1329,9 +1325,11 @@ async fn fetch_entry_reply(
 fn retire_retry_in(tx: &ReceiveTransaction<'_>, prepared: &ReceiveEntry) -> Result<(), SdkError> {
     if let Some(key) = &prepared.retry_key {
         tx.account().remove_inbox_retry(key)?;
+        expiry_hold::clear(key);
     }
     if let Some(key) = tx.work_admission_key(prepared.entry.inbox_seq)? {
         tx.account().remove_inbox_retry(&key)?;
+        expiry_hold::clear(&key);
     }
     Ok(())
 }
@@ -1696,6 +1694,7 @@ fn cover_w1_outcome(
     // Compat keeps ledger work until WA; the inbox retry is only the W1 deferral.
     if !held && let Some(key) = tx.work_admission_key(sequence)? {
         tx.account().remove_inbox_retry(&key)?;
+        expiry_hold::clear(&key);
     }
     Ok(())
 }

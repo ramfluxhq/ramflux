@@ -31,6 +31,8 @@ use std::time::Duration;
 
 #[path = "wa_actor/checkpoint_fairness.rs"]
 mod checkpoint_fairness;
+#[path = "wa_actor/rescan_fairness.rs"]
+mod rescan_fairness;
 #[path = "wa_actor/sweep_jump.rs"]
 mod sweep_jump;
 

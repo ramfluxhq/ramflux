@@ -12,8 +12,9 @@ use ramflux_protocol::{
     DeviceSetStatus, PrincipalKind,
     custody::{
         BranchCertificate, CustodyKind, Device, DeviceRef, DeviceSet, Envelope,
-        GENESIS_BRANCH_CAPABILITIES, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS, MasterCertificate,
-        MigrationState, Profile, SectionHashes, encode_epoch, object_hash,
+        GENESIS_BRANCH_CAPABILITIES, MASTER_SCOPES, MAX_BRANCH_LEASE_SECONDS,
+        MOBILE_PRIMARY_BRANCH_CAPABILITIES, MasterCertificate, MigrationState, Profile,
+        SectionHashes, encode_epoch, object_hash,
     },
     domain, encode_base64url,
 };
@@ -64,10 +65,54 @@ pub fn create_genesis(
     agreement: &X25519KeyPair,
     input: GenesisInput,
 ) -> Result<Envelope<DeviceSet>, CryptoError> {
+    create_genesis_with_capabilities(
+        master,
+        primary,
+        branch,
+        agreement,
+        input,
+        &GENESIS_BRANCH_CAPABILITIES,
+    )
+}
+
+/// Build the complete native first record for a mobile human primary (`iOS` / `Android`),
+/// minting [`MOBILE_PRIMARY_BRANCH_CAPABILITIES`] (which includes `"mobile_account_delete"`).
+///
+/// # Errors
+/// Rejects non-human principals, external human custodians, invalid metadata, reused keys,
+/// wrong native key epochs, or canonicalization failures.
+pub fn create_mobile_primary_genesis(
+    master: &MasterKey,
+    primary: &SelfSigningKey,
+    branch: &DeviceBranch,
+    agreement: &X25519KeyPair,
+    input: GenesisInput,
+) -> Result<Envelope<DeviceSet>, CryptoError> {
+    if input.principal_kind != PrincipalKind::Human || input.external_human_primary.is_some() {
+        return Err(super::validate::reject("mobile primary genesis requires local human custody"));
+    }
+    create_genesis_with_capabilities(
+        master,
+        primary,
+        branch,
+        agreement,
+        input,
+        &MOBILE_PRIMARY_BRANCH_CAPABILITIES,
+    )
+}
+
+fn create_genesis_with_capabilities(
+    master: &MasterKey,
+    primary: &SelfSigningKey,
+    branch: &DeviceBranch,
+    agreement: &X25519KeyPair,
+    input: GenesisInput,
+    capabilities: &[&str],
+) -> Result<Envelope<DeviceSet>, CryptoError> {
     if branch.device_epoch != 1 {
         return Err(super::validate::reject("native first device must use epoch one"));
     }
-    let anchor = crate::identity_root_commitment(&super::validate::key(&master.public_key())?);
+    let anchor = super::root_commitment(&super::validate::key(&master.public_key())?);
     let local = DeviceRef {
         account_anchor: anchor.clone(),
         device_id: branch.device_id.clone(),
@@ -89,10 +134,10 @@ pub fn create_genesis(
         master_cert_id: input.master_cert_id,
         device_id: branch.device_id.clone(),
         device_epoch: 1,
-        branch_signing_public_key: encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+        branch_signing_public_key: branch.hybrid_public_key()?,
         agreement_public_key: encode_base64url(agreement.public),
         branch_cert_id: input.branch_cert_id,
-        branch_capabilities: GENESIS_BRANCH_CAPABILITIES.into_iter().map(str::to_owned).collect(),
+        branch_capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
         issued_at: input.issued_at,
         branch_not_before: input.issued_at,
         branch_expires_at,
@@ -120,7 +165,7 @@ pub fn create_genesis_from_draft<E: From<CryptoError>>(
 }
 
 fn master_certificate_body(draft: &GenesisDraft) -> Result<MasterCertificate, CryptoError> {
-    let derived = crate::identity_root_commitment(&super::validate::key(&draft.master_public_key)?);
+    let derived = super::root_commitment(&super::validate::key(&draft.master_public_key)?);
     if derived != draft.account_anchor {
         return Err(super::validate::reject("genesis anchor does not match the master key"));
     }
@@ -168,7 +213,7 @@ fn assemble(
             "master certificate differs from the genesis body",
         ));
     }
-    let (signing_key_commitment, agreement_key_commitment) = crate::device_key_commitments(
+    let (signing_key_commitment, agreement_key_commitment) = super::device_key_commitments(
         &draft.branch_signing_public_key,
         &draft.agreement_public_key,
     )?;
@@ -247,7 +292,7 @@ mod tests {
         (
             MasterKey::generate().expect("test: random master key"),
             SelfSigningKey::from_vault_seed(&Zeroizing::new([8; 32])),
-            crate::create_device_branch("genesis.example", "agent", 1, [9; 32]),
+            crate::create_custody_device_branch("genesis.example", "agent", 1, [9; 32]),
             X25519KeyPair::from_seed([10; 32]),
         )
     }
@@ -280,9 +325,9 @@ mod tests {
             master_cert_id: encode_base64url([11; 32]),
             device_id: branch.device_id.clone(),
             device_epoch: 1,
-            branch_signing_public_key: encode_base64url(
-                branch.signing_key.verifying_key().to_bytes(),
-            ),
+            branch_signing_public_key: branch
+                .hybrid_public_key()
+                .expect("test: hybrid branch public key"),
             agreement_public_key: encode_base64url(agreement.public),
             branch_cert_id: encode_base64url([12; 32]),
             branch_capabilities: ["call", "group", "message", "register", "sync"]
@@ -334,7 +379,7 @@ mod tests {
     #[test]
     fn draft_refuses_a_branch_lease_beyond_the_native_maximum() {
         let (master, primary, branch, agreement) = keys();
-        let anchor = crate::identity_root_commitment(
+        let anchor = super::super::root_commitment(
             &super::super::validate::key(&master.public_key()).expect("test: master key"),
         );
         let beyond = default_draft(

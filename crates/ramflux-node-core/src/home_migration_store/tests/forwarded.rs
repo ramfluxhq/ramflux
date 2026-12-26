@@ -97,7 +97,7 @@ fn sender_with_seed(target: &str, seed: u8) -> TestResult<crate::ForwardedEnvelo
     let now = crate::now_unix_seconds();
     let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[seed; 32])?)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &format!("forward-sender-{seed}"),
         "primary",
         1,
@@ -362,6 +362,7 @@ fn federation_request(
         envelope: request.envelope,
         migration_evidence: request.migration_evidence,
         send_cost: None,
+        call: None,
     };
     crate::sign_federated_envelope_forward(&mut request, [81; 32])?;
     Ok(request)

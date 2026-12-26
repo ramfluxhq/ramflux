@@ -199,6 +199,13 @@ fn target_install(
         }
         _ => fresh()?,
     };
+    let rec_body = &authority.publication.record.body;
+    let holds_self_signing = rec_body.master_certificate.body.primary_device_ref == reference
+        || (rec_body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+            && !account.primary_vault_ref().is_empty()
+            && rec_body.devices.iter().any(|d| {
+                d.device_id == reference.device_id && d.device_epoch == reference.device_epoch
+            }));
     Ok(Install {
         schema: "ramflux.pairing.Install.v2".into(),
         version: 2,
@@ -213,14 +220,7 @@ fn target_install(
         data_vault_ref: ramflux_storage::FileVaultSecretSource::owner_ref(
             account.local_account_id(),
         ),
-        primary_vault_ref: (authority
-            .publication
-            .record
-            .body
-            .master_certificate
-            .body
-            .primary_device_ref
-            == reference)
+        primary_vault_ref: holds_self_signing
             .then(|| {
                 if account.primary_vault_ref().is_empty() {
                     custody::custody_vault_reference(
@@ -1032,8 +1032,7 @@ pub(crate) fn validate_maintenance_source(
         &account.record().body.principal_id,
         &reference,
     )?;
-    if ramflux_protocol::encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-        != certificate.body.branch_signing_public_key
+    if branch.signing.hybrid_public_key()? != certificate.body.branch_signing_public_key
         || ramflux_protocol::encode_base64url(branch.agreement.public)
             != certificate.body.agreement_identity_public_key
     {

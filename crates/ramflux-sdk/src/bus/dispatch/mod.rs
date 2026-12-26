@@ -4,7 +4,7 @@
 pub mod a2i;
 pub mod account;
 pub(crate) mod agent_activity;
-mod agent_approval;
+pub(crate) mod agent_approval;
 pub(crate) mod agent_jobs;
 pub(crate) mod agent_manage;
 mod agent_prx;
@@ -71,5 +71,5 @@ mod identity_authority;
 pub(crate) mod surface_transport;
 pub(crate) mod task;
 pub(crate) mod task_approval;
-pub(in crate::bus) mod task_approval_transport;
+pub(crate) mod task_approval_transport;
 pub(crate) mod task_transport;

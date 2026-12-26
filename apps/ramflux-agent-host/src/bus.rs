@@ -21,6 +21,35 @@ pub trait AgentBus {
     /// # Errors
     /// Reports disconnected or lagged streams.
     fn next_event(&mut self) -> impl Future<Output = Result<LocalBusFrame>>;
+    /// Reads the live `AgentRecord` for `agent_anchor` from the custodian owner account.
+    ///
+    /// # Errors
+    /// Rejects missing custodian accounts, socket errors, or malformed `agent.get` replies.
+    fn owner_agent_record<'a>(
+        &'a mut self,
+        owner_account: Option<&'a str>,
+        agent_anchor: &'a str,
+        rfd_socket: &'a Path,
+    ) -> impl Future<Output = Result<ramflux_protocol::message::AgentRecord>> + 'a {
+        async move {
+            let owner = owner_account.ok_or(Error::Unauthorized)?;
+            if !rfd_socket.exists() {
+                return Err(Error::Bus);
+            }
+            let mut owner_bus = RfdBus::connect_owner(rfd_socket, owner).await?;
+            let value = owner_bus
+                .request("agent.get", serde_json::json!({"agent_anchor": agent_anchor}), None)
+                .await?;
+            let parsed: ramflux_protocol::message::AgentConfigResult =
+                serde_json::from_value(value).map_err(|_| Error::Config)?;
+            let Some(ramflux_protocol::message::agent_config_result::Value::Record(record)) =
+                parsed.value
+            else {
+                return Err(Error::Config);
+            };
+            Ok(record)
+        }
+    }
 }
 pub struct RfdBus {
     client: LocalBusClient,
@@ -88,6 +117,20 @@ impl AgentBus for RfdBus {
             if error.code == "resync_required" {
                 return Err(Error::Resync);
             }
+            if method == "message.receive"
+                && matches!(
+                    error.code.as_str(),
+                    "NetworkingPending"
+                        | "InboundPending"
+                        | "Busy"
+                        | "queued"
+                        | "catch_up"
+                        | "catch_up_running"
+                        | "account_command_backpressure"
+                )
+            {
+                return Ok(serde_json::json!({"messages": []}));
+            }
             if method.starts_with("attachment.prepare.")
                 && matches!(error.code.as_str(), "queued" | "catch_up_running")
             {
@@ -127,6 +170,15 @@ impl AgentBus for RfdBus {
                 | "DeadlineExceeded"
                 | "Unauthenticated"
                 | "NotAuthenticated"
+                | "NetworkingPending"
+                | "NoNodeSelected"
+                | "InboundPending"
+                | "OperationReconciliationRequired"
+                | "stale"
+                | "queued"
+                | "catch_up"
+                | "catch_up_running"
+                | "host_unreachable"
                 | "upload_parked"
                 | "account_command_backpressure" => Error::Bus,
                 "AccountNotOpen" | "AccountLocked" | "AccountNotFound" => Error::IdentityLost,

@@ -327,10 +327,12 @@ impl Proxy {
         observed: Option<&str>,
         permit: &ramflux_node_core::CustodyIngressPermit,
     ) -> anyhow::Result<CustodyServerFrame> {
-        let principal = if let CustodyClientFrame::Prove { proof, .. } = &frame {
-            Some(proof.body.device_ref.account_anchor.clone())
-        } else {
-            None
+        let principal = match &frame {
+            CustodyClientFrame::Prove { proof, .. }
+            | CustodyClientFrame::DeleteAccount { proof, .. } => {
+                Some(proof.body.device_ref.account_anchor.clone())
+            }
+            _ => None,
         };
         let request = match self.prepare(frame, observed, context.remote_addr.ip()) {
             Ok(request) => request,
@@ -377,6 +379,44 @@ impl Proxy {
         } else if matches!(result, CustodyServerFrame::Closed) {
             self.session_ids.clear();
             self.handoff_session = None;
+        }
+        match &result {
+            CustodyServerFrame::AccountDeleted { receipt } => {
+                self.session_ids.clear();
+                self.handoff_session = None;
+                let mut anchors = vec![receipt.body.account_anchor.clone()];
+                anchors.extend(receipt.body.retired_agent_anchors.iter().cloned());
+                let _ = crate::account_delete::purge_local_and_peers(
+                    context,
+                    ramflux_node_core::GatewayPurgeSessionsRequest {
+                        anchors,
+                        device_delivery_ids: Vec::new(),
+                        reason: "account_deleted".into(),
+                        forwarded: false,
+                    },
+                )
+                .await;
+            }
+            CustodyServerFrame::BranchSelfRevoked { device_ref } => {
+                self.session_ids.clear();
+                self.handoff_session = None;
+                if let Ok(qualified) = ramflux_protocol::qualified_device_id(
+                    &device_ref.account_anchor,
+                    &device_ref.device_id,
+                ) {
+                    let _ = crate::account_delete::purge_local_and_peers(
+                        context,
+                        ramflux_node_core::GatewayPurgeSessionsRequest {
+                            anchors: Vec::new(),
+                            device_delivery_ids: vec![qualified],
+                            reason: "device_revoked".into(),
+                            forwarded: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+            _ => {}
         }
         Ok(result)
     }
@@ -425,6 +465,34 @@ impl Proxy {
                     connection_id: self.connection.clone(),
                 }
             }
+            CustodyClientFrame::DeleteAccount { authorization, proof } => {
+                if proof.body.binding_mode != self.mode {
+                    return Err(binding_refused("delete_account", "mode_changed").into());
+                }
+                let actual = observed
+                    .ok_or_else(|| binding_refused("delete_account", "exporter_missing"))?;
+                if actual != proof.body.transport_binding {
+                    return Err(binding_refused("delete_account", "exporter_mismatch").into());
+                }
+                let receipt = if self.mode == BindingMode::HomeRelayReceipt {
+                    Some(Box::new(sign_proxy_acceptance(
+                        self.signer.as_ref().ok_or(CustodyRefusal::AuthorityUnavailable)?,
+                        &self.node,
+                        &proof,
+                        actual,
+                        ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
+                        ramflux_node_core::now_unix_seconds(),
+                    )?))
+                } else {
+                    None
+                };
+                CustodyMeshRequest::DeleteAccount {
+                    authorization,
+                    proof,
+                    receipt,
+                    connection_id: self.connection.clone(),
+                }
+            }
             CustodyClientFrame::Request { session_id, request, action } => {
                 if !self.session_ids.contains(&session_id) {
                     return Err(CustodyRefusal::SessionRequired.into());
@@ -444,7 +512,11 @@ impl Proxy {
     }
 }
 fn nonce(frame: &CustodyClientFrame) -> anyhow::Result<Option<[u8; 32]>> {
-    let CustodyClientFrame::Prove { proof, .. } = frame else { return Ok(None) };
+    let (CustodyClientFrame::Prove { proof, .. } | CustodyClientFrame::DeleteAccount { proof, .. }) =
+        frame
+    else {
+        return Ok(None);
+    };
     let bytes = ramflux_protocol::decode_base64url(&proof.body.challenge_nonce)
         .map_err(|_| CustodyRefusal::InvalidInput)?;
     Ok(Some(bytes.try_into().map_err(|_| CustodyRefusal::InvalidInput)?))

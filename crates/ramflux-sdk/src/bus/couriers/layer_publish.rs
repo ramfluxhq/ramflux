@@ -40,6 +40,8 @@ const MIN_REMAINING_SECONDS: u64 = 2 * 60 * 60;
 const MIN_REMAINING_SECONDS: u64 = 60;
 const PUBLISH_DEADLINE: Duration = Duration::from_secs(30);
 const BACKOFF_BASE: Duration = Duration::from_secs(30);
+/// Minimum interval between passive own-head polls while a secondary renewal awaits endorsement.
+const SECONDARY_HEAD_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Account-DB key of the last typed renewal failure; `rf account status` reads it.
 pub(crate) const LAST_ERROR_KEY: &str = "layer-publish/last-error";
 const BACKOFF_MAX: Duration = Duration::from_mins(15);
@@ -49,6 +51,7 @@ const BACKOFF_MAX: Duration = Duration::from_mins(15);
 pub(crate) struct LayerPublishState {
     retry_after: Option<Instant>,
     failures: u32,
+    secondary_head_poll_at: Option<Instant>,
     #[cfg(feature = "test-support")]
     pub(crate) initial_pass_completed: bool,
 }
@@ -56,6 +59,17 @@ pub(crate) struct LayerPublishState {
 impl LayerPublishState {
     fn backing_off(&self) -> bool {
         self.retry_after.is_some_and(|until| until > Instant::now())
+    }
+    fn poll_secondary_head_due(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .secondary_head_poll_at
+            .is_some_and(|last| now.saturating_duration_since(last) < SECONDARY_HEAD_POLL_INTERVAL)
+        {
+            return false;
+        }
+        self.secondary_head_poll_at = Some(now);
+        true
     }
     fn failed(&mut self) {
         self.failures = self.failures.saturating_add(1);
@@ -69,6 +83,7 @@ impl LayerPublishState {
     fn succeeded(&mut self) {
         self.failures = 0;
         self.retry_after = None;
+        self.secondary_head_poll_at = None;
     }
 }
 
@@ -286,20 +301,27 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
     let Some(config) = account.gateway_config.custody.clone() else { return Ok(None) };
     let Some(born) = account.client.born_v3_account.as_deref() else { return Ok(None) };
     let local = born.local_device_id()?.to_owned();
-    let is_primary =
-        born.record().body.master_certificate.body.primary_device_ref.device_id == local;
+    let signs_locally = born.signs_own_layer_locally()?;
     if account.layer_publish.backing_off() {
         return Ok(None);
     }
     let now = custody::network_now()?;
-    if !is_primary {
+    if !signs_locally {
+        let was_in_flight = account.client.own_layer_renewal_in_flight()?;
         // Secondary send half: sign and stage the renewal; the own-device outbox delivers it.
         account.client.stage_own_layer_renewal(now)?;
-        // While an issued renewal awaits its endorsement, refresh the own directory head so the
-        // endorsed declaration is adopted as soon as it lands.
+        // While an issued renewal awaits its endorsement, refresh the own directory head on a
+        // bounded cadence so courier wakeups after every receive page do not spin own-head I/O.
         if account.client.own_layer_renewal_in_flight()? {
-            let own = account.principal_commitment.clone();
-            let _ = account.head_refresh.enqueue(own);
+            if !was_in_flight {
+                account.layer_publish.secondary_head_poll_at = None;
+            }
+            if account.layer_publish.poll_secondary_head_due() {
+                let own = account.principal_commitment.clone();
+                let _ = account.head_refresh.enqueue(own);
+            }
+        } else {
+            account.layer_publish.secondary_head_poll_at = None;
         }
         return Ok(None);
     }
@@ -316,7 +338,7 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
     }
     // Enrollment history is bound to the head that enrolled the device and its fetch/persist
     // steps refuse while another head is in flight: a fresh layer head waits for that job.
-    if account.client.account_db()?.next_pairing_own_sync()?.is_some() {
+    if account.pairing_own_sync_blocks_head_renewal()? {
         return Ok(None);
     }
     let born = account.client.born_v3_account.as_deref().ok_or(SdkError::NetworkingPending)?;
@@ -329,8 +351,13 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
         .ok_or(SdkError::NetworkingPending)?;
     let certificate_expiry =
         device.branch_certificate.as_ref().ok_or(SdkError::NetworkingPending)?.body.expires_at;
+    let hosted_agent = record.body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi;
     if !renewal_due(device.message_layer.as_ref(), now) {
-        return secondary::prepare_next(account, &config, now);
+        return if hosted_agent {
+            Ok(None)
+        } else {
+            secondary::prepare_next(account, &config, now)
+        };
     }
     let issued_at = now.max(record.body.issued_at.saturating_add(1));
     let expires_at = issued_at.saturating_add(DECLARATION_VALIDITY_SECONDS).min(certificate_expiry);
@@ -338,7 +365,11 @@ pub(crate) fn prepare(account: &mut LocalBusAccountState) -> Result<Option<Box<P
         tracing::warn!("layer declaration renewal blocked: branch certificate too close to expiry");
         record_error(account, Some("LayerRenewalBlocked"));
         // A blocked own renewal must not starve secondary endorsements behind it.
-        return secondary::prepare_next(account, &config, now);
+        return if hosted_agent {
+            Ok(None)
+        } else {
+            secondary::prepare_next(account, &config, now)
+        };
     }
     if record
         .body
@@ -366,7 +397,7 @@ fn layer_write(
     validity: DeclarationValidity,
 ) -> Result<HeadWrite, SdkError> {
     let born = account.client.born_v3_account.as_deref().ok_or(SdkError::NetworkingPending)?;
-    let local = born.record().body.master_certificate.body.primary_device_ref.clone();
+    let local = born.local_layer_publisher_ref()?;
     Ok(HeadWrite {
         account_id: config.account_id.clone(),
         operation_id,
@@ -481,10 +512,10 @@ pub(crate) fn repair_on_unlock(
         && head.state == "acknowledged"
     {
         let publication = custody::pairing::publication::decode_head_candidate(&head.candidate)?;
-        let authority = ramflux_protocol::custody::CustodyAuthority {
-            publication,
-            custodian_publication: None,
-        };
+        let custodian_publication =
+            custody::load_data_account(root, account_id, now)?.custodian_publication(root, now)?;
+        let authority =
+            ramflux_protocol::custody::CustodyAuthority { publication, custodian_publication };
         custody::pairing::refresh_owner::refresh_after_drain(
             root, db, vault, &authority, now, &drained,
         )?;
@@ -610,3 +641,33 @@ fn finish(
 mod secondary;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod secondary_poll_tests {
+    use super::{LayerPublishState, SECONDARY_HEAD_POLL_INTERVAL};
+    use std::time::Duration;
+
+    #[test]
+    fn secondary_head_poll_throttles_consecutive_courier_wakes_and_resets_on_completion() {
+        let mut state = LayerPublishState::default();
+        assert!(state.poll_secondary_head_due(), "initial in-flight renewal must poll own head");
+        for _ in 0..16 {
+            assert!(
+                !state.poll_secondary_head_due(),
+                "consecutive courier wakes inside cooldown must not re-enqueue own head"
+            );
+        }
+        // Negative sensitivity control 1: advancing past SECONDARY_HEAD_POLL_INTERVAL re-arms polling.
+        state.secondary_head_poll_at = state
+            .secondary_head_poll_at
+            .and_then(|at| at.checked_sub(SECONDARY_HEAD_POLL_INTERVAL + Duration::from_millis(1)));
+        assert!(
+            state.poll_secondary_head_due(),
+            "elapsed cooldown must allow the next own-head refresh poll"
+        );
+        // Negative sensitivity control 2: completion resets the poll timestamp immediately.
+        assert!(!state.poll_secondary_head_due());
+        state.succeeded();
+        assert!(state.poll_secondary_head_due());
+    }
+}

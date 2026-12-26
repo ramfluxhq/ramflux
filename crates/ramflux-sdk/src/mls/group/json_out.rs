@@ -18,8 +18,7 @@ use super::join;
 use super::members;
 use super::post::{self, Outbound};
 use super::routes;
-use super::store::{GroupFileRef, GroupRow, HistoryRow, RosterEntry, Store};
-use super::tokens::QuotaView;
+use super::store::{GroupRow, HistoryRow, RosterEntry, Store};
 use super::{GroupEngine, Parts, SendState};
 use crate::SdkError;
 use crate::gateway::GatewaySessionConfig;
@@ -273,7 +272,11 @@ impl GroupEngine<'_> {
     ) -> Result<u64, SdkError> {
         self.require_current_policy(group_id, now_ms, true).await?;
         open_parts!(self, store, parts);
-        admin::approve(self.client, &parts, group_id, request_id, now_ms).await
+        let mut events = Vec::new();
+        let seq =
+            admin::approve(self.client, &parts, group_id, request_id, now_ms, &mut events).await?;
+        self.push_events(events);
+        Ok(seq)
     }
 
     pub(super) async fn require_current(
@@ -373,13 +376,9 @@ impl GroupEngine<'_> {
         group_id: &[u8; 32],
         post: &str,
         state: &SendState,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<Value, SdkError> {
-        let store = self.store_handle()?;
-        let group = super::commit::load_group(&store, group_id)?;
-        let wallet = store.wallet(group_id)?;
-        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
-        let (name, params) = state_value(state, &quota);
+        let (name, params) = state_value(state);
         super::journal_events(
             self.client,
             &[events::post_state_event(
@@ -560,16 +559,32 @@ impl GroupEngine<'_> {
         super::media::install(&staged, expected, bundle)?;
         staged.commit_projection()?;
         let group = super::commit::load_group(&store, &expected.group_id)?;
-        let roster = store.roster(&expected.group_id)?;
         if let Some(row) = store
             .history(&expected.group_id)?
             .iter()
             .find(|row| row.post_id == b64(&expected.post_id))
         {
-            let value = history_value(self, &roster, row, display::our_p(&group.owner_seed));
+            let value = self.history_row_value(&group, row)?;
             self.push_events(vec![events::post_event(&expected.group_id, value)]);
         }
         Ok(())
+    }
+
+    pub(crate) fn history_row_value(
+        &self,
+        group: &GroupRow,
+        row: &HistoryRow,
+    ) -> Result<Value, SdkError> {
+        let store = self.store_handle()?;
+        let roster = store.roster(&group.group_id)?;
+        history_value(
+            self,
+            &store,
+            &group.group_id,
+            &roster,
+            row,
+            display::our_p(&group.owner_seed),
+        )
     }
 
     pub(crate) fn media_handle_gate(
@@ -598,32 +613,92 @@ impl GroupEngine<'_> {
         &self,
         group_id: &[u8; 32],
         body: &Value,
+        operation_id: Option<&str>,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
         self.push_events(self.apply(group_id, now_ms).await?);
         if self.store_handle()?.pending()?.iter().any(|row| &row.group_id == group_id) {
             return Err(fail("rejoin_needed", "rejoining"));
         }
-        let outbound = one_outbound(body)?;
+        let outbound = one_outbound(group_id, body)?;
+        let is_card = matches!(&outbound, Outbound::Card(_));
         let mentions = mention_list(body)?;
         let reply_to = body.get("reply_to").and_then(Value::as_str).map(str::to_owned);
         open_parts!(self, store, parts);
         let keys = mention_keys(&parts, group_id, &mentions)?;
-        let tracked = post::send_tracked(
+        let fixed_post_id = if let Some(op) = operation_id.filter(|op| !op.is_empty())
+            && !matches!(&outbound, Outbound::Native(_))
+        {
+            let canonical = ramflux_protocol::canonical_json_bytes(&(group_id, body))?;
+            let fingerprint =
+                ramflux_crypto::blake3_256_base64url("ramflux.group.send.op.v1", &canonical);
+            let op_hash = ramflux_crypto::blake3_256_base64url(
+                "ramflux.group.send.op.key.v1",
+                format!("{}:{op}", b64(group_id)).as_bytes(),
+            );
+            let post_id = store.lookup_or_bind_send_op(
+                group_id,
+                &op_hash,
+                &fingerprint,
+                super::host::random_bytes,
+            )?;
+            let post_b64 = b64(&post_id);
+            if let Some(existing) =
+                store.history(group_id)?.into_iter().find(|row| row.post_id == post_b64)
+            {
+                if let Some(log_seq) = existing.log_seq {
+                    return Ok(json!({
+                        "post_id": post_b64,
+                        "state": "sent",
+                        "params": { "log_seq": log_seq },
+                    }));
+                }
+                let group = super::commit::load_group(&store, group_id)?;
+                let mut flush_events = Vec::new();
+                post::flush_delayed(&parts, &group, now_ms, &mut flush_events).await?;
+                self.push_events(flush_events);
+                if let Some(after) =
+                    store.history(group_id)?.into_iter().find(|row| row.post_id == post_b64)
+                {
+                    if let Some(log_seq) = after.log_seq {
+                        return Ok(json!({
+                            "post_id": post_b64,
+                            "state": "sent",
+                            "params": { "log_seq": log_seq },
+                        }));
+                    }
+                    return Ok(json!({
+                        "post_id": post_b64,
+                        "state": after.state,
+                        "params": after.send.unwrap_or_else(|| json!({})),
+                    }));
+                }
+            }
+            Some(post_id)
+        } else {
+            None
+        };
+        let tracked = post::send_tracked_with_id(
             &parts,
             group_id,
             outbound,
+            fixed_post_id,
             &keys,
             &mentions,
             reply_to.as_deref(),
             now_ms,
         )
         .await?;
+        if is_card && self.client.device_branch.is_some() {
+            super::card_surface::project_post_by_id(
+                self.client,
+                &store,
+                group_id,
+                &tracked.post_id,
+            )?;
+        }
         self.push_events(tracked.events);
-        let group = super::commit::load_group(&store, group_id)?;
-        let wallet = store.wallet(group_id)?;
-        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
-        let (state, params) = state_value(&tracked.state, &quota);
+        let (state, params) = state_value(&tracked.state);
         Ok(json!({ "post_id": tracked.post_id, "state": state, "params": params }))
     }
 
@@ -654,10 +729,32 @@ impl GroupEngine<'_> {
         }
         let mine = display::our_p(&group.owner_seed);
         let roster = store.roster(group_id)?;
+        let allow_write = self.client.device_branch.is_some();
         let posts: Vec<Value> = rows
             .iter()
             .map(|row| match row {
-                members::TimelineRow::Post(row) => Ok(history_value(self, &roster, row, mine)),
+                members::TimelineRow::Post(row) => {
+                    let mut value = history_value(self, &store, group_id, &roster, row, mine)?;
+                    if row.kind == "card" {
+                        let projected = super::card_surface::project_group_card_row(
+                            self.client,
+                            group_id,
+                            &roster,
+                            row,
+                            allow_write,
+                        )?;
+                        if let Some(obj) = value.as_object_mut() {
+                            if let Some((surface_ref, surface_id)) = projected {
+                                obj.insert("surface_ref".to_owned(), json!(surface_ref));
+                                obj.insert("surface_id".to_owned(), json!(surface_id));
+                            } else {
+                                obj.insert("surface_ref".to_owned(), Value::Null);
+                                obj.insert("surface_id".to_owned(), Value::Null);
+                            }
+                        }
+                    }
+                    Ok(value)
+                }
                 members::TimelineRow::Service(row) => enrich_service(self, row.json()?, &row.kind),
             })
             .collect::<Result<_, SdkError>>()?;
@@ -681,7 +778,7 @@ impl GroupEngine<'_> {
         now_ms: u64,
     ) -> Result<Value, SdkError> {
         Box::pin(self.poll(group_id.into_iter().collect(), group_id.is_none(), now_ms)).await?;
-        let store = self.store_handle()?;
+        open_parts!(self, store, parts);
         let ids = group_id.map_or_else(|| store.index_ids(), |id| Ok(vec![id]))?;
         let mut groups = Vec::new();
         for id in ids {
@@ -696,8 +793,9 @@ impl GroupEngine<'_> {
             {
                 return Err(error);
             }
+            let (new_posts, _) = unread_counts(self, &parts, &group)?;
             groups.push(json!({ "group_id": b64(&id), "last_log_seq": group.log_seq,
-                "new_posts": group.log_seq.saturating_sub(group.read_log_seq),
+                "new_posts": new_posts,
                 "readiness": readiness_value(&store, &group, &roster, known_owner(&owner))? }));
         }
         Ok(json!({ "groups": groups }))
@@ -708,18 +806,13 @@ impl GroupEngine<'_> {
         group_id: &[u8; 32],
         log_seq: u64,
     ) -> Result<Value, SdkError> {
-        let _ = self.mark_read(group_id, log_seq)?;
-        open_parts!(self, store, parts);
-        let group = super::commit::load_group(&store, group_id)?;
-        let (unread, mentions) = unread_counts(self, &parts, &group)?;
-        self.push_events(vec![events::read_event(
-            &group.group_id,
-            group.read_log_seq,
-            unread,
-            mentions,
-        )]);
+        let event = self.mark_read(group_id, log_seq)?;
+        let read_log_seq = event.read_log_seq.unwrap_or(0);
+        let unread = event.unread.unwrap_or(0);
+        let mentions = event.unread_mentions.unwrap_or(0);
+        self.push_events(vec![event]);
         Ok(json!({
-            "read_log_seq": group.read_log_seq,
+            "read_log_seq": read_log_seq,
             "unread": unread,
             "unread_mentions": mentions,
         }))
@@ -745,10 +838,7 @@ impl GroupEngine<'_> {
             Some(_) => {}
         }
         let state = self.delete_post(group_id, post_id, now_ms).await?;
-        let group = super::commit::load_group(&store, group_id)?;
-        let wallet = store.wallet(group_id)?;
-        let quota = super::tokens::quota_view(&group, &wallet, now_ms);
-        let (name, params) = state_value(&state, &quota);
+        let (name, params) = state_value(&state);
         if name == "sent" {
             let log_seq = params.get("log_seq").and_then(Value::as_u64).unwrap_or(0);
             return Ok(json!({ "post_id": post_id, "state": "deleted", "log_seq": log_seq }));
@@ -775,7 +865,9 @@ impl GroupEngine<'_> {
     }
 
     pub(crate) fn fence_media_post(&self, group: &[u8; 32], post: &str) -> Result<(), SdkError> {
-        super::media::fence_post(&self.store_handle()?, group, &super::host::b64_fixed(post)?)
+        let post_bytes = super::host::b64_fixed(post)?;
+        super::media::fence_post(&self.store_handle()?, group, &post_bytes)?;
+        crate::client::voice_played::clear_group_post_deferred(self.client, group, &post_bytes)
     }
 
     pub(crate) async fn leave(&self, group_id: &[u8; 32], now_ms: u64) -> Result<(), SdkError> {
@@ -1030,8 +1122,6 @@ fn info_value(
     lenient: bool,
 ) -> Result<Value, SdkError> {
     let roster = parts.store.roster(&group.group_id)?;
-    let wallet = parts.store.wallet(&group.group_id)?;
-    let quota = super::tokens::quota_view(group, &wallet, now_ms);
     let (unread, mentions) = unread_counts(engine, parts, group)?;
     let agents = roster.iter().filter(|row| row.ai_flag != 0).count();
     let view = parts.store.view(&group.group_id)?;
@@ -1049,6 +1139,7 @@ fn info_value(
         None
     };
     let head_commit_log_seq = view.head_commit_log_seq.filter(|seq| *seq == group.log_seq);
+    let last_log_seq = parts.store.observed_log_seq(group)?;
     let mut value = json!({
         "group_id": b64(&group.group_id),
         "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
@@ -1065,8 +1156,8 @@ fn info_value(
         "push": routes::mode_name(parts.store.push_mode(&group.group_id)?),
         "catch_up": catch_up_view(parts, group)?,
         "privacy_delay": privacy_view(parts, group, now_ms)?,
-        "quota": quota_json(&quota),
-        "last_log_seq": group.log_seq,
+        "quota": Value::Null,
+        "last_log_seq": last_log_seq,
         "pending_requests": pending_requests,
         "head_commit_log_seq": head_commit_log_seq,
         "last_activity_at": activity,
@@ -1095,21 +1186,6 @@ fn info_value(
     object
         .insert("readiness".to_owned(), readiness_value(parts.store, group, &roster, owner_known)?);
     Ok(value)
-}
-
-fn quota_json(quota: &QuotaView) -> Value {
-    json!({
-        "post": bucket_json(quota.post_limit, quota.post_spent, quota.post_first_day),
-        "commit": bucket_json(quota.commit_limit, quota.commit_spent, quota.commit_first_day),
-    })
-}
-
-fn bucket_json(limit: u32, spent: u32, first_day: u32) -> Value {
-    json!({
-        "limit": limit,
-        "remaining": limit.saturating_sub(spent),
-        "first_day": first_day,
-    })
 }
 
 fn catch_up_view(parts: &Parts<'_>, group: &GroupRow) -> Result<Value, SdkError> {
@@ -1233,7 +1309,7 @@ fn request_start(cursor: Option<&str>, rows: &[Value]) -> usize {
         .map_or(0, |index| index.saturating_add(1))
 }
 
-fn one_outbound(body: &Value) -> Result<Outbound, SdkError> {
+fn one_outbound(group_id: &[u8; 32], body: &Value) -> Result<Outbound, SdkError> {
     let text = body.get("text").and_then(Value::as_str);
     let card = body.get("card_json").and_then(Value::as_str);
     let media = body.get("media").filter(|value| !value.is_null());
@@ -1254,7 +1330,8 @@ fn one_outbound(body: &Value) -> Result<Outbound, SdkError> {
         return Ok(Outbound::Text(text.to_owned()));
     }
     if let Some(card) = card {
-        return Ok(Outbound::Card(card.to_owned()));
+        let canonical = super::card_surface::validate_outbound_card_json(group_id, card)?;
+        return Ok(Outbound::Card(canonical));
     }
     Err(invalid("text|card_json"))
 }
@@ -1285,7 +1362,7 @@ fn mention_keys(
     Ok(keys)
 }
 
-pub(super) fn state_value(state: &SendState, quota: &QuotaView) -> (String, Value) {
+pub(super) fn state_value(state: &SendState) -> (String, Value) {
     match state {
         SendState::Sent { log_seq } => ("sent".to_owned(), json!({ "log_seq": log_seq })),
         SendState::Queued { reason } => {
@@ -1294,16 +1371,8 @@ pub(super) fn state_value(state: &SendState, quota: &QuotaView) -> (String, Valu
         SendState::DelayedPrivacy { send_after, delay_s } => {
             ("delayed_privacy".to_owned(), json!({ "send_after": send_after, "delay_s": delay_s }))
         }
-        SendState::RateLimited { bucket, .. } => {
-            let (limit, first_day) = match *bucket {
-                "commit" => (quota.commit_limit, quota.commit_first_day),
-                "open" => (quota.open_per_day, quota.open_first_day),
-                _ => (quota.post_limit, quota.post_first_day),
-            };
-            (
-                "rate_limited".to_owned(),
-                json!({ "bucket": bucket, "limit": limit, "remaining": 0, "first_day": first_day }),
-            )
+        SendState::RateLimited { bucket } => {
+            ("rate_limited".to_owned(), json!({ "bucket": bucket }))
         }
         SendState::Failed { reason } => ("failed".to_owned(), json!({ "reason": reason })),
     }
@@ -1361,14 +1430,22 @@ fn own_post(row: &HistoryRow, mine_anchor: &str) -> bool {
 
 fn history_value(
     engine: &GroupEngine<'_>,
+    store: &Store,
+    group_id: &[u8; 32],
     roster: &[RosterEntry],
     row: &HistoryRow,
     mine: [u8; 32],
-) -> Value {
+) -> Result<Value, SdkError> {
     let mine_anchor = own_anchor(roster, mine);
     let is_me = own_post(row, mine_anchor);
     let author = author_value(engine, roster, &row.author_p, is_me, mine);
-    json!({
+    let voice_played = row
+        .attachments
+        .iter()
+        .any(|item| item.voice_note == Some(true))
+        .then(|| crate::client::voice_played::is_group_post_played(store, group_id, &row.post_id))
+        .transpose()?;
+    Ok(json!({
         "log_seq": row.log_seq,
         "appended_at": row.appended_at,
         "kind": row.kind,
@@ -1377,13 +1454,17 @@ fn history_value(
         "body": row.body,
         "mentions": row.mentions,
         "reply_to": row.reply_to,
-        "attachments": row.attachments.iter().map(attachment_value).collect::<Vec<_>>(),
+        "attachments": row
+            .attachments
+            .iter()
+            .map(|item| crate::client::voice_played::group_attachment_value(item, voice_played))
+            .collect::<Vec<_>>(),
         "state": history_state(&row.state),
         "send": row.send.as_ref().map(send_value),
         "revision": row.revision,
         "edited_at": row.edited_at,
         "reactions": super::mutation::reaction_summary(row, mine_anchor),
-    })
+    }))
 }
 
 /// A queued row exposes only the documented queue reasons, whatever raw reason was stored.
@@ -1402,17 +1483,6 @@ fn history_state(state: &str) -> &str {
         "sent" => "visible",
         other => other,
     }
-}
-
-fn attachment_value(item: &GroupFileRef) -> Value {
-    json!({
-        "attachment_id": item.attachment_id,
-        "name": item.name,
-        "mime": item.mime,
-        "size": item.size,
-        "thumb": item.thumb,
-        "state": if item.state == "expired" { "expired" } else { "available" },
-    })
 }
 
 fn author_value(
@@ -1447,20 +1517,15 @@ fn last_post(
     roster: &[RosterEntry],
 ) -> Result<Option<Value>, SdkError> {
     let mut rows = engine.store_handle()?.visible_history(&group.group_id)?;
-    rows.retain(|row| row.kind == "text" && row.log_seq.is_some());
+    rows.retain(|row| (row.kind == "text" || row.kind == "attachment") && row.log_seq.is_some());
     rows.sort_by_key(|left| std::cmp::Reverse(left.log_seq));
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let snippet: String = row.body.chars().take(100).collect();
     let mine = display::our_p(&group.owner_seed);
-    Ok(Some(json!({
-        "log_seq": row.log_seq,
-        "kind": "text",
-        "author": author_value(engine, roster, &row.author_p, own_post(row, own_anchor(roster, mine)), mine),
-        "snippet": snippet,
-        "appended_at": row.appended_at,
-    })))
+    let author =
+        author_value(engine, roster, &row.author_p, own_post(row, own_anchor(roster, mine)), mine);
+    Ok(Some(crate::client::voice_played::group_last_post_value(row, &author)))
 }
 
 pub(super) fn unread_counts(
@@ -1470,27 +1535,35 @@ pub(super) fn unread_counts(
 ) -> Result<(u64, u64), SdkError> {
     let mine = display::our_p(&group.owner_seed);
     let material = join::local_material(engine.client).ok();
-    let anchor = material.as_ref().map_or("", |item| item.anchor.as_str());
-    let history = parts.store.visible_history(&group.group_id)?;
+    let history = parts.store.history(&group.group_id)?;
     let roster = parts.store.roster(&group.group_id)?;
     let mine_anchor = own_anchor(&roster, mine);
+    let anchor = material
+        .as_ref()
+        .map(|item| item.anchor.as_str())
+        .filter(|item| !item.is_empty())
+        .unwrap_or(mine_anchor);
     let mine_posts: Vec<&str> = history
         .iter()
-        .filter(|row| own_post(row, mine_anchor))
+        .filter(|row| own_post(row, anchor))
         .map(|row| row.post_id.as_str())
         .collect();
     let mut unread = 0u64;
     let mut mentions = 0u64;
     for row in &history {
         let Some(seq) = row.log_seq else { continue };
-        if own_post(row, mine_anchor)
+        if own_post(row, anchor)
             || seq <= group.read_log_seq
             || history_state(&row.state) != "visible"
+            || super::media::deleted_seq(parts.store, &group.group_id, &row.post_id)?.is_some()
         {
             continue;
         }
         unread = unread.saturating_add(1);
-        let named = row.mentions.iter().any(|item| item == anchor || item == &b64(&mine));
+        let named = row
+            .mentions
+            .iter()
+            .any(|item| (!anchor.is_empty() && item == anchor) || item == &b64(&mine));
         let replied = row.reply_to.as_deref().is_some_and(|id| mine_posts.contains(&id));
         if named || replied {
             mentions = mentions.saturating_add(1);
@@ -1541,35 +1614,335 @@ mod tests {
     }
 
     #[test]
-    fn quota_display_and_refusal_details_use_each_buckets_first_day() {
-        let quota = QuotaView {
-            post_limit: 500,
-            post_spent: 0,
-            post_first_day: 20,
-            commit_limit: 96,
-            commit_spent: 0,
-            commit_first_day: 16,
-            open_per_day: 96,
-            open_first_day: 32,
-        };
-        let display = quota_json(&quota);
-        assert_eq!(
-            display.get("post").and_then(|row| row.get("first_day")),
-            Some(&json!(20)),
-            "Post display must not borrow Open's allowance"
-        );
-        assert_eq!(
-            display.get("commit").and_then(|row| row.get("first_day")),
-            Some(&json!(16)),
-            "Commit display must not borrow Open's allowance"
-        );
-        for (bucket, first_day) in [("post", 20), ("commit", 16), ("open", 32)] {
-            let (_, detail) = state_value(&SendState::RateLimited { bucket }, &quota);
-            assert_eq!(
-                detail.get("first_day"),
-                Some(&json!(first_day)),
-                "refusal detail must report the requested bucket's first-day quota"
-            );
+    fn state_value_omits_removed_daily_quota_fields() {
+        for bucket in ["post", "commit", "open"] {
+            let (name, detail) = state_value(&SendState::RateLimited { bucket });
+            assert_eq!(name, "rate_limited");
+            assert_eq!(detail, json!({ "bucket": bucket }));
         }
+    }
+
+    fn seeded_group_row(group_id: [u8; 32], log_seq: u64, read_log_seq: u64) -> GroupRow {
+        GroupRow {
+            group_id,
+            name: "Confirmed Read Group".to_owned(),
+            host_node_id: "node.test".to_owned(),
+            approval: false,
+            created_at_ms: 1_700_000_000_000,
+            joined_at_ms: 1_700_000_000_000,
+            owner_seed: [3_u8; 32],
+            owner_p: [4_u8; 32],
+            authority_hash: group_id,
+            ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+            dissolved_seq: None,
+            join_pk: vec![5_u8; 32],
+            join_sk: [6_u8; 32],
+            mention_key: [7_u8; 32],
+            epoch: 1,
+            log_seq,
+            applied_seq: log_seq,
+            te: 1,
+            floor_seq: 1,
+            leaf_count: 2,
+            own_leaf: 0,
+            admin: true,
+            read_log_seq,
+            genesis: Vec::new(),
+            token_root_pk: [8_u8; 32],
+            warnings: Vec::new(),
+            open_per_day: 0,
+            open_spent: 0,
+            member: true,
+            removed: false,
+            last_commit_ms: 0,
+        }
+    }
+
+    fn sample_accepted_tombstone(group_id: [u8; 32]) -> ramflux_crypto::large_group::Envelope {
+        use ramflux_crypto::large_group::{
+            EnvAuth, EnvHeader, EnvKind, Envelope, Lifecycle, Token, TokenBucket,
+        };
+        Envelope {
+            header: EnvHeader {
+                group_id,
+                authority_hash: group_id,
+                ban_set_hash: ramflux_crypto::large_group::empty_ban_set_hash(&group_id),
+                revoke_ban_ids: Vec::new(),
+                lifecycle: Lifecycle::None,
+                kind: EnvKind::Tombstone,
+                epoch: 1,
+                post_id: [9_u8; 16],
+                bucket: Some(TokenBucket::Post),
+                tags: [[0_u8; 16]; 8],
+                del_hash: None,
+                blob_ref: None,
+                welcome_ref: None,
+                added_p: Vec::new(),
+                added_nonces: Vec::new(),
+                removed: Vec::new(),
+                join_pk_new: None,
+                auth: EnvAuth::Token(Token { te: 1, input: [11_u8; 32], tag: [12_u8; 32] }),
+            },
+            payload: vec![1, 2, 3, 4],
+        }
+    }
+
+    #[test]
+    fn mark_read_accepts_confirmed_sent_seq_before_catch_up_and_clamps_unconfirmed_seq()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture =
+            crate::client::native_test_support::account::blocking("group-mark-read", "local")?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [42_u8; 32];
+        store.put_group(&seeded_group_row(group_id, 64, 64))?;
+
+        // Negative control 1: benign out-of-range log_seq > observed ceiling (64) clamps cleanly
+        // without error or pre-advancing read_sync::POSITION past 64.
+        let clamped_initial = engine.mark_read_json(&group_id, 65)?;
+        assert_eq!(
+            clamped_initial,
+            json!({ "read_log_seq": 64, "unread": 0, "unread_mentions": 0 })
+        );
+        assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 64);
+        assert_eq!(
+            store.read::<u64>(super::super::read_sync::POSITION, &group_id)?.unwrap_or(0),
+            0
+        );
+
+        // Negative control 2: a queued/pending local row (log_seq: None) must not inflate ceiling.
+        let mut pending = post_by("account-x", true);
+        pending.post_id = b64(&[64_u8; 16]);
+        pending.log_seq = None;
+        pending.state = "pending".to_owned();
+        store.put_history(&group_id, &[pending])?;
+        let clamped_pending = engine.mark_read_json(&group_id, 65)?;
+        assert_eq!(clamped_pending["read_log_seq"], json!(64));
+        assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 64);
+
+        // Positive proof: host-confirmed group.send row at log_seq=65 while group.log_seq is 64.
+        let mut sent = post_by("account-x", true);
+        sent.post_id = b64(&[65_u8; 16]);
+        sent.log_seq = Some(65);
+        sent.state = "sent".to_owned();
+        let _ = engine.take_events();
+        store.put_history(&group_id, &[sent])?;
+
+        let marked = engine.mark_read_json(&group_id, 65)?;
+        assert_eq!(marked, json!({ "read_log_seq": 65, "unread": 0, "unread_mentions": 0 }));
+        let events = engine.take_events();
+        assert_eq!(events.len(), 1, "test: mark_read_json must emit one read event");
+        assert_eq!(events[0].read_log_seq, Some(65));
+        assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 65);
+        assert_eq!(engine.history_json(&group_id, None, None, None)?["last_log_seq"], json!(65));
+        let current_row = store.group(&group_id)?.expect("test: active row");
+        let parts =
+            Parts { mls: engine.runtime.mls(), store: &store, root: join::data_root(client)? };
+        assert_eq!(catch_up_view(&parts, &current_row)?["state"], json!("idle"));
+
+        // Negative control 3: sent_log_seq + 10 (75) clamps to 65 and MUST NOT poison unread
+        // counts when a peer post subsequently arrives at log_seq = 66.
+        let clamped_beyond_sent = engine.mark_read_json(&group_id, 75)?;
+        assert_eq!(clamped_beyond_sent["read_log_seq"], json!(65));
+        assert_eq!(store.group(&group_id)?.expect("test: group row").read_log_seq, 65);
+        assert_eq!(
+            store.read::<u64>(super::super::read_sync::POSITION, &group_id)?,
+            Some(65),
+            "test: persisted POSITION must record clamped ceiling, never unclamped future seq"
+        );
+
+        let mut peer_post = post_by("peer-account", false);
+        peer_post.post_id = b64(&[66_u8; 16]);
+        peer_post.log_seq = Some(66);
+        peer_post.state = "sent".to_owned();
+        store.put_history(&group_id, &[peer_post])?;
+        let mut at_66 = store.group(&group_id)?.expect("test: row at 66");
+        at_66.log_seq = 66;
+        at_66.applied_seq = 66;
+        store.put_group_progress(&at_66)?;
+        let refreshed_66 = store.group(&group_id)?.expect("test: refreshed row at 66");
+        assert_eq!(refreshed_66.read_log_seq, 65);
+        assert_eq!(
+            unread_counts(&engine, &parts, &refreshed_66)?,
+            (1, 0),
+            "test: peer post arriving after clamped mark_read(75) must still count as unread"
+        );
+
+        // Accepted op ceiling + remote read-through clamping until catch-up reaches 99.
+        store.note_accepted(&group_id, 67, &sample_accepted_tombstone(group_id).encode())?;
+        assert_eq!(engine.mark_read_json(&group_id, 67)?["read_log_seq"], json!(67));
+        assert_eq!(engine.mark_read_json(&group_id, 68)?["read_log_seq"], json!(67));
+        store.write(super::super::read_sync::POSITION, &group_id, &99_u64)?;
+        store.put_group_progress(&store.group(&group_id)?.expect("test: group row"))?;
+        assert_eq!(store.group(&group_id)?.expect("test: clamped row").read_log_seq, 67);
+        let mut caught_up = store.group(&group_id)?.expect("test: caught-up base");
+        caught_up.log_seq = 99;
+        caught_up.applied_seq = 99;
+        store.put_group_progress(&caught_up)?;
+        assert_eq!(store.group(&group_id)?.expect("test: caught-up row").read_log_seq, 99);
+        drop(fixture);
+        Ok(())
+    }
+
+    #[test]
+    fn unread_counts_and_mark_read_event_ignore_non_post_log_entries_and_own_or_deleted_posts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture =
+            crate::client::native_test_support::account::blocking("group-unread-posts", "local")?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [44_u8; 32];
+        let row = seeded_group_row(group_id, 25, 10);
+        let mine_p = b64(&display::our_p(&row.owner_seed));
+        store.put_group(&row)?;
+
+        // Sequences 11..=25 span 15 log entries, mostly Roll/State/Commit/Admin entries plus
+        // one deleted post (14) and one own post (16), and only 2 visible peer posts (12, 18).
+        let mut peer_plain = post_by("peer-a", false);
+        peer_plain.post_id = b64(&[12_u8; 16]);
+        peer_plain.log_seq = Some(12);
+
+        let mut peer_deleted = post_by("peer-a", false);
+        peer_deleted.post_id = b64(&[14_u8; 16]);
+        peer_deleted.log_seq = Some(14);
+        peer_deleted.state = "deleted".to_owned();
+
+        let mut own = post_by("local-self", true);
+        own.post_id = b64(&[16_u8; 16]);
+        own.log_seq = Some(16);
+
+        let mut peer_mention = post_by("peer-b", false);
+        peer_mention.post_id = b64(&[18_u8; 16]);
+        peer_mention.log_seq = Some(18);
+        peer_mention.mentions = vec![mine_p];
+
+        store.put_history(&group_id, &[peer_plain, peer_deleted, own, peer_mention])?;
+
+        // Negative control: log_seq - read_log_seq is 15, but unread visible peer posts are 2.
+        let event_at_10 = engine.mark_read(&group_id, 10)?;
+        assert_eq!(event_at_10.read_log_seq, Some(10));
+        assert_eq!(event_at_10.unread, Some(2));
+        assert_eq!(event_at_10.unread_mentions, Some(1));
+
+        let marked_12 = engine.mark_read_json(&group_id, 12)?;
+        assert_eq!(marked_12, json!({ "read_log_seq": 12, "unread": 1, "unread_mentions": 1 }));
+
+        let clamped_all = engine.mark_read_json(&group_id, 500)?;
+        assert_eq!(clamped_all, json!({ "read_log_seq": 25, "unread": 0, "unread_mentions": 0 }));
+        drop(fixture);
+        Ok(())
+    }
+
+    #[test]
+    fn departed_group_caps_observed_log_seq_at_departure_position()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture =
+            crate::client::native_test_support::account::blocking("group-departed-cap", "local")?;
+        let client = &fixture.client;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [43_u8; 32];
+        let mut departed = seeded_group_row(group_id, 50, 50);
+        departed.removed = true;
+        departed.member = false;
+        store.put_group(&departed)?;
+
+        let mut trailing = post_by("account-x", true);
+        trailing.post_id = b64(&[55_u8; 16]);
+        trailing.log_seq = Some(55);
+        store.put_history(&group_id, &[trailing])?;
+        store.note_accepted(&group_id, 58, &sample_accepted_tombstone(group_id).encode())?;
+
+        assert_eq!(
+            store.observed_log_seq(&departed)?,
+            50,
+            "test: departed member observed_log_seq must stay capped at departure log_seq"
+        );
+        assert_eq!(engine.history_json(&group_id, None, None, None)?["last_log_seq"], json!(50));
+        store.write(super::super::read_sync::POSITION, &group_id, &58_u64)?;
+        store.put_group_progress(&departed)?;
+        assert_eq!(store.group(&group_id)?.expect("test: departed row").read_log_seq, 50);
+        drop(fixture);
+        Ok(())
+    }
+
+    #[test]
+    fn pre_snapshot_sibling_posts_use_account_anchor_fallback_and_exclude_from_unread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::client::native_test_support::account::blocking(
+            "group-pre-snapshot-sibling-unread",
+            "local",
+        )?;
+        let client = &fixture.client;
+        let own_anchor = client.own_account_anchor()?;
+        let mut slot = None;
+        let runtime = client.mls_runtime(&mut slot)?;
+        let engine = GroupEngine::new(client, runtime);
+        let store = engine.store_handle()?;
+        let group_id = [45_u8; 32];
+        let row = seeded_group_row(group_id, 20, 10);
+        let mine_p = b64(&display::our_p(&row.owner_seed));
+        store.put_group(&row)?;
+
+        // No roster snapshot is written yet (`mine_anchor` from roster::snapshot is empty),
+        // simulating a freshly joined group before its first roster snapshot refresh.
+        let mut sibling_post = post_by("sibling-pseudonym", false);
+        sibling_post.post_id = b64(&[11_u8; 16]);
+        sibling_post.log_seq = Some(11);
+        sibling_post.author_anchor = own_anchor;
+        sibling_post.mentions = vec![mine_p.clone()];
+
+        let mut peer_post = post_by("foreign-peer", false);
+        peer_post.post_id = b64(&[12_u8; 16]);
+        peer_post.log_seq = Some(12);
+        peer_post.author_anchor = "foreign-root-anchor".to_owned();
+        peer_post.mentions = vec![mine_p];
+
+        store.put_history(&group_id, &[sibling_post.clone(), peer_post.clone()])?;
+        let counts = engine.mark_read(&group_id, 10)?;
+        assert_eq!(
+            counts.unread,
+            Some(1),
+            "pre-snapshot sibling-device post sharing own_account_anchor must not increment unread"
+        );
+        assert_eq!(
+            counts.unread_mentions,
+            Some(1),
+            "pre-snapshot sibling-device post must not self-increment unread_mentions"
+        );
+
+        // Negative control: changing author_anchor to another peer's anchor increments both to 2.
+        sibling_post.author_anchor = "second-foreign-anchor".to_owned();
+        store.put_history(&group_id, &[sibling_post, peer_post])?;
+        let foreign_counts = engine.mark_read(&group_id, 10)?;
+        assert_eq!(
+            foreign_counts.unread,
+            Some(2),
+            "negative control: distinct peer anchor must count as unread"
+        );
+        assert_eq!(foreign_counts.unread_mentions, Some(2));
+
+        // Verify send_op binding in mls_kv replays identical post_id and rejects payload mutation.
+        let p1 = store.lookup_or_bind_send_op(&group_id, "op-1", "fp-a", || Ok([9_u8; 16]))?;
+        let p2 = store.lookup_or_bind_send_op(&group_id, "op-1", "fp-a", || Ok([8_u8; 16]))?;
+        assert_eq!(p1, [9_u8; 16]);
+        assert_eq!(p2, p1, "same (group_id, operation_id, fingerprint) must replay exact post_id");
+        assert!(
+            matches!(
+                store.lookup_or_bind_send_op(&group_id, "op-1", "fp-mutated", || Ok([7_u8; 16])),
+                Err(SdkError::OperationReconciliationRequired(_))
+            ),
+            "negative control: mutated payload under same operation_id must fail OperationReconciliationRequired"
+        );
+        drop(fixture);
+        Ok(())
     }
 }

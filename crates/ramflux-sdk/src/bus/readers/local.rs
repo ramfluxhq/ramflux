@@ -22,21 +22,180 @@ struct DownloadView {
     file: Arc<Mutex<Option<std::fs::File>>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AccountViewStamp {
+    writer_stamp: ramflux_storage::WriterStamp,
+    utc_day: i64,
+    mobile_primary_allowed: bool,
+    native: Option<(
+        String,
+        u64,
+        String,
+        bool,
+        crate::custody::CreationState,
+        Option<std::path::PathBuf>,
+    )>,
+    gateway_digest: [u8; 32],
+    principal_commitment: String,
+    target_delivery_id: String,
+    connection_instance: Option<usize>,
+    session_delivery_mode: Option<&'static str>,
+    engine: Option<(String, &'static str)>,
+    pending_deliveries: usize,
+    control_maps_digest: [u8; 32],
+    mcp_registry_hashes: (String, String),
+    upload_offsets: Vec<(String, usize)>,
+    download_spools: Vec<(String, String, usize, usize, String, usize)>,
+}
+
+impl AccountViewStamp {
+    fn gateway_config_digest(
+        cfg: &crate::gateway::GatewaySessionConfig,
+    ) -> Result<[u8; 32], SdkError> {
+        #[cfg(all(feature = "http-connect-proxy", not(windows)))]
+        let proxy_ptr = cfg.http_proxy.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize);
+        #[cfg(not(all(feature = "http-connect-proxy", not(windows))))]
+        let proxy_ptr = 0_usize;
+        let race_serial = matches!(cfg.connection_race, crate::ConnectionRace::Serial);
+        let part_a = (
+            cfg.custody_networking_pending,
+            cfg.transport_kind.wire_name(),
+            cfg.bind_addr,
+            cfg.gateway_addr,
+            cfg.tcp_gateway_addr,
+            &cfg.server_name,
+            &cfg.ca_cert,
+            &cfg.client_instance_id,
+            &cfg.principal_id,
+            &cfg.device_id,
+            &cfg.prekey_http_url,
+            cfg.device_epoch,
+            &cfg.branch_proof_hash,
+            &cfg.target_delivery_id,
+            &cfg.capability_scope,
+        );
+        let part_b = (
+            cfg.auth_expires_at,
+            cfg.now,
+            &cfg.previous_session_id,
+            &cfg.resume_token,
+            cfg.last_seen_inbox_seq,
+            &cfg.pre_auth_cookie,
+            cfg.max_inflight_downstream,
+            cfg.max_inflight_upstream,
+            cfg.push_route_clear_pending,
+            cfg.push_route_last_seq,
+            cfg.session_push_advertise,
+            cfg.native_grant_expires_at,
+        );
+        let part_c = (
+            &cfg.push_routes,
+            &cfg.push_route_clears,
+            cfg.device_policy,
+            cfg.timeout.as_nanos(),
+            cfg.quic_fallback_timeout.as_nanos(),
+            race_serial,
+            proxy_ptr,
+        );
+        let serialized = zeroize::Zeroizing::new(serde_json::to_vec(&(&part_a, &part_b, &part_c))?);
+        Ok(*blake3::hash(&serialized).as_bytes())
+    }
+
+    pub(super) fn capture(state: &LocalBusDaemonState, id: &str) -> Result<Option<Self>, SdkError> {
+        let account = local_bus_account(state, id)?;
+        let client = &account.client;
+        if !client.voice_calls.is_empty() {
+            return Ok(None);
+        }
+        let Some(writer_stamp) = client.account_db()?.exclusive_writer_stamp() else {
+            return Ok(None);
+        };
+        let native = client.born_v3_account.as_ref().map(|native| {
+            (
+                native.local_account_id().to_owned(),
+                native.record().body.device_set_epoch,
+                native.record().signature.clone(),
+                native.authority_blocked(),
+                native.state(),
+                client.account_index().ok().map(|index| index.root().to_path_buf()),
+            )
+        });
+        let gateway_digest = Self::gateway_config_digest(&account.gateway_config)?;
+        let control_maps_digest = *blake3::hash(&serde_json::to_vec(&(
+            &account.mcp_grants,
+            &account.mcp_pending_approvals,
+            &account.mcp_standing_approvals,
+            &account.bots,
+        ))?)
+        .as_bytes();
+        Ok(Some(Self {
+            writer_stamp,
+            utc_day: crate::time::now_unix_timestamp().div_euclid(86_400),
+            mobile_primary_allowed: crate::custody::mobile_primary_allowed(&state.config),
+            native,
+            gateway_digest,
+            principal_commitment: account.principal_commitment.clone(),
+            target_delivery_id: account.target_delivery_id.clone(),
+            connection_instance: account
+                .connection
+                .as_ref()
+                .map(super::super::connection_manager::ConnectionHandle::instance_id),
+            session_delivery_mode: account.session_delivery_mode(),
+            engine: account.engine.as_ref().map(|engine| {
+                (engine.session().session_id.clone(), engine.active_transport_kind().wire_name())
+            }),
+            pending_deliveries: account.pending_deliveries.len(),
+            control_maps_digest,
+            mcp_registry_hashes: (
+                account.mcp_registry.registry_hash().to_owned(),
+                account.mcp_registry.tool_manifest_set_hash().to_owned(),
+            ),
+            upload_offsets: account
+                .object_put_spools
+                .iter()
+                .map(|(op_id, spool)| (op_id.clone(), spool.written))
+                .collect(),
+            download_spools: account
+                .object_get_spools
+                .iter()
+                .map(|(op_id, spool)| {
+                    (
+                        op_id.clone(),
+                        spool.object_id.clone(),
+                        spool.total_len,
+                        spool.read_offset,
+                        spool.plaintext_hash.clone(),
+                        Arc::as_ptr(&spool.file) as usize,
+                    )
+                })
+                .collect(),
+        }))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct AccountView {
+    pub captured: bool,
     pub native: Option<Box<crate::custody::BornAccount>>,
     pub account_root: Option<std::path::PathBuf>,
+    pub gateway_config: Option<crate::gateway::GatewaySessionConfig>,
     pub connection: Option<super::super::connection_manager::ConnectionHandle>,
+    mobile_primary_allowed: bool,
     principal: String,
     anchor: String,
     status: Value,
     views: BTreeMap<&'static str, Value>,
+    next_approval_expiry: Option<i64>,
     upload_offsets: BTreeMap<String, usize>,
     download_status: BTreeMap<String, DownloadView>,
     pub pcm: crate::bus::dispatch::call::call_transport::PcmGate,
 }
 
 impl AccountView {
+    pub(super) fn approval_expired(&self, now: i64) -> bool {
+        self.next_approval_expiry.is_some_and(|expires_at| now >= expires_at)
+    }
+
     pub(super) fn install_reader_authority(&self, client: &mut RamfluxClient) {
         client.reader_principal_id = (!self.principal.is_empty()).then(|| self.principal.clone());
         client.born_v3_account.clone_from(&self.native);
@@ -82,14 +241,26 @@ impl AccountView {
             status["principal_kind"] = json!(native.record().body.principal_kind);
             status["authority_blocked"] = json!(native.authority_blocked());
         }
+        let next_approval_expiry = views
+            .get("grant.list")
+            .and_then(|value| value.get("approvals"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row.get("expires_at").and_then(Value::as_i64))
+            .min();
         Ok(Self {
+            captured: true,
             account_root: native.as_ref().map(|_| client.account_index().map(|index| index.root().to_path_buf())).transpose()?,
+            gateway_config: native.as_ref().map(|_| account.gateway_config.clone()),
             native,
             connection: account.connection.clone(),
+            mobile_primary_allowed: crate::custody::mobile_primary_allowed(&state.config),
             principal: account.gateway_config.principal_id.clone(),
             anchor: account.principal_commitment.clone(),
             status,
             views,
+            next_approval_expiry,
             upload_offsets: account.object_put_spools.iter().map(|(id,spool)|(id.clone(),spool.written)).collect(),
             download_status: account.object_get_spools.iter().map(|(id, spool)| (id.clone(), DownloadView {
                 status: json!({"operation_id":id,"object_id":spool.object_id,"state":if spool.read_offset==spool.total_len {"complete"} else {"reading"},"total_len":spool.total_len,"read_offset":spool.read_offset,"plaintext_hash":spool.plaintext_hash}),
@@ -225,6 +396,11 @@ fn native_status(
             &client.account_db()?.local_account_id,
             now,
         )?;
+        crate::custody::AccountDeleteCapabilities::for_account(
+            &native,
+            view.mobile_primary_allowed,
+        )
+        .write_into(status);
         if let Some(custodian) = native.custodian_account_id() {
             status["custodian_account_id"] = serde_json::Value::from(custodian);
         }
@@ -370,19 +546,19 @@ fn verification(
     request: &LocalBusFrame,
 ) -> Result<Value, SdkError> {
     let body: LocalBusContactSafetyRequest = serde_json::from_value(request.body.clone())?;
+    let commitment =
+        client.resolve_contact_verification_commitment(&body.contact_identity_commitment)?;
     if let Some(connection) = &view.connection {
-        connection.refresh_contact_safety(&body.contact_identity_commitment);
+        connection.refresh_contact_safety(&commitment);
     }
-    let compared = crate::client::contact_verification_cas::compared_safety_json(
-        client,
-        &body.contact_identity_commitment,
-    )?;
-    let stored = client.contact_verification_status(&body.contact_identity_commitment)?;
+    let compared =
+        crate::client::contact_verification_cas::compared_safety_json(client, &commitment)?;
+    let stored = client.contact_verification_status(&commitment)?;
     let state = compared.get("verification_state").cloned().ok_or_else(|| {
         SdkError::LocalBus("contact safety snapshot missing verification_state".into())
     })?;
     let mut value = json!({
-        "contact_identity_commitment": body.contact_identity_commitment,
+        "contact_identity_commitment": commitment,
         "verification_state": state,
         "stored_verification_state": stored.as_ref().map_or("unverified", |record| record.verification_state.as_str()),
         "verified_at": stored.as_ref().map(|record| record.verified_at),
@@ -395,12 +571,7 @@ fn verification(
     }
     let verified =
         stored.as_ref().is_some_and(|record| record.verification_state.as_str() == "verified");
-    crate::client::trust_pins::apply_identity(
-        &mut value,
-        client,
-        Some(&body.contact_identity_commitment),
-        verified,
-    )?;
+    crate::client::trust_pins::apply_identity(&mut value, client, Some(&commitment), verified)?;
     Ok(value)
 }
 

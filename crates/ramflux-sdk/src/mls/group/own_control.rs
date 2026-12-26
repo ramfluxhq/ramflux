@@ -224,6 +224,9 @@ fn validate_control_shape(control: &g::OwnGroupControl) -> Result<(), SdkError> 
         Some(g::own_group_control::Packet::ReadThrough(packet)) => {
             super::read_sync::validate(packet)
         }
+        Some(g::own_group_control::Packet::VoicePlayed(packet)) => {
+            crate::client::voice_played::validate_packet(packet)
+        }
         Some(g::own_group_control::Packet::Reply(reply)) => {
             bounded_request(
                 reply.request.as_ref().ok_or_else(|| invalid("own group reply request"))?,
@@ -293,6 +296,9 @@ pub(crate) fn receive_own_control(
     }
     if let Some(g::own_group_control::Packet::ReadThrough(packet)) = control.packet.as_ref() {
         return super::read_sync::receive(client, source, packet);
+    }
+    if let Some(g::own_group_control::Packet::VoicePlayed(packet)) = control.packet.as_ref() {
+        return crate::client::voice_played::receive_packet(client, source, packet);
     }
     if let Some(g::own_group_control::Packet::Request(request)) = control.packet.as_ref()
         && request.method == "group.leave"
@@ -367,7 +373,8 @@ fn receive_owner_control(
         }
         Some(
             g::own_group_control::Packet::DeviceExchange(_)
-            | g::own_group_control::Packet::ReadThrough(_),
+            | g::own_group_control::Packet::ReadThrough(_)
+            | g::own_group_control::Packet::VoicePlayed(_),
         ) => Err(invalid("device exchange dispatch")),
         None => Err(invalid("own group packet")),
     }

@@ -137,12 +137,68 @@ impl RamfluxClient {
         }
         let required_layer = Self::required_content_layer(content)?;
         if required_layer > g::registry::PROFILE_FLOOR {
-            let plan = Self::candidate_target_plan(|| {
-                self.dm_selection_request(message, g::KindId::KindMessage)
-            })?;
-            self.require_dm_layer(message, plan, required_layer)?;
+            let (kind, call) = match content.value.as_ref() {
+                Some(g::content::Value::Call(call)) => (g::KindId::KindCall, Some(call)),
+                _ => (g::KindId::KindMessage, None),
+            };
+            self.require_dm_layer_with_call_proof(message, kind, required_layer, call)?;
         }
         Ok((own, own_only))
+    }
+
+    pub(crate) fn require_dm_layer_with_call_proof(
+        &self,
+        message: &GatewayDirectMessage,
+        kind: g::KindId,
+        required_layer: u32,
+        call: Option<&g::Call>,
+    ) -> Result<(), SdkError> {
+        let plan = Self::candidate_target_plan(|| self.dm_selection_request(message, kind))?;
+        match self.require_dm_layer(message, plan, required_layer) {
+            Ok(()) => Ok(()),
+            Err(SdkError::LocalBusRefused { ref code, .. })
+                if code == "PeerUpgradeRequired"
+                    && call.is_some_and(|call| {
+                        self.peer_proved_call_video_layer(message, call, required_layer)
+                    }) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn peer_proved_call_video_layer(
+        &self,
+        message: &GatewayDirectMessage,
+        call_msg: &g::Call,
+        required_layer: u32,
+    ) -> bool {
+        if required_layer > g::registry::COMPILED_LAYER {
+            return false;
+        }
+        let Some(g::call::Payload::Control(ref control)) = call_msg.payload else {
+            return false;
+        };
+        let Some(live) = self.voice_calls.get(&control.call_id) else {
+            return false;
+        };
+        if live.video_offer.is_none() && !live.video.is_capable() {
+            return false;
+        }
+        let peer = if live.local == live.caller { &live.callee } else { &live.caller };
+        if message.recipient_device_id.as_deref() != Some(peer.device_id.as_str())
+            || crate::identity_root_public_key_commitment(&peer.root_public_key).ok().as_deref()
+                != message.recipient_principal_commitment.as_deref()
+        {
+            return false;
+        }
+        if live.local == live.caller {
+            live.row.answered_at.is_some() && live.video.peer_selected_layer6()
+        } else {
+            live.video_offer.is_some()
+                || (live.row.answered_at.is_some() && live.video.peer_selected_layer6())
+        }
     }
 
     fn authored_operation_keys(
@@ -193,9 +249,36 @@ impl RamfluxClient {
         conversation_id: &str,
         client_message_id: &str,
     ) -> Result<Option<String>, SdkError> {
+        let db = self.account_db()?;
+        let alias_key = format!(
+            "message-send/client-alias/{}",
+            ramflux_crypto::blake3_256_base64url(
+                "ramflux.sdk.message-send.client-alias.v1",
+                &ramflux_protocol::canonical_json_bytes(&(conversation_id, client_message_id))?,
+            )
+        );
+        if let Some(id) = db.load_actor_state::<String>(&alias_key)? {
+            return Ok(Some(id));
+        }
         let own = self.owned_device_identity()?;
         let operation = self.authored_operation_key(conversation_id, client_message_id, &own)?;
-        Ok(self.account_db()?.load_actor_state(&operation)?)
+        Ok(db.load_actor_state(&operation)?)
+    }
+
+    /// Resolves either a canonical message id or a fast-accepted `client_message_id` that has
+    /// already allocated its authored message id in `conversation_id`.
+    pub(crate) fn resolve_authored_message_id(
+        &self,
+        conversation_id: &str,
+        message_or_client_id: &str,
+    ) -> Result<String, SdkError> {
+        if self.direct_message_by_id(message_or_client_id)?.is_some() {
+            return Ok(message_or_client_id.to_owned());
+        }
+        if let Some(allocated) = self.allocated_message_id(conversation_id, message_or_client_id)? {
+            return Ok(allocated);
+        }
+        Ok(message_or_client_id.to_owned())
     }
 
     pub(crate) fn ensure_authored_direct_context(
@@ -472,9 +555,12 @@ impl RamfluxClient {
                 return Err(refused("message was erased"));
             }
             if let Some(previous) = db.direct_message_by_id(&message.message_id)? {
+                let edited =
+                    db.actor_state_exists(&format!("routed/edit-revision/{}", message.message_id))?;
                 if previous.conversation_id != message.conversation_id
                     || previous.sender_id != message.sender_id
-                    || db.message_content(&message.message_id)?.as_deref() != Some(exact)
+                    || (!edited
+                        && db.message_content(&message.message_id)?.as_deref() != Some(exact))
                 {
                     return Err(SdkError::ReplayMismatch);
                 }
@@ -507,22 +593,54 @@ impl RamfluxClient {
                 &identity,
             )?;
             db.mark_generated_message_owned(&message.message_id, &own)?;
-            db.persist_message_actor_state(
-                &message.message_id,
-                &super::delivery_receipts::origin_key(
-                    &message.conversation_id,
-                    &message.message_id,
-                )?,
-                &serde_json::json!({
-                    "direction": "outgoing", "sender_device_id": own.device_id(),
-                    "sender_root_commitment": own.root_commitment(),
-                    "sender_device_display": own.storage_key(), "envelope_id": message.envelope_id,
-                }),
-            )?;
+            self.persist_authored_origin(db, message, &own)?;
             self.clear_self_sync_draft_after_send(&message.conversation_id)?;
             self.journal_generated_receive_updates(exact)?;
             self.bind_local_media_owners(&message.message_id, exact)
         })
+    }
+
+    fn persist_authored_origin(
+        &self,
+        db: &ramflux_storage::AccountDb,
+        message: &GatewayDirectMessage,
+        own: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<(), SdkError> {
+        let origin_actor_key =
+            super::delivery_receipts::origin_key(&message.conversation_id, &message.message_id)?;
+        let client_msg_id =
+            match crate::attachment_send::send_reconcile::current_client_message_id(self) {
+                Some(cid) => Some(cid.to_owned()),
+                None => db.load_actor_state::<String>(&format!(
+                    "routed/client-message-id/{}",
+                    message.message_id
+                ))?,
+            };
+        let mut origin_record = serde_json::json!({
+            "direction": "outgoing",
+            "sender_device_id": own.device_id(),
+            "sender_root_commitment": own.root_commitment(),
+            "sender_device_display": own.storage_key(),
+            "envelope_id": message.envelope_id,
+        });
+        if let Some(cid) = client_msg_id.as_deref() {
+            origin_record["client_message_id"] = serde_json::json!(cid);
+            db.persist_message_actor_state(
+                &message.message_id,
+                &format!("routed/client-message-id/{}", message.message_id),
+                &cid,
+            )?;
+            let alias_key = format!(
+                "message-send/client-alias/{}",
+                ramflux_crypto::blake3_256_base64url(
+                    "ramflux.sdk.message-send.client-alias.v1",
+                    &ramflux_protocol::canonical_json_bytes(&(&message.conversation_id, cid,))?,
+                )
+            );
+            db.persist_actor_state(&alias_key, &message.message_id)?;
+        }
+        db.persist_message_actor_state(&message.message_id, &origin_actor_key, &origin_record)?;
+        Ok(())
     }
 
     /// Bind a locally stored object whose id matches a sent media reference.
@@ -594,4 +712,83 @@ fn media_owner_stopped(bound: usize) -> bool {
         let stop = cell.get();
         stop > 0 && bound >= stop
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::call::state::LiveCall;
+    use crate::client::native_test_support::{Fixture, TestResult};
+
+    #[tokio::test]
+    async fn callee_can_answer_video_call_when_caller_layer_declaration_is_stale() -> TestResult {
+        let now = crate::custody::network_now()?;
+        let origin =
+            Fixture::with_device_at("video-caller-stale", "primary", now.saturating_sub(90_000))
+                .await?;
+        let mut target = Fixture::new("video-callee-fresh").await?;
+        target.accept_peer(&origin)?;
+
+        let origin_endpoint = origin.client.call_local_endpoint()?;
+        let target_endpoint = target.client.call_local_endpoint()?;
+        let conversation_id = target
+            .client
+            .generated_direct_conversation_id(&origin.client.owned_device_identity()?)?;
+        let call_id = ramflux_protocol::encode_base64url([44_u8; 16]);
+        let outgoing = LiveCall::outgoing(
+            call_id.clone(),
+            conversation_id.clone(),
+            origin_endpoint,
+            vec![target_endpoint.clone()],
+            true,
+            crate::time::now_unix_timestamp(),
+        )?;
+        let invite = outgoing.pending.into_iter().next().ok_or("missing invite")?;
+        let mut live =
+            LiveCall::incoming(&invite, target_endpoint, crate::time::now_unix_timestamp())?;
+        live.allow_media();
+        live.video.set_accept(true);
+        live.answer(crate::time::now_unix_timestamp())?;
+        let answer_control = live
+            .pending
+            .iter()
+            .find(|c| matches!(c.body, ramflux_protocol::CallAction::Answer { .. }))
+            .ok_or("missing answer control")?
+            .clone();
+        let call_proto = crate::client::generated_call::native::from_native(&answer_control)?;
+        let content = g::Content { value: Some(g::content::Value::Call(call_proto)) };
+        let mut message = GatewayDirectMessage {
+            conversation_id,
+            message_id: "answer-video-op".into(),
+            envelope_id: "env-answer-video".into(),
+            source_principal_id: target.manifest.principal_id.clone(),
+            sender_id: target.config.device_id.clone(),
+            recipient_device_id: Some(origin.config.device_id.clone()),
+            recipient_principal_commitment: Some(origin.manifest.principal_commitment.clone()),
+            target_delivery_id: origin.config.target_delivery_id.clone(),
+            encrypted_body: Vec::new(),
+            created_at: crate::time::now_unix_timestamp(),
+            ttl: crate::offline_retention::CALL_SIGNAL_TTL_SECS,
+        };
+
+        // Without a live call proving caller's video offer, stale declaration is refused.
+        let unproved = target.client.prepare_authored_content(&mut message, &content);
+        assert!(
+            matches!(
+                unproved,
+                Err(SdkError::LocalBusRefused { ref code, .. }) if code == "PeerUpgradeRequired"
+            ),
+            "layer-6 Answer without live call proof must still fail with PeerUpgradeRequired"
+        );
+
+        target.client.voice_calls.insert(call_id, live);
+        let _ = target.client.manifest_demand.take();
+        let prepared = target.client.prepare_authored_content(&mut message, &content)?;
+        assert!(
+            target.client.manifest_demand.take().contains(&origin.manifest.principal_commitment),
+            "stale peer declaration must still trigger manifest_demand refresh"
+        );
+        target.client.require_generated_send_layer(&message, &prepared.wire)?;
+        Ok(())
+    }
 }

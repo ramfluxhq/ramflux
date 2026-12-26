@@ -102,7 +102,13 @@ impl LocalPairingParticipant {
     ) -> Result<HeadWrite, SdkError> {
         self.full_selected_db(db, Some(&context.invitation.body.account_anchor))?;
         let p = &proposal.body;
-        ramflux_crypto::verify_canonical_signature(
+        if p.capabilities
+            .iter()
+            .any(|cap| cap == ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE)
+        {
+            return Err(SdkError::PairingCode("InvalidInput"));
+        }
+        ramflux_crypto::custody::verify_hybrid_signature(
             &signing_bytes(&p.schema, p)?,
             &proposal.signature,
             &p.branch_signing_key,
@@ -113,6 +119,7 @@ impl LocalPairingParticipant {
         if object_hash(account.record())? != common.record_hash {
             return Err(super::super::publication::head_changed("prepare_transcript_record"));
         }
+        super::super::require_enrollment_capacity(account.record())?;
         let primary = account.group_primary(self.vault.as_ref())?;
         let certificate = primary.certify_branch(BranchCertificate {
             schema: ramflux_protocol::domain::CUSTODY_BRANCH_CERTIFICATE.into(),

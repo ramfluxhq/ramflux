@@ -148,7 +148,10 @@ impl DirectoryAuthority {
         let reporter =
             super::verify_reporting_request(&request, channel, pin, retained.as_ref(), time.wall)?;
         let nonce_key = format!("auth_nonce:{}:{}", reporter.home, reporter.nonce);
-        let lookup = !matches!(request.request, DirectoryRequest::Mutate { .. });
+        let lookup = !matches!(
+            request.request,
+            DirectoryRequest::Mutate { .. } | DirectoryRequest::DeleteAccount { .. }
+        );
         let prefix = match source {
             std::net::IpAddr::V4(ip) => {
                 let [a, b, c, _] = ip.octets();
@@ -214,9 +217,7 @@ impl DirectoryAuthority {
                     epoch: reporter.history.epoch(),
                     hash: reporter.history.hash().into(),
                     home: reporter.home.clone(),
-                    master_public_key: ramflux_protocol::encode_base64url(
-                        reporter.master.to_bytes(),
-                    ),
+                    master_public_key: reporter.master.to_base64url(),
                     service: reporter.service.clone(),
                 };
                 retain_service(&mut meta, &reporter)?;

@@ -73,6 +73,11 @@ async fn custody_inconsistent_and_invalidly_named_markers_leave_other_accounts_a
             0
         );
         let list = bus.request(None, "account", "account.list", serde_json::json!({})).await?;
+        assert_eq!(
+            list["accounts"],
+            serde_json::json!([]),
+            "test: incomplete or corrupt pre-authority setup must be excluded from account picker"
+        );
         let row = list["account_details"]
             .as_array()
             .ok_or("accounts")?

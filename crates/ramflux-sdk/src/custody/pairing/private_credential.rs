@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 mod async_reader;
 pub use async_reader::read_reply_after_discriminator;
 mod calls;
+pub(crate) use calls::RECOVERY_DELETE_CREDENTIAL_ACCOUNT;
 pub use calls::{
     PrivateCredentialCall, PrivateCredentialCallKind, bind_call, cancel_call, parent_request_id,
     provider_for_account,
@@ -240,6 +241,18 @@ impl PrivateCredentialScope {
             identifier(id)?;
         }
         Ok(Self { request, operation, candidate: None })
+    }
+    /// Scope for attended recovery-phrase input during `account.delete` or
+    /// `account.delete_with_recovery`. Permitted only when the bound call kind explicitly allows it.
+    ///
+    /// # Errors
+    /// Refuses malformed requests or any action other than `"phrase"`.
+    pub fn account_delete_phrase(request: CredentialRequest) -> Result<Self, SdkError> {
+        request.validate().map_err(|_| invalid())?;
+        if request.action != "phrase" {
+            return Err(invalid());
+        }
+        Ok(Self { request, operation: None, candidate: None })
     }
     /// # Errors
     /// Refuses another action/role/stage or invalid operation/candidate identifiers.

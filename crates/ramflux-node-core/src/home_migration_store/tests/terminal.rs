@@ -97,7 +97,8 @@ fn completed_source_can_admit_and_seal_a_return_move_after_window() -> TestResul
     let now = NOW + FORWARD_SECONDS + 3;
     let record = publication()?.record;
     let authority = verify_record(&record, now, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let mut prepare = sealed.prepare.body.clone();
     prepare.migration_id = hash(70);
     prepare.old_node = "B".into();
@@ -159,7 +160,8 @@ fn higher_epoch_return_head_permits_registration_at_former_home() -> TestResult 
     let now = NOW + FORWARD_SECONDS + 3;
     let record = publication()?.record;
     let authority = verify_record(&record, now, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let mut prepare = sealed.prepare.body.clone();
     prepare.migration_id = hash(70);
     prepare.old_node = "B".into();
@@ -242,7 +244,8 @@ fn second_unsealed_reservation_for_one_root_is_refused_without_charging_budget()
             .body;
     prepare.migration_id = hash(72);
     let authority = verify_record(&publication()?.record, NOW, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let prepare = crypto::sign_actor(prepare, &branch, &authority, NOW)?;
     let op =
         s.b.store()?

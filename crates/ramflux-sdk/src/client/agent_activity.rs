@@ -71,6 +71,9 @@ pub(crate) fn commit(
         if state_kind.starts_with("agent-approval/") && !accept_approval(db, state_kind, &record)? {
             return Ok(None);
         }
+        if state_kind.starts_with("agent-progress/") && !accept_progress(db, &record)? {
+            return Ok(None);
+        }
         trim(db, state_kind)?;
         let source = source_key(state_kind, &record);
         record["source_key"] = json!(source);
@@ -94,10 +97,13 @@ pub(crate) fn commit(
     })
 }
 
+pub(crate) const DEFERRED_AGENT_ACTIVITY_PREFIX: &str = "own-device/deferred-agent-activity/";
+
 /// Stores one owner copy with the same journal fence as `commit`, then stages siblings.
+/// Sibling queue backpressure never fails an already committed local owner row.
 ///
 /// # Errors
-/// Returns a record, journal, or sibling-stage refusal. A duplicate stage is success.
+/// Returns a record or journal refusal when the local owner row cannot be committed.
 pub(crate) fn store_owner_copy(
     client: &RamfluxClient,
     state_kind: &str,
@@ -106,14 +112,80 @@ pub(crate) fn store_owner_copy(
     let Some(stored) = commit(client, state_kind, record)? else {
         return Ok(());
     };
-    fan_out(client, state_kind, &stored).map_err(|error| {
-        tracing::warn!(
-            %error,
-            reason_code = "owner_fanout_failed",
-            "agent activity owner copy is stored; sibling delivery was not staged"
-        );
-        error
-    })
+    let deferred_key = format!("{DEFERRED_AGENT_ACTIVITY_PREFIX}{state_kind}");
+    match fan_out(client, state_kind, &stored) {
+        Ok(()) => {
+            if !state_kind.starts_with("agent-progress/") {
+                client.account_db()?.remove_actor_state(&deferred_key)?;
+            }
+        }
+        Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+            if state_kind.starts_with("agent-progress/") {
+                tracing::debug!(
+                    %error,
+                    "transient agent progress sibling fanout shed under full own-device queue"
+                );
+            } else {
+                client.account_db()?.persist_actor_state(&deferred_key, &true)?;
+                tracing::debug!(
+                    %error,
+                    state_kind,
+                    "local agent activity committed; sibling fanout deferred under full own-device queue"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                reason_code = "owner_fanout_failed",
+                "agent activity owner copy is stored; sibling delivery was not staged"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Flushes deferred `agent-approval/*` and `agent-job-session/*` sibling copies once
+/// `own-device/send/` regains headroom.
+pub(crate) fn flush_deferred(client: &RamfluxClient) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(DEFERRED_AGENT_ACTIVITY_PREFIX)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let own = client.owned_device_identity().ok();
+    for key in keys {
+        if !crate::bus::own_device_copy::has_stage_headroom(client)? {
+            break;
+        }
+        let Some(state_kind) = key.strip_prefix(DEFERRED_AGENT_ACTIVITY_PREFIX) else {
+            continue;
+        };
+        let Some(record) = db.load_actor_state::<Value>(state_kind)? else {
+            db.remove_actor_state(&key)?;
+            continue;
+        };
+        if let (Some(own), Some(conversation)) = (own.as_ref(), text(&record, "conversation_id"))
+            && client.self_sync_conversation_erased(own.root_commitment(), &conversation)?
+        {
+            db.remove_actor_state(&key)?;
+            continue;
+        }
+        match fan_out(client, state_kind, &record) {
+            Ok(()) => {
+                db.remove_actor_state(&key)?;
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => break,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    state_kind,
+                    "deferred agent activity sibling fanout skipped"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sends the stored record to the other devices of this root.
@@ -162,12 +234,32 @@ pub(crate) fn fan_out(
         g::control::Payload::AgentSync(packet),
     )?
     .encode_to_vec();
-    let id = ramflux_protocol::hash_base64url(DOMAIN, &body);
+    let digest = ramflux_protocol::hash_base64url(DOMAIN, &body);
+    if state_kind.starts_with("agent-progress/") {
+        return stage_progress_copy(client, &conversation, record, &digest, &body);
+    }
+    if let Some(run_id) =
+        state_kind.strip_prefix("agent-job-session/").filter(|run_id| !run_id.is_empty())
+    {
+        let prefix = format!("agent-job:{run_id}:");
+        let id = format!("{prefix}{digest}");
+        return crate::bus::own_device_copy::stage_coalesced_control_prefix(
+            client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: &id,
+                created_at: crate::time::now_unix_timestamp(),
+                conversation: &conversation,
+                body: &body,
+            },
+            &prefix,
+        );
+    }
     crate::bus::own_device_copy::stage(
         client,
         OwnMessageInput {
             payload_kind: OwnPayloadKind::Control,
-            id: &id,
+            id: &digest,
             created_at: crate::time::now_unix_timestamp(),
             conversation: &conversation,
             body: &body,
@@ -176,11 +268,91 @@ pub(crate) fn fan_out(
     )
 }
 
+fn stage_progress_copy(
+    client: &RamfluxClient,
+    conversation: &str,
+    record: &Value,
+    digest: &str,
+    body: &[u8],
+) -> Result<(), SdkError> {
+    let run_id = text(record, "run_id").unwrap_or_default();
+    let prefix = if is_turn_terminal(record) {
+        let live_prefix = format!("agent-progress:live:{run_id}:");
+        crate::bus::own_device_copy::drop_unsealed_control_prefix(
+            client,
+            conversation,
+            &live_prefix,
+        )?;
+        format!("agent-progress:final:{run_id}:")
+    } else {
+        format!("agent-progress:live:{run_id}:")
+    };
+    let id = format!("{prefix}{digest}");
+    crate::bus::own_device_copy::stage_coalesced_control_prefix(
+        client,
+        OwnMessageInput {
+            payload_kind: OwnPayloadKind::Control,
+            id: &id,
+            created_at: crate::time::now_unix_timestamp(),
+            conversation,
+            body,
+        },
+        &prefix,
+    )
+}
+
 /// `Some(true)` when `expires_at` is a UTC timestamp at or before `now`.
 /// `None` means the local clock check is skipped.
 #[must_use]
 pub(crate) fn approval_expired(expires_at: &str, now: i64) -> Option<bool> {
     rfc3339_unix(expires_at).map(|expires| expires <= now)
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct ProgressOrder {
+    has_idx: bool,
+    max_idx: u64,
+    terminal: bool,
+}
+
+fn is_turn_terminal(record: &Value) -> bool {
+    let kind = record.get("kind").and_then(Value::as_str);
+    let state = record.get("state").and_then(Value::as_str);
+    kind == Some("final")
+        || (kind == Some("typing") && matches!(state, Some("cancelled" | "interrupted")))
+}
+
+fn accept_progress(db: &ramflux_storage::AccountDb, incoming: &Value) -> Result<bool, SdkError> {
+    let Some(run_id) = text(incoming, "run_id").filter(|id| !id.is_empty()) else {
+        return Ok(true);
+    };
+    let order_key = format!("agent-progress-order/{run_id}");
+    let mut order = db.load_actor_state::<ProgressOrder>(&order_key)?.unwrap_or_default();
+    let terminal = is_turn_terminal(incoming);
+    if order.terminal {
+        return Ok(false);
+    }
+    if terminal {
+        order.terminal = true;
+    } else if incoming.get("child_run_id").is_none()
+        && let Some(idx) = incoming.get("idx").and_then(Value::as_u64)
+    {
+        if order.has_idx && idx < order.max_idx {
+            return Ok(false);
+        }
+        order.has_idx = true;
+        order.max_idx = order.max_idx.max(idx);
+    }
+    if !db.actor_state_exists(&order_key)? {
+        let keys = db.actor_state_keys("agent-progress-order/")?;
+        if keys.len() >= MAX_PROGRESS
+            && let Some(stale) = keys.into_iter().next()
+        {
+            db.remove_actor_state(&stale)?;
+        }
+    }
+    db.persist_actor_state(&order_key, &order)?;
+    Ok(true)
 }
 
 fn accept_approval(
@@ -249,6 +421,7 @@ fn trim(db: &ramflux_storage::AccountDb, keep: &str) -> Result<(), SdkError> {
     let drop_key = keys.iter().find(|key| key.as_str() != keep && pending_key(db, key)).cloned();
     if let Some(drop_key) = drop_key.or_else(|| keys.into_iter().find(|key| key != keep)) {
         db.remove_actor_state(&drop_key)?;
+        db.remove_actor_state(&format!("{DEFERRED_AGENT_ACTIVITY_PREFIX}{drop_key}"))?;
     }
     Ok(())
 }
@@ -366,5 +539,336 @@ fn invalid(reason: &str) -> SdkError {
         code: "field_invalid".into(),
         message: "field_invalid".into(),
         body: Box::new(json!({"reason_code":"field_invalid","details":{"cause":reason}})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::native_test_support::people::{
+        install_native_directories, native_person, native_sibling,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn remove_one_fill_slot(client: &RamfluxClient) -> TestResult {
+        let db = client.account_db()?;
+        let key = db
+            .actor_state_keys("own-device/send/")?
+            .into_iter()
+            .find(|k| {
+                db.load_actor_state::<serde_json::Value>(k)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| {
+                        v.pointer("/intent/id")
+                            .and_then(Value::as_str)
+                            .map(|s| s.starts_with("fill-"))
+                    })
+                    .unwrap_or(false)
+            })
+            .ok_or("expected fill send slot")?;
+        db.remove_actor_state(&key)?;
+        Ok(())
+    }
+
+    #[test]
+    fn owner_copy_coalesces_progress_without_touching_approvals() -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut phone = native_person("owner-human", "primary")?;
+        let desktop = native_sibling(&mut phone, "owner-desktop", "desktop")?;
+        install_native_directories(&[&phone, &desktop])?;
+
+        crate::bus::own_device_copy::stage(
+            &phone.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::RawInner,
+                id: "chat-copy-1",
+                created_at: 1_760_000_000,
+                conversation: DM,
+                body: b"raw-chat-copy",
+            },
+            None,
+        )?;
+        store_owner_copy(
+            &phone.client,
+            "agent-approval/app-1",
+            json!({
+                "approval_id": "app-1",
+                "conversation_id": DM,
+                "status": "pending",
+                "source": "prx"
+            }),
+        )?;
+        for idx in 0_u64..5 {
+            store_owner_copy(
+                &phone.client,
+                &format!("agent-progress/run-1/delta/{idx}"),
+                json!({
+                    "conversation_id": DM,
+                    "run_id": "run-1",
+                    "idx": idx,
+                    "kind": "delta",
+                    "text": format!("chunk-{idx}"),
+                    "source": "prx"
+                }),
+            )?;
+        }
+
+        let db = phone.client.account_db()?;
+        assert_eq!(
+            db.actor_state_keys("own-device/send/")?.len(),
+            3,
+            "5 progress deltas must coalesce to 1 send slot while preserving chat + approval copies"
+        );
+        assert!(store_owner_copy(&phone.client, "invalid/key", json!({"x": 1})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn owner_copy_defers_saturated_approvals_until_flushed_and_keeps_non_capacity_warn()
+    -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut phone = native_person("owner-human-sat", "primary")?;
+        let desktop = native_sibling(&mut phone, "owner-desktop-sat", "desktop")?;
+        install_native_directories(&[&phone, &desktop])?;
+        for slot in 0..256 {
+            crate::bus::own_device_copy::stage(
+                &phone.client,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: &format!("fill-{slot}"),
+                    created_at: 1_760_000_000,
+                    conversation: DM,
+                    body: b"fill",
+                },
+                None,
+            )?;
+        }
+        assert_eq!(phone.client.account_db()?.actor_state_keys("own-device/send/")?.len(), 256);
+
+        store_owner_copy(
+            &phone.client,
+            "agent-approval/app-2",
+            json!({
+                "approval_id": "app-2",
+                "conversation_id": DM,
+                "status": "pending",
+                "source": "prx"
+            }),
+        )?;
+        {
+            let db = phone.client.account_db()?;
+            assert!(db.load_actor_state::<Value>("agent-approval/app-2")?.is_some());
+            assert_eq!(
+                db.load_actor_state::<bool>(
+                    "own-device/deferred-agent-activity/agent-approval/app-2"
+                )?,
+                Some(true),
+            );
+            remove_one_fill_slot(&phone.client)?;
+        }
+        flush_deferred(&phone.client)?;
+        {
+            let db = phone.client.account_db()?;
+            assert!(
+                db.load_actor_state::<bool>(
+                    "own-device/deferred-agent-activity/agent-approval/app-2"
+                )?
+                .is_none()
+            );
+            assert_eq!(db.actor_state_keys("own-device/send/")?.len(), 256);
+            remove_one_fill_slot(&phone.client)?;
+        }
+
+        let saved_branch = phone.client.device_branch.take();
+        let saved_born = phone.client.born_v3_account.take();
+        store_owner_copy(
+            &phone.client,
+            "agent-approval/app-3",
+            json!({
+                "approval_id": "app-3",
+                "conversation_id": DM,
+                "status": "pending",
+                "source": "prx"
+            }),
+        )?;
+        phone.client.device_branch = saved_branch;
+        phone.client.born_v3_account = saved_born;
+        let db = phone.client.account_db()?;
+        assert!(db.load_actor_state::<Value>("agent-approval/app-3")?.is_some());
+        assert!(
+            db.load_actor_state::<bool>("own-device/deferred-agent-activity/agent-approval/app-3")?
+                .is_none(),
+            "non-capacity fan_out error must stay on owner_fanout_failed WARN without false deferral"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn owner_copy_coalesces_job_sessions_and_evicts_stale_progress_at_capacity() -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        const DM_OTHER: &str = "dm:aZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut phone2 = native_person("owner-human-2", "primary")?;
+        let desktop2 = native_sibling(&mut phone2, "owner-desktop-2", "desktop")?;
+        install_native_directories(&[&phone2, &desktop2])?;
+        for step in ["queued", "running", "streaming"] {
+            store_owner_copy(
+                &phone2.client,
+                "agent-job-session/run-coalesce-1",
+                json!({
+                    "conversation_id": DM,
+                    "run_id": "run-coalesce-1",
+                    "status": step,
+                    "source": "prx"
+                }),
+            )?;
+        }
+        store_owner_copy(
+            &phone2.client,
+            "agent-job-session/run-coalesce-2",
+            json!({
+                "conversation_id": DM,
+                "run_id": "run-coalesce-2",
+                "status": "running",
+                "source": "prx"
+            }),
+        )?;
+        let db2 = phone2.client.account_db()?;
+        assert_eq!(
+            db2.actor_state_keys("own-device/send/")?.len(),
+            2,
+            "3 updates for run-coalesce-1 must coalesce to 1 slot while run-coalesce-2 keeps 1 slot"
+        );
+
+        store_owner_copy(
+            &phone2.client,
+            "agent-progress/run-old/delta/0",
+            json!({
+                "conversation_id": DM_OTHER,
+                "run_id": "run-old",
+                "idx": 0,
+                "kind": "delta",
+                "text": "old",
+                "source": "prx"
+            }),
+        )?;
+        let used = db2.actor_state_keys("own-device/send/")?.len();
+        for slot in used..256 {
+            crate::bus::own_device_copy::stage(
+                &phone2.client,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: &format!("fill2-{slot}"),
+                    created_at: 1_760_000_000,
+                    conversation: DM,
+                    body: b"fill",
+                },
+                None,
+            )?;
+        }
+        assert_eq!(db2.actor_state_keys("own-device/send/")?.len(), 256);
+        fan_out(
+            &phone2.client,
+            "agent-progress/run-new/delta/1",
+            &json!({
+                "conversation_id": DM,
+                "run_id": "run-new",
+                "idx": 1,
+                "kind": "delta",
+                "text": "fresh",
+                "source": "prx"
+            }),
+        )?;
+        assert_eq!(
+            db2.actor_state_keys("own-device/send/")?.len(),
+            256,
+            "new progress row must evict stale cross-conversation progress row at 256 capacity"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_turn_progress_enforces_monotonic_run_order_and_blocks_post_final_resurrection()
+    -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let primary = native_person("owner-mt-order", "primary")?;
+        store_owner_copy(
+            &primary.client,
+            "agent-progress/run-1/delta/5",
+            json!({"conversation_id": DM, "run_id": "run-1", "idx": 5, "kind": "delta", "text": "p5", "source": "prx"}),
+        )?;
+        assert!(
+            commit(
+                &primary.client,
+                "agent-progress/run-1/delta/3",
+                json!({"conversation_id": DM, "run_id": "run-1", "idx": 3, "kind": "delta", "text": "stale", "source": "prx"}),
+            )?
+            .is_none(),
+            "out-of-order lower idx delta must be rejected"
+        );
+        assert!(
+            commit(
+                &primary.client,
+                "agent-progress/run-1/delta/6",
+                json!({"conversation_id": DM, "run_id": "run-1", "idx": 6, "kind": "delta", "text": "p6", "source": "prx"}),
+            )?
+            .is_some(),
+            "negative control: higher idx delta must be accepted"
+        );
+        store_owner_copy(
+            &primary.client,
+            "agent-progress/run-1/final/2",
+            json!({"conversation_id": DM, "run_id": "run-1", "idx": 2, "kind": "final", "text": "done", "source": "prx"}),
+        )?;
+        assert!(
+            commit(
+                &primary.client,
+                "agent-progress/run-1/typing/99",
+                json!({"conversation_id": DM, "run_id": "run-1", "idx": 99, "kind": "typing", "state": "thinking", "source": "prx"}),
+            )?
+            .is_none(),
+            "late sibling typing packet must not resurrect a finished turn after final"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_turn_progress_preserves_previous_turn_final_in_own_device_queue() -> TestResult {
+        const DM: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut primary = native_person("owner-mt-primary", "primary")?;
+        let sibling = native_sibling(&mut primary, "owner-mt-sibling", "desktop")?;
+        install_native_directories(&[&primary, &sibling])?;
+        store_owner_copy(
+            &primary.client,
+            "agent-progress/run-1/typing/0",
+            json!({"conversation_id": DM, "run_id": "run-1", "idx": 0, "kind": "typing", "state": "thinking", "source": "prx"}),
+        )?;
+        store_owner_copy(
+            &primary.client,
+            "agent-progress/run-1/final/2",
+            json!({"conversation_id": DM, "run_id": "run-1", "idx": 2, "kind": "final", "text": "turn-1 final", "source": "prx"}),
+        )?;
+        for (kind, idx) in [("typing", 0_u64), ("delta", 1_u64)] {
+            store_owner_copy(
+                &primary.client,
+                &format!("agent-progress/run-2/{kind}/{idx}"),
+                json!({"conversation_id": DM, "run_id": "run-2", "idx": idx, "kind": kind, "text": "turn-2 live", "source": "prx"}),
+            )?;
+        }
+        let db = primary.client.account_db()?;
+        let send_ids: Vec<String> = db
+            .actor_state_keys("own-device/send/")?
+            .into_iter()
+            .filter_map(|key| {
+                db.load_actor_state::<Value>(&key).ok().flatten().and_then(|val| {
+                    val.pointer("/intent/id").and_then(Value::as_str).map(str::to_owned)
+                })
+            })
+            .collect();
+        assert_eq!(send_ids.len(), 2, "Turn 1 final + Turn 2 live slot must both exist");
+        assert!(send_ids.iter().any(|id| id.starts_with("agent-progress:final:run-1:")));
+        assert!(send_ids.iter().any(|id| id.starts_with("agent-progress:live:run-2:")));
+        Ok(())
     }
 }

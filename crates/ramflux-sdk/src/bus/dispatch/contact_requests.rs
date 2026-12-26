@@ -50,6 +50,17 @@ pub(super) async fn dispatch(
         "contact.decline" => "declined",
         _ => "blocked",
     };
+    if matches!(decision, "accepted" | "declined")
+        && record.state != decision
+        && account.client.born_v3_account.is_some()
+        && !account.client.signs_contact_consent_locally()?
+        && !account.client.verified_custodian_or_own_agent(
+            &record.contact_identity_commitment,
+            crate::custody::network_now()?,
+        )?
+    {
+        return Err(SdkError::PairingCode("PrimaryRequired"));
+    }
     if decision == "accepted" && record.state == "pending" {
         let engine = account.session_client().await?;
         let manifest = account
@@ -93,6 +104,11 @@ async fn decline_batch(
     account: &mut LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    if account.client.born_v3_account.is_some()
+        && !account.client.signs_contact_consent_locally()?
+    {
+        return Err(SdkError::PairingCode("PrimaryRequired"));
+    }
     let ids = request.body["request_ids"]
         .as_array()
         .ok_or_else(|| SdkError::LocalBus("request_ids is required".into()))?;

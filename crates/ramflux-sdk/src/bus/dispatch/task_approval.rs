@@ -30,7 +30,107 @@ pub(super) fn decide(
     else {
         return Ok(None);
     };
-    Ok(Some(local_bus_account(state, account_id)?.client.decide_task_approval(id, approved)?))
+    let account = local_bus_account(state, account_id)?;
+    let row = account.client.decide_task_approval(id, approved)?;
+    account.signal_task_courier();
+    Ok(Some(row))
+}
+
+fn is_prx_bridge_task_approval(
+    db: &AccountDb,
+    raw_id: &str,
+    receipt: &crate::client::task::approval_retention::Receipt,
+) -> Result<bool, SdkError> {
+    if let Some(job) = db.load_actor_state::<Job>(&key("approval_decision_out", raw_id))? {
+        let approval = &job.packet.request().approval;
+        return Ok(approval.server_id == "ramflux-prx-bridge"
+            && approval.tool_name == "prx_pending_approval");
+    }
+    for namespace in ["approval_decision_in", "approval_in"] {
+        if let Some(packet) = db.load_actor_state::<Packet>(&key(namespace, raw_id))? {
+            let approval = &packet.request().approval;
+            return Ok(approval.server_id == "ramflux-prx-bridge"
+                && approval.tool_name == "prx_pending_approval");
+        }
+    }
+    Ok(receipt.binding.task_id.starts_with("prx-") && receipt.binding.step_id == "approval")
+}
+
+/// Automatically author the corresponding `task.resolve` event when `grant.approve` / `grant.deny`
+/// (or `mcp.approval.granted` / `mcp.approval.denied`) decides a PRX bridge
+/// `task_approval_<request_id>` intervention whose local task is still in `needs_me`.
+pub(crate) async fn settle_inline_task_resolve(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+) -> Result<(), SdkError> {
+    if !matches!(
+        request.method.as_str(),
+        "grant.approve" | "grant.deny" | "mcp.approval.granted" | "mcp.approval.denied"
+    ) {
+        return Ok(());
+    }
+    let Some(scoped) =
+        request.body["approval_id"].as_str().filter(|id| id.starts_with("task_approval_"))
+    else {
+        return Ok(());
+    };
+    let Some(raw_id) = scoped.strip_prefix("task_approval_") else {
+        return Ok(());
+    };
+    let account_id = request_account_id(request)?;
+    let Some(receipt) = ({
+        let account = local_bus_account(state, account_id)?;
+        let client = &account.client;
+        let Some(receipt) = client.task_approval_receipt(raw_id)? else {
+            return Ok(());
+        };
+        let db = client.account_db()?;
+        if !is_prx_bridge_task_approval(db, raw_id, &receipt)?
+            || db.client_record("conversation", &receipt.binding.conversation_id)?.is_none()
+        {
+            return Ok(());
+        }
+        let Ok(task) =
+            client.task_get(Some(&receipt.binding.conversation_id), &receipt.binding.task_id)
+        else {
+            return Ok(());
+        };
+        if task.get("state").and_then(Value::as_str) != Some("needs_me") {
+            return Ok(());
+        }
+        Some(receipt)
+    }) else {
+        return Ok(());
+    };
+    let hash = ramflux_protocol::hash_base64url(
+        "ramflux.task.approval.inline_resolve.v1",
+        &ramflux_protocol::canonical_json_bytes(&(
+            &receipt.binding.task_id,
+            &receipt.request_id,
+            receipt.approved,
+        ))?,
+    );
+    let mut frame = request.clone();
+    frame.sdk_api = "task".into();
+    frame.method = "task.resolve".into();
+    frame.body = json!({
+        "conversation_id": receipt.binding.conversation_id,
+        "task_id": receipt.binding.task_id,
+        "message_id": format!("inline-resolve-{hash}"),
+        "step_id": receipt.binding.step_id,
+        "base_revision": receipt.binding.opening_revision,
+        "target": { "kind": "approval", "grant_id": receipt.grant_id },
+        "decision_id": format!("task_approval_{}", receipt.request_id),
+        "decision": if receipt.approved { "resume" } else { "deny" },
+    });
+    if let Err(error) = super::task::dispatch_task(&frame, state).await {
+        tracing::debug!(
+            %error,
+            approval_id = %scoped,
+            "inline grant task.resolve deferred"
+        );
+    }
+    Ok(())
 }
 #[cfg(test)]
 pub(crate) async fn drive(account: &mut LocalBusAccountState) -> Result<usize, SdkError> {
@@ -46,7 +146,7 @@ pub(super) async fn drive_at(
     drive_queued_at(account, now).await
 }
 
-pub(in crate::bus) fn prepare_queue(account: &mut LocalBusAccountState) {
+pub(crate) fn prepare_queue(account: &mut LocalBusAccountState) {
     if let Err(error) = apply_decisions(account) {
         tracing::warn!(%error,"task approval decision scan deferred");
     }
@@ -55,6 +155,18 @@ pub(in crate::bus) fn prepare_queue(account: &mut LocalBusAccountState) {
     }
     if let Err(error) = queue_requests(account) {
         tracing::warn!(%error,"task approval request admission deferred; decision courier continues");
+    }
+}
+
+pub(in crate::bus) fn apply_pending_inbound_decisions(account: &mut LocalBusAccountState) {
+    let has_inbound = account
+        .client
+        .account_db()
+        .ok()
+        .and_then(|db| db.actor_state_key_page("task/approval_decision_in/", 1).ok())
+        .is_some_and(|keys| !keys.is_empty());
+    if has_inbound && let Err(error) = apply_decisions(account) {
+        tracing::warn!(%error, "task approval inbound decision apply deferred");
     }
 }
 
@@ -93,9 +205,10 @@ async fn drive_queued_at(account: &mut LocalBusAccountState, now: i64) -> Result
         }
         started += 1;
         let request = job.packet.request();
-        let result = super::task_approval_transport::send(
+        let result = super::task_approval_transport::send_for_task(
             account,
             &request.binding.conversation_id,
+            Some(&request.binding.task_id),
             job.packet.recipient(),
             &bytes,
         )
@@ -255,15 +368,41 @@ pub(in crate::bus) fn record_delivery(
             job.next_at = now.saturating_add(2_i64.pow(job.attempts.min(6)));
             db.persist_actor_state(storage, job)?;
             if decision {
-                account.client.record_task_approval_delivery(
-                    &job.packet,
-                    if job.attempts >= 8 { DeliveryState::Failed } else { DeliveryState::Pending },
-                    Some(if job.attempts >= 8 {
-                        DeliveryReason::RetryExhausted
-                    } else {
-                        DeliveryReason::TransportUnavailable
-                    }),
-                )?;
+                let current_state = account
+                    .client
+                    .task_approval_receipt(&job.packet.id()?)?
+                    .map(|receipt| receipt.delivery_state);
+                match current_state {
+                    Some(DeliveryState::Applied) => {
+                        if job.attempts >= 8 {
+                            db.delete_task_state(storage)?;
+                        }
+                    }
+                    Some(DeliveryState::Submitted) => {
+                        if job.attempts >= 8 {
+                            account.client.retire_task_approval(
+                                &job.packet,
+                                DeliveryState::Submitted,
+                                None,
+                            )?;
+                        }
+                    }
+                    _ => {
+                        account.client.record_task_approval_delivery(
+                            &job.packet,
+                            if job.attempts >= 8 {
+                                DeliveryState::Failed
+                            } else {
+                                DeliveryState::Pending
+                            },
+                            Some(if job.attempts >= 8 {
+                                DeliveryReason::RetryExhausted
+                            } else {
+                                DeliveryReason::TransportUnavailable
+                            }),
+                        )?;
+                    }
+                }
             }
         }
         Ok(())

@@ -4,7 +4,7 @@
 //! Account-writer preparation and conditional application of connection outcomes.
 
 use super::AccountRuntime;
-use crate::bus::connection_manager::{AccountWork, ReceiveTurn, SessionMetadata};
+use crate::bus::connection_manager::{AccountWork, CooperativeYield, ReceiveTurn, SessionMetadata};
 use crate::bus::state::LocalBusAccountState;
 #[cfg(test)]
 use crate::bus::{actor::AccountCommand, mutation_intent::MutationIntent};
@@ -20,6 +20,31 @@ const STOP_EXCHANGE_POLL: Duration = Duration::from_millis(2);
 thread_local! {
     /// Time this actor spent in that wait. The Welcome flush that follows gets that much less.
     static STOP_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    static URGENT_SERVICE_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+struct UrgentServiceGuard;
+
+impl UrgentServiceGuard {
+    fn enter() -> Option<Self> {
+        if URGENT_SERVICE_DEPTH.with(std::cell::Cell::get) > 0 {
+            return None;
+        }
+        URGENT_SERVICE_DEPTH.with(|cell| cell.set(1));
+        Some(Self)
+    }
+}
+
+impl Drop for UrgentServiceGuard {
+    fn drop(&mut self) {
+        URGENT_SERVICE_DEPTH.with(|cell| cell.set(0));
+    }
+}
+
+enum LiveUnlock<'a> {
+    Ready(&'a mut LocalBusAccountState),
+    Deferred,
+    Gone,
 }
 
 pub(super) fn take_stop_wait() -> Duration {
@@ -75,7 +100,7 @@ impl AccountRuntime {
             }
         }
         if let Some(pool) = self.readers.lock().map_err(|_| super::stopped())?.as_ref() {
-            pool.set_account_view(&self.state, &self.id)?;
+            let _ = pool.set_account_view_if_changed(&self.state, &self.id)?;
         }
         Ok(())
     }
@@ -182,12 +207,83 @@ impl AccountRuntime {
     }
 
     pub(super) async fn stop_connection(&mut self) {
+        self.stop_connection_with_reason(super::super::connection_manager::DisconnectReason::Stop)
+            .await;
+    }
+
+    pub(super) async fn stop_connection_with_reason(
+        &mut self,
+        reason: super::super::connection_manager::DisconnectReason,
+    ) {
         self.clear_transient_host();
         self.transient = super::transient::TransientHost::default();
-        if let Some(handle) =
-            self.state.accounts.get_mut(&self.id).and_then(|account| account.connection.take())
+        let Some(handle) =
+            self.state.accounts.get(&self.id).and_then(|account| account.connection.clone())
+        else {
+            return;
+        };
+        let generation = handle.generation();
+        while let Some(work) = self.deferred.pop_front() {
+            self.apply_stopping_work(generation, work);
+        }
+        let stopping = handle.stop_with_reason(reason);
+        tokio::pin!(stopping);
+        let mut work_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stopping => break,
+                item = self.connection_work.recv(), if work_open => {
+                    if let Some(work) = item {
+                        self.apply_stopping_work(generation, work);
+                    } else {
+                        work_open = false;
+                    }
+                }
+            }
+        }
+        while let Ok(work) = self.connection_work.try_recv() {
+            self.apply_stopping_work(generation, work);
+        }
+        if let Some(account) = self.state.accounts.get_mut(&self.id) {
+            account.connection = None;
+            account.sent_read_receipts.clear();
+            account.mls_tick.reset_session();
+        }
+    }
+
+    fn apply_stopping_work(&mut self, generation: u64, work: AccountWork) {
+        let (work, _stamp) = work.take_stamp();
+        if let AccountWork::OwnCopy(work) = work
+            && matches!(&*work, super::super::own_device_copy::OwnCopyWork::Complete { .. })
+            && work.generation() == generation
+            && let Some(account) = self.state.accounts.get(&self.id)
         {
-            handle.stop().await;
+            super::super::own_device_copy::apply_background(account, *work);
+        }
+    }
+
+    pub(super) async fn finish_remote_deleted(&mut self) -> Result<bool, SdkError> {
+        self.stop_connection().await;
+        self.notify_remote_deleted();
+        Ok(false)
+    }
+
+    pub(super) fn notify_remote_deleted(&self) {
+        let (accepted, _done) = tokio::sync::oneshot::channel();
+        let batch = crate::bus::events::EventBatch {
+            events: Vec::new(),
+            access: None,
+            accepted,
+            remote_deleted: Some(self.id.clone()),
+        };
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(batch)) =
+            self.events.try_send(batch)
+        {
+            let sender = self.events.clone();
+            tokio::spawn(async move {
+                let _ = sender.send(batch).await;
+            });
         }
     }
 
@@ -310,8 +406,10 @@ impl AccountRuntime {
                 .client
                 .account_db()
                 .is_ok_and(|db| db.authority_refresh_pending().unwrap_or(true))
-        }) && !matches!(work, AccountWork::Failed { .. } | AccountWork::Fatal { .. })
-        {
+        }) && !matches!(
+            work,
+            AccountWork::Failed { .. } | AccountWork::Fatal { .. } | AccountWork::RemoteDeleted
+        ) {
             return Ok(());
         }
         // Ready courier checkpoints can starve the Send queue containing session I/O
@@ -322,21 +420,39 @@ impl AccountRuntime {
         if matches!(&work, AccountWork::Courier(_)) {
             tokio::spawn(async {}).await.map_err(|_| SdkError::NetworkingPending)?;
         }
+        let was_receive_settle =
+            matches!(&work, AccountWork::ApplyPage { .. } | AccountWork::SettleRetained { .. });
+        let should_settle_predecisions =
+            was_receive_settle || matches!(&work, AccountWork::Courier(_));
         let result = self.apply_connection_work_inner(work).await;
         if let Some(account) = self.state.accounts.get(&self.id) {
             super::super::media::reconcile(account);
         }
         let publish_networking = result?;
-        // A courier that refused with `FreshHeadRequired` waits for a wake; a head that became
-        // current in this step (refresh, receive, another courier) is that wake.
+        if was_receive_settle && let Some(account) = self.state.accounts.get_mut(&self.id) {
+            super::super::dispatch::task_approval::apply_pending_inbound_decisions(account);
+        }
+        if should_settle_predecisions {
+            self.settle_predecided_after_receive().await;
+        }
+        // A courier or send flight that refused with `FreshHeadRequired` waits for a wake; a head
+        // that became current in this step (refresh, receive, another courier) is that wake.
         if let Some(account) = self.state.accounts.get(&self.id)
             && account.client.take_newly_fresh_head()
-            && let Some(connection) = &account.connection
         {
-            connection.wake_couriers();
+            if let Some(connection) = &account.connection {
+                connection.wake_couriers();
+            }
+            self.send_flights.wake_retries();
+            self.start_send_flight();
+        }
+        if let Some(account) = self.state.accounts.get(&self.id)
+            && account.client.take_inbox_prerequisite_ready()
+        {
+            super::super::sync_driver::wake_due_inbox_retries(account)?;
         }
         if let Some(pool) = self.readers.lock().map_err(|_| super::stopped())?.as_ref() {
-            pool.set_account_view(&self.state, &self.id)?;
+            let _ = pool.set_account_view_if_changed(&self.state, &self.id)?;
         }
         if publish_networking {
             let request = crate::LocalBusFrame::request(
@@ -349,6 +465,34 @@ impl AccountRuntime {
             self.publish_yielding(&request).await?;
         }
         Ok(())
+    }
+
+    async fn settle_predecided_after_receive(&mut self) {
+        if !super::super::dispatch::agent_approval::has_pending_predecisions(&self.state, &self.id)
+        {
+            return;
+        }
+        if self
+            .state
+            .accounts
+            .get(&self.id)
+            .is_some_and(|account| account.live_session_client().is_ok())
+        {
+            if let Err(error) = super::super::dispatch::agent_approval::settle_preapproved(
+                &mut self.state,
+                &self.id,
+            )
+            .await
+            {
+                tracing::debug!(
+                    account_id = %self.id,
+                    %error,
+                    "predecided bridge settlement after receive deferred"
+                );
+            }
+        } else if let Some(account) = self.state.accounts.get(&self.id) {
+            account.signal_task_courier();
+        }
     }
 
     /// Test seam: forwards one `SettleRetained` input into the real receive-turn arm.
@@ -370,16 +514,21 @@ impl AccountRuntime {
     }
 
     async fn apply_connection_work_inner(&mut self, work: AccountWork) -> Result<bool, SdkError> {
-        // A directory attempt awaits one queued command between commits. That
-        // retry cannot hold the account borrow the other arms use.
+        // A directory or post-unlock MLS attempt awaits queued commands between steps. That
+        // yield cannot hold the account borrow the other arms use.
         let work = match work {
             AccountWork::GroupPoll { generation, notices, foreground, reply } => {
-                return Ok(self.apply_group_poll(generation, notices, foreground, reply).await);
+                return self.apply_group_poll(generation, notices, foreground, reply).await;
             }
             AccountWork::Directory(work) => {
                 self.apply_directory_pausing(*work).await?;
                 return Ok(false);
             }
+            AccountWork::EnsureDm { generation, anchor: None, reply, .. } => {
+                self.apply_mls_unlock_pausing(generation, reply).await?;
+                return Ok(false);
+            }
+            AccountWork::RemoteDeleted => return self.finish_remote_deleted().await,
             other => other,
         };
         let Some(account) = self.state.accounts.get_mut(&self.id) else {
@@ -425,7 +574,9 @@ impl AccountRuntime {
                     super::super::delivery_receipts::apply_background(account, *work);
                 }
             }
-            AccountWork::Directory(_) | AccountWork::GroupPoll { .. } => return Ok(false),
+            AccountWork::Directory(_)
+            | AccountWork::GroupPoll { .. }
+            | AccountWork::RemoteDeleted => return Ok(false),
             AccountWork::PrepareReceiveEpoch { .. }
             | AccountWork::ResetReceiveEpoch { .. }
             | AccountWork::PrepareReceive { .. }
@@ -442,14 +593,7 @@ impl AccountRuntime {
             }
             AccountWork::Metadata { metadata } => apply_metadata(account, &handle, *metadata),
             AccountWork::Prepare { generation, deadline, reply } => {
-                if reply.is_closed()
-                    || generation != handle.generation()
-                    || Instant::now() >= deadline
-                {
-                    return Ok(false);
-                }
-                let result = prepare_account_connection(account, deadline).await;
-                let _ = reply.send(result);
+                Self::apply_prepare_work(account, &handle, generation, deadline, reply).await;
             }
             AccountWork::Connected { metadata, reply } => {
                 account.branch_lease.wake();
@@ -462,18 +606,27 @@ impl AccountRuntime {
             }
             AccountWork::Failed { generation, error } => {
                 publish_networking =
-                    Self::apply_connection_failure(account, &handle, generation, &error).await?;
+                    self.apply_connection_failure(&handle, generation, &error).await?;
             }
         }
         Ok(publish_networking)
     }
 
     async fn apply_connection_failure(
-        account: &mut LocalBusAccountState,
+        &mut self,
         handle: &crate::bus::connection_manager::ConnectionHandle,
         generation: u64,
         error: &SdkError,
     ) -> Result<bool, SdkError> {
+        if error.custody_refusal()
+            == Some(ramflux_protocol::custody::CustodyRefusal::AccountDeleted)
+        {
+            handle.signal_stop();
+            return self.finish_remote_deleted().await;
+        }
+        let Some(account) = self.state.accounts.get_mut(&self.id) else {
+            return Ok(false);
+        };
         if generation != handle.generation() || account.client.born_v3_account.is_none() {
             return Ok(false);
         }
@@ -484,24 +637,229 @@ impl AccountRuntime {
         Ok(true)
     }
 
+    fn cooperative_yield_counters(
+        &self,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        (
+            std::sync::Arc::clone(&self.command_waiting),
+            std::sync::Arc::clone(self.connection_sender.urgent_waiting()),
+        )
+    }
+
     async fn apply_group_poll(
         &mut self,
         generation: u64,
         notices: Vec<[u8; 32]>,
         foreground: bool,
         reply: tokio::sync::oneshot::Sender<()>,
-    ) -> bool {
+    ) -> Result<bool, SdkError> {
+        self.service_waiting_commands().await?;
+        self.service_urgent_connection_work().await?;
         let current = self.groups.as_ref().is_some_and(|groups| groups.generation == generation)
             && !reply.is_closed();
+        if current && !self.ready_commands.is_empty() {
+            let _ = reply.send(());
+            return Ok(true);
+        }
+        let (waiting, urgent) = self.cooperative_yield_counters();
+        let yield_signal = CooperativeYield::new(&waiting, &urgent);
         if current
             && let Some(account) = self.state.accounts.get_mut(&self.id)
-            && let Err(error) =
-                Box::pin(crate::mls::group::poll_account(account, notices, foreground)).await
+            && let Err(error) = Box::pin(crate::mls::group::poll_account(
+                account,
+                notices,
+                foreground,
+                Some(yield_signal),
+            ))
+            .await
         {
             tracing::debug!(%error, "group lifecycle deferred");
         }
+        self.service_urgent_connection_work().await?;
         let _ = reply.send(());
-        current
+        Ok(current)
+    }
+
+    async fn apply_prepare_work(
+        account: &mut LocalBusAccountState,
+        handle: &crate::bus::connection_manager::ConnectionHandle,
+        generation: u64,
+        deadline: Instant,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::gateway::protocol::GatewaySessionConfig, SdkError>,
+        >,
+    ) {
+        if reply.is_closed() || generation != handle.generation() || Instant::now() >= deadline {
+            return;
+        }
+        let result = prepare_account_connection(account, deadline).await;
+        let _ = reply.send(result);
+    }
+
+    fn live_unlock_account(
+        &mut self,
+        generation: u64,
+        closed: bool,
+    ) -> Option<&mut LocalBusAccountState> {
+        if closed {
+            return None;
+        }
+        self.state.accounts.get_mut(&self.id).filter(|account| {
+            account.connection.as_ref().is_some_and(|handle| handle.generation() == generation)
+        })
+    }
+
+    fn live_unlock_session_account(&mut self, generation: u64, closed: bool) -> LiveUnlock<'_> {
+        let Some(account) = self.live_unlock_account(generation, closed) else {
+            return LiveUnlock::Gone;
+        };
+        if let Some(handle) = account.connection.as_ref()
+            && handle.is_receive_or_call_active()
+        {
+            handle.note_deferred_mls_unlock();
+            return LiveUnlock::Deferred;
+        }
+        LiveUnlock::Ready(account)
+    }
+
+    async fn yield_unlock_commands(&mut self) -> Result<(), SdkError> {
+        tokio::task::yield_now().await;
+        self.service_waiting_commands().await?;
+        self.service_urgent_connection_work().await?;
+        self.service_waiting_commands().await
+    }
+
+    pub(super) async fn service_urgent_connection_work(&mut self) -> Result<(), SdkError> {
+        let Some(_guard) = UrgentServiceGuard::enter() else {
+            return Ok(());
+        };
+        self.prefer_demanded_head().await?;
+        let mut batch = take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
+        if batch.is_empty() && self.connection_sender.urgent_waiting_count() > 0 {
+            // An urgent sender armed UrgentPermit in WorkSender::send while the 2-slot
+            // channel held background items; give it one poll turn to push into the freed slot.
+            tokio::task::yield_now().await;
+            batch = take_urgent_connection_batch(&mut self.deferred, &mut self.connection_work);
+        }
+        while let Some(work) = batch.pop_front() {
+            if let Err(error) = Box::pin(self.finish_connection_work(work)).await {
+                while let Some(unrun) = batch.pop_back() {
+                    self.deferred.push_front(unrun);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_mls_unlock_pausing(
+        &mut self,
+        generation: u64,
+        reply: tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    ) -> Result<(), SdkError> {
+        use crate::bus::dispatch::conversation_security::unlock;
+        let Some(daily) = ({
+            let account = match self.live_unlock_session_account(generation, reply.is_closed()) {
+                LiveUnlock::Ready(account) => account,
+                LiveUnlock::Deferred => {
+                    let _ = reply.send(Ok(()));
+                    return Ok(());
+                }
+                LiveUnlock::Gone => return Ok(()),
+            };
+            match unlock::prepare_step(account) {
+                Ok(true) => Some(unlock::is_daily_due(account)),
+                Ok(false) => {
+                    let _ = reply.send(Ok(()));
+                    return Ok(());
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return Ok(());
+                }
+            }
+        }) else {
+            return Ok(());
+        };
+        self.yield_unlock_commands().await?;
+        let outcome = self.run_mls_unlock_steps(generation, daily, &reply).await?;
+        if let Some(result) = outcome {
+            let _ = reply.send(result);
+        }
+        Ok(())
+    }
+
+    async fn run_mls_unlock_steps(
+        &mut self,
+        generation: u64,
+        daily: bool,
+        reply: &tokio::sync::oneshot::Sender<Result<(), SdkError>>,
+    ) -> Result<Option<Result<(), SdkError>>, SdkError> {
+        use crate::bus::dispatch::conversation_security::unlock;
+        let plan_step = match self.live_unlock_session_account(generation, reply.is_closed()) {
+            LiveUnlock::Ready(account) => unlock::plan_top_up_step(account).await,
+            LiveUnlock::Deferred => return Ok(Some(Ok(()))),
+            LiveUnlock::Gone => return Ok(None),
+        };
+        let mut plan = match plan_step {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(Some(Ok(()))),
+            Err(error) => return Ok(Some(Err(error))),
+        };
+        self.yield_unlock_commands().await?;
+        for _ in 0..=crate::mls::key_packages::TOP_UP_MAX_FRAMES {
+            if plan.is_empty() {
+                break;
+            }
+            let step = match self.live_unlock_session_account(generation, reply.is_closed()) {
+                LiveUnlock::Ready(account) => {
+                    unlock::publish_top_up_chunk_step(account, &mut plan).await
+                }
+                LiveUnlock::Deferred => return Ok(Some(Ok(()))),
+                LiveUnlock::Gone => return Ok(None),
+            };
+            let more = match step {
+                Ok(Some(more)) => more,
+                Ok(None) => return Ok(Some(Ok(()))),
+                Err(error) => return Ok(Some(Err(error))),
+            };
+            self.yield_unlock_commands().await?;
+            if !more {
+                break;
+            }
+        }
+        let (waiting, urgent) = self.cooperative_yield_counters();
+        let yield_signal = CooperativeYield::new(&waiting, &urgent);
+        for stage in 0..4_u8 {
+            let step = match self.live_unlock_session_account(generation, reply.is_closed()) {
+                LiveUnlock::Ready(account) => match stage {
+                    0 => unlock::recover_marked_step(account, Some(yield_signal)).await,
+                    1 => unlock::self_group_step(account, Some(yield_signal)).await,
+                    2 => unlock::resume_and_drain_welcomes_step(account, Some(yield_signal)).await,
+                    _ => unlock::tick_scopes_step(account, daily, Some(yield_signal)).await,
+                },
+                LiveUnlock::Deferred => return Ok(Some(Ok(()))),
+                LiveUnlock::Gone => return Ok(None),
+            };
+            match step {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => return Ok(Some(Err(error))),
+            }
+            self.yield_unlock_commands().await?;
+        }
+        let drained = match self.live_unlock_session_account(generation, reply.is_closed()) {
+            LiveUnlock::Ready(account) => {
+                unlock::drain_pending_step(account, Some(yield_signal)).await
+            }
+            LiveUnlock::Deferred => return Ok(Some(Ok(()))),
+            LiveUnlock::Gone => return Ok(None),
+        };
+        self.yield_unlock_commands().await?;
+        Ok(Some(drained))
     }
 
     async fn apply_mls_prepare(
@@ -768,14 +1126,10 @@ impl AccountRuntime {
         >,
         started: std::time::Instant,
     ) -> Result<bool, SdkError> {
-        // The cursor note is test-and-vault only. Production still receives the handles.
-        #[cfg(not(any(test, feature = "itest-memory-vault")))]
-        let _ = (handle, turn);
         let Some(account) = self.state.accounts.get_mut(&self.id) else {
             let _ = reply.send(result);
             return Ok(false);
         };
-        #[cfg(any(test, feature = "itest-memory-vault"))]
         if result.is_ok() {
             note_committed_cursor(account, handle, turn.cursor, &turn.target);
         }
@@ -797,6 +1151,8 @@ impl AccountRuntime {
         if let Some(connection) = &account.connection {
             connection.wake_couriers();
         }
+        self.send_flights.wake_retries();
+        self.start_courier();
         let request = crate::LocalBusFrame::request(
             "receive",
             Some(self.id.clone()),
@@ -980,6 +1336,7 @@ impl AccountRuntime {
             call.bind_gateway_generation(metadata.session.call_session_generation.as_deref())?;
         }
         super::super::media::reconcile(account);
+        let established_manifest = metadata.established_manifest;
         let verified = metadata.mode.push_incarnation().map(str::to_owned);
         account.gateway_config = metadata.config;
         account.target_delivery_id.clone_from(&account.gateway_config.target_delivery_id);
@@ -989,7 +1346,10 @@ impl AccountRuntime {
         if account.client.born_v3_account.is_some() {
             short_step(
                 account.timeouts.network_wait,
-                super::super::native_account::finish_connection(account),
+                Box::pin(super::super::native_account::finish_connection(
+                    account,
+                    established_manifest,
+                )),
             )
             .await?;
             super::super::native_account::record_networking(account, None)?;
@@ -998,8 +1358,41 @@ impl AccountRuntime {
         account.client.complete_backup_activation()?;
         account.persist_push_route_seq();
         self.start_courier();
+        self.send_flights.wake_retries();
+        self.start_send_flight();
         Ok(())
     }
+}
+
+/// Drains urgent connection items in strict FIFO order (`deferred` before `incoming`) while
+/// keeping non-urgent background items parked in `deferred` up to `URGENT_DEFERRED_CAP`.
+fn take_urgent_connection_batch(
+    deferred: &mut std::collections::VecDeque<AccountWork>,
+    incoming: &mut tokio::sync::mpsc::Receiver<AccountWork>,
+) -> std::collections::VecDeque<AccountWork> {
+    const MAX_URGENT_BATCH: usize = 8;
+    let deferred_cap = super::head_demand::URGENT_DEFERRED_CAP;
+    let mut urgent = std::collections::VecDeque::new();
+    let mut kept = std::collections::VecDeque::with_capacity(deferred.len());
+    while let Some(work) = deferred.pop_front() {
+        if urgent.len() < MAX_URGENT_BATCH && work.is_urgent() {
+            urgent.push_back(work);
+        } else {
+            kept.push_back(work);
+        }
+    }
+    *deferred = kept;
+    while urgent.len() < MAX_URGENT_BATCH && deferred.len() < deferred_cap {
+        let Ok(work) = incoming.try_recv() else {
+            break;
+        };
+        if work.is_urgent() {
+            urgent.push_back(work);
+        } else {
+            deferred.push_back(work);
+        }
+    }
+    urgent
 }
 
 /// Waits until `session` has no exchange in flight or is no longer live, at most
@@ -1049,8 +1442,9 @@ fn page_turn(
     Ok(turn)
 }
 
-/// The itest cursor probe is an observation. A storage miss must not stop the actor.
-#[cfg(any(test, feature = "itest-memory-vault"))]
+/// Records the committed durable receive cursor on `handle` immediately after W1/W2 apply so
+/// the stalled-pass watchdog renews before outbox publication and `stage_page_entry` avoids an
+/// extra writer round-trip just to read the cursor back.
 fn note_committed_cursor(
     account: &LocalBusAccountState,
     handle: &crate::bus::connection_manager::ConnectionHandle,
@@ -1062,8 +1456,13 @@ fn note_committed_cursor(
         .account_db()
         .and_then(|db| super::super::push_receiver::apply_w1::read_cursor(db, target))
     {
-        Ok(cursor) => handle.receive_observations().committed(before, cursor),
+        Ok(cursor) => {
+            handle.note_committed_receive_cursor(handle.generation(), target, before, cursor);
+            #[cfg(any(test, feature = "itest-memory-vault"))]
+            handle.receive_observations().committed(before, cursor);
+        }
         Err(error) => {
+            handle.clear_committed_receive_cursor();
             tracing::warn!(%error, "receive cursor observation deferred");
         }
     }
@@ -1388,3 +1787,7 @@ pub(crate) fn settle_retained(
     })
     .map_err(SdkError::from)
 }
+
+#[cfg(test)]
+#[path = "urgent_work_tests.rs"]
+mod urgent_batch_tests;

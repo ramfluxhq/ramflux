@@ -70,7 +70,7 @@ fn approved_primary_inner(
     let protected = protected_reference(reference);
     let journal = format!("upgrade:v1:{reference}");
     if let Some(bytes) = items.read(&journal, false)? {
-        if bytes.len() > 1024 {
+        if bytes.len() > 4096 {
             return Err(unavailable());
         }
         let prior: Upgrade = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;

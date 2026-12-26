@@ -11,7 +11,7 @@ pub(crate) fn defaults(public: bool) -> HttpRequestLimits {
         max_body_bytes: if public {
             65536
         } else if migration_enabled() {
-            ramflux_protocol::home_migration::MAX_FRAME_BYTES
+            ramflux_node_core::username_directory::MAX_LOCAL_USERNAME_FRAME_BYTES
         } else {
             1024 * 1024
         },
@@ -44,7 +44,9 @@ pub(crate) fn configured(public: bool) -> Result<HttpRequestLimits, NodeCoreErro
                     .into(),
             ));
         }
-        limits.max_body_bytes = ramflux_protocol::home_migration::MAX_FRAME_BYTES;
+        limits.max_body_bytes = limits
+            .max_body_bytes
+            .max(ramflux_node_core::username_directory::MAX_LOCAL_USERNAME_FRAME_BYTES);
         limits.request_timeout = limits.request_timeout.min(Duration::from_secs(10));
     }
     Ok(limits)

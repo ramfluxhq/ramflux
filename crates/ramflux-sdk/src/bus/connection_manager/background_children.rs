@@ -16,7 +16,7 @@ pub(super) fn start(
     handle: &ConnectionHandle,
     timeouts: &RuntimeTimeouts,
     safety_requests: mpsc::Receiver<String>,
-    task_requests: mpsc::Receiver<crate::bus::task_courier_apply::background::Work>,
+    task_requests: crate::bus::task_courier_apply::background::Receivers,
     stopping: &watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
     let mut auxiliary = Vec::new();
@@ -28,7 +28,7 @@ pub(super) fn start(
     });
     if let Some(work) = handle.shared.account_work.clone() {
         let task_writer = work.clone();
-        let task_requests = Arc::new(tokio::sync::Mutex::new(task_requests));
+        let task_requests = Arc::new(task_requests);
         let _ = handle.spawn_session_child("task-delivery", move |context| {
             Box::pin(crate::bus::task_courier_apply::background::run(
                 context,

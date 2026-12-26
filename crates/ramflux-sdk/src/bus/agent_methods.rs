@@ -62,21 +62,20 @@ pub(super) async fn respond(
     match apply(request, supervisor).await {
         Ok(result) => {
             let prx = supervisor.config.prx_client();
-            if crate::prx_owner::hierarchy_advertised(prx.as_deref()).await {
-                let mut value =
-                    serde_json::to_value(&result).map_err(|_| SdkError::CustodySetupInvalid)?;
-                if let Some(account_id) = request.account_id.as_deref() {
-                    crate::agent_record::stamp(
-                        &mut value,
-                        &stored_records(supervisor, account_id)?,
-                    );
-                }
-                super::custody_response::success(request, value)
-            } else {
-                super::custody_response::success(request, result)
+            let mut value =
+                serde_json::to_value(&result).map_err(|_| SdkError::CustodySetupInvalid)?;
+            if crate::prx_owner::hierarchy_advertised(prx.as_deref()).await
+                && let Some(account_id) = request.account_id.as_deref()
+            {
+                crate::agent_record::stamp(&mut value, &stored_records(supervisor, account_id)?);
             }
+            super::io::encode_local_bus_frame(&super::io::local_bus_response(request, value))
+                .map(Zeroizing::new)
         }
-        Err(error) => super::custody_response::error(request, &error),
+        Err(error) => {
+            super::io::encode_local_bus_frame(&super::io::local_bus_error(request, &error))
+                .map(Zeroizing::new)
+        }
     }
 }
 
@@ -122,7 +121,11 @@ async fn apply(
         AgentCall::Get(id) => Some(id.clone()),
         _ => None,
     };
-    let reads_record = matches!(call, AgentCall::Record(_));
+    let record_anchor = match &call {
+        AgentCall::Record(anchor) => Some(anchor.clone()),
+        _ => None,
+    };
+    let reads_record = record_anchor.is_some();
     let prx = supervisor.config.prx_client();
     check_parent(prx.as_deref(), &call).await?;
     if let Some(anchor) = mutation_anchor(&call) {
@@ -138,15 +141,11 @@ async fn apply(
         publish.precheck(prx.as_deref()).await?;
     }
     let purge = purge_anchor(&call);
-    if let AgentCall::Delete(mutation) = &call {
-        // The running session of the agent goes first (decision r23 F1 a).
-        supervisor.close_agent_before_delete(&account_id, mutation).await?;
-    }
-    // An unconfirmed call skips the node proof and lets the actor return `confirmation_required`.
-    if mutation_confirmed(&call) {
-        prove_node_retirement(supervisor, &actor, &account_id, &call).await?;
-    }
-    let result = actor.agent_call(call).await?;
+    let prior_effects =
+        prepare_retirement_before_actor(supervisor, &actor, &account_id, &call).await?;
+    let result = call_actor_with_hosted_fallback(&actor, call, record_anchor.as_deref())
+        .await
+        .map_err(|error| if prior_effects { post_effect_backpressure(error) } else { error })?;
     // A completed local retirement/disable/delete must stop its participant even when PRX fails.
     supervisor.maintain_agent_hosts().await;
     if let Err(error) = crate::prx_owner::after_agent(
@@ -174,10 +173,112 @@ async fn apply(
             // A failed advance leaves the request where it was; the reread reports that state.
             let now = super::custody_setup::now()?;
             let _ = supervisor.advance_agent_creations(&account_id, now).await;
-            actor.agent_call(AgentCall::Get(id)).await
+            actor.agent_call(AgentCall::Get(id)).await.map_err(post_effect_backpressure)
         }
         _ => Ok(result),
     }
+}
+
+pub(super) fn post_effect_backpressure(error: SdkError) -> SdkError {
+    match error {
+        SdkError::AccountCommandBackpressure => {
+            super::command_admission::unavailable("account command deadline expired")
+        }
+        other => other,
+    }
+}
+
+async fn prepare_retirement_before_actor(
+    supervisor: &Supervisor,
+    actor: &AccountActor,
+    account_id: &str,
+    call: &AgentCall,
+) -> Result<bool, SdkError> {
+    let mut prior_effects = false;
+    if let AgentCall::Delete(mutation) = call {
+        // The running session of the agent goes first (decision r23 F1 a).
+        supervisor.close_agent_before_delete(account_id, mutation).await?;
+        prior_effects = mutation.confirmed == Some(true);
+    }
+    // An unconfirmed call skips the node proof and lets the actor return `confirmation_required`.
+    if mutation_confirmed(call) {
+        prove_node_retirement(supervisor, actor, account_id, call)
+            .await
+            .map_err(|error| if prior_effects { post_effect_backpressure(error) } else { error })?;
+        prior_effects = true;
+    }
+    Ok(prior_effects)
+}
+
+async fn call_actor_with_hosted_fallback(
+    actor: &AccountActor,
+    call: AgentCall,
+    record_anchor: Option<&str>,
+) -> Result<g::AgentConfigResult, SdkError> {
+    let result = if let Some(read_result) = read_stored_agent_call(actor, &call) {
+        read_result
+    } else {
+        actor.agent_call(call).await
+    };
+    match result {
+        Ok(result) => Ok(result),
+        Err(SdkError::AgentCreationRefused("agent_not_found")) => match record_anchor {
+            Some(anchor) => match super::agent_directory::hosted_record(actor, anchor).await {
+                Ok(Some(hosted)) => Ok(hosted),
+                Ok(None) | Err(_) => Err(SdkError::AgentCreationRefused("agent_not_found")),
+            },
+            None => Err(SdkError::AgentCreationRefused("agent_not_found")),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+fn read_stored_agent_call(
+    actor: &AccountActor,
+    call: &AgentCall,
+) -> Option<Result<g::AgentConfigResult, SdkError>> {
+    if !matches!(call, AgentCall::List(_) | AgentCall::Record(_) | AgentCall::Watch(_)) {
+        return None;
+    }
+    let store = match actor.reader_pool().ok()?.agent_record_store()? {
+        Ok(store) => store,
+        Err(error) => return Some(Err(error)),
+    };
+    Some(match call {
+        AgentCall::List(list) => (|| {
+            let (records, next) = store
+                .page(list.cursor.as_deref(), usize::try_from(list.limit).unwrap_or(usize::MAX))?;
+            let head = store.head()?;
+            Ok(g::AgentConfigResult {
+                value: Some(g::agent_config_result::Value::Page(g::AgentPage {
+                    records: records.iter().map(crate::agent_record::to_wire_listed).collect(),
+                    next,
+                    journal_cursor: head.to_string(),
+                })),
+            })
+        })(),
+        AgentCall::Record(agent) => store
+            .load(agent)
+            .and_then(|record| record.ok_or(SdkError::AgentCreationRefused("agent_not_found")))
+            .map(|record| g::AgentConfigResult {
+                value: Some(g::agent_config_result::Value::Record(crate::agent_record::to_wire(
+                    &record,
+                ))),
+            }),
+        AgentCall::Watch(watch) => crate::agent_record::parse_cursor(&watch.journal_cursor)
+            .and_then(|cursor| store.changes(cursor))
+            .map(|changes| {
+                let cursor = changes.cursor.to_string();
+                g::AgentConfigResult {
+                    value: Some(g::agent_config_result::Value::Page(g::AgentPage {
+                        records: changes.records.iter().map(crate::agent_record::to_wire).collect(),
+                        next: changes.more.then(|| cursor.clone()),
+                        journal_cursor: cursor,
+                    })),
+                }
+            }),
+        _ => return None,
+    })
 }
 
 async fn check_parent(

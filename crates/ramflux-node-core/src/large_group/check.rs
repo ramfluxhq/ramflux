@@ -18,9 +18,6 @@ use crate::mls_header::{
 pub const DAY_MS: u64 = 86_400_000;
 /// Application messages are accepted this many epochs behind the head (spec 2.3 check 4).
 pub const APP_EPOCH_WINDOW: u64 = 3;
-/// Upper bound of the commit cap `C` until MEAS-1 sets it (`min(1 440, ...)`, spec 1.3): a config
-/// value of the host, never asserted by a real-run row before MEAS-1.
-pub const COMMIT_CAP_24H_DEFAULT: u32 = 1_440;
 /// Most pending requests per join queue.
 pub const JOIN_QUEUE_MAX: u32 = 1_000;
 /// Pending join requests expire after this (24 h).
@@ -37,8 +34,6 @@ pub const WELCOME_DRAINED_GRACE_MS: u64 = 600_000;
 pub const BLOB_ORPHAN_MS: u64 = 900_000;
 /// A route is dropped when `registered_day + ROUTE_DAYS <= today` (spec 2.2: 7 to 8 days).
 pub const ROUTE_DAYS: u64 = 8;
-const JOIN_BURST_MILLI: u64 = 10_000;
-const JOIN_COST_MILLI: u64 = 1_000;
 
 fn content_of(kind: EnvKind) -> Option<MlsContentType> {
     kind.mls_content().map(|content| match content {
@@ -101,62 +96,6 @@ pub fn check_commit_aad(header: &EnvHeader, mls: &[u8]) -> LgResult<()> {
 #[must_use]
 pub fn prune_ring(ring: &[u64], now: u64) -> Vec<u64> {
     ring.iter().copied().filter(|at| at.saturating_add(DAY_MS) > now).collect()
-}
-
-/// Spec 2.3 check 5b: at least `gap_ms` after the previous commit and fewer than `cap` commits in
-/// the rolling 24 h (admin commits included).
-///
-/// # Errors
-/// [`LgRefusal::Paced`] with the earliest accepted time.
-pub fn check_pacing(
-    now: u64,
-    last_commit_at: u64,
-    gap_ms: u64,
-    ring: &[u64],
-    cap: u32,
-) -> LgResult<()> {
-    if last_commit_at != 0 {
-        let next = last_commit_at.saturating_add(gap_ms);
-        if now < next {
-            return Err(LgRefusal::Paced { retry_at_ms: next });
-        }
-    }
-    let recent = prune_ring(ring, now);
-    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
-    if recent.len() >= cap {
-        let oldest = recent.iter().copied().min().unwrap_or(now);
-        return Err(LgRefusal::Paced { retry_at_ms: oldest.saturating_add(DAY_MS) });
-    }
-    Ok(())
-}
-
-/// Per-group join bucket: 1 request per second, burst 10 (milli-tokens).
-#[derive(Clone, Copy, Debug)]
-pub struct JoinBucket {
-    milli: u64,
-    last_ms: u64,
-}
-
-impl JoinBucket {
-    /// A full bucket at `now`.
-    #[must_use]
-    pub const fn new(now: u64) -> Self {
-        Self { milli: JOIN_BURST_MILLI, last_ms: now }
-    }
-
-    /// Take one request's worth; `false` when the bucket is empty.
-    pub fn take(&mut self, now: u64) -> bool {
-        let refilled =
-            self.milli.saturating_add(now.saturating_sub(self.last_ms)).min(JOIN_BURST_MILLI);
-        self.last_ms = now;
-        if refilled < JOIN_COST_MILLI {
-            self.milli = refilled;
-            false
-        } else {
-            self.milli = refilled - JOIN_COST_MILLI;
-            true
-        }
-    }
 }
 
 /// Spec 2.3 check 5c, the join tie: every added pseudonym must have a pending join entry
@@ -361,30 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn pacing_and_the_daily_cap() {
-        assert_eq!(check_pacing(1_000, 0, 60_000, &[], 10), Ok(()), "first commit is free");
-        assert_eq!(
-            check_pacing(40_000, 10_000, 60_000, &[10_000], 10),
-            Err(LgRefusal::Paced { retry_at_ms: 70_000 }),
-            "a member commit within 60 s is paced"
-        );
-        assert_eq!(check_pacing(16_000, 10_000, 5_000, &[10_000], 10), Ok(()), "admin gap 5 s");
-        let ring = [100_u64, 200_000, 300_000];
-        assert_eq!(
-            check_pacing(400_000, 300_000, 5_000, &ring, 3),
-            Err(LgRefusal::Paced { retry_at_ms: 100 + DAY_MS }),
-            "the cap holds until the oldest commit is 24 h old"
-        );
-        assert_eq!(
-            check_pacing(DAY_MS + 1_000, 300_000, 5_000, &ring, 3),
-            Ok(()),
-            "a commit older than 24 h leaves the window"
-        );
-        assert!(check_pacing(1_000, 0, 5_000, &[], 0).is_err(), "cap 0 refuses every commit");
-    }
-
-    #[test]
-    fn join_tie_and_bucket() {
+    fn join_tie_rules() {
         assert_eq!(join_tie(&[Some(QUEUE_MEMBER), Some(QUEUE_OUTSIDER)], false, false), Ok((1, 1)));
         assert_eq!(
             join_tie(&[Some(QUEUE_MEMBER), None], false, false),
@@ -398,11 +314,6 @@ mod tests {
         );
         assert_eq!(join_tie(&[Some(QUEUE_OUTSIDER)], true, true), Ok((0, 1)), "admin commit");
         assert_eq!(join_tie(&[Some(QUEUE_MEMBER)], true, false), Ok((1, 0)), "own_device is free");
-        let mut bucket = JoinBucket::new(0);
-        assert!((0..10).all(|_| bucket.take(0)), "burst of 10");
-        assert!(!bucket.take(0), "the eleventh at once is refused");
-        assert!(!bucket.take(999), "not yet refilled");
-        assert!(bucket.take(1_999), "one second refills one request");
     }
 
     /// A key-value backend that keeps nothing: enough to mint a `KeyPackage`.

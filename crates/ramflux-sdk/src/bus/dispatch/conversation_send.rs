@@ -156,15 +156,15 @@ fn check<'a>(
 pub(in crate::bus) struct Acceptable<'a>(Checked<'a>);
 
 /// The send `request` when the account runtime seals it later: it passes the send path's checks,
-/// has no prepared attachments and is not the runtime's own seal. `None` otherwise, including
-/// a refused check: the ordinary path then refuses it as before.
+/// has no prepared attachments and is not the runtime's own seal. Validation and storage errors
+/// fail closed immediately so invalid requests never reserve a dangling pending operation.
 pub(in crate::bus) fn acceptable<'a>(
     request: &'a LocalBusFrame,
     account: &LocalBusAccountState,
-) -> Option<Acceptable<'a>> {
-    let checked = check(request, account).ok()?;
-    super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty())
-        .then_some(Acceptable(checked))
+) -> Result<Option<Acceptable<'a>>, SdkError> {
+    let checked = check(request, account)?;
+    Ok(super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty())
+        .then_some(Acceptable(checked)))
 }
 
 /// The writes of one accept: the send receipt and the queued row, in the caller's writer
@@ -248,6 +248,7 @@ pub(in crate::bus) async fn send_account(
     let content = send_content(account, &intent, &sending).await?;
     clock.mark("content");
     if !intent.prepares.is_empty() {
+        crate::attachment_send::bus::ensure_headless_authority(account).await?;
         let pin = crate::attachment_send::authority(&account.client)?;
         account.client.attachment_binding =
             Some(crate::attachment_send::Binding::of(account, &pin)?);
@@ -294,8 +295,11 @@ fn finish_and_stage(
             Some(mut outbox) => {
                 sending.operation.clone_into(&mut outbox.operation);
                 outbox.response = result.response_body.clone();
-                super::conversation_flight::stage(client, &mut outbox)?;
-                Some(outbox)
+                if super::conversation_flight::stage(client, &mut outbox)? {
+                    Some(outbox)
+                } else {
+                    None
+                }
             }
             None => None,
         };
@@ -474,7 +478,7 @@ pub(super) fn finish_body(
         }
         body["progress"] = json!(progress);
     }
-    if !pending && !in_flight {
+    if !pending && !in_flight && (submitted || finish.prepares.is_empty()) {
         send_reconcile::complete(client, operation, &body)?;
     }
     Ok(body)
@@ -598,34 +602,45 @@ async fn direct_targets(
     conversation: &str,
 ) -> Result<DirectTargets, SdkError> {
     let (peer, root) = peer_root(account, thread, principal)?;
-    let engine = account.session_client().await?;
+    let mut engine = account.session_client().await?;
     let mut fetched =
         account.client.device_manifest_for_send(engine.config(), &root, "conversation_peer").await;
-    // A kept manifest that disagrees with the DM group roster is checked once more against a
-    // fresh fetch: it names a device the group does not hold (a revoked device the group already
-    // removed, or one added since), or the group holds a peer device it does not list (a sibling
-    // paired and added after the manifest was kept, which would otherwise get no copy).
+    let orderer_ahead = if fetched.is_ok() {
+        dm_order_has_pending_commits(&account.client, &mut engine, &root).await
+    } else {
+        false
+    };
+    // A kept manifest that disagrees with the DM group roster (or when the DM orderer already
+    // holds commits ahead of local state, such as a newly paired peer sibling) is checked once
+    // more against a fresh fetch before catching up MLS so the new device credential verifies.
     let stale = match &fetched {
-        Ok((manifest, true)) => match dm_group_members(&account.client, conversation, &root) {
-            Ok(members) => {
-                let members = members.unwrap_or_default();
-                !missing_devices(manifest, &members, &root).is_empty()
-                    || holds_unlisted_device(manifest, &members, &root)
-            }
-            Err(_) => true,
-        },
+        Ok((manifest, true)) => {
+            orderer_ahead
+                || match dm_group_members(&account.client, conversation, &root) {
+                    Ok(members) => {
+                        let members = members.unwrap_or_default();
+                        !missing_devices(manifest, &members, &root).is_empty()
+                            || holds_unlisted_device(manifest, &members, &root)
+                    }
+                    Err(_) => true,
+                }
+        }
         _ => false,
     };
     if stale {
         tracing::debug!(
             step = "manifest_reuse",
-            "kept manifest disagrees with the DM group; refetched"
+            orderer_ahead,
+            "kept manifest disagrees with the DM group or orderer head; refetched"
         );
         fetched = account
             .client
             .cache_verified_device_manifest(engine.config(), &root, "conversation_peer")
             .await
             .map(|manifest| (manifest, false));
+    }
+    if orderer_ahead && fetched.is_ok() {
+        catch_up_dm_after_manifest(&account.client, &mut engine, &root).await?;
     }
     account.apply_session_metadata(engine);
     let (manifest, _) = fetched?;
@@ -638,6 +653,67 @@ async fn direct_targets(
     let members = dm_group_members(&account.client, conversation, &root)?.unwrap_or_default();
     let missing = missing_devices(&manifest, &members, &root);
     Ok(DirectTargets { root, devices: manifest.devices, missing })
+}
+
+async fn dm_order_has_pending_commits(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::MlsFrameAccess,
+    peer_root: &str,
+) -> bool {
+    let Ok(own) = client.own_account_anchor() else { return false };
+    let Ok(scope) = crate::mls::order::Scope::dm_homed(client, &own, peer_root) else {
+        return false;
+    };
+    let Ok(db) = client.account_db() else { return false };
+    let kv = crate::mls::SqlMlsKv::new(db.mls_kv());
+    let Ok(Some(state)) = crate::mls::order::ConvStore::new(&kv).get(&scope.conversation_id) else {
+        return false;
+    };
+    if state.removed {
+        return false;
+    }
+    let op = crate::mls::order::DmOrderOp::Since(crate::mls::order::DmSince {
+        group_id: state.group_id,
+        log_seq: state.log_seq,
+    });
+    match engine.dm_order(op, scope.orderer_node).await {
+        Ok(crate::mls::order::DmOrderReply::Commits { entries, .. }) => !entries.is_empty(),
+        Ok(
+            crate::mls::order::DmOrderReply::Replaced { .. }
+            | crate::mls::order::DmOrderReply::Pruned,
+        ) => true,
+        _ => false,
+    }
+}
+
+async fn catch_up_dm_after_manifest(
+    client: &RamfluxClient,
+    engine: &mut SessionClient,
+    peer_root: &str,
+) -> Result<(), SdkError> {
+    let own = client.own_account_anchor()?;
+    let scope = crate::mls::order::Scope::dm_homed(client, &own, peer_root)?;
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[peer_root])?;
+    let store = crate::mls::order::ConvStore::new(runtime.mls().kv());
+    if store.get(&scope.conversation_id)?.is_none_or(|state| state.removed) {
+        return Ok(());
+    }
+    match crate::mls::order::catch_up(engine, runtime.mls(), &store, &scope).await {
+        Ok(crate::mls::order::CatchUpOutcome::Replaced { .. }) => {
+            let now = u64::try_from(crate::time::now_unix_timestamp()).unwrap_or(0);
+            let _ = crate::mls::order::reconcile(engine, runtime.mls(), &store, &scope, now).await;
+            let _ = crate::mls::order::catch_up(engine, runtime.mls(), &store, &scope).await;
+            Ok(())
+        }
+        Ok(
+            crate::mls::order::CatchUpOutcome::Pruned | crate::mls::order::CatchUpOutcome::Forked,
+        ) => super::conversation_security::reestablish_known_scope(client, engine, &scope).await,
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::debug!(%error, "DM orderer catch-up before target selection deferred");
+            Ok(())
+        }
+    }
 }
 
 /// Manifest devices that are not active members of the DM group.
@@ -728,6 +804,17 @@ async fn send_direct(
             }
             Err(error) => {
                 account.client.forget_device_manifest_on_refusal(root, &error);
+                let retryable_pre_submit = sealed.is_empty()
+                    && !deliveries.iter().any(|row| row.get("state") == Some(&json!("submitted")))
+                    && (matches!(
+                        error,
+                        SdkError::WriterPause
+                            | SdkError::FreshHeadRequired { .. }
+                            | SdkError::SenderManifestRequired { .. }
+                    ) || super::super::io::local_bus_error_code(&error) == "NetworkingPending");
+                if retryable_pre_submit {
+                    return Err(error);
+                }
                 deliveries.push(delivery(&device.device_id, Err(error)));
             }
         }
@@ -1029,6 +1116,98 @@ fn dm_group_members(
         return Ok(None);
     }
     Ok(Some(runtime.mls().status(&state.group_id)?.members))
+}
+
+/// Resolves a peer device manifest for surface sends, cross-checking any reused
+/// manifest against the active MLS DM group roster so peer device additions or
+/// removals committed over MLS trigger an immediate directory refetch.
+pub(super) async fn surface_peer_manifest(
+    client: &RamfluxClient,
+    config: &GatewaySessionConfig,
+    conversation: &str,
+    root: &str,
+    purpose: &'static str,
+) -> Result<crate::prekey::SdkDeviceManifestResponse, SdkError> {
+    let mut fetched = client.device_manifest_for_send(config, root, purpose).await;
+    let stale = match &fetched {
+        Ok((manifest, true)) => {
+            surface_manifest_disagrees_with_dm_group(client, manifest, conversation, root)
+                .unwrap_or(true)
+        }
+        _ => false,
+    };
+    if stale {
+        tracing::debug!(
+            step = "manifest_reuse",
+            "kept surface manifest disagrees with the DM group; refetched"
+        );
+        fetched = client
+            .cache_verified_device_manifest(config, root, purpose)
+            .await
+            .map(|manifest| (manifest, false));
+    }
+    fetched.map(|(manifest, _)| manifest)
+}
+
+fn surface_manifest_disagrees_with_dm_group(
+    client: &RamfluxClient,
+    manifest: &crate::prekey::SdkDeviceManifestResponse,
+    conversation: &str,
+    peer_root: &str,
+) -> Result<bool, SdkError> {
+    let kv = crate::mls::SqlMlsKv::new(client.account_db()?.mls_kv());
+    let Some(state) = crate::mls::order::ConvStore::new(&kv).get(conversation.as_bytes())? else {
+        return Ok(false);
+    };
+    if state.removed {
+        return Ok(true);
+    }
+    let fingerprint = dm_group_state_fingerprint(&kv, &state.group_id, state.log_seq)?;
+    if let Some(fp) = &fingerprint
+        && client.manifest_agrees_with_dm_group(peer_root, conversation, fp)
+    {
+        return Ok(false);
+    }
+    let runtime = crate::mls::MlsRuntime::open_on(client, &[peer_root], kv)?;
+    let members = runtime.mls().status(&state.group_id)?.members;
+    let disagrees = !missing_devices(manifest, &members, peer_root).is_empty()
+        || holds_unlisted_device(manifest, &members, peer_root);
+    if !disagrees && let Some(fp) = fingerprint {
+        client.note_manifest_agreed_dm_group(peer_root, conversation, fp);
+    }
+    Ok(disagrees)
+}
+
+fn dm_group_state_fingerprint(
+    kv: &crate::mls::SqlMlsKv,
+    group_id: &[u8],
+    log_seq: u64,
+) -> Result<Option<String>, SdkError> {
+    let Ok(row_key) = ramflux_mls::storage::message_secrets_row_key(group_id) else {
+        return Ok(None);
+    };
+    let Some(context) = ramflux_mls::MlsKv::get(kv, "GroupContext", &row_key)
+        .map_err(ramflux_mls::MlsError::from)?
+    else {
+        return Ok(None);
+    };
+    let Some(group_state) =
+        ramflux_mls::MlsKv::get(kv, "GroupState", &row_key).map_err(ramflux_mls::MlsError::from)?
+    else {
+        return Ok(None);
+    };
+    let mut preimage = Vec::with_capacity(24 + group_id.len() + context.len() + group_state.len());
+    preimage.extend_from_slice(&(group_id.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(group_id);
+    preimage.extend_from_slice(&log_seq.to_le_bytes());
+    preimage.extend_from_slice(&(context.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(&context);
+    preimage.extend_from_slice(&(group_state.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(&group_state);
+    Ok(Some(ramflux_crypto::blake3_256_base64url(
+        "ramflux.sdk.manifest_reuse.dm_group_state.v1",
+        &preimage,
+    )))
 }
 
 pub(super) fn delivery(target: &str, result: Result<String, SdkError>) -> Value {

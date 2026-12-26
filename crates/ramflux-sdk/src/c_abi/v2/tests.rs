@@ -4,7 +4,7 @@
 use super::runtime::{Client, Command};
 use super::state::{self, MAX_FRAME_BYTES, MAX_OPERATIONS, Operation};
 use super::*;
-use crate::c_abi::RamfluxBuffer;
+use crate::c_abi::{RamfluxBuffer, RamfluxErrorCode};
 use crate::{LocalBusConfig, LocalBusFrame};
 use serde_json::Value;
 use serde_json::json;
@@ -482,6 +482,72 @@ fn shared_error_classes_keep_the_binding_numeric_contract() {
     assert_eq!(value["reason_code"], "OperationReconciliationRequired");
     assert_eq!(value["effects"], "unknown");
     assert_eq!(value["response"]["error"]["reason_code"], "OperationReconciliationRequired");
+
+    // Pre-claim queue residence backpressure (`account_command_backpressure`) never claims or
+    // executes the actor command, so C-ABI v2 MUST report `effects == "none"` both on LocalBus
+    // error responses and on direct `Shared::failed` completions.
+    let bp_request = LocalBusFrame::request(
+        "bp-1",
+        Some("alice".into()),
+        "conversation",
+        "conversation.send",
+        json!({}),
+    );
+    let bp_frame =
+        crate::bus::io::local_bus_error(&bp_request, &crate::SdkError::AccountCommandBackpressure);
+    let bp_name = bp_frame.error.as_ref().expect("test: bus error").code.clone();
+    let mut bp_completion = json!({
+        "code": error_code(&bp_name),
+        "response": serde_json::to_value(&bp_frame).expect("test: frame"),
+    });
+    super::native_error::completion(&mut bp_completion);
+    assert_eq!(bp_completion["code"], 15);
+    assert_eq!(bp_completion["reason_code"], "account_command_backpressure");
+    assert_eq!(
+        bp_completion["effects"], "none",
+        "zero-side-effect pre-claim account_command_backpressure must report effects='none'"
+    );
+
+    let shared = super::state::Shared::default();
+    let op = std::sync::Arc::new(super::state::Operation::default());
+    shared.operations.lock().expect("test: ops").insert(42, std::sync::Arc::clone(&op));
+    shared.failed(42, &crate::SdkError::AccountCommandBackpressure);
+    let direct_bytes = op
+        .state
+        .lock()
+        .expect("test: op state")
+        .result
+        .clone()
+        .expect("test: failed completion bytes");
+    let direct_json: serde_json::Value =
+        serde_json::from_slice(&direct_bytes).expect("test: valid json");
+    assert_eq!(direct_json["code"], 15);
+    assert_eq!(direct_json["effects"], "none");
+
+    // Negative control: post-claim timeouts (`unavailable("account command deadline expired")`
+    // or `NetworkingPending`) may have committed partial/full side effects and MUST preserve
+    // `effects == "unknown"` across `Shared::failed`.
+    for (op_id, post_claim_err) in [
+        (43_u64, crate::bus::command_admission::unavailable("account command deadline expired")),
+        (44_u64, crate::SdkError::NetworkingPending),
+    ] {
+        let post_op = std::sync::Arc::new(super::state::Operation::default());
+        shared.operations.lock().expect("test: ops").insert(op_id, std::sync::Arc::clone(&post_op));
+        shared.failed(op_id, &post_claim_err);
+        let post_bytes = post_op
+            .state
+            .lock()
+            .expect("test: op state")
+            .result
+            .clone()
+            .expect("test: post-claim failed bytes");
+        let post_json: serde_json::Value =
+            serde_json::from_slice(&post_bytes).expect("test: valid json");
+        assert_eq!(
+            post_json["effects"], "unknown",
+            "negative control: post-claim failure {post_claim_err} must keep effects='unknown'"
+        );
+    }
 }
 
 #[test]
@@ -1007,6 +1073,269 @@ fn local_search_is_refused_before_native_supervisor_admission() {
         fixture.result(fixture.submit("account.list", deadline()))["code"],
         0,
         "refused search must leave the real supervisor usable"
+    );
+}
+
+#[test]
+fn network_changed_c_abi_advances_generation_and_validates_inputs() {
+    use crate::{ConnectionRace, NetworkChangeKind, NetworkKey};
+    assert_eq!(ConnectionRace::default(), ConnectionRace::Raced, "Auto must default to Raced");
+    let mut negotiated_buf = std::ptr::null_mut();
+    assert_eq!(ramflux_v2_negotiate(2, 3, &raw mut negotiated_buf), 0, "negotiate minor 3");
+    let negotiated = take_buffer(negotiated_buf);
+    assert_eq!(negotiated["abi_minor"], 3);
+    assert!(
+        negotiated["methods"]
+            .as_array()
+            .expect("test: methods")
+            .iter()
+            .any(|name| name == "network.changed"),
+        "network.changed must be advertised in v2 inventory"
+    );
+
+    let fixture = Fixture::open();
+    let monitor = super::exports::test_network_monitor(fixture.handle);
+    assert_eq!(monitor.snapshot().generation, 0);
+
+    let empty: &[u8] = &[];
+    for (expected_gen, kind, label, expected) in [
+        (
+            1_u64,
+            RAMFLUX_V2_NETWORK_CHANGED,
+            b"wifi:home".as_slice(),
+            NetworkChangeKind::Changed(NetworkKey::from_host_label(b"wifi:home")),
+        ),
+        (2, RAMFLUX_V2_NETWORK_LOST, empty, NetworkChangeKind::Lost),
+        (
+            3,
+            RAMFLUX_V2_NETWORK_AVAILABLE,
+            empty,
+            NetworkChangeKind::Available(NetworkKey::unknown()),
+        ),
+    ] {
+        let ptr = if label.is_empty() { std::ptr::null() } else { label.as_ptr() };
+        assert_eq!(ramflux_v2_network_changed(fixture.handle, kind, ptr, label.len()), 0);
+        let snap = monitor.snapshot();
+        assert_eq!(snap.generation, expected_gen);
+        assert_eq!(snap.kind, expected);
+    }
+
+    let oversized = vec![b'x'; RAMFLUX_V2_NETWORK_MAX_LABEL_BYTES + 1];
+    for (handle, kind, ptr, len) in [
+        (fixture.handle, 99, std::ptr::null(), 0),
+        (fixture.handle, RAMFLUX_V2_NETWORK_AVAILABLE, oversized.as_ptr(), oversized.len()),
+        (fixture.handle, RAMFLUX_V2_NETWORK_AVAILABLE, std::ptr::null(), 3),
+        (u64::MAX, RAMFLUX_V2_NETWORK_LOST, std::ptr::null(), 0),
+    ] {
+        assert_eq!(
+            ramflux_v2_network_changed(handle, kind, ptr, len),
+            RamfluxErrorCode::InvalidArgument as i32
+        );
+    }
+    assert_eq!(monitor.snapshot().generation, 3, "invalid calls cannot advance generation");
+
+    assert_eq!(ramflux_v2_client_suspend(fixture.handle), 0);
+    let resumed = b"wifi:resumed";
+    let status = ramflux_v2_network_changed(
+        fixture.handle,
+        RAMFLUX_V2_NETWORK_AVAILABLE,
+        resumed.as_ptr(),
+        resumed.len(),
+    );
+    assert_eq!(status, 0, "network_changed stays valid while suspended");
+    assert_eq!(monitor.snapshot().generation, 4);
+    assert_eq!(ramflux_v2_client_resume(fixture.handle), 0);
+
+    let shared = super::exports::test_shared(fixture.handle);
+    shared.closed.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        ramflux_v2_network_changed(fixture.handle, RAMFLUX_V2_NETWORK_LOST, std::ptr::null(), 0),
+        RamfluxV2Status::Closed as i32
+    );
+    shared.closed.store(false, std::sync::atomic::Ordering::Release);
+}
+
+#[test]
+fn network_changed_local_bus_advances_generation_and_rejects_malformed_bodies() {
+    use crate::{NetworkChangeKind, NetworkKey};
+    let fixture = Fixture::open();
+    let monitor = super::exports::test_network_monitor(fixture.handle);
+    assert_eq!(monitor.snapshot().generation, 0);
+
+    let changed = fixture.result(fixture.submit_body(
+        "network.changed",
+        &json!({"kind": "changed", "network_label": "cell:lte"}),
+        deadline(),
+    ));
+    assert_eq!(changed["code"], 0);
+    assert_eq!(changed["response"]["body"]["generation"], 1);
+    assert_eq!(
+        monitor.snapshot().kind,
+        NetworkChangeKind::Changed(NetworkKey::from_host_label(b"cell:lte"))
+    );
+
+    let camel = fixture.result(fixture.submit_body(
+        "network.changed",
+        &json!({"kind": "available", "networkLabel": "wifi:work"}),
+        deadline(),
+    ));
+    assert_eq!(camel["code"], 0);
+    assert_eq!(camel["response"]["body"]["generation"], 2);
+    assert_eq!(
+        monitor.snapshot().kind,
+        NetworkChangeKind::Available(NetworkKey::from_host_label(b"wifi:work"))
+    );
+
+    let lost = fixture.result(fixture.submit_body(
+        "network.changed",
+        &json!({"kind": "lost"}),
+        deadline(),
+    ));
+    assert_eq!(lost["code"], 0);
+    assert_eq!(lost["response"]["body"]["generation"], 3);
+    assert_eq!(monitor.snapshot().kind, NetworkChangeKind::Lost);
+
+    for bad_body in [
+        json!({"kind": "bogus"}),
+        json!({"kind": "lost", "extra": 1}),
+        json!({"kind": "available", "network_label": "a".repeat(257)}),
+        json!({"kind": "available", "network_label": 42}),
+        json!(["available"]),
+    ] {
+        let refused = fixture.result(fixture.submit_body("network.changed", &bad_body, deadline()));
+        assert_ne!(refused["code"], 0, "invalid network.changed body must fail: {bad_body}");
+    }
+    assert_eq!(monitor.snapshot().generation, 3, "rejected bus requests leave generation intact");
+}
+
+#[test]
+fn device_limit_reached_projects_to_pairing_refused_across_bus_and_c_abi() {
+    let error = crate::SdkError::PairingCode("DeviceLimitReached");
+    assert_eq!(
+        super::super::sdk_error_code(&error),
+        crate::c_abi::RamfluxErrorCode::PairingRefused
+    );
+    let body = crate::bus::io::local_bus_error_body(&error);
+    assert_eq!(body.code, "DeviceLimitReached");
+    assert_eq!(body.reason_code.as_deref(), Some("DeviceLimitReached"));
+    assert_eq!(body.details.as_deref(), Some(&json!({"pairing": "DeviceLimitReached"})));
+
+    let mut completion = json!({
+        "code": error_code(&body.code),
+        "response": {"kind": "error", "error": body},
+    });
+    super::native_error::completion(&mut completion);
+    assert_eq!(completion["code"], crate::c_abi::RamfluxErrorCode::PairingRefused as i32);
+    assert_eq!(completion["name"], "DeviceLimitReached");
+    assert_eq!(completion["reason"], "DeviceLimitReached");
+    assert_eq!(completion["reason_code"], "DeviceLimitReached");
+    assert_eq!(completion["response"]["error"]["code"], "DeviceLimitReached");
+    assert_eq!(completion["response"]["error"]["reason_code"], "DeviceLimitReached");
+    assert_eq!(completion["response"]["error"]["details"]["pairing"], "DeviceLimitReached");
+}
+
+#[test]
+fn resync_event_overflow_and_event_reset_release_subscription_credit_and_map_domain_refusals() {
+    let fixture = Fixture::open();
+    let body = json!({"topics": ["account.backup.job.changed"], "attended_frontend": true});
+    let first = fixture.submit_body("bus.subscribe", &body, deadline());
+    let first_reply = fixture.result(first);
+    assert_eq!(first_reply["code"], 0, "initial bus.subscribe must succeed");
+    let gen1 = first_reply["subscription_generation"]
+        .as_str()
+        .expect("test: gen1 string")
+        .parse::<u64>()
+        .expect("test: gen1 u64");
+
+    // Negative control: while gen1 is healthy and active, a second bus.subscribe is RateLimited.
+    let dup_request = serde_json::to_vec(&json!({
+        "sdk_api": "backup",
+        "method": "bus.subscribe",
+        "body": body,
+        "deadline_ms": deadline(),
+    }))
+    .expect("test: encode duplicate subscribe");
+    let mut dup_op = 0;
+    assert_eq!(
+        ramflux_v2_execute(
+            fixture.handle,
+            dup_request.as_ptr(),
+            dup_request.len(),
+            &raw mut dup_op
+        ),
+        crate::c_abi::RamfluxErrorCode::RateLimited as i32,
+        "negative control: healthy active subscription must reject duplicate bus.subscribe"
+    );
+
+    // Overflow MAX_EVENTS (64) so push_event latches events.resync = true.
+    let shared = super::exports::test_shared(fixture.handle);
+    for idx in 0..=super::state::MAX_EVENTS {
+        shared.push_event(format!(r#"{{"seq":{idx}}}"#).into_bytes(), gen1);
+    }
+    let mut out = std::ptr::null_mut();
+    assert_eq!(
+        ramflux_v2_event_poll(fixture.handle, &raw mut out),
+        RamfluxV2Status::ResyncRequired as i32,
+        "overflowed queue must signal ResyncRequired=27"
+    );
+    assert_eq!(take_buffer(out)["method"], "stream.lagged");
+
+    // Host follows documented recovery: ramflux_v2_event_reset(gen1) -> immediate bus.subscribe!
+    assert_eq!(
+        ramflux_v2_event_reset(fixture.handle, gen1),
+        0,
+        "event_reset for gen1 must succeed"
+    );
+    let mut reopened = 0;
+    assert_eq!(
+        ramflux_v2_execute(
+            fixture.handle,
+            dup_request.as_ptr(),
+            dup_request.len(),
+            &raw mut reopened,
+        ),
+        0,
+        "bus.subscribe after resync + event_reset must not wedge with RateLimited"
+    );
+    let second_reply = fixture.result(reopened);
+    assert_eq!(second_reply["code"], 0, "reopened bus.subscribe must complete ok");
+    let gen2 = second_reply["subscription_generation"]
+        .as_str()
+        .expect("test: gen2 string")
+        .parse::<u64>()
+        .expect("test: gen2 u64");
+    assert!(gen2 > gen1, "reopened stream must advance generation ({gen1} -> {gen2})");
+
+    // Verify domain refusal code mappings & nested /details/retry_after_ms extraction.
+    assert_eq!(
+        error_code("agent_turn_stop_refused"),
+        crate::c_abi::RamfluxErrorCode::PermissionDenied as i32
+    );
+    assert_eq!(
+        error_code("InboundPending"),
+        crate::c_abi::RamfluxErrorCode::TransportUnavailable as i32
+    );
+    assert_eq!(error_code("queued"), crate::c_abi::RamfluxErrorCode::RateLimited as i32);
+    assert_eq!(
+        error_code("TaskVersionConflict"),
+        crate::c_abi::RamfluxErrorCode::InvalidArgument as i32
+    );
+    let mut nested_retry = json!({
+        "code": error_code("queued"),
+        "response": {
+            "kind": "error",
+            "error": {
+                "code": "queued",
+                "reason_code": "queued",
+                "details": {"retry_after_ms": 2500}
+            }
+        }
+    });
+    super::native_error::completion(&mut nested_retry);
+    assert_eq!(nested_retry["retry_after_ms"], 2500, "nested details.retry_after_ms must surface");
+    assert_eq!(
+        nested_retry["response"]["error"]["retry_after_ms"], 2500,
+        "projected response.error.retry_after_ms must surface"
     );
 }
 

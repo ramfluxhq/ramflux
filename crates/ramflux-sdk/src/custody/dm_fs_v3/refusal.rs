@@ -140,7 +140,10 @@ impl TryFrom<&CustodyRefusal> for DmFsV3Refusal {
             | CustodyRefusal::RecipientBlocked
             | CustodyRefusal::ReachClosed
             | CustodyRefusal::SendCostRequired
-            | CustodyRefusal::SendCostRejected => Err(value.clone()),
+            | CustodyRefusal::SendCostRejected
+            | CustodyRefusal::AccountDeleted
+            | CustodyRefusal::MobilePrimaryRequired
+            | CustodyRefusal::StaleAuthorityEpoch => Err(value.clone()),
         }
     }
 }

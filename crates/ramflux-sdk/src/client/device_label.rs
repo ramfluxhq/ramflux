@@ -132,6 +132,14 @@ fn pending_path(root: &Path, account_id: &str) -> PathBuf {
     root.join("device-label-pending").join(format!("{name}.json"))
 }
 
+pub(crate) fn clear_pending_declaration(root: &Path, account_id: &str) {
+    let path = pending_path(root, account_id);
+    let _ = std::fs::remove_file(&path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
 fn refused(reason: &str) -> SdkError {
     SdkError::LocalBus(reason.to_owned())
 }
@@ -153,7 +161,11 @@ pub(crate) fn pairing_declaration(
 ) -> Result<Option<PairingDeclaration>, SdkError> {
     if !matches!(
         method,
-        "device.pair.begin" | "device.pair.join" | "device.transfer.begin" | "device.transfer.join"
+        "device.pair.begin"
+            | "device.pair.join"
+            | "device.pair.join_qr.accept"
+            | "device.transfer.begin"
+            | "device.transfer.join"
     ) {
         return Ok(None);
     }
@@ -221,6 +233,18 @@ impl RamfluxClient {
     /// # Errors
     /// Storage failures. A sibling that is not in the directory yet is retried later.
     pub(crate) fn ensure_fanout(&self) -> Result<(), SdkError> {
+        self.ensure_fanout_inner(true)
+    }
+
+    /// Best-effort periodic background label fanout: signs any pending declaration and stages
+    /// unstaged label rows without re-clearing terminal `"failed"` rows on every courier tick.
+    /// # Errors
+    /// Storage failures.
+    pub(crate) fn ensure_fanout_background(&self) -> Result<(), SdkError> {
+        self.ensure_fanout_inner(false)
+    }
+
+    fn ensure_fanout_inner(&self, retry_failed: bool) -> Result<(), SdkError> {
         let home = match (self.account_index(), self.account_db()) {
             (Ok(index), Ok(db)) => Some((index.root().to_path_buf(), db.local_account_id.clone())),
             _ => None,
@@ -230,10 +254,10 @@ impl RamfluxClient {
         } else {
             self.sign_checkpoint_only()?;
         }
-        self.fanout_records()
+        self.fanout_records(retry_failed)
     }
 
-    fn fanout_records(&self) -> Result<(), SdkError> {
+    fn fanout_records(&self, retry_failed: bool) -> Result<(), SdkError> {
         let Some(native) = self.born_v3_account.as_deref() else { return Ok(()) };
         let local = native.local_device_id()?.to_owned();
         let anchor = native.record().body.account_anchor.clone();
@@ -250,8 +274,16 @@ impl RamfluxClient {
             let Some(signed) = self.load_signed(&device_id)? else { continue };
             let bytes = canonical_record(&signed)?;
             for target in &targets {
-                match self.stage_label(&anchor, target, &signed.signature, &bytes) {
+                match self.stage_label(&anchor, target, &signed.signature, &bytes, retry_failed) {
                     Ok(()) | Err(SdkError::InboundPending(_) | SdkError::NetworkingPending) => {}
+                    Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                        tracing::debug!(
+                            %error,
+                            target,
+                            "device label fanout deferred while own-device queue is full"
+                        );
+                        return Ok(());
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -318,7 +350,14 @@ impl RamfluxClient {
         if bytes.is_empty() || bytes.len() > MAX_SIGNED_RECORD_BYTES {
             return Err(refused("device label record is empty or too large"));
         }
-        let signed: SignedLabel = ramflux_protocol::parse_i_json(bytes)
+        let raw: serde_json::Value = ramflux_protocol::parse_i_json(bytes)
+            .map_err(|_| refused("device label record is not canonical JSON"))?;
+        if raw.get("schema").and_then(serde_json::Value::as_str)
+            == Some(crate::client::own_contact::SIGNED_CONTACT_HOME_PIN_SCHEMA)
+        {
+            return self.receive_own_contact_home_pin(source, bytes);
+        }
+        let signed: SignedLabel = serde_json::from_value(raw)
             .map_err(|_| refused("device label record is not canonical JSON"))?;
         if canonical_record(&signed)? != bytes {
             return Err(refused("device label record is not canonical"));
@@ -350,8 +389,11 @@ impl RamfluxClient {
                     std::fs::remove_file(&path).map_err(|error| {
                         SdkError::LocalBus(format!("device label pending file: {error}"))
                     })?;
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
                 }
-                self.fanout_records()?;
+                self.fanout_records(false)?;
                 Ok(())
             }
             Err(SdkError::IdentityRootMissing | SdkError::NetworkingPending) => Ok(()),
@@ -428,8 +470,7 @@ impl RamfluxClient {
             )
         };
         let branch = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-        let local_key =
-            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+        let local_key = branch.hybrid_public_key().map_err(|_| SdkError::IdentityRootMissing)?;
         if local_key != writer_key || branch.device_id != local {
             return Err(SdkError::IdentityRootMissing);
         }
@@ -524,6 +565,7 @@ impl RamfluxClient {
         target: &str,
         signature: &str,
         bytes: &[u8],
+        retry_failed: bool,
     ) -> Result<(), SdkError> {
         let device = self.device_identity_for_root(anchor, target)?;
         let id = ramflux_protocol::hash_base64url(
@@ -537,6 +579,9 @@ impl RamfluxClient {
         )?;
         let body = prost::Message::encode_to_vec(&control);
         let created_at = crate::time::now_unix_timestamp();
+        if retry_failed {
+            crate::bus::own_device_copy::clear_failed_status(self, &id)?;
+        }
         crate::bus::own_device_copy::stage_to(
             self,
             crate::client::own_device_copy::OwnMessageInput {
@@ -594,7 +639,7 @@ fn verify_stored(client: &RamfluxClient, signed: &SignedLabel) -> Result<LabelBo
         .as_ref()
         .ok_or_else(|| refused("device label writer has no branch"))?;
     let bytes = ramflux_protocol::signed_bytes(&signed.body)?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &bytes,
         &signed.signature,
         &certificate.body.branch_signing_public_key,
@@ -671,4 +716,75 @@ fn read_pending_file(path: &Path) -> Result<Option<PendingFace>, SdkError> {
         return Err(refused("device label pending file is too large"));
     }
     Ok(Some(serde_json::from_slice(&buf[..read])?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::native_test_support::people::{
+        install_native_directories, native_person, native_sibling,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn pending_declaration_cleans_dir_and_fanout_recovers_after_failed_own_copy() -> TestResult {
+        let mut phone = native_person("label-fanout-owner", "phone")?;
+        let desktop = native_sibling(&mut phone, "label-fanout-desk", "desktop")?;
+        install_native_directories(&[&phone, &desktop])?;
+        crate::client::native_test_support::bus::seed_pair(&phone.client, &desktop.client)?;
+
+        let desk_root = desktop.client.account_index()?.root().to_path_buf();
+        let desk_account_id = desktop.client.account_db()?.local_account_id.clone();
+        let decl = pairing_declaration(
+            "device.pair.join",
+            &serde_json::json!({"device_label": "QA Desktop 2", "platform": "macos"}),
+        )?
+        .ok_or("declaration parsed")?;
+        decl.persist(&desk_root, &desk_account_id)?;
+        assert!(desk_root.join("device-label-pending").exists());
+
+        desktop.client.accept_pairing_declaration(&desk_root, &desk_account_id, None)?;
+        assert!(
+            !desk_root.join("device-label-pending").exists(),
+            "signing pending declaration must remove the empty device-label-pending directory"
+        );
+        let local_id = desktop.client.owned_device_identity()?.device_id().to_owned();
+        let face = desktop.client.list_face(&local_id, true, None)?;
+        assert_eq!(face.label.as_deref(), Some("QA Desktop 2"));
+        assert_eq!(face.platform.as_deref(), Some("macos"));
+
+        // Simulate 10 pre-seal failures while SelfGroup was recovering: send row removed, status = "failed".
+        let db = desktop.client.account_db()?;
+        let keys = db.actor_state_keys("own-device/send/")?;
+        assert_eq!(keys.len(), 1, "initial label fanout queued one own-copy send row");
+        let send_key = keys.first().ok_or("send key")?;
+        let cid = send_key.strip_prefix("own-device/send/").ok_or("send prefix")?;
+        db.remove_actor_state(send_key)?;
+        db.persist_actor_state(
+            &format!("own-device/status/{cid}"),
+            &serde_json::json!({"state": "failed"}),
+        )?;
+
+        // Positive control: ensure_fanout clears the failed status and re-stages the signed label.
+        desktop.client.ensure_fanout()?;
+        assert_eq!(
+            db.actor_state_keys("own-device/send/")?.len(),
+            1,
+            "failed own-copy label row must re-stage on ensure_fanout once SelfGroup recovers"
+        );
+
+        // Negative control: an already submitted own-copy label row must NOT re-stage redundantly.
+        db.remove_actor_state(send_key)?;
+        db.persist_actor_state(
+            &format!("own-device/status/{cid}"),
+            &serde_json::json!({"state": "submitted"}),
+        )?;
+        desktop.client.ensure_fanout()?;
+        assert!(
+            db.actor_state_keys("own-device/send/")?.is_empty(),
+            "submitted own-copy label row must not be re-queued"
+        );
+        Ok(())
+    }
 }

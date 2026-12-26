@@ -6,7 +6,7 @@
 use super::events::EventBatch;
 use super::readers::{AccountReaders, is_reader_request};
 use crate::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 use tokio::sync::oneshot;
 
@@ -92,6 +92,11 @@ pub(super) enum PrivateCommand {
     },
     /// Drop the card sessions of bus connections that closed. Fire and forget.
     CardSweep,
+    /// Queue media metadata hints discovered during a read-only `group.history` page read.
+    GroupMediaPageHint {
+        group_id: String,
+        pending: Arc<RoutingMutex<BTreeMap<String, serde_json::Value>>>,
+    },
     /// Best-effort `route.delete` for every joined group before the account is erased.
     DropGroupRoutes {
         reply: oneshot::Sender<Result<(), SdkError>>,
@@ -134,6 +139,19 @@ pub(super) struct AccountCommand {
     pub reply: Option<oneshot::Sender<Result<ActorResponse, SdkError>>>,
 }
 
+impl AccountCommand {
+    #[cfg(feature = "c-abi")]
+    pub(super) fn is_media_tick(&self) -> bool {
+        matches!(self.private, Some(PrivateCommand::MediaTick { .. }))
+    }
+
+    #[cfg(not(feature = "c-abi"))]
+    #[allow(clippy::unused_self)]
+    pub(super) const fn is_media_tick(&self) -> bool {
+        false
+    }
+}
+
 /// One stored agent-activity row to commit on the human owner's actor.
 #[derive(Clone)]
 pub(crate) struct OwnerActivity {
@@ -163,10 +181,14 @@ pub(super) struct AccountActor {
     sender: mpsc::Sender<AccountCommand>,
     lifecycle: mpsc::Sender<AccountCommand>,
     preempt: watch::Sender<u64>,
+    journal_wake: watch::Sender<u64>,
     shutdown_signal: watch::Sender<bool>,
     done: watch::Receiver<ActorExit>,
     readers: Arc<RoutingMutex<Option<AccountReaders>>>,
+    pending_media_hints: Arc<RoutingMutex<BTreeMap<String, serde_json::Value>>>,
     command_waiting: Arc<AtomicUsize>,
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    media_active: Arc<AtomicBool>,
     #[cfg(test)]
     expired_replies: Option<Arc<super::command_admission::ExpiredReplies>>,
     #[cfg(test)]
@@ -204,6 +226,13 @@ fn is_lifecycle_private(command: &PrivateCommand) -> bool {
 impl AccountActor {
     pub(super) fn account_id(&self) -> &str {
         &self.account_id
+    }
+    pub(in crate::bus) fn subscribe_journal(&self) -> watch::Receiver<u64> {
+        self.journal_wake.subscribe()
+    }
+    #[cfg(feature = "c-abi")]
+    pub(super) fn wake_journal(&self) {
+        self.journal_wake.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
     #[cfg(test)]
     pub(super) fn connection_for_test(
@@ -272,10 +301,13 @@ impl AccountActor {
         let (sender, receiver) = mpsc::channel(64);
         let (lifecycle, lifecycle_receiver) = mpsc::channel(super::runtime_limits::LIFECYCLE_QUEUE);
         let (preempt, preempt_receiver) = watch::channel(0);
+        let (journal_wake, _) = watch::channel(0_u64);
         let (lifetime, shutdown) = watch::channel(false);
         let (finished, done) = watch::channel(ActorExit::Running);
         let readers = Arc::new(RoutingMutex::new(None));
+        let pending_media_hints = Arc::new(RoutingMutex::new(BTreeMap::new()));
         let command_waiting = Arc::new(AtomicUsize::new(0));
+        let media_active = Arc::new(AtomicBool::new(false));
         let media_registration =
             config.media_control.clone().map(|control| (control, account_id.clone()));
         let bootstrap = super::account_runtime::Bootstrap {
@@ -289,8 +321,10 @@ impl AccountActor {
             receiver,
             lifecycle: lifecycle_receiver,
             preempt: preempt_receiver,
+            journal_wake: journal_wake.clone(),
             readers: Arc::clone(&readers),
             command_waiting: Arc::clone(&command_waiting),
+            media_active: Arc::clone(&media_active),
             shutdown,
             ready,
         };
@@ -300,8 +334,11 @@ impl AccountActor {
             sender,
             lifecycle,
             preempt,
+            journal_wake,
             readers,
+            pending_media_hints,
             command_waiting,
+            media_active,
             shutdown_signal: lifetime,
             done,
             #[cfg(test)]
@@ -400,6 +437,9 @@ impl AccountActor {
 
     #[cfg(feature = "c-abi")]
     pub(super) async fn media_tick(&self) -> Result<(), SdkError> {
+        if !self.media_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (reply, response) = oneshot::channel();
         self.send_private(PrivateCommand::MediaTick { reply })?;
         response.await.map_err(|_| stopped())?
@@ -430,48 +470,57 @@ impl AccountActor {
         &self,
         step: crate::custody::agent_creation::AgentStep,
     ) -> Result<crate::custody::agent_creation::AgentCreationRecord, SdkError> {
-        let (reply, response) = oneshot::channel();
-        self.send_private(PrivateCommand::Agent(Box::new(AgentPrivate::Creation { step, reply })))?;
-        response.await.map_err(|_| stopped())?
+        self.send_private_admitted("agent.creation.step", |reply| {
+            PrivateCommand::Agent(Box::new(AgentPrivate::Creation { step, reply }))
+        })
+        .await
     }
     /// One account-scoped call of the agent creation methods, run by this human account's runtime.
     pub(super) async fn agent_call(
         &self,
         call: super::agent_methods::AgentCall,
     ) -> Result<ramflux_protocol::message::AgentConfigResult, SdkError> {
-        let (reply, response) = oneshot::channel();
-        self.send_private(PrivateCommand::Agent(Box::new(AgentPrivate::Call { call, reply })))?;
-        response.await.map_err(|_| stopped())?
+        self.send_private_admitted("agent.call", |reply| {
+            PrivateCommand::Agent(Box::new(AgentPrivate::Call { call, reply }))
+        })
+        .await
     }
     /// The gateway this account already uses, so a directory read does not build a second one.
     pub(super) async fn agent_gateway(
         &self,
     ) -> Result<Option<crate::gateway::GatewaySessionConfig>, SdkError> {
-        let (reply, response) = oneshot::channel();
-        self.send_private(PrivateCommand::Agent(Box::new(AgentPrivate::Gateway { reply })))?;
-        response.await.map_err(|_| stopped())?
+        if let Ok(readers) = self.reader_pool()
+            && let super::readers::CachedGateway::Ready(cached) = readers.cached_agent_gateway()
+        {
+            return Ok(*cached);
+        }
+        self.send_private_admitted("agent.gateway", |reply| {
+            PrivateCommand::Agent(Box::new(AgentPrivate::Gateway { reply }))
+        })
+        .await
     }
     /// The stored home node of this human account (`account/node-id`), read by its runtime.
     pub(super) async fn agent_home_node(&self) -> Result<Option<String>, SdkError> {
-        let (reply, response) = oneshot::channel();
-        self.send_private(PrivateCommand::Agent(Box::new(AgentPrivate::HomeNode { reply })))?;
-        response.await.map_err(|_| stopped())?
+        self.send_private_admitted("agent.home_node", |reply| {
+            PrivateCommand::Agent(Box::new(AgentPrivate::HomeNode { reply }))
+        })
+        .await
     }
     /// The open pairing-admission reader of this account, read by its runtime.
     pub(super) async fn pairing_admission(
         &self,
     ) -> Result<Option<std::sync::Arc<ramflux_storage::PairingAdmissionReader>>, SdkError> {
-        let (reply, response) = oneshot::channel();
-        self.send_private(PrivateCommand::Agent(Box::new(AgentPrivate::Admission { reply })))?;
-        response.await.map_err(|_| stopped())?
+        self.send_private_admitted("agent.pairing_admission", |reply| {
+            PrivateCommand::Agent(Box::new(AgentPrivate::Admission { reply }))
+        })
+        .await
     }
     /// Settle a leftover authority-refresh marker on this account's runtime, before a proof.
     pub(super) async fn settle_primary_admission(&self) -> Result<(), SdkError> {
-        let (reply, response) = oneshot::channel();
-        self.send_private(PrivateCommand::Agent(Box::new(AgentPrivate::SettleAdmission {
-            reply,
-        })))?;
-        response.await.map_err(|_| stopped())?
+        self.send_private_admitted("agent.settle_admission", |reply| {
+            PrivateCommand::Agent(Box::new(AgentPrivate::SettleAdmission { reply }))
+        })
+        .await
     }
     pub(super) async fn capture_backup(
         &self,
@@ -534,6 +583,79 @@ impl AccountActor {
         self.send_private(PrivateCommand::CardSweep)
     }
 
+    async fn send_private_admitted<T>(
+        &self,
+        method: &'static str,
+        make: impl FnOnce(oneshot::Sender<Result<T, SdkError>>) -> PrivateCommand,
+    ) -> Result<T, SdkError> {
+        let (reply, response) = oneshot::channel();
+        let (outbound, _events) = mpsc::channel(1);
+        let admission = Arc::new(super::command_admission::CommandAdmission::new(
+            tokio::time::Instant::now(),
+            &self.timeouts,
+        ));
+        let private = make(reply);
+        let lifecycle = is_lifecycle_private(&private);
+        self.enqueue(
+            AccountCommand {
+                admission: Some(Arc::clone(&admission)),
+                private: Some(private),
+                request: LocalBusFrame::request(
+                    method,
+                    None,
+                    "account",
+                    method,
+                    serde_json::json!({}),
+                ),
+                connection_id: 0,
+                topics: BTreeSet::new(),
+                attended: false,
+                nodes: None,
+                outbound: outbound.into(),
+                reply: None,
+            },
+            lifecycle,
+        )?;
+        admission.private_response(response, stopped).await
+    }
+
+    fn enqueue_media_page_hint(&self, body: serde_json::Value) {
+        const MAX_PENDING_HINT_GROUPS: usize = 64;
+        let Some(group_id) = body
+            .get("group_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let should_send = {
+            let Ok(mut pending) = self.pending_media_hints.lock() else {
+                return;
+            };
+            if pending.contains_key(&group_id) {
+                pending.insert(group_id.clone(), body);
+                false
+            } else if pending.len() >= MAX_PENDING_HINT_GROUPS {
+                false
+            } else {
+                pending.insert(group_id.clone(), body);
+                true
+            }
+        };
+        if should_send
+            && self
+                .send_private(PrivateCommand::GroupMediaPageHint {
+                    group_id: group_id.clone(),
+                    pending: Arc::clone(&self.pending_media_hints),
+                })
+                .is_err()
+            && let Ok(mut pending) = self.pending_media_hints.lock()
+        {
+            pending.remove(&group_id);
+        }
+    }
+
     pub(super) fn send_private(&self, backup: PrivateCommand) -> Result<(), SdkError> {
         let (outbound, _events) = mpsc::channel(1);
         let lifecycle = is_lifecycle_private(&backup);
@@ -580,8 +702,21 @@ impl AccountActor {
             .is_ok_and(|readers| readers.as_ref().is_some_and(AccountReaders::networking_not_live))
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    pub(in crate::bus) fn is_open(&self) -> bool {
         self.readers.lock().is_ok_and(|readers| readers.is_some())
+    }
+
+    pub(super) fn readers_clone(&self) -> Option<AccountReaders> {
+        self.readers.lock().ok().and_then(|readers| readers.clone())
+    }
+
+    pub(in crate::bus) fn networking_snapshot(
+        &self,
+    ) -> Option<super::connection_manager::NetworkingSnapshot> {
+        self.readers
+            .lock()
+            .ok()
+            .and_then(|readers| readers.as_ref().and_then(AccountReaders::networking_snapshot))
     }
 
     #[cfg(test)]
@@ -615,12 +750,15 @@ impl AccountActor {
             None
         };
         if let Some(readers) = readers {
-            return Ok(ActorResponse {
-                body: readers.request(command.request).await?,
-                events: Vec::new(),
-                nodes: None,
-                owner_copy: None,
-            });
+            let history_hint_body =
+                (command.request.method == "group.history").then(|| command.request.body.clone());
+            let body = readers.request(command.request).await?;
+            if let Some(req_body) = history_hint_body
+                && group_history_needs_media_hint(&body)
+            {
+                self.enqueue_media_page_hint(req_body);
+            }
+            return Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None });
         }
         let (sender, receiver) = oneshot::channel();
         let method = super::method_table::classify(&command.request.method);
@@ -674,6 +812,18 @@ impl AccountActor {
             .command_waiting
             .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| queued.checked_sub(1));
     }
+}
+
+fn group_history_needs_media_hint(body: &serde_json::Value) -> bool {
+    body.get("posts").and_then(serde_json::Value::as_array).is_some_and(|posts| {
+        posts.iter().any(|post| {
+            post.get("kind").and_then(serde_json::Value::as_str) == Some("attachment")
+                && post
+                    .get("attachments")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(Vec::is_empty)
+        })
+    })
 }
 
 fn stopped() -> SdkError {

@@ -76,7 +76,7 @@ fn operands(
     body.storage_generation = U64(encoded.storage_generation);
     body.source_erasure_generation = U64(encoded.source_erasure_generation);
     manifest.source_signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&body.signing_bytes()?, [7; 32]);
+        crate::account_db::full_transfer::stage_tests::hybrid_sign(&body.signing_bytes()?, 7)?;
     record.base_manifest_hash = ramflux_protocol::encode_base64url(manifest_hash(&manifest)?);
     Ok((record, manifest))
 }
@@ -133,10 +133,10 @@ fn pairing_full_source_binding_refuses_a_signed_root_not_matching_actual_prepara
     let now = native.envelope().body.issued_at;
     let (mut record, mut manifest) = operands(&native, &snapshot, &encoded)?;
     manifest.manifest.chunks_root = ramflux_protocol::encode_base64url([99; 32]);
-    manifest.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+    manifest.source_signature = crate::account_db::full_transfer::stage_tests::hybrid_sign(
         &manifest.manifest.signing_bytes()?,
-        [7; 32],
-    );
+        7,
+    )?;
     record.base_manifest_hash = ramflux_protocol::encode_base64url(manifest_hash(&manifest)?);
     assert!(matches!(
         db.open_full_source_preparation(&ready)?.bind_record_for_test(

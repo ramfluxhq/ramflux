@@ -590,6 +590,21 @@ int32_t ramflux_v2_media_render(uint64_t client,
                                 size_t samples);
 
 /*
+ Notify the client that the host operating system's default network changed.
+
+ Non-blocking and safe to call from any OS network callback thread (`NWPathMonitor`,
+ `ConnectivityManager.NetworkCallback`, Desktop reachability).
+ `kind`: `RAMFLUX_V2_NETWORK_AVAILABLE` (0), `RAMFLUX_V2_NETWORK_CHANGED` (1),
+ or `RAMFLUX_V2_NETWORK_LOST` (2).
+ `label_ptr` / `label_len`: optional opaque interface/network label bytes (`0..=256`);
+ hashed in memory and never logged or written to disk. Pass `NULL` and `0` when unknown.
+ */
+int32_t ramflux_v2_network_changed(uint64_t handle,
+                                   uint32_t kind,
+                                   const uint8_t *label_ptr,
+                                   size_t label_len);
+
+/*
  Read one committed account snapshot. Does not start a supervisor or take a writer lease.
 
  Config is `{data_root, account_id}`. The host supplies the shared OS custody provider.

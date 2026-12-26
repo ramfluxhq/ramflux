@@ -147,6 +147,8 @@ message MediaRef {
   optional uint32 height = 10;
   optional uint64 duration_ms = 11;
   optional bool animated = 12;
+  optional bool voice_note = 13;
+  optional bytes waveform = 14;
 }
 message Message {
   string text = 1;
@@ -286,11 +288,19 @@ message OwnGroupControl {
     // Private per-group KeyPackage exchange between current devices of one account.
     OwnGroupDeviceExchange device_exchange = 4;
     OwnGroupReadThrough read_through = 5;
+    OwnVoiceNotePlayed voice_played = 6;
   }
 }
 message OwnGroupReadThrough {
   bytes group_id = 1;
   uint64 log_seq = 2;
+}
+message OwnVoiceNotePlayed {
+  string conversation_id = 1;
+  string message_id = 2;
+  bytes group_id = 3;
+  bytes post_id = 4;
+  int64 played_at = 5;
 }
 enum OwnGroupDevicePhase {
   OWN_GROUP_DEVICE_PHASE_UNSPECIFIED = 0;
@@ -398,6 +408,8 @@ message AgentConfigData {
   reserved "memory";
   optional bool enabled = 7;
   optional AgentLimits limits = 8;
+  optional bool voice_enabled = 9;
+  optional string voice_preset = 10;
 }
 message AgentHostRef {
   QualifiedDevice device = 1;
@@ -472,6 +484,7 @@ message AgentRecord {
   // Rf agent id of the parent. Absent is top-level. `children` is filled on read, never stored.
   optional string parent = 13;
   repeated string children = 14;
+  optional bool voice_call_capable = 15;
 }
 
 // The owner metadata broadcast (contract 4): RF-owned persona, access and identity, ordered by the
@@ -487,6 +500,8 @@ message AgentMetadata {
   string role = 8;
   // Rf agent id of the parent. Absent is top-level. Children are derived on each device.
   optional string parent = 9;
+  optional bool voice_enabled = 10;
+  optional string voice_preset = 11;
 }
 
 // Bus bodies of the remaining agent methods (contract 2; AGENT-IDENTITY-01 E1). ProtoJSON, closed.

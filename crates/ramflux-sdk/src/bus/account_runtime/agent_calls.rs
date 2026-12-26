@@ -380,6 +380,7 @@ fn node_only_retired(
         base: None,
         parent: None,
         children: Vec::new(),
+        voice_call_capable: Some(false),
     };
     Ok(g::AgentConfigResult { value: Some(g::agent_config_result::Value::Record(record)) })
 }

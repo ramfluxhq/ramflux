@@ -267,14 +267,18 @@ impl RouterRedbStore {
         }
         {
             let mut accounts = tx.open_table(ACCOUNTS).map_err(error)?;
-            let previous = accounts
+            let previous = match accounts
                 .get(anchor)
                 .map_err(error)?
-                .map(|value| {
-                    ramflux_protocol::parse_i_json::<CustodyAccountState>(value.value())
-                        .map_err(error)
-                })
-                .transpose()?;
+                .map(|value| super::account_delete::decode_stored_custody_account(value.value()))
+                .transpose()?
+            {
+                Some(super::account_delete::StoredCustodyAccount::Deleted(_)) => {
+                    return Err(NodeCoreError::AccountDeleted);
+                }
+                Some(super::account_delete::StoredCustodyAccount::Active(state)) => Some(*state),
+                None => None,
+            };
             if previous.as_ref() == Some(state) {
                 return Ok(());
             }
@@ -315,9 +319,19 @@ impl RouterRedbStore {
                 }
             }
             if let Some(previous) = accounts.get(anchor).map_err(error)? {
-                let previous: CustodyAccountState =
-                    serde_json::from_slice(previous.value()).map_err(error)?;
-                super::custody_history::retain(tx, &previous.publication, &state.publication, now)?;
+                match super::account_delete::decode_stored_custody_account(previous.value())? {
+                    super::account_delete::StoredCustodyAccount::Deleted(_) => {
+                        return Err(NodeCoreError::AccountDeleted);
+                    }
+                    super::account_delete::StoredCustodyAccount::Active(previous) => {
+                        super::custody_history::retain(
+                            tx,
+                            &previous.publication,
+                            &state.publication,
+                            now,
+                        )?;
+                    }
+                }
             }
             accounts.insert(anchor, bytes.as_slice()).map_err(error)?;
         }
@@ -333,17 +347,21 @@ impl RouterRedbStore {
         anchor: &str,
     ) -> Result<Option<CustodyAccountState>, NodeCoreError> {
         let tx = self.db.begin_read().map_err(error)?;
-        let table = tx.open_table(ACCOUNTS).map_err(error)?;
-        table
-            .get(anchor)
-            .map_err(error)?
-            .map(|value| {
-                if value.value().len() > 16 * 1024 * 1024 {
-                    return Err(capacity());
-                }
-                ramflux_protocol::parse_i_json(value.value()).map_err(error)
-            })
-            .transpose()
+        let table = match tx.open_table(ACCOUNTS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(error(e)),
+        };
+        let Some(value) = table.get(anchor).map_err(error)? else {
+            return Ok(None);
+        };
+        if value.value().len() > 16 * 1024 * 1024 {
+            return Err(capacity());
+        }
+        match super::account_delete::decode_stored_custody_account(value.value())? {
+            super::account_delete::StoredCustodyAccount::Active(state) => Ok(Some(*state)),
+            super::account_delete::StoredCustodyAccount::Deleted(_) => Ok(None),
+        }
     }
     pub(crate) fn load_custody_accounts(
         &self,
@@ -357,9 +375,14 @@ impl RouterRedbStore {
         };
         for entry in accounts.iter().map_err(error)? {
             let (anchor, bytes) = entry.map_err(error)?;
-            let state: CustodyAccountState =
-                serde_json::from_slice(bytes.value()).map_err(error)?;
-            registry.apply_custody_account(anchor.value().into(), state)?;
+            match super::account_delete::decode_stored_custody_account(bytes.value())? {
+                super::account_delete::StoredCustodyAccount::Active(state) => {
+                    registry.apply_custody_account(anchor.value().into(), *state)?;
+                }
+                super::account_delete::StoredCustodyAccount::Deleted(tombstone) => {
+                    registry.apply_deleted_account_tombstone(anchor.value().into(), *tombstone)?;
+                }
+            }
         }
         Ok(())
     }
@@ -381,11 +404,12 @@ mod tests {
                 ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)
             ));
         {
-            let store = RouterRedbStore::open_without_wal(&path)?;
+            let mut store = RouterRedbStore::open_without_wal(&path)?;
+            store.custody_new_principals_per_prefix_per_day = Some(8);
             for (key, daily, burst, total, expected) in [
                 ("192.0.2.0/24", 8, 0, 8, Some(CapacityScope::PrefixDaily)),
-                ("global", 256, 0, 256, Some(CapacityScope::GlobalDaily)),
-                ("global", 0, 16, 16, None),
+                ("global", 65_536, 0, 65_536, Some(CapacityScope::GlobalDaily)),
+                ("global", 0, 4_096, 4_096, None),
                 ("global", 0, 0, MAX_ACCOUNTS, None),
             ] {
                 let encoded =
@@ -444,9 +468,9 @@ mod tests {
             let mut store = RouterRedbStore::open_without_wal(&path)?;
             for source in ["192.0.2.9", "2001:db8:1:2::9"] {
                 let keys = store.custody_budget_keys(source.parse()?);
-                assert_eq!(keys[1].1, 8);
+                assert_eq!(keys[1].1, 65_536);
                 if keys.len() == 3 {
-                    assert_eq!(keys[2].1, 8);
+                    assert_eq!(keys[2].1, 65_536);
                 }
             }
             store.custody_new_principals_per_day = 1024;
@@ -483,7 +507,8 @@ mod tests {
             tx.commit()?;
         }
         {
-            let store = RouterRedbStore::open_without_wal(&path)?;
+            let mut store = RouterRedbStore::open_without_wal(&path)?;
+            store.custody_new_principals_per_prefix_per_day = Some(8);
             let rows = store.custody_publication_budgets()?;
             assert_eq!(rows.len(), 5);
             let daily = rows
@@ -548,5 +573,46 @@ mod tests {
                 "accepted {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn unset_minute_budget_clamps_default_to_explicit_daily_budget_and_rejects_excess_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "RAMFLUX_MINUTE_CONFIG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let path = ramflux_test_support::TestPath::new()
+                .expect("test: allocate fixture directory")
+                .child(format!("rf-minute-clamp-{}.redb", std::process::id()));
+            let store = crate::RouterRedbStore::open_without_wal(&path)?;
+            drop(store);
+            std::fs::remove_file(path)?;
+            return Ok(());
+        }
+        assert_eq!(super::super::custody_minute_budget_value(None, 65_536)?, 4_096);
+        assert_eq!(super::super::custody_minute_budget_value(None, 1_024)?, 1_024);
+        assert_eq!(super::super::custody_minute_budget_value(None, 256)?, 256);
+        assert_eq!(super::super::custody_minute_budget_value(None, 32)?, 32);
+        assert_eq!(super::super::custody_minute_budget_value(Some("512"), 1_024)?, 512);
+        assert!(
+            super::super::custody_minute_budget_value(Some("1025"), 1_024).is_err(),
+            "explicit minute budget above daily budget must still fail closed"
+        );
+
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "router_store::custody_accounts::tests::unset_minute_budget_clamps_default_to_explicit_daily_budget_and_rejects_excess_override",
+            ])
+            .env(CHILD, "1")
+            .env(super::super::CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV, "1024")
+            .env_remove(super::super::CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "RouterRedbStore failed startup with PER_DAY=1024 and unset PER_MINUTE: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
     }
 }

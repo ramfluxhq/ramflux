@@ -188,3 +188,86 @@ async fn group_and_call_control_bypass_saturated_task_limiter() -> Case {
         )
         .await
 }
+
+#[tokio::test]
+async fn task_courier_priority_submit_enforces_forward_limiter_and_timeout_error() -> Case {
+    let limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    super::federation::TEST_LIMITER
+        .scope(
+            limiter.clone(),
+            watchdog(async move {
+                let permits = limiter.acquire_many(4).await?;
+                let (handle, mut io) = fixture().await?;
+                let context = handle.test_context();
+                let route = crate::LocalBusFederationRoute {
+                    source_node_id: "a".into(),
+                    target_node_id: "b".into(),
+                    required_capability: "task".into(),
+                };
+                let envelope = entry("task-courier-priority", 1)?.envelope;
+
+                // 1. Saturated federated task-forward limiter MUST still block task courier submits.
+                assert!(matches!(
+                    crate::bus::couriers::federation::submit_task_classified_until(
+                        &context,
+                        envelope.clone(),
+                        Some(route.clone()),
+                        context.call_deadline(),
+                    )
+                    .await,
+                    Err(crate::SdkError::TaskForwardWorkerCapacity)
+                ));
+
+                // 2. Expired deadline MUST return TaskDeliveryTimeout (never ShutdownDraining) without sending.
+                let expired = tokio::time::Instant::now();
+                assert!(matches!(
+                    crate::bus::couriers::federation::submit_task_classified_until(
+                        &context,
+                        envelope.clone(),
+                        Some(route.clone()),
+                        expired,
+                    )
+                    .await,
+                    Err(crate::SdkError::TaskDeliveryTimeout)
+                ));
+                assert!(matches!(
+                    crate::bus::couriers::federation::submit_task_classified_until(
+                        &context,
+                        envelope.clone(),
+                        None,
+                        expired,
+                    )
+                    .await,
+                    Err(crate::SdkError::TaskDeliveryTimeout)
+                ));
+                assert!(io.output.try_recv().is_err(), "expired task submit must not transmit");
+
+                // 3. With a free permit, submit_task_classified_until runs in CallClass::Priority and succeeds.
+                drop(permits);
+                let server = tokio::spawn(async move {
+                    let Some(GatewayClientFrame::Submit { submit }) = io.output.recv().await else {
+                        return Err("test: expected gateway Submit");
+                    };
+                    assert_eq!(submit.target_node.as_deref(), Some("b"));
+                    let mut accepted =
+                        entry("task-courier-priority", 1).map_err(|_| "test: entry")?;
+                    accepted.envelope = submit.envelope;
+                    send(&io, &GatewayServerFrame::Deliver { entry: accepted })
+                        .map_err(|_| "test: reply")?;
+                    Ok::<_, &'static str>(())
+                });
+                let submitted = crate::bus::couriers::federation::submit_task_classified_until(
+                    &context,
+                    envelope,
+                    Some(route),
+                    context.call_deadline(),
+                )
+                .await?;
+                assert!(submitted.is_ok(), "expected accepted federated task submit");
+                server.await??;
+                handle.stop().await;
+                Ok(())
+            }),
+        )
+        .await
+}

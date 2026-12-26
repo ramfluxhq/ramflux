@@ -47,7 +47,7 @@ fn manifest() -> SourceManifest {
             chunks_root: hash,
             attachment_policy: "remote_ciphertext".into(),
         },
-        source_signature: encode_base64url([2; 64]),
+        source_signature: encode_base64url([2; crate::custody::HYBRID_SIGNATURE_BYTES]),
     }
 }
 

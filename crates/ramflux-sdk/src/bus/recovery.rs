@@ -66,6 +66,9 @@ async fn apply(
     if request.kind != crate::LocalBusFrameKind::Request {
         return Err(SdkError::CustodySetupInvalid);
     }
+    if !crate::custody::mobile_primary_allowed(&supervisor.config) {
+        return Err(crate::custody::mobile_client_required());
+    }
     // Same named refusal as account creation, so a carrier that adds an operation id sees why.
     if request.operation_id.is_some() {
         return Err(SdkError::CustodyConfirmRejected(crate::CustodyConfirmReason::OperationId));

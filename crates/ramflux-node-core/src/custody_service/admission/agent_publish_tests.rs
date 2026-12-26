@@ -31,11 +31,21 @@ const AGENT_SEED: u8 = 40;
 const REQUEST_ID: &str = "agent-request-1";
 
 fn human_branch() -> ramflux_crypto::DeviceBranch {
-    ramflux_crypto::create_device_branch(HUMAN_PRINCIPAL, "primary", 1, [HUMAN_SEED + 2; 32])
+    ramflux_crypto::create_custody_device_branch(
+        HUMAN_PRINCIPAL,
+        "primary",
+        1,
+        [HUMAN_SEED + 2; 32],
+    )
 }
 
 fn agent_branch() -> ramflux_crypto::DeviceBranch {
-    ramflux_crypto::create_device_branch(AGENT_PRINCIPAL, "primary", 1, [AGENT_SEED + 2; 32])
+    ramflux_crypto::create_custody_device_branch(
+        AGENT_PRINCIPAL,
+        "primary",
+        1,
+        [AGENT_SEED + 2; 32],
+    )
 }
 
 fn agent_record(human_primary: DeviceRef) -> Result<Envelope<DeviceSet>> {
@@ -66,7 +76,7 @@ const DESKTOP_DEVICE: &str = "secondary-desktop";
 fn enroll_desktop(human: &mut Driver) -> Result {
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([HUMAN_SEED + 1; 32]));
     let current = verify_record(&human.publication.record, NOW, None, None)?;
-    let desktop_branch = ramflux_crypto::create_device_branch(
+    let desktop_branch = ramflux_crypto::create_custody_device_branch(
         HUMAN_PRINCIPAL,
         DESKTOP_DEVICE,
         1,
@@ -80,8 +90,7 @@ fn enroll_desktop(human: &mut Driver) -> Result {
         .body
         .clone();
     certificate.device_id = DESKTOP_DEVICE.into();
-    certificate.branch_signing_public_key =
-        encode_base64url(desktop_branch.signing_key.verifying_key().as_bytes());
+    certificate.branch_signing_public_key = desktop_branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key = encode_base64url(&agreement.public);
     certificate.cert_id = encode_base64url([HUMAN_SEED + 8; 32]);
     let message_layer =
@@ -156,6 +165,7 @@ fn fixture(name: &str) -> Result<Fixture> {
         model: "model".into(),
         persona_version: 1,
         persona_hash: encode_base64url([7; 32]),
+        voice_call_capable: None,
     };
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([AGENT_SEED + 1; 32]));
     let profile = primary.sign_agent_profile(body, &agent_verified, &human_verified, NOW)?;
@@ -323,7 +333,8 @@ fn plan_refusal_cases(
     record: &Envelope<DeviceSet>,
 ) -> Result<Vec<(&'static str, CustodyProofAction, CustodyRefusal)>> {
     let other_anchor = encode_base64url([0x77; 32]);
-    let other_key = encode_base64url([0x99; 32]);
+    let other_key = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[0x99; 32])
+        .public_key_base64url();
     let other_head = encode_base64url([0x55; 32]);
     let mut wrong_anchor = fx.plan.clone();
     wrong_anchor.agent_anchor = other_anchor.clone();
@@ -560,4 +571,354 @@ fn agent_publish_capability_name_is_the_advertised_one() {
         ramflux_protocol::AGENT_CUSTODY_AUTHORIZATION_CAPABILITY,
         "agent_custody_authorization_v1"
     );
+}
+
+fn test_delivery_envelope(
+    id: &str,
+    sender_principal: &str,
+    sender_anchor: &str,
+    sender_device: &str,
+    target_delivery_id: &str,
+) -> ramflux_protocol::Envelope {
+    const PAYLOAD: &str = "UkYxQwEAAAAQBwcHBwcHBwcHBwcHBwcHBwAAAAA";
+    ramflux_protocol::Envelope {
+        schema: ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.into(),
+        version: 2,
+        domain: ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.into(),
+        ext: ramflux_protocol::Ext {
+            ext: std::collections::BTreeMap::from([(
+                "source_root_commitment".into(),
+                serde_json::json!(sender_anchor),
+            )]),
+        },
+        signed: ramflux_protocol::SignedFields {
+            signing_key_id: "branch".into(),
+            signature_alg: ramflux_protocol::SignatureAlg::Ed25519,
+            signature: "sig".into(),
+        },
+        envelope_id: id.into(),
+        source_principal_id: sender_principal.into(),
+        source_device_id: sender_device.into(),
+        target_delivery_id: target_delivery_id.into(),
+        routing_set_id: None,
+        delivery_class: ramflux_protocol::DeliveryClass::Message,
+        priority: ramflux_protocol::Priority::Normal,
+        ttl: 3600,
+        created_at: i64::try_from(NOW).expect("test: valid timestamp"),
+        encrypted_payload: PAYLOAD.into(),
+        payload_hash: ramflux_crypto::blake3_256_base64url(
+            ramflux_protocol::domain::ENVELOPE,
+            PAYLOAD.as_bytes(),
+        ),
+        delivery_mode: Some("durable".into()),
+        collapse_tag: None,
+        report_commitment: None,
+    }
+}
+
+fn enroll_stranger_with_desktop(fx: &Fixture) -> Result<Driver> {
+    let mut stranger = Driver::new("foreign-human", 90)?;
+    assert!(matches!(
+        stranger.run(&fx.service, &fx.router, &fx.store, stranger.publish())?,
+        CustodyServerFrame::Published { .. }
+    ));
+    let primary_key = SelfSigningKey::from_vault_seed(&Zeroizing::new([91; 32]));
+    let verified_stranger = verify_record(&stranger.publication.record, NOW, None, None)?;
+    let desk_branch =
+        ramflux_crypto::create_custody_device_branch("foreign-human", DESKTOP_DEVICE, 1, [96; 32]);
+    let desk_agree = ramflux_crypto::X25519KeyPair::from_seed([97; 32]);
+    let mut cert = stranger.publication.record.body.devices[0]
+        .branch_certificate
+        .as_ref()
+        .ok_or("stranger cert")?
+        .body
+        .clone();
+    cert.device_id = DESKTOP_DEVICE.into();
+    cert.branch_signing_public_key = desk_branch.hybrid_public_key()?;
+    cert.agreement_identity_public_key = encode_base64url(&desk_agree.public);
+    cert.cert_id = encode_base64url([98; 32]);
+    let layer = ramflux_crypto::custody::sign_enrollment_layer(&desk_branch, &cert)?;
+    stranger.publication.record = primary_key.enroll_device(
+        &verified_stranger,
+        primary_key.certify_branch(cert)?,
+        layer,
+        NOW,
+    )?;
+    assert!(matches!(
+        stranger.run(&fx.service, &fx.router, &fx.store, stranger.publish())?,
+        CustodyServerFrame::Published { .. }
+    ));
+    Ok(stranger)
+}
+
+fn foreign_agent_genesis(
+    stranger: &Driver,
+) -> Result<(SelfSigningKey, Envelope<DeviceSet>, Driver)> {
+    let f_master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[110; 32])?)?;
+    let f_self = SelfSigningKey::from_vault_seed(&Zeroizing::new([111; 32]));
+    let f_branch =
+        ramflux_crypto::create_custody_device_branch("foreign-agent", "primary", 1, [112; 32]);
+    let f_agree = ramflux_crypto::X25519KeyPair::from_seed([113; 32]);
+    let f_record = create_genesis(
+        &f_master,
+        &f_self,
+        &f_branch,
+        &f_agree,
+        GenesisInput {
+            principal_kind: PrincipalKind::HeadlessAi,
+            display_name: "ForeignBot".into(),
+            issued_at: NOW,
+            master_cert_id: encode_base64url([114; 32]),
+            branch_cert_id: encode_base64url([115; 32]),
+            external_human_primary: Some(stranger.reference.clone()),
+        },
+    )?;
+    let f_ref = DeviceRef {
+        account_anchor: f_record.body.account_anchor.clone(),
+        device_id: "primary".into(),
+        device_epoch: 1,
+    };
+    let f_agent = Driver::from_parts(
+        CustodyPublication { record: f_record.clone(), compacted_ids: None },
+        f_branch,
+        f_ref,
+        110,
+    )?;
+    Ok((f_self, f_record, f_agent))
+}
+
+fn enroll_foreign_agent(fx: &Fixture) -> Result<(Driver, Driver)> {
+    let stranger = enroll_stranger_with_desktop(fx)?;
+    let (f_self, f_record, f_agent) = foreign_agent_genesis(&stranger)?;
+    let f_anchor = f_record.body.account_anchor.clone();
+    let f_ref = f_agent.reference.clone();
+    let v_human = verify_record(&stranger.publication.record, NOW, None, None)?;
+    let v_agent = verify_record(&f_record, NOW, None, Some(&v_human))?;
+    let branch_body =
+        &f_record.body.devices[0].branch_certificate.as_ref().ok_or("f_agent branch")?.body;
+    let profile = f_self.sign_agent_profile(
+        AgentProfileV1 {
+            schema: domain::AGENT_PROFILE.into(),
+            version: 1,
+            agent_anchor: f_anchor.clone(),
+            agent_custody_hash: object_hash(&f_record)?,
+            custodian_anchor: stranger.reference.account_anchor.clone(),
+            custodian_primary: stranger.reference.clone(),
+            kind: "headless_ai".into(),
+            profile_epoch: 1,
+            responsibility: "Research".into(),
+            provider: "local".into(),
+            model: "model".into(),
+            persona_version: 1,
+            persona_hash: encode_base64url([7; 32]),
+            voice_call_capable: None,
+        },
+        &v_agent,
+        &v_human,
+        NOW,
+    )?;
+    let plan = RegisterPlan {
+        request_id: "foreign-agent-req-1".into(),
+        owner_anchor: stranger.reference.account_anchor.clone(),
+        human_head_hash: object_hash(&stranger.publication.record)?,
+        human_primary: stranger.reference.clone(),
+        desktop: DeviceRef {
+            account_anchor: stranger.reference.account_anchor.clone(),
+            device_id: DESKTOP_DEVICE.into(),
+            device_epoch: 1,
+        },
+        agent_anchor: f_anchor,
+        principal_id: "foreign-agent".into(),
+        agent_device: f_ref,
+        master_public_key: f_record.body.master_certificate.body.master_public_key.clone(),
+        self_signing_public_key: f_record
+            .body
+            .master_certificate
+            .body
+            .self_signing_public_key
+            .clone(),
+        branch_signing_public_key: branch_body.branch_signing_public_key.clone(),
+        agreement_public_key: branch_body.agreement_identity_public_key.clone(),
+        display_name: "ForeignBot".into(),
+        certificate_issued_at: f_record.body.master_certificate.body.issued_at,
+        branch_not_before: branch_body.not_before,
+        branch_expires_at: branch_body.expires_at,
+        master_cert_id: f_record.body.master_certificate.body.cert_id.clone(),
+        branch_cert_id: branch_body.cert_id.clone(),
+        ..fx.plan.clone()
+    };
+    let decision = ramflux_crypto::custody::sign_register_decision_request(
+        &ramflux_crypto::create_custody_device_branch("foreign-human", "primary", 1, [92; 32]),
+        &AgentDecisionRequest {
+            plan_bytes: encode_register_plan(&plan)?,
+            plan_hash: register_plan_hash(&plan)?,
+            decision: RegisterOutcome::Approve,
+            signer: plan.human_primary.clone(),
+            issued_at: NOW,
+            expires_at: NOW + 300,
+        },
+    )?;
+    let published = f_agent.run(
+        &fx.service,
+        &fx.router,
+        &fx.store,
+        publish_action(&f_record, &profile, &plan, decision),
+    )?;
+    assert!(matches!(published, CustodyServerFrame::AgentPublished { .. }), "{published:?}");
+    Ok((stranger, f_agent))
+}
+
+fn verified_source(
+    router: &RouterCore,
+    anchor: &str,
+    device: &str,
+    custodian: Option<&str>,
+) -> Result<ramflux_crypto::RootQualifiedDeviceRef> {
+    let record = router.custody_record(anchor, NOW)?.ok_or("custody record")?;
+    let human = match custodian {
+        Some(owner) => {
+            let owner_pub = router.custody_record(owner, NOW)?.ok_or("owner custody record")?;
+            Some(verify_record(&owner_pub.record, NOW, owner_pub.compacted_ids.as_deref(), None)?)
+        }
+        None => None,
+    };
+    let verified =
+        verify_record(&record.record, NOW, record.compacted_ids.as_deref(), human.as_ref())?;
+    Ok(ramflux_crypto::RootQualifiedDeviceRef::from_custody_record(&verified, device)?)
+}
+
+#[test]
+fn hosted_agent_and_custodian_have_symmetric_open_account_admission_with_negative_controls()
+-> Result {
+    let fx = fixture("symmetric-open-admit")?;
+    fx.router.set_open_account_enforcement(true);
+    let record = fx.agent.publication.record.clone();
+    let decision = decide(&fx.plan, RegisterOutcome::Approve, NOW, NOW + 300)?;
+    assert!(matches!(
+        fx.agent.run(
+            &fx.service,
+            &fx.router,
+            &fx.store,
+            publish_action(&record, &fx.profile, &fx.plan, decision)
+        )?,
+        CustodyServerFrame::AgentPublished { .. }
+    ));
+    let human_anchor = fx.plan.owner_anchor.clone();
+    let agent_anchor = fx.agent.reference.account_anchor.clone();
+    let policy = fx.store.open_account_policy(&human_anchor)?.ok_or("human policy")?;
+    assert!(policy.accepted.is_empty(), "human policy must not pre-list the agent");
+
+    let human_src = verified_source(&fx.router, &human_anchor, "primary", None)?;
+    let agent_src = verified_source(&fx.router, &agent_anchor, "primary", Some(&human_anchor))?;
+    let human_target = ramflux_protocol::qualified_device_id(&human_anchor, "primary")?;
+    let desk_target = ramflux_protocol::qualified_device_id(&human_anchor, DESKTOP_DEVICE)?;
+    let agent_target = ramflux_protocol::qualified_device_id(&agent_anchor, "primary")?;
+
+    // Positive 1 & 2: Hosted Agent <-> Human Custodian admitted both ways without send_cost.
+    for target in [&human_target, &desk_target] {
+        let rev =
+            test_delivery_envelope("rev-1", AGENT_PRINCIPAL, &agent_anchor, "primary", target);
+        assert_eq!(
+            fx.router.open_account_refusal(&fx.store, &agent_src, &rev, None, NOW)?,
+            None,
+            "verified live hosted agent must reach its human custodian without send_cost"
+        );
+    }
+    let fwd =
+        test_delivery_envelope("fwd-1", HUMAN_PRINCIPAL, &human_anchor, "primary", &agent_target);
+    assert_eq!(fx.router.open_account_refusal(&fx.store, &human_src, &fwd, None, NOW)?, None);
+
+    // Negative 1, 2 & 3: Stranger human, foreign user's hosted agent, and spoofed principal fail.
+    let (stranger, foreign_agent) = enroll_foreign_agent(&fx)?;
+    let stranger_src =
+        verified_source(&fx.router, &stranger.reference.account_anchor, "primary", None)?;
+    let stranger_env = test_delivery_envelope(
+        "str-1",
+        "foreign-human",
+        &stranger.reference.account_anchor,
+        "primary",
+        &human_target,
+    );
+    assert_eq!(
+        fx.router.open_account_refusal(&fx.store, &stranger_src, &stranger_env, None, NOW)?,
+        Some("send_cost_required")
+    );
+    let foreign_agent_src = verified_source(
+        &fx.router,
+        &foreign_agent.reference.account_anchor,
+        "primary",
+        Some(&stranger.reference.account_anchor),
+    )?;
+    let foreign_agent_env = test_delivery_envelope(
+        "fa-1",
+        "foreign-agent",
+        &foreign_agent.reference.account_anchor,
+        "primary",
+        &human_target,
+    );
+    assert_eq!(
+        fx.router.open_account_refusal(
+            &fx.store,
+            &foreign_agent_src,
+            &foreign_agent_env,
+            None,
+            NOW
+        )?,
+        Some("send_cost_required"),
+        "another user's hosted agent must never inherit custodian admission"
+    );
+    let spoofed = test_delivery_envelope(
+        "sp-1",
+        "spoofed-principal",
+        &agent_anchor,
+        "primary",
+        &human_target,
+    );
+    assert_eq!(
+        fx.router.open_account_refusal(&fx.store, &agent_src, &spoofed, None, NOW)?,
+        Some("send_cost_required")
+    );
+    assert_block_and_retire_revoke_exemption(&fx, policy, &human_src, &agent_src, &fwd)
+}
+
+fn assert_block_and_retire_revoke_exemption(
+    fx: &Fixture,
+    policy: crate::open_account::OpenAccountPolicy,
+    human_src: &ramflux_crypto::RootQualifiedDeviceRef,
+    agent_src: &ramflux_crypto::RootQualifiedDeviceRef,
+    fwd: &ramflux_protocol::Envelope,
+) -> Result {
+    let human_anchor = fx.plan.owner_anchor.as_str();
+    let agent_anchor = fx.agent.reference.account_anchor.as_str();
+    let human_target = ramflux_protocol::qualified_device_id(human_anchor, "primary")?;
+    let mut blocked = policy.clone();
+    blocked.revision = 1;
+    blocked.blocked.insert(agent_anchor.to_owned());
+    fx.store.put_open_account_policy(human_anchor, &blocked)?;
+    let rev =
+        test_delivery_envelope("rev-blk", AGENT_PRINCIPAL, agent_anchor, "primary", &human_target);
+    assert_eq!(
+        fx.router.open_account_refusal(&fx.store, agent_src, &rev, None, NOW)?,
+        Some("recipient_blocked")
+    );
+
+    let mut unblocked = policy;
+    unblocked.revision = 2;
+    fx.store.put_open_account_policy(human_anchor, &unblocked)?;
+    fx.router.admit_agent_retire(
+        &fx.store,
+        &fx.agent.publication,
+        &fx.agent.reference,
+        agent_anchor,
+        NOW,
+    )?;
+    assert_eq!(
+        fx.router.open_account_refusal(&fx.store, agent_src, &rev, None, NOW)?,
+        Some("send_cost_required")
+    );
+    assert_eq!(
+        fx.router.open_account_refusal(&fx.store, human_src, fwd, None, NOW)?,
+        Some("send_cost_required")
+    );
+    Ok(())
 }

@@ -21,10 +21,15 @@ use tokio::sync::watch;
 
 static AUDIO_RESERVED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) struct Reservation(String);
+pub(crate) struct Reservation {
+    call_id: String,
+    carrier: PcmCarrier,
+}
 impl Drop for Reservation {
     fn drop(&mut self) {
-        AUDIO_RESERVED.store(false, Ordering::Release);
+        if self.carrier == PcmCarrier::Bridge {
+            AUDIO_RESERVED.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -176,7 +181,9 @@ impl OwnedMedia {
             stats: MediaStats::default(),
             drained: false,
         };
-        pcm_bridge::publish(token, gate.generation)?;
+        if carrier == PcmCarrier::Bridge {
+            pcm_bridge::publish(token, gate.generation)?;
+        }
         Ok(Self {
             token,
             carrier,
@@ -219,8 +226,12 @@ impl OwnedMedia {
         Ok(())
     }
 
-    pub(crate) fn token(&self) -> u64 {
+    pub(crate) const fn token(&self) -> u64 {
         self.token
+    }
+
+    pub(crate) const fn uses_pcm_bridge(&self) -> bool {
+        matches!(self.carrier, PcmCarrier::Bridge)
     }
 
     pub(crate) fn journal_due(
@@ -242,7 +253,9 @@ impl OwnedMedia {
 
     pub(crate) fn host_state(&self) -> HostAudio {
         let mut host = self.running.lock().unwrap_or_else(PoisonError::into_inner).host;
-        if let Some(counters) = pcm_bridge::counters(self.token) {
+        if self.uses_pcm_bridge()
+            && let Some(counters) = pcm_bridge::counters(self.token)
+        {
             fill_counters(&mut host, counters);
         }
         host
@@ -285,7 +298,9 @@ impl OwnedMedia {
         }
         if running.replacement_audio.is_none() {
             running.replacement_audio = Some(running.gate.audio_active);
-            let _ = pcm_bridge::hold_transport(self.token, running.gate.generation);
+            if self.uses_pcm_bridge() {
+                let _ = pcm_bridge::hold_transport(self.token, running.gate.generation);
+            }
         }
         running.gate.audio_active = false;
         running.gate.reason = Some(GateReason::ResyncRequired);
@@ -308,7 +323,9 @@ impl OwnedMedia {
         let generation = running.gate.generation;
         let open = running.gate.reason.is_none();
         drop(running);
-        let _ = pcm_bridge::set_generation(self.token, generation, open);
+        if self.uses_pcm_bridge() {
+            let _ = pcm_bridge::set_generation(self.token, generation, open);
+        }
     }
 
     fn ensure_pump(&self, transport: VoiceTransport) -> Result<(), ramflux_webrtc::Error> {
@@ -330,13 +347,17 @@ impl OwnedMedia {
     }
 
     fn stop(&self, reason: GateReason) {
-        pcm_bridge::retire(self.token);
+        if self.uses_pcm_bridge() {
+            pcm_bridge::retire(self.token);
+        }
         if let Some(pump) = self.pump.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = pump.cancel.send(true);
             pump.task.abort();
         }
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(counters) = pcm_bridge::counters(self.token) {
+        if self.uses_pcm_bridge()
+            && let Some(counters) = pcm_bridge::counters(self.token)
+        {
             fill_counters(&mut running.host, counters);
         }
         if let Some(transport) = &running.transport {
@@ -350,12 +371,18 @@ impl OwnedMedia {
         running.gate.audio_active = false;
         running.gate.retired = true;
         running.last.gate = running.gate;
-        running.last.drained = pcm_bridge::drain(self.token, DRAIN_DEADLINE);
+        running.last.drained = if self.uses_pcm_bridge() {
+            pcm_bridge::drain(self.token, DRAIN_DEADLINE)
+        } else {
+            true
+        };
     }
 
     fn sync_pcm(&self, running: &Running) {
-        let open = running.gate.reason.is_none() && running.gate.audio_active;
-        let _ = pcm_bridge::set_generation(self.token, running.gate.generation, open);
+        if self.uses_pcm_bridge() {
+            let open = running.gate.reason.is_none() && running.gate.audio_active;
+            let _ = pcm_bridge::set_generation(self.token, running.gate.generation, open);
+        }
     }
 
     fn refresh_stats(running: &mut Running) {
@@ -468,18 +495,36 @@ impl RamfluxClient {
         Ok(())
     }
 
+    pub(crate) fn bind_process_pcm_carrier(&mut self, carrier: PcmCarrier) {
+        self.pcm_carrier = carrier;
+    }
+
     pub(crate) fn reserve_call_audio(&self, call_id: &str) -> Result<(), SdkError> {
+        self.reserve_call_audio_with_carrier(call_id, self.pcm_carrier)
+    }
+
+    pub(crate) fn reserve_call_audio_with_carrier(
+        &self,
+        call_id: &str,
+        carrier: PcmCarrier,
+    ) -> Result<(), SdkError> {
         if self.media_ownership != MediaOwnership::InProcess {
             return Ok(());
         }
         let mut slot = self.media_reservation.borrow_mut();
         if let Some(held) = slot.as_ref() {
-            return if held.0 == call_id { Ok(()) } else { Err(audio_busy()) };
+            return if held.call_id == call_id && held.carrier == carrier {
+                Ok(())
+            } else {
+                Err(audio_busy())
+            };
         }
-        AUDIO_RESERVED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| audio_busy())?;
-        *slot = Some(Reservation(call_id.to_owned()));
+        if carrier == PcmCarrier::Bridge {
+            AUDIO_RESERVED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| audio_busy())?;
+        }
+        *slot = Some(Reservation { call_id: call_id.to_owned(), carrier });
         Ok(())
     }
 
@@ -516,7 +561,7 @@ impl RamfluxClient {
         if self.media_ownership != MediaOwnership::InProcess {
             return Err(SdkError::LocalBusPermissionDenied);
         }
-        self.reserve_call_audio(call_id)?;
+        self.reserve_call_audio_with_carrier(call_id, carrier)?;
         let receipt = InProcessMediaReceipt {
             call_id: call_id.to_owned(),
             device_id: call.local.device_id.clone(),
@@ -546,7 +591,7 @@ impl RamfluxClient {
     pub(crate) fn voice_pcm_diagnostics(&self, call_id: &str) -> serde_json::Value {
         self.in_process_media
             .as_ref()
-            .filter(|owned| owned.receipt.call_id == call_id)
+            .filter(|owned| owned.receipt.call_id == call_id && owned.uses_pcm_bridge())
             .and_then(|owned| pcm_bridge::diagnostics(owned.token))
             .unwrap_or(serde_json::Value::Null)
     }
@@ -659,12 +704,52 @@ impl RamfluxClient {
         Ok(Some(value))
     }
 
+    pub(crate) fn has_in_process_media_work(&self) -> bool {
+        if self.voice.translations.has_work()
+            || self.media_reservation.borrow().is_some()
+            || self.voice_calls.values().any(|call| call.row.state != "ended")
+        {
+            return true;
+        }
+        let Some(owned) = self.in_process_media.as_deref() else {
+            return false;
+        };
+        let snapshot = owned.snapshot();
+        if !snapshot.gate.retired {
+            return true;
+        }
+        let seq = self.voice_calls.get(&owned.receipt.call_id).map_or(0, |call| call.row.seq);
+        let current = media_view(&snapshot, owned.token(), seq, owned.host_state());
+        owned.journal_due(&control_part(&current), &content_part(&current), STATS_INTERVAL)
+    }
+
     pub(crate) fn reconcile_in_process_media(&self) -> Result<(), SdkError> {
         if let Some(owned) = &self.in_process_media {
             self.reconcile_owned_media(owned);
         }
+        self.voice.translations.retain_active(|call_id| {
+            self.voice_calls
+                .get(call_id)
+                .is_some_and(|call| call.row.state == "active" && !call.media_held)
+        });
+        let subtitles = self.voice.translations.drain_subtitles();
+        if !subtitles.is_empty()
+            && let Ok(db) = self.account_db()
+        {
+            let now = crate::time::now_unix_timestamp();
+            for (seq, subtitle) in subtitles {
+                let call_id = subtitle["call_id"].as_str().unwrap_or("call");
+                let _ = db.append_journal(
+                    &format!("call.translation:{call_id}:{seq}"),
+                    "call.translation",
+                    &subtitle,
+                    now,
+                    None,
+                );
+            }
+        }
         let release = self.media_reservation.borrow().as_ref().is_some_and(|reservation| {
-            self.voice_calls.get(&reservation.0).is_none_or(|call| call.row.state == "ended")
+            self.voice_calls.get(&reservation.call_id).is_none_or(|call| call.row.state == "ended")
         });
         if release {
             self.media_reservation.borrow_mut().take();

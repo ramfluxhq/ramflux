@@ -26,20 +26,77 @@ const GENERIC_HOLD_SECS: i64 = 600;
 /// The longest local hold from the first receipt, whatever lifetime the envelope claims.
 const HOLD_MAX_SECS: i64 = 604_800;
 
-static NEXT: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy, Debug)]
+struct RestEntry {
+    until: i64,
+    consecutive: u8,
+}
 
-/// Starts the interval of the entry admitted under `key`.
+#[derive(Clone, Debug)]
+pub(super) enum PlannedRest {
+    Full(String),
+    Backoff { key: String, expires_at: i64 },
+}
+
+static NEXT: Mutex<BTreeMap<String, RestEntry>> = Mutex::new(BTreeMap::new());
+
+/// Starts the full interval of the entry admitted under `key`.
 pub(super) fn rest(key: &str, at: i64) {
     let Ok(mut next) = NEXT.lock() else { return };
-    next.retain(|_, until| *until > at);
+    next.retain(|k, state| k == key || state.until.saturating_add(INTERVAL) > at);
     if next.len() < TRACKED || next.contains_key(key) {
-        next.insert(key.to_owned(), at.saturating_add(INTERVAL));
+        next.insert(
+            key.to_owned(),
+            RestEntry { until: at.saturating_add(INTERVAL), consecutive: 6 },
+        );
+    }
+}
+
+/// Advances bounded exponential rest (`2 s .. 64 s`) on a repeated retryable failure whose
+/// durable `next_at` is already due, clamping short holds so multiple retries still fit before
+/// `expires_at` while preventing unthrottled per-tick redrives.
+pub(super) fn rest_backoff(key: &str, at: i64, expires_at: i64) {
+    let remaining = expires_at.saturating_sub(at);
+    if remaining <= 2 {
+        return;
+    }
+    let Ok(mut next) = NEXT.lock() else { return };
+    let consecutive = next.get(key).map_or(1, |prev| prev.consecutive.saturating_add(1).min(6));
+    next.retain(|k, state| k == key || state.until.saturating_add(INTERVAL) > at);
+    let mut step = (1_i64 << u32::from(consecutive)).min(INTERVAL);
+    if remaining < step.saturating_mul(2) {
+        step = (remaining / 2).max(2);
+    }
+    if next.len() < TRACKED || next.contains_key(key) {
+        next.insert(key.to_owned(), RestEntry { until: at.saturating_add(step), consecutive });
+    }
+}
+
+/// Clears any in-memory rest interval when a dependency refresh or settlement completes.
+pub(crate) fn clear(key: &str) {
+    if let Ok(mut next) = NEXT.lock() {
+        next.remove(key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_all_for_test() {
+    if let Ok(mut next) = NEXT.lock() {
+        next.clear();
+    }
+}
+
+pub(super) fn apply_planned(plan: Option<PlannedRest>, at: i64) {
+    match plan {
+        Some(PlannedRest::Full(key)) => rest(&key, at),
+        Some(PlannedRest::Backoff { key, expires_at }) => rest_backoff(&key, at, expires_at),
+        None => {}
     }
 }
 
 /// True while the entry admitted under `key` waits out its interval.
 pub(crate) fn resting(key: &str, at: i64) -> bool {
-    NEXT.lock().ok().and_then(|next| next.get(key).copied()).is_some_and(|until| at < until)
+    NEXT.lock().ok().and_then(|next| next.get(key).copied()).is_some_and(|state| at < state.until)
 }
 
 /// The key of the retry row an already covered entry waits under, if it has one: the key the row
@@ -114,6 +171,7 @@ pub(super) fn settle_ended(
     match tx.settle_failure(sequence, ReceiveFailureReason::PolicyRejected, at)? {
         ReceiveSettleResult::Settled => {
             ReplyOutbox::prune_marker_in(tx, key)?;
+            clear(key);
             tracing::info!(
                 reason_code = "policy_rejected",
                 inbox_seq = sequence,
@@ -151,4 +209,27 @@ pub(super) fn rests(
     let refused =
         !matches!(kind, ReceiveFailureKind::Retryable) && expires_at.saturating_sub(at) > INTERVAL;
     Ok((raised && !own) || refused)
+}
+
+/// Selects the post-commit rest schedule for a re-failed held entry: long/refused holds keep
+/// the full [`INTERVAL`], while any other already-waiting retryable hold backs off exponentially
+/// (`2 s .. 64 s`) so its due durable row cannot spin on every pass.
+pub(super) fn plan_waiting_rest(
+    tx: &ReceiveTransaction<'_>,
+    client: &RamfluxClient,
+    entry: &GatewayInboxEntry,
+    key: &str,
+    kind: ReceiveFailureKind,
+    at: i64,
+) -> Result<Option<PlannedRest>, StorageError> {
+    if rests(tx, client, entry, key, kind, at)? {
+        return Ok(Some(PlannedRest::Full(key.to_owned())));
+    }
+    if matches!(kind, ReceiveFailureKind::Retryable)
+        && tx.account().has_inbox_retry(key)?
+        && let Some((_, expires_at)) = tx.account().inbox_hold_window(key)?
+    {
+        return Ok(Some(PlannedRest::Backoff { key: key.to_owned(), expires_at }));
+    }
+    Ok(None)
 }

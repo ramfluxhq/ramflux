@@ -154,6 +154,7 @@ impl RamfluxClient {
                 if scope == DeleteScope::Local || source.root_commitment() == target.author_anchor {
                     self.retire_pending_generated_edit_for_delete(target)?;
                 }
+                crate::client::voice_played::clear_dm_played(db, conversation, &id)?;
                 if row.is_some() {
                     db.delete_direct_message(
                         conversation,

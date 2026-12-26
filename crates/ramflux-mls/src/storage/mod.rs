@@ -124,6 +124,29 @@ impl<'k, K: MlsKv> MlsStorage<'k, K> {
         self.rows.get(label, key)
     }
 
+    /// Check whether all 10 mandatory `openmls` rows required by `MlsGroup::load` exist for
+    /// `group_id` using key-only existence probes without reading or deserializing group blobs.
+    pub(crate) fn has_openmls_group(&self, group_id: &[u8]) -> Result<bool, MlsKvError> {
+        let gid_key = key_of(&openmls::group::GroupId::from_slice(group_id))?;
+        for label in [
+            LABEL_GROUP_STATE,
+            LABEL_TREE,
+            LABEL_GROUP_CONTEXT,
+            LABEL_JOIN_CONFIG,
+            LABEL_OWN_LEAF_INDEX,
+            LABEL_CONFIRMATION_TAG,
+            LABEL_INTERIM_TRANSCRIPT_HASH,
+            LABEL_EPOCH_SECRETS,
+            LABEL_MESSAGE_SECRETS,
+            LABEL_RESUMPTION_PSK_STORE,
+        ] {
+            if !self.rows.exists(label, &gid_key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Buffer an own row.
     ///
     /// # Errors

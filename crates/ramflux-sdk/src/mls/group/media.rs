@@ -317,8 +317,9 @@ pub(super) fn accept(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result
     Ok(())
 }
 
-pub(super) fn erase(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
+pub(crate) fn erase(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
     fence_post(store, group, post)?;
+    crate::client::voice_played::clear_group_post_played(store, group, post)?;
     store.remove(READY, &key(group, post))?;
     store.remove(MEDIA, &key(group, post))
 }
@@ -326,6 +327,16 @@ pub(super) fn erase(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<
 pub(super) fn fence_post(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
     store.write(FENCED, &key(group, post), &true)?;
     store.remove(GUARD, &key(group, post))
+}
+
+pub(crate) fn is_deleted_or_fenced(
+    store: &Store,
+    group: &[u8; 32],
+    post: &[u8; 16],
+) -> Result<bool, SdkError> {
+    let post_key = key(group, post);
+    Ok(store.read::<u64>(DELETIONS, &post_key)?.is_some()
+        || store.read::<bool>(FENCED, &post_key)?.unwrap_or(false))
 }
 
 pub(super) fn deleted_seq(
@@ -457,6 +468,12 @@ fn public_refs(
             size: native.manifest().layout.plaintext_length,
             expires_at: file.expires_at,
             thumb: file.thumbnail.as_ref().map(serde_json::to_value).transpose()?,
+            width: file.metadata.width,
+            height: file.metadata.height,
+            duration_ms: file.metadata.duration_ms,
+            animated: file.metadata.animated,
+            voice_note: file.metadata.voice_note,
+            waveform: file.metadata.waveform.clone(),
         });
     }
     Ok(rows)

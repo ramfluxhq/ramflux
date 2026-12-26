@@ -82,18 +82,15 @@ impl AccountRuntime {
         self.attachment_sends
             .drain(&self.id, account, scope, super::attachment_sends::shutdown_draining)
             .await?;
+        self.send_flights.abort_for_lifecycle();
         self.username.stop().await;
         self.pairing.stop().await;
         self.transfers.stop().await;
         if let Some(account) = self.state.accounts.get(&self.id) {
             account.client.recover_received_attachment_fetches()?;
         }
-        if let Some(handle) =
-            self.state.accounts.get(&self.id).and_then(|account| account.connection.clone())
-        {
-            handle.stop_with_reason(super::super::connection_manager::DisconnectReason::Lock).await;
-        }
-        self.stop_connection().await;
+        self.stop_connection_with_reason(super::super::connection_manager::DisconnectReason::Lock)
+            .await;
         self.stop_courier().await;
         self.close_readers().await;
         Ok(())
@@ -169,6 +166,17 @@ impl AccountRuntime {
         super::super::media::apply(account, command)
     }
 
+    fn apply_media_page_hint(
+        &self,
+        group_id: &str,
+        pending: &std::sync::Mutex<BTreeMap<String, serde_json::Value>>,
+    ) {
+        let body = pending.lock().ok().and_then(|mut map| map.remove(group_id));
+        if let (Some(account), Some(body)) = (self.state.accounts.get(&self.id), body.as_ref()) {
+            let _ = super::super::dispatch::group::queue_media_page_hint(account, body);
+        }
+    }
+
     async fn apply_private(
         &mut self,
         backup: super::super::actor::PrivateCommand,
@@ -226,6 +234,9 @@ impl AccountRuntime {
             }
             super::super::actor::PrivateCommand::CardSweep => {
                 crate::client::surface::card_session::sweep_closed(&self.id);
+            }
+            super::super::actor::PrivateCommand::GroupMediaPageHint { group_id, pending } => {
+                self.apply_media_page_hint(&group_id, &pending);
             }
             super::super::actor::PrivateCommand::DropGroupRoutes { reply } => {
                 let result = self.drop_group_routes_now().await;
@@ -291,6 +302,9 @@ impl AccountRuntime {
             #[cfg(feature = "c-abi")]
             Some(super::super::actor::PrivateCommand::LiveCallProbe { .. }) => "private_call_probe",
             Some(super::super::actor::PrivateCommand::CardSweep) => "private_card_sweep",
+            Some(super::super::actor::PrivateCommand::GroupMediaPageHint { .. }) => {
+                "private_group_media_hint"
+            }
             Some(super::super::actor::PrivateCommand::Media { .. }) => "private_media",
             Some(_) => "private_command",
             None => &command.request.method,
@@ -333,6 +347,7 @@ impl AccountRuntime {
                 tokio::task::yield_now().await;
             }
         }
+        self.refresh_media_active();
         stop
     }
 
@@ -847,6 +862,12 @@ impl AccountRuntime {
             Ok(()) => result,
             Err(error) => Err(error),
         };
+        if let Err(SdkError::FreshHeadRequired { root } | SdkError::SenderManifestRequired { root }) =
+            &result
+            && let Some(account) = self.state.accounts.get(&self.id)
+        {
+            account.client.manifest_demand.request(root);
+        }
         self.start_connection_or_defer();
         if (command.request.method == "account.unlock"
             || (command.request.method.starts_with("group.")
@@ -922,6 +943,7 @@ impl AccountRuntime {
             "device.transfer.begin"
             | "device.transfer.status"
             | "device.pair.join"
+            | "device.pair.join_qr.accept"
             | "device.transfer.join" => {
                 Box::pin(self.start_pairing_begin(command, reply)).await;
             }
@@ -946,6 +968,7 @@ fn owned_command(method: &str) -> bool {
         "device.transfer.begin"
             | "device.transfer.status"
             | "device.pair.join"
+            | "device.pair.join_qr.accept"
             | "device.transfer.join"
             | "object.fetch"
             | "object.put.finish"

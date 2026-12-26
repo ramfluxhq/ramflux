@@ -693,6 +693,7 @@ impl TcpTlsGatewayClient {
         ca_cert: &Path,
         timeout: Duration,
     ) -> Result<(Self, TcpTlsGatewayBidiStream), TransportError> {
+        let _ = tcp.set_nodelay(true);
         let server_name = ServerName::try_from(server_name.to_owned())
             .map_err(|error| TransportError::Tls(error.to_string()))?;
         let connector = TlsConnector::from(std::sync::Arc::new(
@@ -1086,6 +1087,17 @@ where
     Ok(ramflux_protocol::parse_i_json(&body)?)
 }
 
+pub(crate) async fn read_quic_json_frame_limited<T>(
+    recv: &mut quinn::RecvStream,
+    limit: usize,
+) -> Result<T, TransportError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let body = read_quic_raw_frame_limited(recv, limit).await?;
+    Ok(ramflux_protocol::parse_i_json(&body)?)
+}
+
 pub(crate) async fn write_quic_raw_frame(
     send: &mut quinn::SendStream,
     frame: &[u8],
@@ -1117,7 +1129,7 @@ pub(crate) async fn read_quic_raw_frame_limited(
         )),
     })?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > limit.min(MAX_QUIC_FRAME_BYTES) {
+    if len > limit.min(ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES) {
         return Err(TransportError::FrameTooLarge { len });
     }
     tracing::trace!(len, "quinn QUIC reading JSON frame body");
@@ -1132,13 +1144,22 @@ pub(crate) async fn read_quic_raw_frame_limited(
     Ok(body)
 }
 
+const MAX_COALESCED_TCP_FRAME_BYTES: usize = 262_144;
+
 async fn write_tcp_raw_frame<W>(send: &mut W, frame: &[u8]) -> Result<(), TransportError>
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
     let header = encode_tcp_raw_frame_header(frame)?;
-    send.write_all(&header).await.map_err(TransportError::Io)?;
-    send.write_all(frame).await.map_err(TransportError::Io)?;
+    if frame.len() <= MAX_COALESCED_TCP_FRAME_BYTES {
+        let mut combined = Vec::with_capacity(header.len().saturating_add(frame.len()));
+        combined.extend_from_slice(&header);
+        combined.extend_from_slice(frame);
+        send.write_all(&combined).await.map_err(TransportError::Io)?;
+    } else {
+        send.write_all(&header).await.map_err(TransportError::Io)?;
+        send.write_all(frame).await.map_err(TransportError::Io)?;
+    }
     send.flush().await.map_err(TransportError::Io)
 }
 
@@ -1300,5 +1321,71 @@ mod tests {
             read_gateway_session_json::<serde_json::Value>(&mut source).await.is_ok(),
             "strict positive publication control was rejected"
         );
+    }
+
+    struct WriteCounter {
+        buf: Vec<u8>,
+        writes: usize,
+    }
+
+    impl AsyncWrite for WriteCounter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.writes = self.writes.saturating_add(1);
+            self.buf.extend_from_slice(data);
+            std::task::Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_tcp_raw_frame_coalesces_small_frames_and_splits_oversized_frames() {
+        let small = vec![0x5a_u8; 1024];
+        let mut sink = WriteCounter { buf: Vec::new(), writes: 0 };
+        tokio::time::timeout(Duration::from_secs(2), write_tcp_raw_frame(&mut sink, &small))
+            .await
+            .expect("test: write_tcp_raw_frame timed out")
+            .expect("test: write small frame");
+        assert_eq!(sink.writes, 1, "small TCP-TLS frame should emit one write_all call");
+        let mut cursor = std::io::Cursor::new(sink.buf);
+        let decoded = tokio::time::timeout(Duration::from_secs(2), read_tcp_raw_frame(&mut cursor))
+            .await
+            .expect("test: read_tcp_raw_frame timed out")
+            .expect("test: decode small frame");
+        assert_eq!(decoded, small, "coalesced frame body mismatch");
+
+        let large = vec![0xa5_u8; MAX_COALESCED_TCP_FRAME_BYTES + 1];
+        let mut large_sink = WriteCounter { buf: Vec::new(), writes: 0 };
+        tokio::time::timeout(Duration::from_secs(2), write_tcp_raw_frame(&mut large_sink, &large))
+            .await
+            .expect("test: write_tcp_raw_frame large timed out")
+            .expect("test: write large frame");
+        assert_eq!(
+            large_sink.writes, 2,
+            "frames above coalescing threshold must not allocate combined buffer"
+        );
+        let mut large_cursor = std::io::Cursor::new(large_sink.buf);
+        let decoded_large =
+            tokio::time::timeout(Duration::from_secs(2), read_tcp_raw_frame(&mut large_cursor))
+                .await
+                .expect("test: read_tcp_raw_frame large timed out")
+                .expect("test: decode large frame");
+        assert_eq!(decoded_large, large, "split large frame body mismatch");
     }
 }

@@ -25,7 +25,7 @@ pub const QUEUE_OUTSIDER: u8 = 1;
 
 const MAX_GENESIS: usize = 4096;
 const MAX_ENVELOPE: usize = 600 * 1024;
-const MAX_JOIN_FIELD: usize = 32 * 1024;
+const MAX_JOIN_FIELD: usize = 64 * 1024;
 const MAX_ROUTE_TOKEN: usize = 1024;
 /// Most entries of the timestamp rings kept in a row.
 pub const RING_MAX: usize = 2_048;
@@ -483,6 +483,7 @@ impl IssueRow {
         self.batches.iter().fold(0_u32, |sum, (_, tokens)| sum.saturating_add(*tokens))
     }
 
+    #[allow(dead_code)]
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut enc = Enc::default();
         enc.u32(self.last_free_te);
@@ -494,6 +495,7 @@ impl IssueRow {
         enc.finish()
     }
 
+    #[allow(dead_code)]
     pub(super) fn decode(bytes: &[u8]) -> LgResult<Self> {
         let mut dec = Dec::new(bytes);
         let last_free_te = dec.u32().map_err(bad)?;

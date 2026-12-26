@@ -50,7 +50,7 @@ fn run(mode: u8, expired_dead_letter: bool) -> Result {
             store.record_submission_increment(
                 &crate::tests::request_replay_fixture(&format!("ack-retention-{}", row.inbox_seq)),
                 deadline,
-                Some(row),
+                Some(row.as_ref()),
             )?;
         }
     }

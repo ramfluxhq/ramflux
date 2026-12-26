@@ -42,3 +42,5 @@ mod native;
 pub use native::*;
 #[cfg(test)]
 mod checkpoint_tests;
+#[cfg(test)]
+mod delete_tests;

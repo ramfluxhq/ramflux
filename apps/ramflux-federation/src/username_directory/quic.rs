@@ -90,7 +90,7 @@ pub fn start(
         .max_concurrent_uni_streams(0u32.into())
         .receive_window(quinn::VarInt::from_u32(receive_window))
         .stream_receive_window(quinn::VarInt::from_u32(receive_window))
-        .send_window(16384)
+        .send_window(u64::try_from(directory::MAX_AUTHORITY_RESPONSE_BYTES)?)
         .max_idle_timeout(Some(Duration::from_secs(10).try_into()?));
     config.transport_config(Arc::new(limits));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;

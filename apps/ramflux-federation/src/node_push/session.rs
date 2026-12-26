@@ -454,6 +454,71 @@ fn body_json(
     serde_json::to_vec(&body).map_err(|error| error.to_string())
 }
 
+pub(crate) const PURGE_ROUTES_CHUNK_MAX: usize = 20;
+
+/// Send `rfc-push-1` `purge_routes` frames in chunks of at most 20 routes (`MAX_BODY_LEN` safe),
+/// carrying zero `account_anchor` metadata and requiring `status == "ok"` + `kind == "purge_routes_ack"`.
+pub(crate) async fn send_purge_routes(
+    shared: &PushShared,
+    batch_id_prefix: &str,
+    routes: &[ramflux_protocol::custody::PurgeRouteItem],
+) -> Result<(), String> {
+    if routes.is_empty() {
+        return Ok(());
+    }
+    if batch_id_prefix.is_empty() || batch_id_prefix.len() > 128 {
+        return Err("invalid purge_routes batch_id prefix".into());
+    }
+    for (chunk_index, chunk) in routes.chunks(PURGE_ROUTES_CHUNK_MAX).enumerate() {
+        let batch_id = ramflux_node_core::derive_purge_routes_batch_id(
+            &shared.seed,
+            batch_id_prefix,
+            chunk_index,
+        );
+        let state = shared.snapshot();
+        let payload = json!({
+            "pv": 1,
+            "kind": "purge_routes",
+            "node_key": shared.node_key,
+            "key_gen": shared.key_gen,
+            "ts": now_ms(),
+            "ks_seq": state.ks_seq,
+            "policy_version": state.policy.version,
+            "batch_id": batch_id,
+            "routes": chunk,
+        });
+        let body = serde_json::to_vec(&payload).map_err(|err| err.to_string())?;
+        let request = frame::encode_request(&shared.seed, &shared.centre_id, &body)?;
+        match shared.exchange(&request).await {
+            Exchange::Reply(reply) => {
+                let status_ok = reply.get("status").and_then(Value::as_str) == Some("ok");
+                let kind_ok = reply.get("kind").and_then(Value::as_str) == Some("purge_routes_ack");
+                if !status_ok || !kind_ok {
+                    let reason = reply
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("purge_routes_rejected");
+                    return Err(format!("push purge_routes refused: {reason}"));
+                }
+                if reply.get("dir").is_some() {
+                    shared.apply_reply(&reply);
+                }
+            }
+            Exchange::Closed(code) => {
+                let _ = closed_wait(shared, code);
+                return Err(format!("push session closed ({code}) during purge_routes"));
+            }
+            Exchange::Backoff => {
+                return Err("push session in transport backoff".into());
+            }
+            Exchange::Failed(err) => {
+                return Err(format!("push centre unreachable: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Sends one `sync` now. Returns the wait before the next sync and whether the session is stopped.
 pub(crate) async fn sync_once(shared: &PushShared) -> Duration {
     // `sync.stats`: the newest completed hour notify published (A7.2). Acked only after `ok`.

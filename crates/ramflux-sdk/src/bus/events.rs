@@ -36,6 +36,7 @@ pub(super) struct EventBatch {
     pub events: Vec<LocalBusFrame>,
     pub access: Option<super::app_lock_fence::Token>,
     pub accepted: oneshot::Sender<()>,
+    pub remote_deleted: Option<String>,
 }
 
 pub(super) fn is_transient(frame: &LocalBusFrame) -> bool {
@@ -306,7 +307,7 @@ fn journal_entry(
         projected.push(("group.event".to_owned(), body.clone(), None));
         live_mls = Some(("group.event".to_owned(), body));
     }
-    db.journal_outbox(entry.sequence, &projected, now_unix_timestamp())?;
+    let stored_events = db.journal_outbox(entry.sequence, &projected, now_unix_timestamp())?;
     // Expiry retries keep runtime correlation without changing command acknowledgements.
     let attribution = if let Some((_, expiry)) =
         networking_expiry.filter(|(sequence, _)| *sequence == entry.sequence)
@@ -317,10 +318,17 @@ fn journal_entry(
     };
     if let Some((topic, body)) = &live_mls
         && topic == "group.event"
-        && let Some(stored) = db.latest_journal_event(topic)?
-        && &stored.body == body
     {
-        return Ok(super::journal::frame(attribution, account_id, stored));
+        if let Some(stored) =
+            stored_events.into_iter().find(|event| &event.topic == topic && &event.body == body)
+        {
+            return Ok(super::journal::frame(attribution, account_id, stored));
+        }
+        if let Some(stored) = db.latest_journal_event(topic)?
+            && &stored.body == body
+        {
+            return Ok(super::journal::frame(attribution, account_id, stored));
+        }
     }
     let mut frame = local_bus_event(
         attribution,
@@ -421,7 +429,12 @@ fn handoff(
     access: super::app_lock_fence::Token,
 ) -> Result<(bool, oneshot::Receiver<()>), SdkError> {
     let (accepted, done) = oneshot::channel();
-    match sender.try_send(EventBatch { events, access: Some(access), accepted }) {
+    match sender.try_send(EventBatch {
+        events,
+        access: Some(access),
+        accepted,
+        remote_deleted: None,
+    }) {
         Ok(()) => Ok((false, done)),
         Err(mpsc::error::TrySendError::Full(batch)) => {
             let sender = sender.clone();

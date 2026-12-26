@@ -242,4 +242,34 @@ impl NodeStore {
         self.profiles.insert(profile.node_id.clone(), profile.clone());
         Ok(profile)
     }
+
+    /// Refresh discovery metadata and expiry in place for an already-pinned node whose key matches
+    /// and carries no `key_changed` warning. Preserves local `enabled`, `pin_source`, `builtin`,
+    /// `discovery_url`, and existing `safety_warnings`.
+    pub(crate) fn refresh_verified_profile(
+        &mut self,
+        record: WellKnownClientRecord,
+        now: u64,
+    ) -> Result<Option<NodeProfile>, SdkError> {
+        verify_client_discovery_record(&record, now)?;
+        if record.expires_at <= now {
+            return Ok(None);
+        }
+        let Some(existing) = self.profiles.get(&record.node_id) else {
+            return Ok(None);
+        };
+        if existing.node_public_key != record.node_public_key
+            || existing.safety_warnings.contains("key_changed")
+        {
+            return Ok(None);
+        }
+        let mut fresh = NodeProfile::from_record(record, now);
+        fresh.discovery_url.clone_from(&existing.discovery_url);
+        fresh.pin_source = existing.pin_source;
+        fresh.enabled = existing.enabled;
+        fresh.builtin = existing.builtin;
+        fresh.safety_warnings.clone_from(&existing.safety_warnings);
+        self.profiles.insert(fresh.node_id.clone(), fresh.clone());
+        Ok(Some(fresh))
+    }
 }

@@ -6,3 +6,6 @@
 
 pub mod conversation;
 pub mod receipt;
+pub mod voice_note;
+
+pub use voice_note::VoiceNoteSummary;

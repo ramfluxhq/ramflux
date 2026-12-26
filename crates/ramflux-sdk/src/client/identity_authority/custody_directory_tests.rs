@@ -15,7 +15,7 @@ fn manifest_for(
 ) -> TestResult<CustodyManifest> {
     let (reference, credentials) = account.credentials(vault, "primary", now)?;
     let signed = ramflux_crypto::X25519KeyPair::random()?;
-    let bundle = ramflux_crypto::create_prekey_bundle(
+    let bundle = ramflux_crypto::create_custody_prekey_bundle(
         &credentials.signing,
         &credentials.agreement,
         "native-signed",
@@ -297,4 +297,97 @@ async fn observing_agent_custodian_preserves_human_own_device_manifest() -> Test
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await
+}
+
+#[tokio::test]
+async fn own_floor_allows_still_authorized_device_on_sibling_addition_and_blocks_revocation()
+-> TestResult {
+    use ramflux_protocol::custody::CustodyAuthority;
+    let fixture = crate::client::native_test_support::Fixture::new("own-floor-sibling").await?;
+    let mut native = fixture.manifest.custody.as_ref().ok_or("native authority")?.clone();
+    let now = crate::custody::network_now()?.max(native.publication.record.body.issued_at);
+    let primary = fixture.vault.primary_for_public_key(
+        &native.publication.record.body.master_certificate.body.self_signing_public_key,
+    )?;
+    let current =
+        ramflux_crypto::custody::verify_record(&native.publication.record, now, None, None)?;
+    let branch = ramflux_crypto::create_custody_device_branch(
+        &fixture.manifest.principal_id,
+        "tablet",
+        1,
+        [21_u8; 32],
+    );
+    let agreement = ramflux_crypto::X25519KeyPair::from_seed([22_u8; 32]);
+    let mut cert = native.publication.record.body.devices[0]
+        .branch_certificate
+        .as_ref()
+        .ok_or("certificate")?
+        .body
+        .clone();
+    cert.device_id = "tablet".into();
+    cert.capabilities = ramflux_protocol::custody::LINKED_SECONDARY_BRANCH_CAPABILITIES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    cert.branch_signing_public_key = branch.hybrid_public_key()?;
+    cert.agreement_identity_public_key = ramflux_protocol::encode_base64url(&agreement.public);
+    cert.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
+    let layer = ramflux_crypto::custody::sign_enrollment_layer(&branch, &cert)?;
+    native.publication.record =
+        primary.enroll_device(&current, primary.certify_branch(cert)?, layer, now)?;
+    let account_id = fixture.client.account_db()?.local_account_id.clone();
+    crate::custody::accept_publication(
+        &fixture.root.0,
+        &account_id,
+        &CustodyAuthority { publication: native.publication.clone(), custodian_publication: None },
+        now,
+    )?;
+
+    let identity = fixture.client.owned_device_identity()?;
+    let _ = fixture.client.manifest_demand.take();
+    fixture.client.require_pair_device_active(&identity)?;
+    assert!(
+        fixture.client.manifest_demand.take().contains(identity.root_commitment()),
+        "stale directory cache behind durable sibling floor must still trigger manifest_demand",
+    );
+    let directory_error = fixture
+        .client
+        .require_current_device_authorization(&identity)
+        .err()
+        .ok_or("directory cache check must stay fenced until refreshed")?;
+    assert!(
+        directory_error
+            .to_string()
+            .contains("own custody cache is behind the durable authority floor"),
+        "strict directory cache check must fail with floor mismatch, got: {directory_error}",
+    );
+
+    let durable =
+        ramflux_crypto::custody::verify_record(&native.publication.record, now, None, None)?;
+    native.publication.record = primary.revoke_device(&durable, "primary", now)?;
+    crate::custody::accept_publication(
+        &fixture.root.0,
+        &account_id,
+        &CustodyAuthority { publication: native.publication.clone(), custodian_publication: None },
+        now,
+    )?;
+    let error = fixture
+        .client
+        .require_current_device_authorization(&identity)
+        .err()
+        .ok_or("revoked own device must fail closed")?;
+    assert!(
+        error.to_string().contains("own custody cache is behind the durable authority floor"),
+        "revoked device must still fail with floor mismatch, got: {error}",
+    );
+    let pair_error = fixture
+        .client
+        .require_pair_device_active(&identity)
+        .err()
+        .ok_or("revoked own device must fail pair active check")?;
+    assert!(
+        pair_error.to_string().contains("own custody cache is behind the durable authority floor"),
+        "revoked device pair check must fail with floor mismatch, got: {pair_error}",
+    );
+    Ok(())
 }

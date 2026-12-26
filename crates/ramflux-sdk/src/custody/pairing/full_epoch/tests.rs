@@ -40,12 +40,10 @@ fn sign(request: &FullResumeProofSigningRequest<'_>) -> Result<String, SdkError>
     let seed = if request.proof().role == "initiator" { 70 } else { 71 };
     assert_eq!(
         request.own_branch_key(),
-        ramflux_crypto::public_key_base64url_from_seed(&[seed; 32])
+        ramflux_crypto::custody::HybridSigningKey::from_seed(&[seed; 32])?.public_key()
     );
-    Ok(ramflux_crypto::sign_canonical_bytes_with_seed(
-        &request.proof().signing_bytes().map_err(|error| wire(&error))?,
-        [seed; 32],
-    ))
+    Ok(ramflux_crypto::custody::HybridSigningKey::from_seed(&[seed; 32])?
+        .try_sign_base64url(&request.proof().signing_bytes().map_err(|error| wire(&error))?)?)
 }
 fn reply(own: &Negotiation<'_>, peer: &Negotiation<'_>) -> ResultOf<FullProofReply> {
     let proof = peer.proof.as_ref().ok_or("peer signed proof")?.proof.clone();
@@ -131,10 +129,9 @@ async fn pairing_full_sdk_epoch_node_signed_peer_proofs_refused_by_both_endpoint
         let mut br = reply(peer, own)?;
         for reply in [&mut ar, &mut br] {
             let FullProofReply::Ready(token) = reply else { return Err("ready".into()) };
-            token.peer_proof.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-                &token.peer_proof.body.signing_bytes()?,
-                [99; 32],
-            );
+            token.peer_proof.signature =
+                ramflux_crypto::custody::HybridSigningKey::from_seed(&[99; 32])?
+                    .try_sign_base64url(&token.peer_proof.body.signing_bytes()?)?;
         }
         assert!(own.token(ar).is_err(), "A accepted node-only signed peer proof");
         assert!(peer.token(br).is_err(), "B accepted node-only signed peer proof");

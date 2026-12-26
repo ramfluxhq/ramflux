@@ -90,8 +90,14 @@ fn account_owner(
     let Some(bytes) = read_row(tx, ACCOUNTS.name(), ACCOUNTS, anchor)? else {
         return Ok((false, None));
     };
-    let state: CustodyAccountState = serde_json::from_slice(&bytes).map_err(error)?;
-    Ok(account_fields(&state))
+    match crate::router_store::account_delete::decode_stored_custody_account(&bytes)? {
+        crate::router_store::account_delete::StoredCustodyAccount::Deleted(_) => {
+            Err(NodeCoreError::AccountDeleted)
+        }
+        crate::router_store::account_delete::StoredCustodyAccount::Active(state) => {
+            Ok(account_fields(&state))
+        }
+    }
 }
 
 fn incoming_owner(state: &CustodyAccountState) -> Option<&str> {
@@ -133,6 +139,15 @@ pub(crate) fn require_publish_owner(
     proposed_owner: &str,
     incoming: &CustodyAccountState,
 ) -> Result<(), NodeCoreError> {
+    if !proposed_owner.is_empty()
+        && let Some(owner_bytes) = read_row(tx, ACCOUNTS.name(), ACCOUNTS, proposed_owner)?
+        && matches!(
+            crate::router_store::account_delete::decode_stored_custody_account(&owner_bytes)?,
+            crate::router_store::account_delete::StoredCustodyAccount::Deleted(_)
+        )
+    {
+        return Err(NodeCoreError::AccountDeleted);
+    }
     let prior = load(tx, anchor)?;
     let agreed = if prior.existing_agent() {
         same_owner(&prior, proposed_owner, incoming)

@@ -41,6 +41,67 @@ pub(crate) async fn dispatch(
     Ok(local_bus_ok(body))
 }
 
+pub(in crate::bus) fn read_group(
+    client: &RamfluxClient,
+    request: &LocalBusFrame,
+) -> Result<Value, SdkError> {
+    let now_ms = unix_millis_now().ok_or_else(|| invalid("clock"))?;
+    let started = std::time::Instant::now();
+    read_group_inner(client, request, now_ms).map_err(|error| {
+        crate::mls::group::transport_cause::before_normalization(&request.method, started, &error);
+        bus_error(error)
+    })
+}
+
+fn read_group_inner(
+    client: &RamfluxClient,
+    request: &LocalBusFrame,
+    now_ms: u64,
+) -> Result<Value, SdkError> {
+    let mut runtime_slot = None;
+    let runtime = client.mls_runtime(&mut runtime_slot)?;
+    let engine = GroupEngine::new(client, runtime);
+    let body = &request.body;
+    match request.method.as_str() {
+        "group.list" => engine.list_json(opt_str(body, "cursor"), opt_u32(body, "limit"), now_ms),
+        "group.info" => engine.info_json(&gid(body)?, now_ms),
+        "group.members" => {
+            engine.members_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))
+        }
+        "group.invite.list" => engine.invites_json(&gid(body)?),
+        "group.join.pending" => engine.pending_json(),
+        "group.bans.list" => {
+            engine.bans_json(&gid(body)?, opt_str(body, "cursor"), opt_u32(body, "limit"))
+        }
+        "group.history" => engine.history_json(
+            &gid(body)?,
+            opt_u64(body, "after_log_seq"),
+            opt_u64(body, "before_log_seq"),
+            opt_u32(body, "limit"),
+        ),
+        method => Err(SdkError::LocalBus(format!("unsupported group reader request: {method}"))),
+    }
+}
+
+pub(in crate::bus) fn queue_media_page_hint(
+    account: &LocalBusAccountState,
+    body: &Value,
+) -> Result<(), SdkError> {
+    let mut slot = None;
+    let runtime = account.client.mls_runtime(&mut slot)?;
+    let group = gid(body)?;
+    let engine = GroupEngine::new(&account.client, runtime);
+    if engine.media_group_gate(&group).is_ok() {
+        engine.queue_media_page(
+            &group,
+            opt_u64(body, "after_log_seq"),
+            opt_u64(body, "before_log_seq"),
+            opt_u32(body, "limit"),
+        )?;
+    }
+    Ok(())
+}
+
 async fn drive(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
@@ -102,6 +163,8 @@ async fn drive(
     {
         crate::attachment_send::fence_group(&group);
         crate::attachment_send::group_journal::fence_group(&account.client, &group)?;
+        crate::mls::group::clear_deferred_read_sync(&account.client, &group)?;
+        crate::client::voice_played::clear_deferred_group(&account.client, &group)?;
         if network && let Err(error) = crate::attachment_send::group_cleanup::sweep(account).await {
             tracing::warn!(%error, "group attachment cleanup deferred");
         }
@@ -119,8 +182,24 @@ async fn drive(
                 continue;
             }
             if let Some(id) = row.get("group_id").and_then(Value::as_str) {
-                crate::attachment_send::group_import::hydrate(account, &parse_gid(id)?, now_ms)
-                    .await?;
+                let gid = parse_gid(id)?;
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    crate::attachment_send::group_import::hydrate(account, &gid, now_ms),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, group_id = id, "foreground group media hydrate deferred");
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            group_id = id,
+                            "foreground group media hydrate budget elapsed; background poll continues"
+                        );
+                    }
+                }
             }
         }
     }
@@ -177,7 +256,9 @@ async fn invoke(
         "group.requests.decline" | "group.join.cancel" => {
             private_join(engine, request, now_ms).await?
         }
-        "group.send" => engine.send_json(&gid(body)?, body, now_ms).await?,
+        "group.send" => {
+            engine.send_json(&gid(body)?, body, request.operation_id.as_deref(), now_ms).await?
+        }
         "group.history" => engine.history_json(
             &gid(body)?,
             opt_u64(body, "after_log_seq"),
@@ -186,6 +267,9 @@ async fn invoke(
         )?,
         "group.refresh" => Box::pin(engine.refresh_json(opt_gid(body)?, now_ms)).await?,
         "group.mark_read" => engine.mark_read_json(&gid(body)?, req_u64(body, "log_seq")?)?,
+        "group.voice_played" => {
+            crate::client::voice_played::dispatch_group_voice_played(engine, body)?
+        }
         "group.message.edit" => engine.edit_json(&gid(body)?, body, now_ms).await?,
         "group.message.react" => engine.react_json(&gid(body)?, body, now_ms).await?,
         "group.message.delete" => {
@@ -195,17 +279,9 @@ async fn invoke(
             engine.leave(&gid(body)?, now_ms).await?;
             json!({ "state": "left" })
         }
-        "group.member.remove" => {
-            let intent = super::super::mutation_intent::MutationIntent::new(request)?;
-            committed(
-                engine
-                    .remove(&gid(body)?, req_str(body, "anchor")?, false, now_ms, intent.key)
-                    .await?,
-            )
+        "group.member.remove" | "group.member.ban" => {
+            member_remove_or_ban(engine, request, now_ms).await?
         }
-        "group.member.ban" => committed(
-            engine.remove(&gid(body)?, req_str(body, "anchor")?, true, now_ms, None).await?,
-        ),
         "group.member.unban" => {
             engine.unban_json(&gid(body)?, req_str(body, "anchor")?, now_ms).await?
         }
@@ -214,13 +290,8 @@ async fn invoke(
         }
         "group.settings.set" => engine.settings_json(&gid(body)?, body, config, now_ms).await?,
         "group.catch_up" => {
-            engine
-                .catch_up_json(
-                    &gid(body)?,
-                    body.get("skip").and_then(Value::as_bool).unwrap_or(false),
-                    now_ms,
-                )
-                .await?
+            let skip = body.get("skip").and_then(Value::as_bool).unwrap_or(false);
+            engine.catch_up_json(&gid(body)?, skip, now_ms).await?
         }
         "group.void" => {
             let epoch = engine.void_head(&gid(body)?, req_u64(body, "log_seq")?).await?;
@@ -228,6 +299,18 @@ async fn invoke(
         }
         _ => return Err(SdkError::LocalBus(format!("unsupported local bus method: {method}"))),
     })
+}
+
+async fn member_remove_or_ban(
+    engine: &GroupEngine<'_>,
+    request: &LocalBusFrame,
+    now_ms: u64,
+) -> Result<Value, SdkError> {
+    let body = &request.body;
+    let ban = request.method == "group.member.ban";
+    let key =
+        if ban { None } else { super::super::mutation_intent::MutationIntent::new(request)?.key };
+    Ok(committed(engine.remove(&gid(body)?, req_str(body, "anchor")?, ban, now_ms, key).await?))
 }
 
 fn committed(log_seq: u64) -> Value {

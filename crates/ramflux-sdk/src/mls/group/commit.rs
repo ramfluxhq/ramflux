@@ -14,14 +14,13 @@ use ramflux_crypto::large_group::{
 use ramflux_mls::Tier;
 
 use super::host::{
-    CHUNK_BYTES, GENESIS_SIG_DOMAIN, OPEN_PER_DAY_PLACEHOLDER, b64, blob_put_chunk, chunk_count,
-    fail, finish_dec, invite_expiry_ok, kv_err, put_var, random_bytes, read_fixed, read_var,
-    storage_err,
+    CHUNK_BYTES, GENESIS_SIG_DOMAIN, b64, blob_put_chunk, chunk_count, fail, finish_dec,
+    invite_expiry_ok, kv_err, put_var, random_bytes, read_fixed, read_var, storage_err,
 };
 use super::join::open_sealed;
-use super::session::{ident_call, member_op, reply_bytes, status_code};
+use super::session::{ident_call, member_op, member_op_tracked, reply_bytes, status_code};
 use super::store::{GroupRow, OutboxRow, RetiredJoinSk, Store};
-use super::tokens::take;
+use super::tokens::{settle_token_reply_timing, take, take_timed};
 use super::{InviteRecord, Parts};
 use crate::SdkError;
 use crate::gateway::GatewayClientFrame;
@@ -104,6 +103,11 @@ pub(crate) fn remember_outbox(
     })
 }
 
+pub(crate) struct OpenFrameOutcome {
+    pub frame: GatewayClientFrame,
+    pub late_reply: bool,
+}
+
 pub(crate) async fn open_frame(
     store: &Store,
     group: &GroupRow,
@@ -111,43 +115,39 @@ pub(crate) async fn open_frame(
     now_ms: u64,
     seed: &[u8; 32],
 ) -> Result<GatewayClientFrame, SdkError> {
-    let mut row = store.group(&group.group_id)?.unwrap_or_else(|| group.clone());
+    Ok(open_frame_outcome(store, group, data_root, now_ms, seed).await?.frame)
+}
+
+pub(crate) async fn open_frame_outcome(
+    store: &Store,
+    group: &GroupRow,
+    data_root: &std::path::Path,
+    now_ms: u64,
+    seed: &[u8; 32],
+) -> Result<OpenFrameOutcome, SdkError> {
+    let initial = store.group(&group.group_id)?.unwrap_or_else(|| group.clone());
     let nonce = random_bytes::<32>()?;
-    let bind = super::host::open_bind(&row.group_id, &nonce);
-    let wallet = store.wallet(&row.group_id)?;
-    let issued = wallet.te != row.te || wallet.open.is_empty();
-    let started = std::time::Instant::now();
-    let mut secrets = take(store, &row, data_root, TokenBucket::Open, 1, now_ms, seed).await?;
-    let secret = secrets.pop().ok_or_else(|| fail("rate_limited", "open"))?;
+    let bind = super::host::open_bind(&initial.group_id, &nonce);
+    let mut batch =
+        take_timed(store, &initial, data_root, TokenBucket::Open, 1, now_ms, seed).await?;
+    let secret = batch.secrets.pop().ok_or_else(|| fail("rate_limited", "open"))?;
     let token = secret.bind(&bind);
+    let mut row = store.group(&group.group_id)?.unwrap_or(initial);
     row.te = token.te;
     row.open_spent = row.open_spent.saturating_add(1);
-    let privacy = store.privacy(&row.group_id)?;
-    if issued && privacy.te == token.te && privacy.roll_appended_at_ms != 0 {
-        let elapsed = u64::try_from(started.elapsed().as_millis())
-            .map_err(|_| fail("internal", "token response elapsed time"))?;
-        if ramflux_crypto::large_group::late_reply(
-            privacy.roll_appended_at_ms,
-            now_ms.saturating_add(elapsed),
-        ) {
-            super::presentation::warning(
-                &mut row,
-                "host_unusual",
-                serde_json::json!({"kind":"late_reply"}),
-            );
-        }
-    }
     let grant = super::store::OpenGrant {
         leaf: row.owner_p,
         open_token: b64(&token.to_bytes()),
         nonce: b64(&nonce),
     };
-    store.project(|pending| {
+    let late_reply = store.project(|pending| {
+        let late = settle_token_reply_timing(pending, &mut row, batch.max_rpc_elapsed_ms, now_ms)?;
         pending.put_group_progress(&row)?;
-        pending.put_open_grant(&row.group_id, &grant)
+        pending.put_open_grant(&row.group_id, &grant)?;
+        Ok(late)
     })?;
     tracing::debug!(group_id = %b64(&row.group_id), open_spent = row.open_spent, "group open measurement counter");
-    Ok(grant.frame(&row.group_id))
+    Ok(OpenFrameOutcome { frame: grant.frame(&row.group_id), late_reply })
 }
 
 #[allow(clippy::similar_names)]
@@ -241,7 +241,7 @@ pub(crate) async fn create(
         genesis: genesis_bytes,
         token_root_pk,
         warnings: Vec::new(),
-        open_per_day: OPEN_PER_DAY_PLACEHOLDER,
+        open_per_day: 0,
         open_spent: 0,
         member: true,
         removed: false,
@@ -380,19 +380,37 @@ pub(crate) async fn submit(
     super::ownership::require_active(group)?;
     let envelope =
         Envelope::decode(body).map_err(|error| fail("bad_request", error.to_string()))?;
-    let reply = if matches!(envelope.header.auth, EnvAuth::AdminSig(_) | EnvAuth::PSig(_)) {
-        ident_call(&group.host_node_id, &parts.root, group.group_id, "submit", body).await?
-    } else {
-        member_op(
-            &group.host_node_id,
-            super::session::MemberContext { root: &parts.root, store: parts.store },
-            group.group_id,
-            "submit",
-            body,
-            || open_frame(parts.store, group, &parts.root, now_ms, &group.owner_seed),
-        )
-        .await?
-    };
+    let late_open = std::cell::Cell::new(false);
+    let (reply, call_elapsed_ms) =
+        if matches!(envelope.header.auth, EnvAuth::AdminSig(_) | EnvAuth::PSig(_)) {
+            let started = std::time::Instant::now();
+            let reply =
+                ident_call(&group.host_node_id, &parts.root, group.group_id, "submit", body)
+                    .await?;
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (reply, elapsed)
+        } else {
+            let (reply, meta) = member_op_tracked(
+                &group.host_node_id,
+                super::session::MemberContext { root: &parts.root, store: parts.store },
+                group.group_id,
+                super::session::TrackedMemberOp { op: "submit", body, now_ms },
+                || async {
+                    let outcome = open_frame_outcome(
+                        parts.store,
+                        group,
+                        &parts.root,
+                        now_ms,
+                        &group.owner_seed,
+                    )
+                    .await?;
+                    late_open.set(outcome.late_reply);
+                    Ok(outcome.frame)
+                },
+            )
+            .await?;
+            (reply, meta.call_elapsed_ms)
+        };
     if reply.status != "ok" {
         super::remove_refusal::settle(parts, group, &envelope, &reply.status)?;
         let is_ban = envelope
@@ -430,6 +448,18 @@ pub(crate) async fn submit(
     }
     let receipt = parse_receipt(&reply_bytes(&reply)?)?;
     parts.store.note_accepted(&group.group_id, receipt.log_seq, body)?;
+    if !late_open.get()
+        && !ramflux_crypto::large_group::late_reply(0, call_elapsed_ms)
+        && ramflux_crypto::large_group::appended_at_ok(
+            None,
+            receipt.appended_at_ms,
+            now_ms.saturating_add(call_elapsed_ms),
+        )
+        && let Some(mut fresh) = parts.store.group(&group.group_id)?
+        && super::presentation::maybe_heal_host_unusual(parts.store, &mut fresh, now_ms, true)?
+    {
+        parts.store.put_group_progress(&fresh)?;
+    }
     Ok(receipt)
 }
 
@@ -555,6 +585,7 @@ pub(super) fn election_ready(
     opened: &super::join::OpenedRoster,
     kind: ramflux_crypto::large_group::JoinKind,
     now_ms: u64,
+    immediate: bool,
 ) -> Result<bool, SdkError> {
     let own_anchor = roster
         .iter()
@@ -589,6 +620,9 @@ pub(super) fn election_ready(
     let Some(position) = order.iter().position(|item| item.leaf == group.own_leaf) else {
         return Ok(false);
     };
+    if immediate {
+        return Ok(true);
+    }
     let windows = order.len().div_ceil(ramflux_crypto::large_group::ELECT_WINDOW_SIZE);
     let windows = u64::try_from(windows).map_err(|_| fail("internal", "election windows"))?;
     let cycle = windows.saturating_mul(ramflux_crypto::large_group::ELECT_WINDOW_MS).max(1);
@@ -822,8 +856,8 @@ pub(crate) fn parse_pending(
         )
         .map_err(|error| fail("bad_request", error.to_string()))?;
         let join_pk_id = read_fixed::<32>(&mut dec)?;
-        let key_package = read_var(&mut dec, 16 * 1024)?.to_vec();
-        let sealed = read_var(&mut dec, 16 * 1024)?.to_vec();
+        let key_package = read_var(&mut dec, 64 * 1024)?.to_vec();
+        let sealed = read_var(&mut dec, 64 * 1024)?.to_vec();
         let requested_at = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
         let expires_at = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
         if expires_at < requested_at {

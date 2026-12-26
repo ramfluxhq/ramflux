@@ -89,6 +89,7 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) head_refresh: super::couriers::head_refresh::RefreshState,
     pub(crate) branch_lease: super::account_runtime::branch_lease::State,
     pub(crate) layer_publish: super::couriers::layer_publish::LayerPublishState,
+    pub(crate) pairing_own_sync: super::account_runtime::pairing_own_sync::PairingOwnSyncState,
     pub(crate) mls_tick: super::dispatch::conversation_security::TickThrottle,
     pub(crate) last_command_replay: CommandReplay,
     pub(crate) client: RamfluxClient,
@@ -155,6 +156,9 @@ pub(crate) struct LocalBusAccountState {
     pub(crate) attachment_send: super::account_runtime::attachment_sends::Slot,
     /// Sealed conversation sends staged for the account runtime to submit.
     pub(crate) send_flight: super::dispatch::conversation_flight::Slot,
+    /// Bounded in-memory cache of acknowledged gateway entries for `message.receipt.read`
+    /// so scroll bursts on the same message return without repeating MLS seal or session I/O.
+    pub(crate) sent_read_receipts: BTreeMap<String, (i64, GatewayInboxEntry)>,
     /// MLS runtime of this account, opened on first use by the debug.mls surface (MLS-0c, debug builds only).
     #[cfg(feature = "itest-mls-debug")]
     pub(crate) mls: Option<crate::mls::MlsRuntime>,
@@ -169,6 +173,10 @@ struct PersistedGatewayResume {
 
 impl LocalBusAccountState {
     pub(crate) const GATEWAY_RESUME_CHECKPOINT: &'static str = "gateway_session_resume.v1";
+
+    pub(crate) fn pairing_own_sync_blocks_head_renewal(&self) -> Result<bool, SdkError> {
+        self.pairing_own_sync.blocks_head_renewal(self.client.account_db()?)
+    }
 
     pub(crate) fn signal_task_courier(&self) {
         if let Some(wake) = &self.task_courier_wake {
@@ -190,6 +198,8 @@ impl LocalBusAccountState {
             head_refresh: super::couriers::head_refresh::RefreshState::default(),
             branch_lease: super::account_runtime::branch_lease::State::default(),
             layer_publish: super::couriers::layer_publish::LayerPublishState::default(),
+            pairing_own_sync:
+                super::account_runtime::pairing_own_sync::PairingOwnSyncState::default(),
             mls_tick: super::dispatch::conversation_security::TickThrottle::default(),
             last_command_replay: CommandReplay::Fresh,
             client,
@@ -235,6 +245,7 @@ impl LocalBusAccountState {
             receive_active_cache: None,
             attachment_send: super::account_runtime::attachment_sends::Slot::default(),
             send_flight: super::dispatch::conversation_flight::Slot::default(),
+            sent_read_receipts: BTreeMap::new(),
             #[cfg(feature = "itest-mls-debug")]
             mls: None,
         }
@@ -261,6 +272,8 @@ impl LocalBusAccountState {
             head_refresh: super::couriers::head_refresh::RefreshState::default(),
             branch_lease: super::account_runtime::branch_lease::State::default(),
             layer_publish: super::couriers::layer_publish::LayerPublishState::default(),
+            pairing_own_sync:
+                super::account_runtime::pairing_own_sync::PairingOwnSyncState::default(),
             mls_tick: super::dispatch::conversation_security::TickThrottle::default(),
             last_command_replay: CommandReplay::Fresh,
             client,
@@ -306,6 +319,7 @@ impl LocalBusAccountState {
             receive_active_cache: None,
             attachment_send: super::account_runtime::attachment_sends::Slot::default(),
             send_flight: super::dispatch::conversation_flight::Slot::default(),
+            sent_read_receipts: BTreeMap::new(),
             #[cfg(feature = "itest-mls-debug")]
             mls: None,
         }

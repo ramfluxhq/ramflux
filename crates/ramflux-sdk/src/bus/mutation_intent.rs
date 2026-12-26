@@ -31,7 +31,7 @@ pub(crate) struct MutationIntent<'a> {
     method: &'a str,
     body: &'a Value,
     identity_operation: Option<&'a str>,
-    resumes: bool,
+    pub(crate) resumes: bool,
 }
 
 impl<'a> MutationIntent<'a> {
@@ -67,8 +67,27 @@ impl<'a> MutationIntent<'a> {
             },
             resumes: matches!(
                 request.method.as_str(),
-                "conversation.send" | "group.message.delete"
-            ) || super::publication_wait::carries_group_media(request),
+                "conversation.send"
+                    | "group.send"
+                    | "group.message.edit"
+                    | "group.message.react"
+                    | "group.message.delete"
+                    | "agent.approval.publish"
+            ) || (matches!(
+                request.method.as_str(),
+                "task.start"
+                    | "task.propose"
+                    | "task.accept"
+                    | "task.decline"
+                    | "task.update"
+                    | "task.cancel"
+                    | "task.resolve"
+            ) && request
+                .body
+                .get("message_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty()))
+                || super::publication_wait::carries_group_media(request),
         })
     }
     /// Claims the operation for this process. A key already live here is refused, never resumed.
@@ -120,7 +139,9 @@ impl<'a> MutationIntent<'a> {
             && body.get("deliveries").and_then(Value::as_array).is_some_and(Vec::is_empty)
             && matches!(
                 body.get("reason").and_then(Value::as_str),
-                Some("creating" | "orderer_unreachable" | "awaiting_welcome")
+                Some(
+                    "creating" | "orderer_unreachable" | "awaiting_welcome" | "awaiting_device_add"
+                )
             )
     }
 

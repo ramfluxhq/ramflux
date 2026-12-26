@@ -11,24 +11,19 @@ pub(crate) async fn dispatch_contact_bus_request(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
-    let pin = match state.config.username_directory.clone() {
-        Some(pin) => {
-            crate::username_directory::validate_center(&pin)?;
-            local_bus_account(state, account_id)?
-                .client
-                .account_db()?
-                .persist_actor_state("reach/center", &pin)?;
-            Some(pin)
-        }
-        None => local_bus_account(state, account_id)?
+    if let Some(pin) = state.config.username_directory.clone() {
+        crate::username_directory::validate_center(&pin)?;
+        local_bus_account(state, account_id)?
             .client
             .account_db()?
-            .load_actor_state::<ramflux_protocol::username_directory::NativeDirectoryPin>(
-            "reach/center",
-        )?,
-    };
+            .persist_actor_state("reach/center", &pin)?;
+    }
 
     let result = dispatch_contact_recorded(request, state).await;
+    let pin = crate::bus::username_directory::relationship::effective_pin(
+        state,
+        local_bus_account(state, account_id)?,
+    )?;
     if matches!(
         request.method.as_str(),
         "contact.accept"
@@ -48,6 +43,11 @@ pub(crate) async fn dispatch_contact_bus_request(
         )
         .await
     {
+        let account = local_bus_account(state, account_id)?;
+        let ignorable =
+            crate::bus::username_directory::relationship::ignorable_unacknowledged_refusal(
+                account, &error,
+            )?;
         if matches!(
             request.method.as_str(),
             "contact.remove"
@@ -56,14 +56,23 @@ pub(crate) async fn dispatch_contact_bus_request(
                 | "contact.decline"
                 | "contact.requests.decline"
         ) && result.is_ok()
+            && !ignorable
         {
             return Err(error);
         }
-        tracing::warn!(
-            method = request.method.as_str(),
-            %error,
-            "foreground relationship report deferred; background replay will retry"
-        );
+        if ignorable {
+            tracing::debug!(
+                method = request.method.as_str(),
+                %error,
+                "home relationship fence unavailable without prior directory state; retaining local mutation"
+            );
+        } else {
+            tracing::warn!(
+                method = request.method.as_str(),
+                %error,
+                "foreground relationship report deferred; background replay will retry"
+            );
+        }
     }
     result
 }
@@ -233,18 +242,14 @@ async fn dispatch_contact_verification_status(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account = local_bus_account_mut(state, account_id)?;
     let body = contact_safety_request(request)?;
-    let engine = account.session_client().await?;
-    let safety = account
+    let commitment = account
         .client
-        .fetch_compared_contact_safety(&engine.config, &body.contact_identity_commitment)
-        .await;
+        .resolve_contact_verification_commitment(&body.contact_identity_commitment)?;
+    let engine = account.session_client().await?;
+    let safety = account.client.fetch_compared_contact_safety(&engine.config, &commitment).await;
     account.apply_session_metadata(engine);
     let safety = safety?;
-    Ok(local_bus_ok(verification_body(
-        &account.client,
-        &body.contact_identity_commitment,
-        &safety,
-    )?))
+    Ok(local_bus_ok(verification_body(&account.client, &commitment, &safety)?))
 }
 
 fn verification_body(

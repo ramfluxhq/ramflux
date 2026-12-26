@@ -78,7 +78,7 @@ pub(super) fn runtime_for(
         }
     });
     let (connection_sender, connection_work) =
-        crate::bus::connection_manager::WorkSender::channel(8);
+        crate::bus::connection_manager::WorkSender::channel_with_urgent(8);
     let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     let (lifecycle_sender, lifecycle) = mpsc::channel(4);
     let (preempt_sender, preempt) = watch::channel(0_u64);
@@ -100,6 +100,7 @@ pub(super) fn runtime_for(
         receiver,
         lifecycle,
         preempt,
+        journal_wake: watch::channel(0_u64).0,
         command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         readers: Arc::new(std::sync::Mutex::new(None)),
         events,

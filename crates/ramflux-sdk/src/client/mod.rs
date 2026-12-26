@@ -78,6 +78,7 @@ pub(crate) mod mls_test_fixture;
 pub mod object;
 mod open_conversations;
 mod own_contact;
+pub(crate) use own_contact::contact_link_restricted;
 pub(crate) mod own_device_copy;
 pub mod own_device_sync;
 mod own_sent_delivery;
@@ -100,17 +101,42 @@ pub mod typed_messages;
 pub mod typed_read_model;
 pub mod typing;
 mod unsupported_view;
+pub(crate) mod voice_played;
 
 #[cfg(test)]
 mod activation_guard_tests;
+#[cfg(test)]
+mod idle_pq_cache_tests;
+#[cfg(test)]
+mod voice_note_tests;
 
 use crate::prelude::*;
 
 type HeldManifests = std::cell::RefCell<BTreeMap<String, crate::SdkDeviceManifestResponse>>;
 
+pub(crate) type OwnContactRoster = (u64, usize, String);
+pub(crate) type OwnContactRosterPair = (Option<OwnContactRoster>, Option<u64>);
+pub(crate) type OwnContactRosterSnapshot =
+    (ramflux_storage::WriterStamp, String, String, Option<OwnContactRoster>, Option<u64>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SteadyBackfillStamps {
+    pub backup_outbound_ready: Option<ramflux_storage::WriterStamp>,
+    pub self_sync_barrier: Option<(ramflux_storage::WriterStamp, self_sync::refresh::Generation)>,
+    pub self_sync_bootstrap: Option<(ramflux_storage::WriterStamp, String, String)>,
+    pub self_sync_publications: Option<(ramflux_storage::WriterStamp, String, String)>,
+    pub self_sync_empty_repairs:
+        Option<(ramflux_storage::WriterStamp, Option<self_sync::refresh::Generation>)>,
+    pub block_bootstrap: Option<(ramflux_storage::WriterStamp, i64, String, String)>,
+    pub history_bootstrap: Option<(ramflux_storage::WriterStamp, String, String)>,
+    pub own_contact_roster_snapshot: Option<OwnContactRosterSnapshot>,
+    pub own_contact_backfill_complete: Option<(ramflux_storage::WriterStamp, String, String)>,
+}
+
 pub struct RamfluxClient {
     pub(crate) ephemeral_seals: std::cell::RefCell<typing::EphemeralSeals>,
     pub(crate) inbox_drain: std::cell::Cell<crate::ephemeral::receiver::InboxDrainGate>,
+    pub(crate) inbox_prerequisite_ready: std::cell::Cell<bool>,
     pub(crate) typing_receiver: std::cell::RefCell<typing::TypingReceiver>,
     /// Bounded receive preparations; plaintext and guarded MLS writes belong to one envelope.
     pub(crate) pending_routed_opens:
@@ -131,8 +157,11 @@ pub struct RamfluxClient {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) scaffold_seal_without_fetch: std::cell::Cell<bool>,
     pub(crate) verified_authority_cache:
-        std::cell::RefCell<identity_authority::VerifiedAuthorityCache>,
+        std::cell::RefCell<Box<identity_authority::VerifiedAuthorityCache>>,
     pub(crate) verified_durable_authority: std::cell::RefCell<crate::custody::PublicAuthorityCache>,
+    pub(crate) steady_backfill_stamps: std::cell::RefCell<Box<SteadyBackfillStamps>>,
+    pub(crate) verified_envelope_signatures:
+        std::cell::RefCell<Option<Box<routed::VerifiedEnvelopeCache>>>,
     pub(crate) born_v3_account: Option<Box<crate::custody::BornAccount>>,
     pub(crate) born_v3_vault: Option<std::sync::Arc<dyn crate::custody::PrimaryVault>>,
     // Fetched compare material. Preview keeps it here; only a successful CAS commit stores it.
@@ -142,6 +171,7 @@ pub struct RamfluxClient {
     /// [`Self::fix_in_process_media_ownership`] binds it. Never serialized.
     pub(crate) media_ownership: crate::bus::protocol::MediaOwnership,
     pub(crate) media_ownership_bound: bool,
+    pub(crate) pcm_carrier: call::media_owner::PcmCarrier,
     /// The one in-process media session for this account writer. Boxed so an empty
     /// account does not carry the session in every moved client future.
     pub(crate) in_process_media: Option<Box<call::media_owner::OwnedMedia>>,
@@ -186,6 +216,7 @@ impl Default for RamfluxClient {
             native_bus_fixture: None,
             ephemeral_seals: std::cell::RefCell::default(),
             inbox_drain: std::cell::Cell::default(),
+            inbox_prerequisite_ready: std::cell::Cell::new(false),
             typing_receiver: std::cell::RefCell::default(),
             pending_routed_opens: std::cell::RefCell::default(),
             seal_cache: std::cell::RefCell::default(),
@@ -199,12 +230,15 @@ impl Default for RamfluxClient {
             scaffold_seal_without_fetch: std::cell::Cell::new(true),
             verified_authority_cache: std::cell::RefCell::default(),
             verified_durable_authority: std::cell::RefCell::default(),
+            steady_backfill_stamps: std::cell::RefCell::default(),
+            verified_envelope_signatures: std::cell::RefCell::default(),
             born_v3_account: None,
             born_v3_vault: None,
             held_manifests: std::cell::RefCell::new(BTreeMap::new()),
             voice_calls: BTreeMap::new(),
             media_ownership: crate::bus::protocol::MediaOwnership::External,
             media_ownership_bound: false,
+            pcm_carrier: call::media_owner::PcmCarrier::Bridge,
             in_process_media: None,
             voice: call::voice_link::VoiceHub::new(),
             media_reservation: std::cell::RefCell::default(),
@@ -248,6 +282,14 @@ impl RamfluxClient {
 
     pub(crate) fn vault_secret_source(&self) -> Result<&dyn VaultSecretSource, SdkError> {
         self.vault_secret_source.as_deref().ok_or(SdkError::AccountIndexNotOpen)
+    }
+
+    pub(crate) fn note_inbox_prerequisite_ready(&self) {
+        self.inbox_prerequisite_ready.set(true);
+    }
+
+    pub(crate) fn take_inbox_prerequisite_ready(&self) -> bool {
+        self.inbox_prerequisite_ready.replace(false)
     }
 }
 

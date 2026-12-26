@@ -167,6 +167,7 @@ impl RamfluxClient {
                 if fence.scope == g::DeleteScope::Local as i32 { "local" } else { "everyone" },
                 &ramflux_protocol::encode_base64url(&fence.tombstone_id),
             )?;
+            crate::client::voice_played::clear_dm_played(db, &identity.conversation_id, &id)?;
         }
         fence.matched = true;
         fence.identity = Some(identity.clone());

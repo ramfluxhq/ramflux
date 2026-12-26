@@ -44,6 +44,8 @@ const SWEEP_SPACING: Duration = Duration::from_secs(1);
 const SEAL_RETRY: Duration = Duration::from_millis(500);
 /// Longest wait between seal attempts of one queued send.
 const SEAL_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Longest wait between seal attempts when refreshing a demanded head or sender manifest.
+const HEAD_DEMAND_SEAL_RETRY_MAX: Duration = Duration::from_secs(2);
 /// Flights of different conversations that run at once.
 const MAX_FLIGHTS: usize = 8;
 
@@ -202,14 +204,47 @@ impl Flights {
         if let Some(lane) = self.lanes.get_mut(&conversation) {
             lane.flying = None;
         }
-        let landed = result.ok();
-        if landed.is_none() {
-            // A task that stopped without an outcome leaves its row durable for the next resume.
-            self.held.remove(&operation);
-            self.tidy(&conversation);
-            self.resumed = false;
+        match result {
+            Ok(landed) => Some(landed),
+            Err(join_error) => {
+                tracing::warn!(
+                    %join_error,
+                    operation = %operation,
+                    cancelled = join_error.is_cancelled(),
+                    panicked = join_error.is_panic(),
+                    "conversation send flight task stopped without landing"
+                );
+                self.held.remove(&operation);
+                if self.landing_failed(&operation) {
+                    tracing::warn!(operation = %operation, "conversation send flight task exhausted retries");
+                }
+                if let Some(lane) = self.lanes.get_mut(&conversation) {
+                    lane.held_until = Some(Instant::now() + LAND_RETRY);
+                }
+                self.tidy(&conversation);
+                self.resumed = false;
+                None
+            }
         }
-        landed
+    }
+
+    /// Aborts in-flight submit tasks during account lock, sign-out, or C-ABI suspend so durable
+    /// `Outbox` rows stay intact in SQLite for post-resume/unlock adoption rather than landing
+    /// interrupted sockets as permanent send failures.
+    pub(super) fn abort_for_lifecycle(&mut self) {
+        for (conversation, operation, task) in self.running.drain(..) {
+            task.abort();
+            self.held.remove(&operation);
+            if let Some(lane) = self.lanes.get_mut(&conversation) {
+                lane.flying = None;
+            }
+        }
+        for lane in self.lanes.values_mut() {
+            lane.outbox.clear();
+            lane.flying = None;
+        }
+        self.held.clear();
+        self.resumed = false;
     }
 
     /// A landed send is complete: it leaves its lane's bookkeeping.
@@ -252,6 +287,17 @@ impl Flights {
         })
     }
 
+    /// Whether `conversation` still has an accepted-but-unsealed text intent numbered `through`
+    /// or earlier (`Lane::intents`). Mutations (`reply`/`edit`/`react`/`delete`) wait for
+    /// earlier unsealed accepts so they never overtake a fast-accepted send's `device_sequence`.
+    fn intents_busy_through(&self, conversation: &str, through: u64) -> bool {
+        self.lanes.get(conversation).is_some_and(|lane| {
+            lane.intents.iter().any(|queued| {
+                self.numbers.get(&queued.operation).is_some_and(|number| *number <= through)
+            })
+        })
+    }
+
     /// Whether the head send of `conversation` may be sealed: no attachment send of that
     /// conversation that came before it is still waiting.
     fn head_free(&self, conversation: &str, lane: &Lane) -> bool {
@@ -281,6 +327,15 @@ impl Flights {
         }
     }
 
+    /// Clears pending session and seal-retry timers when a session becomes live or a demanded
+    /// authority head becomes fresh, while preserving `held_until` landing-error backoffs.
+    pub(super) fn wake_retries(&mut self) {
+        self.retry_at = None;
+        for lane in self.lanes.values_mut() {
+            lane.retry = None;
+        }
+    }
+
     /// Drops an empty lane, forgets the numbers of completed sends and wakes the attachment
     /// sends that wait for earlier ones.
     fn tidy(&mut self, conversation: &str) {
@@ -295,12 +350,34 @@ impl Flights {
     }
 }
 
-/// Sleeps until `at`; never returns without one.
+/// Completes immediately when `at` is already due so Tokio's 1 ms timer wheel cannot defer
+/// a ready seal behind lower-priority background work; sleeps until future `at` otherwise.
 pub(super) async fn wait_until(at: Option<Instant>) {
     match at {
+        Some(at) if at <= Instant::now() => {}
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
+}
+
+fn demand_head_for_seal_error(
+    account: Option<&crate::bus::state::LocalBusAccountState>,
+    error: &SdkError,
+) -> bool {
+    if let SdkError::FreshHeadRequired { root } | SdkError::SenderManifestRequired { root } = error
+    {
+        if let Some(account) = account {
+            account.client.manifest_demand.request(root);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn seal_retry_wait(previous: Option<(Instant, Duration)>, head_demanded: bool) -> Duration {
+    let max_wait = if head_demanded { HEAD_DEMAND_SEAL_RETRY_MAX } else { SEAL_RETRY_MAX };
+    previous.map_or(SEAL_RETRY, |(_, wait)| (wait * 2).min(max_wait))
 }
 
 impl AccountRuntime {
@@ -349,10 +426,16 @@ impl AccountRuntime {
                 .get("prepares")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|prepares| !prepares.is_empty());
+        let ordered_mutation = matches!(
+            request.method.as_str(),
+            "conversation.reply" | "conversation.edit" | "conversation.react"
+        );
         let conversation = body.get("conversation_id").and_then(serde_json::Value::as_str);
-        let operation = request.operation_id.clone().unwrap_or_default();
+        let operation =
+            request.operation_id.clone().unwrap_or_else(|| format!("req:{}", request.request_id));
         let deadline = command.admission.as_ref().map(|admission| admission.command_deadline);
-        let (Some(conversation), Some(deadline), true) = (conversation, deadline, attachment)
+        let (Some(conversation), Some(deadline), true) =
+            (conversation, deadline, attachment || ordered_mutation)
         else {
             return Some((command, reply));
         };
@@ -361,7 +444,12 @@ impl AccountRuntime {
             .barriers
             .get(&operation)
             .map_or(flights.last_number, |(_, through, _)| *through);
-        if !flights.busy_through(conversation, through)
+        let busy = if attachment {
+            flights.busy_through(conversation, through)
+        } else {
+            flights.intents_busy_through(conversation, through)
+        };
+        if !busy
             || self.attachment_sends.contains(&operation)
             || self.attachment_sends.resuming(&operation)
         {
@@ -484,6 +572,7 @@ impl AccountRuntime {
         let sealed = flight::seal_queued(account, &queued).await;
         let flights = &mut self.send_flights;
         let Some(lane) = flights.lanes.get_mut(&conversation) else { return Ok(false) };
+        let mut wake_head_refresh = false;
         match sealed {
             Ok(outcome) => {
                 tracing::debug!(
@@ -497,8 +586,12 @@ impl AccountRuntime {
             }
             Err(SdkError::WriterPause) => lane.intents.push_front(queued),
             Err(error) if crate::bus::io::local_bus_error_code(&error) == "NetworkingPending" => {
-                let wait =
-                    lane.retry.map_or(SEAL_RETRY, |(_, wait)| (wait * 2).min(SEAL_RETRY_MAX));
+                let head_demanded =
+                    demand_head_for_seal_error(self.state.accounts.get(&self.id), &error);
+                if head_demanded {
+                    wake_head_refresh = true;
+                }
+                let wait = seal_retry_wait(lane.retry, head_demanded);
                 let left = queued.expires_at.saturating_sub(crate::prelude::now_unix_timestamp());
                 let left = Duration::from_secs(u64::try_from(left).unwrap_or(0));
                 tracing::debug!(%error, "conversation send seal deferred");
@@ -516,6 +609,10 @@ impl AccountRuntime {
                     tracing::warn!(%error, "conversation send failure kept for the next start");
                 }
             }
+        }
+        if wake_head_refresh {
+            self.start_connection_or_defer();
+            self.start_courier();
         }
         // The staged row keeps the send's number: adopt it before the lane is tidied.
         self.adopt_send_flights();
@@ -546,7 +643,7 @@ impl AccountRuntime {
     /// Starts the flights that can run: the head sealed send of every lane without a running
     /// flight, oldest seal first, up to [`MAX_FLIGHTS`]. A send whose receipt expired is
     /// completed instead.
-    fn start_send_flight(&mut self) {
+    pub(super) fn start_send_flight(&mut self) {
         let flights = &mut self.send_flights;
         while flights.running.len() < MAX_FLIGHTS {
             if flights.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -611,7 +708,14 @@ impl AccountRuntime {
         if let Some(Landed { outbox, peers, engines }) = landed {
             if let Some(account) = self.state.accounts.get_mut(&self.id) {
                 match flight::land(account, &outbox, peers, engines) {
-                    Ok(()) => self.send_flights.finish(&outbox),
+                    Ok(flight::LandOutcome::Completed) => self.send_flights.finish(&outbox),
+                    Ok(flight::LandOutcome::RetryNetworking) => {
+                        tracing::debug!(
+                            operation = %outbox.operation,
+                            "conversation send flight hit transient NetworkingPending; keeping outbox for retry"
+                        );
+                        self.send_flights.unland(outbox);
+                    }
                     Err(error) if self.send_flights.landing_failed(&outbox.operation) => {
                         tracing::warn!(%error, "conversation send outcome unrecorded; failed");
                         match flight::fail_landing(&account.client, &outbox) {
@@ -634,5 +738,137 @@ impl AccountRuntime {
         }
         self.start_send_flight();
         self.journal_background_rows().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::state::LocalBusAccountState;
+    use crate::gateway::{GatewayQuicEndpointConfig, GatewaySessionConfig};
+    use crate::prelude::RamfluxClient;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::path::PathBuf;
+
+    fn test_account() -> LocalBusAccountState {
+        let gateway = GatewaySessionConfig::quic(GatewayQuicEndpointConfig {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            gateway_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            server_name: "ramflux-gateway".to_owned(),
+            ca_cert: PathBuf::from("ca.pem"),
+            principal_id: "principal_seal_test".to_owned(),
+            device_id: "device_seal_test".to_owned(),
+            target_delivery_id: "target_seal_test".to_owned(),
+            prekey_http_url: None,
+        });
+        LocalBusAccountState::disconnected(
+            RamfluxClient::new(),
+            gateway,
+            "principal_seal_test".to_owned(),
+        )
+    }
+
+    #[test]
+    fn head_demand_seal_errors_enqueue_manifest_demand_and_cap_retry_at_2s() {
+        let account = test_account();
+        let now = Instant::now();
+
+        assert!(demand_head_for_seal_error(
+            Some(&account),
+            &SdkError::FreshHeadRequired { root: "root-fresh".to_owned() },
+        ));
+        assert!(
+            account.client.manifest_demand.take().contains("root-fresh"),
+            "FreshHeadRequired must enqueue its root into manifest_demand"
+        );
+
+        assert!(demand_head_for_seal_error(
+            Some(&account),
+            &SdkError::SenderManifestRequired { root: "root-manifest".to_owned() },
+        ));
+        assert!(
+            account.client.manifest_demand.take().contains("root-manifest"),
+            "SenderManifestRequired must enqueue its root into manifest_demand"
+        );
+
+        assert!(!demand_head_for_seal_error(Some(&account), &SdkError::NetworkingPending));
+        assert!(
+            account.client.manifest_demand.take().is_empty(),
+            "generic NetworkingPending must not enqueue manifest_demand"
+        );
+
+        let mut wait = seal_retry_wait(None, true);
+        assert_eq!(wait, SEAL_RETRY);
+        for expected_ms in [1_000, 2_000, 2_000] {
+            wait = seal_retry_wait(Some((now, wait)), true);
+            assert_eq!(
+                wait,
+                Duration::from_millis(expected_ms),
+                "head-demanded seal retry must cap at HEAD_DEMAND_SEAL_RETRY_MAX"
+            );
+        }
+
+        let mut generic_wait = seal_retry_wait(None, false);
+        assert_eq!(generic_wait, SEAL_RETRY);
+        for expected_ms in [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            generic_wait = seal_retry_wait(Some((now, generic_wait)), false);
+            assert_eq!(
+                generic_wait,
+                Duration::from_millis(expected_ms),
+                "generic NetworkingPending seal retry must scale up to SEAL_RETRY_MAX"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_due_instant_is_ready_on_first_poll_and_wake_retries_preserves_land_hold() {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        let now = Instant::now();
+        let mut due_fut = Box::pin(wait_until(Some(now)));
+        assert!(
+            matches!(due_fut.as_mut().poll(&mut cx), Poll::Ready(())),
+            "due seal wake must resolve on the first poll without timer-wheel deferral"
+        );
+
+        // Negative control: a future deadline must remain Pending on first poll.
+        let mut future_fut = Box::pin(wait_until(Some(now + Duration::from_secs(10))));
+        assert!(
+            matches!(future_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "future seal wake must not resolve early"
+        );
+
+        let mut flights = Flights::default();
+        flights.retry_at = Some(now + SESSION_RETRY);
+        let land_hold = now + LAND_RETRY;
+        flights.lanes.insert(
+            "dm:conv-1".to_owned(),
+            Lane {
+                intents: VecDeque::from([Queued {
+                    account_id: "acct-1".to_owned(),
+                    operation: "op-1".to_owned(),
+                    conversation_id: "dm:conv-1".to_owned(),
+                    body: "{}".to_owned(),
+                    accept_seq: 1,
+                    accepted_at: 1,
+                    expires_at: 999_999,
+                    response: "{}".to_owned(),
+                }]),
+                retry: Some((now + SEAL_RETRY, SEAL_RETRY)),
+                outbox: VecDeque::new(),
+                flying: None,
+                held_until: Some(land_hold),
+            },
+        );
+        flights.wake_retries();
+        assert!(flights.retry_at.is_none(), "session retry wait must clear on wake");
+        let lane = flights.lanes.get("dm:conv-1").expect("test: inserted lane");
+        assert!(lane.retry.is_none(), "seal retry wait must clear on fresh-head/session wake");
+        assert_eq!(
+            lane.held_until,
+            Some(land_hold),
+            "negative control: storage landing-failure hold must not be bypassed by network wake"
+        );
     }
 }

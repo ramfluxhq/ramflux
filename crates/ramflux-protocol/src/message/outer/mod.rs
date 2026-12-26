@@ -38,8 +38,9 @@ pub const MAX_PADDED_PLAINTEXT_BYTES: usize = 524_288;
 pub const MAX_ENCRYPTED_HEADER_BYTES: usize = 512;
 /// Bootstrap capsule plaintext cap.
 pub const MAX_BOOTSTRAP_CAPSULE_BYTES: usize = 16 * 1024;
-/// Outer metadata budget.
-pub const MAX_OUTER_METADATA_BYTES: usize = 64 * 1024;
+/// Outer metadata budget (accommodates router-stamped Born-PQ `source_device_authority`
+/// up to `MAX_ACTIVE_DEVICES = 8` plus hosted-agent `custodian_publication`).
+pub const MAX_OUTER_METADATA_BYTES: usize = 256 * 1024;
 /// UTF-8 identifier cap.
 pub const MAX_IDENTIFIER_BYTES: usize = 256;
 /// Complete sender-signed envelope/frame cap (transport and bus).
@@ -57,6 +58,8 @@ const _: () = assert!(MAX_CIPHERTEXT_BYTES == 524_869);
 const _: () = assert!(
     MAX_INNER_BYTES + FRAME_PREFIX_BYTES + REPORT_OPENING_BYTES == MAX_UNPADDED_PLAINTEXT_BYTES
 );
+const _: () =
+    assert!(MAX_CIPHERTEXT_B64_CHARS + MAX_OUTER_METADATA_BYTES < MAX_COMPLETE_FRAME_BYTES);
 
 /// Named sender-signed/AEAD-bound delivery mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

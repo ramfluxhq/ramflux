@@ -19,7 +19,7 @@ mod metadata_child;
 )]
 pub(crate) use account_work::ReceiveTurn;
 pub(crate) use account_work::{
-    AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan, WorkSender,
+    AccountWork, AckFlushReply, AckFlushResults, CompatAckPlan, CooperativeYield, WorkSender,
 };
 mod client;
 pub(crate) use client::SessionClient;
@@ -98,6 +98,7 @@ pub(crate) struct SessionMetadata {
     pub session: GatewaySessionState,
     pub mode: crate::gateway::session_push::SessionMode,
     pub generation: u64,
+    pub established_manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
 }
 
 impl SessionMetadata {
@@ -125,6 +126,7 @@ impl SessionMetadata {
             },
             mode: crate::gateway::session_push::SessionMode::Direct,
             generation: 0,
+            established_manifest: None,
         }
     }
 
@@ -173,6 +175,8 @@ struct Shared {
     #[cfg(test)]
     receive_completed: Arc<Notify>,
     #[cfg(test)]
+    best_effort_draining: Arc<Notify>,
+    #[cfg(test)]
     receive_profile: std::sync::Mutex<resync::ReceiveProfile>,
     #[cfg(test)]
     buffer_stats: Arc<std::sync::Mutex<crate::gateway::host_frames::BufferStats>>,
@@ -180,6 +184,11 @@ struct Shared {
     retirement_changed: Notify,
     read_clock: Arc<crate::gateway::host_frames::ReadClock>,
     reorder: std::sync::Mutex<crate::bus::push_receiver::reorder::ReorderBuffer>,
+    active_receive_progress: std::sync::Mutex<Option<receive::Progress>>,
+    committed_receive_cursor: std::sync::Mutex<Option<(u64, String, u64)>>,
+    receive_pass_active: std::sync::atomic::AtomicUsize,
+    receive_pass_idle: Notify,
+    deferred_mls_unlock: std::sync::atomic::AtomicBool,
     receive_origin: Instant,
     #[cfg(test)]
     live_waiters: std::sync::atomic::AtomicUsize,
@@ -267,6 +276,8 @@ fn new_shared(
         #[cfg(test)]
         receive_completed: Arc::default(),
         #[cfg(test)]
+        best_effort_draining: Arc::default(),
+        #[cfg(test)]
         receive_profile: std::sync::Mutex::new(resync::ReceiveProfile::default()),
         #[cfg(test)]
         buffer_stats: Arc::new(std::sync::Mutex::new(
@@ -276,6 +287,11 @@ fn new_shared(
         retirement_changed: Notify::new(),
         read_clock: crate::gateway::host_frames::ReadClock::new(),
         reorder: std::sync::Mutex::new(crate::bus::push_receiver::reorder::ReorderBuffer::new(0)),
+        active_receive_progress: std::sync::Mutex::new(None),
+        committed_receive_cursor: std::sync::Mutex::new(None),
+        receive_pass_active: std::sync::atomic::AtomicUsize::new(0),
+        receive_pass_idle: Notify::new(),
+        deferred_mls_unlock: std::sync::atomic::AtomicBool::new(false),
         receive_origin: Instant::now(),
     })
 }
@@ -291,6 +307,12 @@ pub(crate) struct ConnectionHandle {
     task_delivery: crate::bus::task_courier_apply::background::Queue,
     stop: watch::Sender<bool>,
     finished: watch::Receiver<bool>,
+}
+
+impl ConnectionHandle {
+    pub(crate) fn instance_id(&self) -> usize {
+        Arc::as_ptr(&self.shared) as usize
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -312,6 +334,30 @@ struct Call {
 }
 
 struct InFlight(Arc<Shared>);
+
+pub(crate) struct ActiveReceiveProgress(Arc<Shared>);
+
+impl Drop for ActiveReceiveProgress {
+    fn drop(&mut self) {
+        *self.0.active_receive_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            None;
+    }
+}
+
+pub(crate) struct ActiveReceivePass(Arc<Shared>);
+
+impl Drop for ActiveReceivePass {
+    fn drop(&mut self) {
+        if let Ok(prev) =
+            self.0
+                .receive_pass_active
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            && prev == 1
+        {
+            self.0.receive_pass_idle.notify_waiters();
+        }
+    }
+}
 
 impl InFlight {
     fn new(shared: &Arc<Shared>) -> Self {
@@ -392,6 +438,26 @@ impl SessionContext {
         }
     }
 
+    pub(crate) fn stopping_receiver(&self) -> watch::Receiver<bool> {
+        self.connection.stop.subscribe()
+    }
+
+    pub(crate) fn clear_deferred_mls_unlock(&self) {
+        self.connection.shared.deferred_mls_unlock.store(false, Ordering::Release);
+    }
+
+    #[must_use]
+    pub(crate) fn take_deferred_mls_unlock(&self) -> bool {
+        self.connection.shared.deferred_mls_unlock.swap(false, Ordering::AcqRel)
+    }
+
+    #[must_use]
+    pub(crate) fn is_stopping(&self) -> bool {
+        *self.cancel.borrow()
+            || *self.connection.stop.borrow()
+            || self.connection.generation() != self.generation
+    }
+
     pub(crate) fn call_deadline(&self) -> Instant {
         Instant::now() + self.connection.shared.timeouts.call
     }
@@ -401,13 +467,39 @@ impl SessionContext {
     pub(crate) fn network_wait(&self) -> std::time::Duration {
         self.connection.shared.timeouts.network_wait
     }
-    pub(crate) fn task_deadline(&self, approval: bool) -> Instant {
-        Instant::now()
-            + if approval {
-                self.connection.shared.timeouts.task_approval
-            } else {
-                self.connection.shared.timeouts.task_submit
+    #[must_use]
+    pub(crate) fn task_timeout(&self, approval: bool) -> std::time::Duration {
+        if approval {
+            self.connection.shared.timeouts.task_approval
+        } else {
+            self.connection.shared.timeouts.task_submit
+        }
+    }
+    #[must_use]
+    pub(crate) fn task_approval_target_timeout(&self) -> std::time::Duration {
+        self.connection.shared.timeouts.task_approval
+    }
+    #[must_use]
+    pub(crate) fn is_receive_pass_active(&self) -> bool {
+        self.connection.is_receive_pass_active()
+    }
+    pub(crate) async fn wait_receive_pass_idle(&self) {
+        let mut cancel = self.cancel.clone();
+        let mut stop = self.connection.stop.subscribe();
+        loop {
+            let notified = self.connection.shared.receive_pass_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_receive_pass_active() || self.is_stopping() {
+                return;
             }
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                _ = stop.changed() => return,
+                () = &mut notified => {}
+            }
+        }
     }
     pub(crate) fn subscribe(
         &self,
@@ -704,6 +796,21 @@ impl ConnectionHandle {
     pub(crate) fn in_flight_calls(&self) -> usize {
         self.shared.in_flight.load(std::sync::atomic::Ordering::Acquire)
     }
+    pub(crate) fn enter_receive_pass(&self) -> ActiveReceivePass {
+        self.shared.receive_pass_active.fetch_add(1, Ordering::AcqRel);
+        ActiveReceivePass(Arc::clone(&self.shared))
+    }
+    #[must_use]
+    pub(crate) fn is_receive_pass_active(&self) -> bool {
+        self.shared.receive_pass_active.load(Ordering::Acquire) > 0
+    }
+    #[must_use]
+    pub(crate) fn is_receive_or_call_active(&self) -> bool {
+        self.in_flight_calls() > 0 || self.is_receive_pass_active()
+    }
+    pub(crate) fn note_deferred_mls_unlock(&self) {
+        self.shared.deferred_mls_unlock.store(true, Ordering::Release);
+    }
     #[cfg(test)]
     pub(crate) fn bump_yield_witness() {
         YIELD_WITNESS.with(|cell| cell.set(cell.get().saturating_add(1)));
@@ -739,6 +846,79 @@ impl ConnectionHandle {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::bus::push_receiver::reorder::ReorderBuffer> {
         self.shared.reorder.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn bind_receive_progress(
+        &self,
+        progress: receive::Progress,
+    ) -> ActiveReceiveProgress {
+        *self
+            .shared
+            .active_receive_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(progress);
+        ActiveReceiveProgress(Arc::clone(&self.shared))
+    }
+
+    pub(crate) fn clear_committed_receive_cursor(&self) {
+        *self
+            .shared
+            .committed_receive_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(crate) fn note_committed_receive_cursor(
+        &self,
+        generation: u64,
+        target: &str,
+        before: u64,
+        cursor: u64,
+    ) {
+        *self
+            .shared
+            .committed_receive_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((generation, target.to_owned(), cursor));
+        if let Some(progress) = self
+            .shared
+            .active_receive_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+        {
+            progress.advanced(before, cursor);
+        }
+    }
+
+    pub(crate) fn take_committed_receive_cursor(
+        &self,
+        generation: u64,
+        target: &str,
+        min_cursor: u64,
+    ) -> Option<u64> {
+        let mut slot = self
+            .shared
+            .committed_receive_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            Some((stamped_gen, stamped_target, cursor))
+                if *stamped_gen == generation
+                    && stamped_target == target
+                    && *cursor >= min_cursor =>
+            {
+                let cursor = *cursor;
+                *slot = None;
+                Some(cursor)
+            }
+            _ => {
+                *slot = None;
+                None
+            }
+        }
     }
 
     #[must_use]
@@ -1002,6 +1182,10 @@ impl ConnectionHandle {
         *self.shared.stop_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(reason);
         self.stop.send_replace(true);
+    }
+    #[cfg(test)]
+    pub(crate) fn test_best_effort_draining(&self) -> Arc<Notify> {
+        Arc::clone(&self.shared.best_effort_draining)
     }
     pub(crate) async fn stop(&self) {
         self.stop_with_reason(DisconnectReason::Stop).await;

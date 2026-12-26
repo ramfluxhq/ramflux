@@ -24,6 +24,14 @@ pub const REGISTER_AUTHORIZATION_SCHEMA: &str = "ramflux.agent.register_authoriz
 pub const AGENT_REGISTER_VERSION: u32 = 1;
 /// Upper bound on a plan's or decision's validity window (the 300 second ceremony lifetime).
 pub const REGISTER_TTL_SECONDS: u64 = 300;
+/// Capability authorizing mobile-only cryptographic account deletion issuance.
+pub const CAPABILITY_MOBILE_ACCOUNT_DELETE: &str = "mobile_account_delete";
+/// Primary mobile device capabilities (iOS / Android human primary only).
+pub const MOBILE_PRIMARY_BRANCH_CAPABILITIES: [&str; 6] =
+    ["call", "group", "message", "mobile_account_delete", "register", "sync"];
+/// Linked companion / secondary device capabilities (Desktop, Web, secondary mobile/tablet).
+pub const LINKED_SECONDARY_BRANCH_CAPABILITIES: [&str; 5] =
+    ["call", "group", "message", "register", "sync"];
 /// Native branch capabilities at genesis, also the default for a user's own new device
 /// (`rf pairing begin`, `rf transfer begin`); agent creation never widens them.
 pub const GENESIS_BRANCH_CAPABILITIES: [&str; 5] = ["call", "group", "message", "register", "sync"];
@@ -219,7 +227,7 @@ pub fn decode_register_plan(bytes: &[u8]) -> Result<RegisterPlan, ProtocolError>
 pub fn encode_register_decision(decision: &RegisterDecision) -> Result<Vec<u8>, ProtocolError> {
     encode_checked(decision, |value| {
         validate_register_decision_body(&value.body)?;
-        binary(&value.signature, 64, "signature")
+        binary(&value.signature, super::HYBRID_SIGNATURE_BYTES, "signature")
     })
 }
 
@@ -229,7 +237,7 @@ pub fn encode_register_decision(decision: &RegisterDecision) -> Result<Vec<u8>, 
 pub fn decode_register_decision(bytes: &[u8]) -> Result<RegisterDecision, ProtocolError> {
     decode_checked(bytes, |value: &RegisterDecision| {
         validate_register_decision_body(&value.body)?;
-        binary(&value.signature, 64, "signature")
+        binary(&value.signature, super::HYBRID_SIGNATURE_BYTES, "signature")
     })
 }
 
@@ -299,10 +307,10 @@ pub fn validate_register_plan(plan: &RegisterPlan) -> Result<(), ProtocolError> 
         (&plan.master_public_key, "master_public_key"),
         (&plan.self_signing_public_key, "self_signing_public_key"),
         (&plan.branch_signing_public_key, "branch_signing_public_key"),
-        (&plan.agreement_public_key, "agreement_public_key"),
     ] {
-        binary(value, 32, field)?;
+        binary(value, super::HYBRID_PUBLIC_KEY_BYTES, field)?;
     }
+    binary(&plan.agreement_public_key, 32, "agreement_public_key")?;
     if plan.capabilities.len() != GENESIS_BRANCH_CAPABILITIES.len()
         || !plan
             .capabilities
@@ -514,6 +522,14 @@ mod tests {
         encode_base64url([byte; 32])
     }
 
+    fn hybrid_pk(byte: u8) -> String {
+        encode_base64url([byte; super::super::HYBRID_PUBLIC_KEY_BYTES])
+    }
+
+    fn hybrid_sig(byte: u8) -> String {
+        encode_base64url([byte; super::super::HYBRID_SIGNATURE_BYTES])
+    }
+
     fn device_ref(anchor: u8, id: &str, epoch: u64) -> DeviceRef {
         DeviceRef { account_anchor: b64(anchor), device_id: id.to_owned(), device_epoch: epoch }
     }
@@ -531,9 +547,9 @@ mod tests {
             agent_anchor: b64(3),
             principal_id: "principal-agent".to_owned(),
             agent_device: device_ref(3, "agent-desktop", 1),
-            master_public_key: b64(4),
-            self_signing_public_key: b64(5),
-            branch_signing_public_key: b64(6),
+            master_public_key: hybrid_pk(4),
+            self_signing_public_key: hybrid_pk(5),
+            branch_signing_public_key: hybrid_pk(6),
             agreement_public_key: b64(7),
             capabilities: GENESIS_BRANCH_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
             display_name: "Helper".to_owned(),
@@ -634,7 +650,7 @@ mod tests {
         assert_ne!(approve, decision_signing_bytes(&deny)?, "approve and deny must differ");
         let mut body_value = serde_json::to_value(&body)?;
         body_value["decision"] = serde_json::json!("maybe");
-        let envelope = serde_json::json!({"body": body_value, "signature": b64(12)});
+        let envelope = serde_json::json!({"body": body_value, "signature": hybrid_sig(12)});
         let raw = canonical_json_bytes(&envelope)?;
         assert!(decode_register_decision(&raw).is_err(), "unknown outcome token must refuse");
         Ok(())

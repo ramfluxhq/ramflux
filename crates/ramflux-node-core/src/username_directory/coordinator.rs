@@ -152,7 +152,7 @@ impl HomeCoordinator {
             )
             .await?;
         let receipt = match status {
-            AuthorityResponse::Receipt { receipt } => *receipt,
+            AuthorityResponse::Receipt { receipt, .. } => *receipt,
             AuthorityResponse::Refused { failure } if failure.code == Code::NotFound => {
                 if crate::now_unix_seconds() >= intent.operation.body.expires_at {
                     let current = self.revalidate(root, &intent).await?;
@@ -174,7 +174,7 @@ impl HomeCoordinator {
                     )
                     .await?
                 {
-                    AuthorityResponse::Receipt { receipt } => *receipt,
+                    AuthorityResponse::Receipt { receipt, .. } => *receipt,
                     AuthorityResponse::Refused { failure } => {
                         return Err(CheckpointError::Directory(failure.code));
                     }
@@ -204,7 +204,7 @@ impl HomeCoordinator {
                     )
                     .await?
                 {
-                    AuthorityResponse::Receipt { receipt }
+                    AuthorityResponse::Receipt { receipt, .. }
                         if receipt.body.state == w::ReceiptState::Committed =>
                     {
                         let current = self.revalidate(root, &intent).await?;

@@ -42,6 +42,12 @@ impl SessionClient {
         self.class = class;
         self
     }
+    /// Override the caller deadline carried on subsequent host exchanges.
+    #[must_use]
+    pub(crate) fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = deadline;
+        self
+    }
     fn call_generation<T, F>(
         &self,
         operation: F,
@@ -95,6 +101,51 @@ impl SessionClient {
             },
             self.deadline,
             self.generation,
+        ))
+    }
+    /// Submits an envelope using a fresh per-attempt deadline and frame budget.
+    pub(crate) fn submit_envelope_with_budget(
+        &mut self,
+        envelope: ramflux_protocol::Envelope,
+        target_node: Option<String>,
+        budget: std::time::Duration,
+    ) -> GatewayCallFuture<'_, GatewayInboxEntry> {
+        struct FrameBudgetGuard<'a> {
+            engine: &'a mut crate::gateway::GatewaySessionEngine,
+            saved: std::time::Duration,
+        }
+        impl Drop for FrameBudgetGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.frame_timeout = self.saved;
+            }
+        }
+        let deadline = Instant::now() + budget;
+        Box::pin(self.handle.call_class_generation(
+            move |engine| {
+                Box::pin(async move {
+                    let saved = engine.frame_timeout;
+                    if budget > saved {
+                        engine.frame_timeout = budget;
+                    }
+                    let guard = FrameBudgetGuard { engine, saved };
+                    let mut extras = crate::gateway::engine::CallSubmitExtras::from_intent(None);
+                    extras.target_node = target_node;
+                    match guard
+                        .engine
+                        .submit_envelope_classified_with_intent(envelope, extras)
+                        .await?
+                    {
+                        Ok(entry) => Ok(entry),
+                        Err(refusal) => Err(crate::SdkError::GatewaySessionRejected(
+                            refusal.reason().to_owned(),
+                        )),
+                    }
+                })
+            },
+            deadline,
+            self.generation,
+            self.class,
+            Some(budget),
         ))
     }
     #[cfg(test)]
@@ -223,11 +274,28 @@ impl GatewaySessionAccess for SessionClient {
     fn take_ephemeral_consumer(
         &mut self,
     ) -> GatewayCallFuture<'_, Option<crate::ephemeral::EphemeralConsumer>> {
-        Box::pin(self.call_generation(
-            move |engine| Box::pin(async move { Ok(engine.take_ephemeral_consumer()) }),
-            self.deadline,
-            self.generation,
-        ))
+        const EPHEMERAL_CONSUMER_BUDGET: std::time::Duration =
+            std::time::Duration::from_millis(500);
+        const EPHEMERAL_CONSUMER_BACKSTOP: std::time::Duration =
+            std::time::Duration::from_millis(250);
+        let call_deadline = (Instant::now() + EPHEMERAL_CONSUMER_BUDGET).min(self.deadline);
+        let backstop = call_deadline + EPHEMERAL_CONSUMER_BACKSTOP;
+        let generation = self.generation;
+        let handle = self.handle.clone();
+        Box::pin(async move {
+            let call = handle.call_class_generation(
+                move |engine| Box::pin(async move { Ok(engine.take_ephemeral_consumer()) }),
+                call_deadline,
+                generation,
+                CallClass::Priority,
+                None,
+            );
+            match tokio::time::timeout_at(backstop, call).await {
+                Ok(Ok(consumer)) => Ok(consumer.map(crate::EphemeralConsumer::adopt)),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(SdkError::NetworkingPending),
+            }
+        })
     }
     fn own_device_fanout(
         &mut self,

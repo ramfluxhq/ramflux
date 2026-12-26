@@ -7,6 +7,66 @@ use ramflux_protocol::username_directory as w;
 
 const DIRTY: &str = "relationship/dirty";
 const ACK: &str = "relationship/ack";
+const HOME_MIGRATION_CAPABILITY: &str = "home_migration_v1";
+
+pub(crate) fn effective_pin(
+    state: &crate::prelude::LocalBusDaemonState,
+    account: &LocalBusAccountState,
+) -> Result<Option<w::NativeDirectoryPin>, SdkError> {
+    if let Some(pin) = state.config.username_directory.clone() {
+        return Ok(Some(pin));
+    }
+    if let Some(pin) =
+        account.client.account_db()?.load_actor_state::<w::NativeDirectoryPin>("reach/center")?
+    {
+        return Ok(Some(pin));
+    }
+    let Ok(sealing) = account.sealing_config() else {
+        return Ok(None);
+    };
+    let Some(custody) = sealing.config().custody.as_ref() else {
+        return Ok(None);
+    };
+    let supports_home = state
+        .nodes
+        .profiles
+        .get(&custody.node_id)
+        .is_some_and(|p| p.client_capabilities.iter().any(|c| c == HOME_MIGRATION_CAPABILITY))
+        || crate::node::NodeStore::load(&state.config.data_root, &state.config.builtin_nodes)
+            .ok()
+            .and_then(|store| store.profiles.get(&custody.node_id).cloned())
+            .is_some_and(|p| p.client_capabilities.iter().any(|c| c == HOME_MIGRATION_CAPABILITY));
+    if !supports_home {
+        return Ok(None);
+    }
+    let pin = w::NativeDirectoryPin {
+        url: format!("https://{}", custody.node_id),
+        id: custody.node_id.clone(),
+        public_key: custody.node_public_key.clone(),
+        generation: 1,
+    };
+    Ok(pin.validate().ok().map(|()| pin))
+}
+
+pub(crate) fn ignorable_unacknowledged_refusal(
+    account: &LocalBusAccountState,
+    error: &SdkError,
+) -> Result<bool, SdkError> {
+    let db = account.client.account_db()?;
+    let has_server_state = db.load_actor_state::<u64>(ACK)?.is_some()
+        || stored_revision(account)? > 0
+        || crate::account_reach::sync_pending(db, &account.principal_commitment)?
+        || db.actor_state_exists(&format!("reach/floor/{}", account.principal_commitment))?
+        || db.actor_state_exists(&format!("reach/grants/{}", account.principal_commitment))?;
+    Ok(!has_server_state
+        && matches!(
+            error,
+            SdkError::CustodyNetwork(ramflux_protocol::custody::CustodyRefusal::Unsupported)
+                | SdkError::UsernameDirectoryRefused(
+                    w::DirectoryCode::DirectoryUnavailable | w::DirectoryCode::OwnershipMismatch
+                )
+        ))
+}
 
 pub(super) fn prepare(
     state: &crate::prelude::LocalBusDaemonState,
@@ -14,12 +74,7 @@ pub(super) fn prepare(
 ) -> Result<Option<super::Prepared>, SdkError> {
     let account = crate::prelude::local_bus_account(state, id)?;
     let db = account.client.account_db()?;
-    let Some(pin) = state
-        .config
-        .username_directory
-        .clone()
-        .or(db.load_actor_state::<w::NativeDirectoryPin>("reach/center")?)
-    else {
+    let Some(pin) = effective_pin(state, account)? else {
         return Ok(None);
     };
     let generation = db.load_actor_state::<u64>(DIRTY)?.unwrap_or(1);
@@ -51,11 +106,11 @@ pub(in crate::bus) fn pending_generation(
     if !w::enabled() {
         return Ok(None);
     }
-    let db = crate::prelude::local_bus_account(state, id)?.client.account_db()?;
+    let account = crate::prelude::local_bus_account(state, id)?;
+    let db = account.client.account_db()?;
     let generation = db.load_actor_state::<u64>(DIRTY)?.unwrap_or(1);
     if db.load_actor_state::<u64>(ACK)? == Some(generation)
-        || (state.config.username_directory.is_none()
-            && db.load_actor_state::<w::NativeDirectoryPin>("reach/center")?.is_none())
+        || effective_pin(state, account)?.is_none()
     {
         return Ok(None);
     }
@@ -199,4 +254,143 @@ pub(crate) async fn report(
         }
     }
     Err(w::DirectoryCode::StaleEpoch.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::LocalBusDaemonState;
+
+    fn sample_profile(
+        node_id: &str,
+        node_pk: &str,
+        capabilities: Vec<String>,
+    ) -> crate::NodeProfile {
+        crate::NodeProfile {
+            discovery_url: format!("https://{node_id}"),
+            node_id: node_id.to_owned(),
+            node_public_key: node_pk.to_owned(),
+            pin_source: crate::NodePinSource::Operator,
+            ca_cert_pem: String::new(),
+            gateway: crate::NodeGateway {
+                quic_addr: "127.0.0.1:443".into(),
+                tcp_addr: "127.0.0.1:443".into(),
+                server_name: node_id.to_owned(),
+            },
+            relay: crate::NodeRelay {
+                quic_addr: "127.0.0.1:17447".into(),
+                server_name: node_id.to_owned(),
+            },
+            key_package_http_url: format!("https://{node_id}"),
+            signaling_turn_addr: String::new(),
+            protocol_versions: Vec::new(),
+            client_capabilities: capabilities,
+            discovered_at: 1,
+            expires_at: u64::MAX,
+            enabled: true,
+            builtin: false,
+            safety_warnings: std::collections::BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn effective_pin_and_unacknowledged_refusal_gate_enforce_positive_and_negative_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let config = crate::prelude::LocalBusConfig::new(dir.path().join("bus.sock"), dir.path());
+        let mut state = LocalBusDaemonState {
+            account_index: None,
+            nodes: crate::node::NodeStore::default(),
+            config,
+            accounts: std::collections::BTreeMap::new(),
+            active_account_id: None,
+            attended_accounts: std::collections::BTreeSet::new(),
+            subscribers: std::collections::BTreeMap::new(),
+        };
+        let person = crate::client::native_test_support::people::native_person("rel-pin-a", "d1")?;
+        let custody =
+            person.gateway_config.custody.as_ref().ok_or("missing custody config")?.clone();
+        let anchor = person.client.own_account_anchor()?;
+        let acct = crate::prelude::LocalBusAccountState::disconnected(
+            person.client,
+            person.gateway_config,
+            anchor,
+        );
+
+        // Minimal node without `home_migration_v1` (e.g. S1-S4 smoke): no synthetic pin, 0 extra challenges.
+        state.nodes.profiles.insert(
+            custody.node_id.clone(),
+            sample_profile(&custody.node_id, &custody.node_public_key, vec!["key_package".into()]),
+        );
+        assert!(
+            effective_pin(&state, &acct)?.is_none(),
+            "minimal node without home_migration_v1 must not synthesize a directory pin"
+        );
+
+        // Node advertising `home_migration_v1` (full home node): synthesizes valid home pin without writing `reach/center`.
+        state.nodes.profiles.insert(
+            custody.node_id.clone(),
+            sample_profile(
+                &custody.node_id,
+                &custody.node_public_key,
+                vec![HOME_MIGRATION_CAPABILITY.into()],
+            ),
+        );
+        let pin = effective_pin(&state, &acct)?.ok_or("expected synthesized home pin")?;
+        assert_eq!(pin.id, custody.node_id);
+        assert_eq!(pin.public_key, custody.node_public_key);
+        assert!(
+            acct.client
+                .account_db()?
+                .load_actor_state::<w::NativeDirectoryPin>("reach/center")?
+                .is_none(),
+            "synthesized home pin must never pollute persisted reach/center"
+        );
+
+        // Unacknowledged directory unavailability / ownership mismatch is ignorable on contact.remove.
+        assert!(ignorable_unacknowledged_refusal(
+            &acct,
+            &SdkError::UsernameDirectoryRefused(w::DirectoryCode::OwnershipMismatch),
+        )?);
+        assert!(ignorable_unacknowledged_refusal(
+            &acct,
+            &SdkError::UsernameDirectoryRefused(w::DirectoryCode::DirectoryUnavailable),
+        )?);
+        assert!(ignorable_unacknowledged_refusal(
+            &acct,
+            &SdkError::CustodyNetwork(ramflux_protocol::custody::CustodyRefusal::Unsupported),
+        )?);
+
+        // Negative control 1: Equivocation / StaleEpoch are never ignored.
+        assert!(!ignorable_unacknowledged_refusal(
+            &acct,
+            &SdkError::UsernameDirectoryRefused(w::DirectoryCode::ProfileEquivocation),
+        )?);
+        assert!(!ignorable_unacknowledged_refusal(
+            &acct,
+            &SdkError::UsernameDirectoryRefused(w::DirectoryCode::StaleEpoch),
+        )?);
+
+        // Negative control 2: Stored revision > 0 (even without ACK) fails closed.
+        store_revision(&acct, 1)?;
+        assert!(
+            !ignorable_unacknowledged_refusal(
+                &acct,
+                &SdkError::UsernameDirectoryRefused(w::DirectoryCode::OwnershipMismatch),
+            )?,
+            "negative control: observed server relationship revision > 0 must fail closed"
+        );
+
+        // Negative control 3: Once `relationship/ack` exists, OwnershipMismatch / DirectoryUnavailable fail closed.
+        store_revision(&acct, 0)?;
+        acct.client.account_db()?.persist_actor_state(ACK, &1_u64)?;
+        assert!(
+            !ignorable_unacknowledged_refusal(
+                &acct,
+                &SdkError::UsernameDirectoryRefused(w::DirectoryCode::OwnershipMismatch),
+            )?,
+            "negative control: acknowledged server relationship must fail closed on restrictive contact removal"
+        );
+        Ok(())
+    }
 }

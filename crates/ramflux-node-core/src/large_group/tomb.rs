@@ -20,7 +20,7 @@ use crate::router_store::lg_store::LgTable;
 /// Tombstones one group keeps; the oldest goes first when a removal finds the table full.
 pub(super) const TOMBS_MAX: usize = 1_024;
 /// `open` tokens one tombstoned pseudonym may be issued over the tombstone's whole life.
-pub(super) const TOMB_OPEN_BUDGET: u32 = 16;
+pub(super) const TOMB_OPEN_BUDGET: u32 = 256;
 const BY_P: u8 = 0;
 const BY_SEQ: u8 = 1;
 

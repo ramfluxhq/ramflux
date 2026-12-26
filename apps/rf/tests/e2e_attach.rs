@@ -170,8 +170,15 @@ fn contact_card(daemon: &Daemon, account: &Account) -> e2e::Result<String> {
 fn exchange(a: &Daemon, alice: &Account, b: &Daemon, bob: &Account) -> e2e::Result<()> {
     let alice_card = contact_card(a, alice)?;
     let bob_card = contact_card(b, bob)?;
-    rf_json(&b.socket, &["contact", "add", "--account", &bob.id, "--card", &alice_card])?;
-    rf_json(&a.socket, &["contact", "add", "--account", &alice.id, "--card", &bob_card])?;
+    let cards = tempfile::TempDir::new()?;
+    let alice_path = cards.path().join("alice.card");
+    let bob_path = cards.path().join("bob.card");
+    std::fs::write(&alice_path, &alice_card)?;
+    std::fs::write(&bob_path, &bob_card)?;
+    let alice_path_str = alice_path.to_str().ok_or("non-utf8 alice card path")?;
+    let bob_path_str = bob_path.to_str().ok_or("non-utf8 bob card path")?;
+    rf_json(&b.socket, &["contact", "add", "--account", &bob.id, "--card-file", alice_path_str])?;
+    rf_json(&a.socket, &["contact", "add", "--account", &alice.id, "--card-file", bob_path_str])?;
     poll_step(a, &["contact", "list", "--account", &alice.id], |value| lists_peer(value, bob))?;
     poll_step(b, &["contact", "list", "--account", &bob.id], |value| lists_peer(value, alice))?;
     Ok(())

@@ -49,9 +49,15 @@ pub(crate) struct AccountWriter {
     path: PathBuf,
     // An exclusive owner is never shared with, and refuses, any other in-process holder.
     exclusive: bool,
+    pub(crate) id: u64,
+    // Shared across all same-process writer connections on this account so a commit on one
+    // handle immediately invalidates WriterStamp caches on every sibling handle.
+    pub(crate) mutation_epoch: Arc<std::sync::atomic::AtomicU64>,
     // Every account worker shares this fence across selected database generations.
     pub(crate) generation: RwLock<u64>,
 }
+
+static NEXT_ACCOUNT_WRITER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 type Owners = BTreeMap<PathBuf, Weak<AccountWriter>>;
 struct OwnerRegistry {
@@ -170,6 +176,8 @@ impl AccountWriter {
             file: Mutex::new(Some(file)),
             path: path.clone(),
             exclusive,
+            id: NEXT_ACCOUNT_WRITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            mutation_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             generation: RwLock::new(0),
         });
         registered.insert(path, Arc::downgrade(&owner));

@@ -5,7 +5,9 @@
 use super::{PairingRelayError, PairingRelayStore};
 use ramflux_protocol::custody::pairing::PairingWire;
 use ramflux_protocol::custody::pairing::native::Failure;
-use ramflux_protocol::custody::pairing::relay::{Claim, Close, Poll, Send};
+use ramflux_protocol::custody::pairing::relay::{
+    Claim, Close, Poll, RendezvousClose, RendezvousDeliver, RendezvousOpen, RendezvousPoll, Send,
+};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -15,8 +17,12 @@ pub const PAIRING_CLAIM_PATH: &str = "/client/pairing/v1/claim";
 pub const PAIRING_SEND_PATH: &str = "/client/pairing/v1/send";
 pub const PAIRING_POLL_PATH: &str = "/client/pairing/v1/poll";
 pub const PAIRING_CLOSE_PATH: &str = "/client/pairing/v1/close";
+pub const PAIRING_RENDEZVOUS_OPEN_PATH: &str = "/client/pairing/v1/rendezvous/open";
+pub const PAIRING_RENDEZVOUS_DELIVER_PATH: &str = "/client/pairing/v1/rendezvous/deliver";
+pub const PAIRING_RENDEZVOUS_POLL_PATH: &str = "/client/pairing/v1/rendezvous/poll";
+pub const PAIRING_RENDEZVOUS_CLOSE_PATH: &str = "/client/pairing/v1/rendezvous/close";
 pub const PAIRING_MAX_HEADER_BYTES: usize = 16 * 1024;
-pub const PAIRING_MAX_BODY_BYTES: usize = 16 * 1024;
+pub const PAIRING_MAX_BODY_BYTES: usize = 32 * 1024;
 pub const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pairing header/body/deadline. Ordinary public traffic keeps the existing 8KiB/64KiB/10s caps.
@@ -32,8 +38,20 @@ pub fn pairing_http_limits() -> crate::HttpRequestLimits {
 }
 
 #[must_use]
+pub fn is_pairing_rendezvous_path(path: &str) -> bool {
+    matches!(
+        path,
+        PAIRING_RENDEZVOUS_OPEN_PATH
+            | PAIRING_RENDEZVOUS_DELIVER_PATH
+            | PAIRING_RENDEZVOUS_POLL_PATH
+            | PAIRING_RENDEZVOUS_CLOSE_PATH
+    )
+}
+
+#[must_use]
 pub fn is_pairing_path(path: &str) -> bool {
     matches!(path, PAIRING_CLAIM_PATH | PAIRING_SEND_PATH | PAIRING_POLL_PATH | PAIRING_CLOSE_PATH)
+        || is_pairing_rendezvous_path(path)
 }
 
 pub struct PairingHttpResponse {
@@ -80,6 +98,20 @@ pub fn handle_pairing_http(
         PAIRING_SEND_PATH => run(&mut store, body, |store, send: Send| store.send(&send)),
         PAIRING_POLL_PATH => run(&mut store, body, |store, poll: Poll| store.poll(&poll)),
         PAIRING_CLOSE_PATH => run(&mut store, body, |store, close: Close| store.close(&close)),
+        PAIRING_RENDEZVOUS_OPEN_PATH => run(&mut store, body, |store, open: RendezvousOpen| {
+            store.rendezvous_open(source, &open)
+        }),
+        PAIRING_RENDEZVOUS_DELIVER_PATH => {
+            run(&mut store, body, |store, deliver: RendezvousDeliver| {
+                store.rendezvous_deliver(&deliver)
+            })
+        }
+        PAIRING_RENDEZVOUS_POLL_PATH => {
+            run(&mut store, body, |store, poll: RendezvousPoll| store.rendezvous_poll(&poll))
+        }
+        PAIRING_RENDEZVOUS_CLOSE_PATH => {
+            run(&mut store, body, |store, close: RendezvousClose| store.rendezvous_close(&close))
+        }
         _ => text("404 Not Found", "not found"),
     }
 }

@@ -4,6 +4,8 @@
 //! Born-v3 custody wire primitives. These do not reinterpret legacy flat records.
 mod contact;
 pub use contact::*;
+mod account_delete;
+pub use account_delete::*;
 mod agent_register;
 pub use agent_register::*;
 mod contact_card;
@@ -21,7 +23,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use types::*;
 
-pub const MAX_RECORD_BYTES: usize = 512 * 1024;
+/// Composite hybrid public key size: `Ed25519` (32 B) || `ML-DSA-65` (1,952 B).
+pub const HYBRID_PUBLIC_KEY_BYTES: usize = 32 + 1952;
+/// Canonical unpadded base64url character length of [`HYBRID_PUBLIC_KEY_BYTES`].
+pub const HYBRID_PUBLIC_KEY_BASE64URL_LEN: usize = 2646;
+/// Composite hybrid signature size: `Ed25519` (64 B) || `ML-DSA-65` (3,309 B).
+pub const HYBRID_SIGNATURE_BYTES: usize = 64 + 3309;
+/// Canonical unpadded base64url character length of [`HYBRID_SIGNATURE_BYTES`].
+pub const HYBRID_SIGNATURE_BASE64URL_LEN: usize = 4498;
+pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+/// Maximum simultaneously active devices in a born-v3 `DeviceSet`.
+pub const MAX_ACTIVE_DEVICES: usize = 8;
 pub const MAX_ROSTER: usize = 1024;
 pub const REVOCATION_RESERVE: usize = 64;
 pub const MAX_ENROLLMENT_ROSTER: usize = MAX_ROSTER - REVOCATION_RESERVE;

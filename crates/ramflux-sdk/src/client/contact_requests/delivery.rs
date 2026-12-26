@@ -54,12 +54,23 @@ fn queue(client: &RamfluxClient) -> Result<Vec<Intent>, SdkError> {
     let db = client.account_db()?;
     let now = now_unix_timestamp();
     let signer = client.signs_contact_consent_locally()?;
+    let native_non_signer = client.born_v3_account.is_some() && !signer;
     let mut retained = Vec::new();
     for intent in db.list_actor_states::<Intent>(PREFIX)? {
-        if intent.kind != Decision::Request && !signer {
+        if (intent.kind != Decision::Request && !signer)
+            || (native_non_signer && intent.native_approval.is_none())
+        {
             // A sibling cannot sign consent (PrimaryRequired); the primary sends it.
-            tracing::warn!("dropping queued contact consent control on a non-signing device");
+            tracing::debug!(
+                peer_root = %intent.peer_root,
+                "dropping queued unsigned contact consent control on a non-signing device"
+            );
             db.remove_actor_state(&key(&intent))?;
+            if intent.kind == Decision::Request
+                && client.secondary_outbound_has_primary_consent(&intent.peer_root)?
+            {
+                client.settle_secondary_outbound_request(&intent.peer_root, now)?;
+            }
             continue;
         }
         let closed = if intent.kind == Decision::Request {
@@ -157,7 +168,12 @@ impl RamfluxClient {
             }
             return Ok(());
         };
-        // An obsolete request cannot gate a separately accepted new relationship.
+        // An obsolete request cannot gate a separately accepted new relationship, nor can an
+        // unsendable secondary-human request row block a primary-consented relationship.
+        if self.secondary_outbound_has_primary_consent(&root)? {
+            self.settle_secondary_outbound_request(&root, now_unix_timestamp())?;
+            return Ok(());
+        }
         let superseded = self.friend_link_peer_is_accepted(&root)?
             && self
                 .account_db()?
@@ -192,7 +208,7 @@ impl RamfluxClient {
             request_id: request.request_id.clone(),
             requester_root: self.owned_device_identity()?.root_commitment().into(),
             target_root: root.clone(),
-            peer_root: root,
+            peer_root: root.clone(),
             note: metadata.note,
             issued_at: metadata.issued_at,
             nonce: metadata.nonce,
@@ -225,12 +241,36 @@ impl RamfluxClient {
             &request.request_id,
             &recipient,
             &material,
-        )? {
+        )? && !self.any_verified_peer_device_received_request(&root, &request.request_id)?
+        {
             return Err(SdkError::InboundPending(
                 "contact request must be submitted before its first message".into(),
             ));
         }
         Ok(())
+    }
+    fn any_verified_peer_device_received_request(
+        &self,
+        peer_root: &str,
+        request_id: &str,
+    ) -> Result<bool, SdkError> {
+        let Some(roster) = self.cached_roster(peer_root)? else {
+            return Ok(false);
+        };
+        let now = crate::custody::network_now()?;
+        for media_dev in roster.media_devices(now) {
+            let Ok(identity) = self.device_identity_for_root(peer_root, &media_dev.device_id)
+            else {
+                continue;
+            };
+            let Ok(material) = material_hash(self, &identity) else {
+                continue;
+            };
+            if self.account_db()?.contact_request_delivered(request_id, &identity, &material)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub(crate) fn stage_contact_request(
         &self,
@@ -255,30 +295,16 @@ impl RamfluxClient {
         let db = self.account_db()?;
         db.expire_contact_request(&peer.principal_commitment, "outbound", now_unix_timestamp())?;
         let old = db.contact_request(&peer.principal_commitment, "outbound")?;
-        if old.is_none() {
-            self.check_retained_outbound_contact_cooldown(&peer.principal_commitment)?;
-        }
         if let Some(old) = &old {
             if old.state == "accepted" {
                 return Ok(());
             }
-            if !(matches!(old.state.as_str(), "expired" | "pending")
-                || (old.state == "declined"
-                    && now_unix_timestamp()
-                        >= old.updated_at.saturating_add(super::DECLINE_COOLDOWN_SECONDS)))
-            {
-                return Err(invalid("contact request is closed or cooling down"));
+            if !matches!(old.state.as_str(), "expired" | "pending" | "declined") {
+                return Err(invalid("contact request is closed"));
             }
         }
         let now = now_unix_timestamp();
-        if !db.charge_contact_request("outbound-account", 64, 3600, now)?
-            || !db.charge_contact_request(
-                &format!("outbound:{}", peer.principal_commitment),
-                4,
-                3600,
-                now,
-            )?
-        {
+        if !db.charge_contact_request("outbound-account", 4096, 3600, now)? {
             return Err(crate::ContactReason::LookupRateLimited.into());
         }
         let own = self.owned_device_identity()?;
@@ -287,12 +313,16 @@ impl RamfluxClient {
             .filter(|row| row.state == "pending")
             .map(super::Metadata::read)
             .transpose()?;
+        let issued_at = old
+            .as_ref()
+            .filter(|row| row.state == "declined")
+            .map_or(now, |row| now.max(row.updated_at.saturating_add(1)));
         let metadata = if let Some(previous) = previous.filter(|m| !m.nonce.is_empty()) {
             previous
         } else {
             super::Metadata {
                 nonce: ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?),
-                issued_at: now,
+                issued_at,
                 note: note.map(str::to_owned),
                 needs_reply: None,
             }
@@ -364,6 +394,10 @@ impl RamfluxClient {
                     self.device_identity_for_root(&peer.principal_commitment, &device.device_id)?;
                 self.remove_device_pair(&identity, "contact_request_restarted")?;
             }
+            crate::bus::dispatch::conversation_security::on_outbound_contact_closed(
+                self,
+                &peer.principal_commitment,
+            )?;
         }
         Ok(())
     }
@@ -520,26 +554,47 @@ pub(crate) async fn flush(account: &mut LocalBusAccountState) -> Result<usize, S
                 }
             }
             Err(error) => {
-                if is_terminal_control_refusal(&error) {
-                    let db = account.client.account_db()?;
-                    db.persist_actor_state(
-                        &refused_key(intent.kind, &intent.peer_root),
-                        &intent.expires_at,
-                    )?;
-                    db.remove_actor_state(&id)?;
-                    continue;
-                }
-                let reason_code =
-                    if crate::client::recipient_home::pinned_fingerprint_required(&error) {
-                        crate::client::recipient_home::PINNED_FINGERPRINT_CODE
-                    } else {
-                        "contact_delivery_deferred"
-                    };
-                tracing::warn!(reason_code, %error, "contact control delivery deferred; retry later");
+                handle_delivery_error(&account.client, &intent, &id, &error)?;
             }
         }
     }
     Ok(sent)
+}
+
+fn handle_delivery_error(
+    client: &RamfluxClient,
+    intent: &Intent,
+    id: &str,
+    error: &SdkError,
+) -> Result<(), SdkError> {
+    if is_unapprovable_secondary_human_intent(client, intent, error) {
+        client.account_db()?.remove_actor_state(id)?;
+        if client.secondary_outbound_has_primary_consent(&intent.peer_root)? {
+            client.settle_secondary_outbound_request(&intent.peer_root, now_unix_timestamp())?;
+        }
+        tracing::debug!(
+            peer_root = %intent.peer_root,
+            "dropped unsigned contact intent on secondary human device without primary signing key"
+        );
+        return Ok(());
+    }
+    if is_terminal_control_refusal(error) {
+        let db = client.account_db()?;
+        db.persist_actor_state(&refused_key(intent.kind, &intent.peer_root), &intent.expires_at)?;
+        db.remove_actor_state(id)?;
+        return Ok(());
+    }
+    let reason_code = if crate::client::recipient_home::pinned_fingerprint_required(error) {
+        crate::client::recipient_home::PINNED_FINGERPRINT_CODE
+    } else {
+        "contact_delivery_deferred"
+    };
+    if matches!(error, SdkError::NetworkingPending | SdkError::InboundPending(_)) {
+        tracing::debug!(reason_code, %error, "contact control delivery awaiting MLS readiness");
+    } else {
+        tracing::warn!(reason_code, %error, "contact control delivery deferred; retry later");
+    }
+    Ok(())
 }
 pub(in crate::client) async fn deliver(
     client: &RamfluxClient,
@@ -577,7 +632,10 @@ pub(in crate::client) async fn deliver(
     }
     let mut sent = 0;
     let mut complete = !peer.devices.is_empty();
+    let mut undelivered_active_devices = 0usize;
     let mut needs_open_cost = false;
+    let net_now = crate::custody::network_now().ok();
+    let verified_roster = client.cached_roster(&intent.peer_root).ok().flatten();
     for device in &peer.devices {
         let recipient = (intent.peer_root.clone(), device.device_id.clone());
         if intent.delivered.contains(&recipient) {
@@ -596,22 +654,17 @@ pub(in crate::client) async fn deliver(
         }
         let result = send_one(client, engine, intent, device, &bytes, home.as_deref()).await;
         if let Err(error) = result {
-            complete = false;
-            if matches!(&error, SdkError::GatewaySessionRejected(code) if code == "send_cost_required")
-                || matches!(
-                    error.custody_refusal(),
-                    Some(ramflux_protocol::custody::CustodyRefusal::SendCostRequired)
-                )
+            if device_has_active_message_lease(verified_roster.as_ref(), net_now, &device.device_id)
             {
+                complete = false;
+                undelivered_active_devices += 1;
+            }
+            if requires_open_cost(&error) {
                 needs_open_cost = true;
             } else if is_terminal_control_refusal(&error) {
                 return Err(error);
             }
-            tracing::warn!(
-                principal_id = %intent.peer_root,
-                %error,
-                "contact control recipient deferred; retry later"
-            );
+            log_recipient_delivery_deferral(&intent.peer_root, &error);
         } else {
             if intent.kind == Decision::Request {
                 let identity =
@@ -628,22 +681,96 @@ pub(in crate::client) async fn deliver(
             sent += 1;
         }
     }
+    if sent == 0 && intent.delivered.is_empty() && !peer.devices.is_empty() {
+        complete = false;
+    } else if undelivered_active_devices == 0 && (!intent.delivered.is_empty() || sent > 0) {
+        complete = true;
+    }
     if needs_open_cost {
-        crate::bus::username_directory::open_messages::enqueue_control(
-            client,
-            crate::bus::username_directory::open_messages::ControlSend {
-                source_key: key(intent),
-                request_id: intent.request_id.clone(),
-                request: intent.kind == Decision::Request,
-                peer_root: intent.peer_root.clone(),
-                principal_id: peer.principal_id,
-                conversation_id: conversation(&intent.requester_root, &intent.target_root)?,
-                body: bytes.to_vec(),
-                expires_at: intent.expires_at,
-            },
-        )?;
+        enqueue_open_cost_control(client, intent, peer.principal_id, bytes.to_vec())?;
     }
     Ok((sent, complete))
+}
+
+fn device_has_active_message_lease(
+    roster: Option<&crate::client::identity_authority::VerifiedLayerRoster>,
+    now: Option<u64>,
+    device_id: &str,
+) -> bool {
+    match (roster, now) {
+        (Some(roster), Some(at)) => {
+            roster.media_devices(at).iter().any(|d| d.device_id == device_id)
+        }
+        _ => true,
+    }
+}
+
+fn requires_open_cost(error: &SdkError) -> bool {
+    matches!(error, SdkError::GatewaySessionRejected(code) if code == "send_cost_required")
+        || matches!(
+            error.custody_refusal(),
+            Some(ramflux_protocol::custody::CustodyRefusal::SendCostRequired)
+        )
+}
+
+fn enqueue_open_cost_control(
+    client: &RamfluxClient,
+    intent: &Intent,
+    principal_id: String,
+    body: Vec<u8>,
+) -> Result<(), SdkError> {
+    crate::bus::username_directory::open_messages::enqueue_control(
+        client,
+        crate::bus::username_directory::open_messages::ControlSend {
+            source_key: key(intent),
+            request_id: intent.request_id.clone(),
+            request: intent.kind == Decision::Request,
+            peer_root: intent.peer_root.clone(),
+            principal_id,
+            conversation_id: conversation(&intent.requester_root, &intent.target_root)?,
+            body,
+            expires_at: intent.expires_at,
+        },
+    )
+}
+
+fn log_recipient_delivery_deferral(peer_root: &str, error: &SdkError) {
+    if matches!(error, SdkError::NetworkingPending | SdkError::InboundPending(_)) {
+        tracing::debug!(
+            principal_id = %peer_root,
+            %error,
+            "contact control recipient awaiting MLS channel readiness"
+        );
+    } else {
+        tracing::warn!(
+            principal_id = %peer_root,
+            %error,
+            "contact control recipient deferred; retry later"
+        );
+    }
+}
+
+fn is_unapprovable_secondary_human_intent(
+    client: &RamfluxClient,
+    intent: &Intent,
+    error: &SdkError,
+) -> bool {
+    if !matches!(
+        error,
+        SdkError::CustodyVaultUnavailable | SdkError::PairingCode("PrimaryRequired")
+    ) || intent.native_approval.is_some()
+    {
+        return false;
+    }
+    let Some(account) = client.born_v3_account.as_ref() else {
+        return false;
+    };
+    if account.record().body.principal_kind != ramflux_protocol::PrincipalKind::Human {
+        return false;
+    }
+    let primary_id =
+        account.record().body.master_certificate.body.primary_device_ref.device_id.as_str();
+    account.local_device_id().is_ok_and(|id| id != primary_id)
 }
 
 fn is_terminal_control_refusal(error: &SdkError) -> bool {
@@ -723,6 +850,131 @@ impl RamfluxClient {
                 .contact_request(&intent.peer_root, direction)?
                 .is_some_and(|row| row.request_id == intent.request_id && row.state == state))
     }
+
+    /// True only when a secondary human device (lacking `MasterKey`) already holds proven primary
+    /// consent for `peer_root` (`MasterKey`-certified own-agent or an accepted inbound request),
+    /// never merely a pre-created local `contact.add` `friend_link` to an unaccepted stranger.
+    pub(crate) fn secondary_outbound_has_primary_consent(
+        &self,
+        peer_root: &str,
+    ) -> Result<bool, SdkError> {
+        if self.signs_contact_consent_locally()? || !self.friend_link_peer_is_accepted(peer_root)? {
+            return Ok(false);
+        }
+        if let Ok(net_now) = crate::custody::network_now()
+            && self.verified_custodian_or_own_agent(peer_root, net_now)?
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .account_db()?
+            .contact_request(peer_root, "inbound")?
+            .is_some_and(|row| row.state == "accepted"))
+    }
+
+    /// True when this secondary human device holds a pre-created local `friend_link` paired with
+    /// an unaccepted `"outbound"` `"pending"` contact request lacking `MasterKey` primary consent.
+    pub(crate) fn has_unconsented_secondary_outbound(
+        &self,
+        peer_root: &str,
+    ) -> Result<bool, SdkError> {
+        if self.born_v3_account.is_none() || self.signs_contact_consent_locally()? {
+            return Ok(false);
+        }
+        if self.secondary_outbound_has_primary_consent(peer_root)? {
+            return Ok(false);
+        }
+        Ok(self
+            .account_db()?
+            .contact_request(peer_root, "outbound")?
+            .is_some_and(|row| row.state == "pending"))
+    }
+
+    /// Accepted `friend_link` excluding unconsented secondary-device local `outbound pending` rows.
+    pub(crate) fn peer_has_effective_consent(&self, peer_root: &str) -> Result<bool, SdkError> {
+        Ok(self.friend_link_peer_is_accepted(peer_root)?
+            && !self.has_unconsented_secondary_outbound(peer_root)?)
+    }
+
+    pub(crate) fn settle_secondary_outbound_request(
+        &self,
+        peer_root: &str,
+        now: i64,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        if let Some(row) = db.contact_request(peer_root, "outbound")?
+            && row.state == "pending"
+        {
+            db.decide_contact_request(peer_root, "outbound", &row.request_id, "accepted", now)?;
+            self.record_outbound_contact_state(peer_root, "accepted", now)?;
+        }
+        for intent in db.list_actor_states::<Intent>(PREFIX)? {
+            if intent.peer_root == peer_root && intent.kind == Decision::Request {
+                db.remove_actor_state(&key(&intent))?;
+            }
+        }
+        clear_refused(db, peer_root)?;
+        Ok(())
+    }
+
+    pub(crate) fn has_queued_outbound_request_intent(
+        &self,
+        peer_root: &str,
+    ) -> Result<bool, SdkError> {
+        let db = self.account_db()?;
+        let now = now_unix_timestamp();
+        Ok(db.list_actor_states::<Intent>(PREFIX)?.into_iter().any(|intent| {
+            intent.peer_root == peer_root
+                && intent.kind == Decision::Request
+                && intent.expires_at > now
+        }))
+    }
+
+    pub(crate) fn revive_refused_custodian_request(&self, peer_root: &str) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let now = now_unix_timestamp();
+        let Some(mut row) = db.contact_request(peer_root, "outbound")? else {
+            return Ok(());
+        };
+        if row.state == "accepted" || !self.friend_link_peer_is_accepted(peer_root)? {
+            return Ok(());
+        }
+        if matches!(row.state.as_str(), "expired") || row.expires_at <= now {
+            row.state = "pending".into();
+            row.expires_at = now.saturating_add(TTL);
+            row.updated_at = now;
+            db.persist_contact_request(&row).map_err(request_storage_error)?;
+            self.record_outbound_contact_state(peer_root, "pending", now)?;
+        }
+        if row.state != "pending" || self.has_queued_outbound_request_intent(peer_root)? {
+            return Ok(());
+        }
+        let refused = db.actor_state_exists(&refused_key(Decision::Request, peer_root))?;
+        if !refused {
+            return Ok(());
+        }
+        let metadata = super::Metadata::read(&row)?;
+        let own = self.owned_device_identity()?;
+        let intent = Intent {
+            kind: Decision::Request,
+            request_id: row.request_id,
+            requester_root: own.root_commitment().into(),
+            target_root: peer_root.into(),
+            peer_root: peer_root.into(),
+            note: metadata.note,
+            expires_at: row.expires_at,
+            issued_at: metadata.issued_at.max(1),
+            nonce: metadata.nonce,
+            attempts: 0,
+            next_at: now,
+            delivered: BTreeSet::new(),
+            native_approval: None,
+        };
+        let source_key = key(&intent);
+        crate::bus::username_directory::open_messages::clear_refused_control(self, &source_key)?;
+        enqueue(self, &intent)?;
+        Ok(())
+    }
     pub(crate) fn contact_control_material(
         &self,
         root: &str,
@@ -790,3 +1042,264 @@ fn request_storage_error(error: StorageError) -> SdkError {
 }
 
 pub(super) mod background;
+
+#[cfg(test)]
+mod secondary_human_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn primary_vs_secondary_human_device_distinguishes_own_agent_accept_and_unsigned_intent_drop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::client::native_test_support::watchdog::within(async {
+            let mut primary =
+                Box::pin(crate::client::native_test_support::Fixture::new("owner-primary")).await?;
+            let secondary = Box::pin(primary.enroll_sibling("owner-secondary", "secondary")).await?;
+            let stranger =
+                Box::pin(crate::client::native_test_support::Fixture::new("stranger-peer")).await?;
+            assert!(
+                primary.client.local_device_is_owner_primary(),
+                "creator device holds MasterKey and must be recognized as owner primary"
+            );
+            assert!(
+                !secondary.client.local_device_is_owner_primary(),
+                "paired secondary device lacks MasterKey and must not claim primary status"
+            );
+
+            let stranger_root = stranger.manifest.principal_commitment.clone();
+            let owner_root = secondary.client.own_account_anchor()?;
+            let unsigned_intent = Intent {
+                kind: Decision::Request,
+                request_id: "req-1".into(),
+                requester_root: owner_root.clone(),
+                target_root: stranger_root.clone(),
+                peer_root: stranger_root.clone(),
+                note: None,
+                expires_at: 9_999_999_999,
+                issued_at: 1,
+                nonce: "n1".into(),
+                attempts: 1,
+                next_at: 1,
+                delivered: BTreeSet::new(),
+                native_approval: None,
+            };
+            let vault_err = SdkError::CustodyVaultUnavailable;
+
+            // Positive control: secondary human device drops unapprovable unsigned CustodyVaultUnavailable intent.
+            assert!(
+                is_unapprovable_secondary_human_intent(
+                    &secondary.client,
+                    &unsigned_intent,
+                    &vault_err
+                ),
+                "secondary human device must drop unapprovable unsigned contact intent"
+            );
+
+            // Negative control 1: primary human device must NOT drop its own contact request intent.
+            assert!(
+                !is_unapprovable_secondary_human_intent(
+                    &primary.client,
+                    &unsigned_intent,
+                    &vault_err
+                ),
+                "primary device must never drop its own contact request intent"
+            );
+
+            // Negative control 2: transient network error on secondary device must NOT drop the intent.
+            assert!(
+                !is_unapprovable_secondary_human_intent(
+                    &secondary.client,
+                    &unsigned_intent,
+                    &SdkError::NetworkingPending
+                ),
+                "transient networking error must defer rather than drop"
+            );
+
+            // Negative control 3 (BLOCKING-1): pre-created local friend_link + pending outbound request
+            // to an unaccepted foreign stranger on a secondary device must NOT bypass MasterKey consent.
+            secondary.client.persist_observed_identity_directory_now(&stranger.manifest)?;
+            secondary.client.establish_friend_link(
+                "link:unaccepted-stranger",
+                &owner_root,
+                &stranger_root,
+            )?;
+            secondary.client.account_db()?.persist_contact_request(&ContactRequestRecord {
+                contact_identity_commitment: stranger_root.clone(),
+                direction: "outbound".into(),
+                request_id: "req-1".into(),
+                principal_id: stranger.manifest.principal_id.clone(),
+                link_id: "link:unaccepted-stranger".into(),
+                state: "pending".into(),
+                request_json: br#"{"nonce":"n1","issued_at":1}"#.to_vec(),
+                expires_at: 9_999_999_999,
+                updated_at: 1,
+            })?;
+            let id = key(&unsigned_intent);
+            secondary.client.account_db()?.persist_actor_state(&id, &unsigned_intent)?;
+            assert!(
+                !secondary.client.secondary_outbound_has_primary_consent(&stranger_root)?,
+                "unaccepted foreign stranger must never claim primary consent on a secondary device"
+            );
+            handle_delivery_error(&secondary.client, &unsigned_intent, &id, &vault_err)?;
+            assert_eq!(
+                secondary
+                    .client
+                    .account_db()?
+                    .contact_request(&stranger_root, "outbound")?
+                    .map(|row| row.state),
+                Some("pending".into()),
+                "dropping unapprovable secondary intent must keep unaccepted stranger request pending"
+            );
+
+            drop(stranger);
+            drop(secondary);
+            drop(primary);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn secondary_device_drops_primary_required_intents_and_refuses_stranger_add()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::client::native_test_support::watchdog::within(async {
+            let mut alice =
+                Box::pin(crate::client::native_test_support::Fixture::new("alice-primary")).await?;
+            let alice_secondary =
+                Box::pin(alice.enroll_sibling("alice-secondary", "secondary")).await?;
+            let bob =
+                Box::pin(crate::client::native_test_support::Fixture::new("bob-primary")).await?;
+            let alice_root = alice.client.own_account_anchor()?;
+            let bob_root = bob.manifest.principal_commitment.clone();
+
+            let unsigned_intent = Intent {
+                kind: Decision::Request,
+                request_id: "req-primary-req".into(),
+                requester_root: alice_root.clone(),
+                target_root: bob_root.clone(),
+                peer_root: bob_root,
+                note: None,
+                expires_at: 9_999_999_999,
+                issued_at: 1,
+                nonce: "nonce-13a".into(),
+                attempts: 1,
+                next_at: 1,
+                delivered: BTreeSet::new(),
+                native_approval: None,
+            };
+            let primary_req_err = SdkError::PairingCode("PrimaryRequired");
+            assert!(is_unapprovable_secondary_human_intent(
+                &alice_secondary.client,
+                &unsigned_intent,
+                &primary_req_err
+            ));
+            assert!(!is_unapprovable_secondary_human_intent(
+                &alice.client,
+                &unsigned_intent,
+                &primary_req_err
+            ));
+            let intent_key = key(&unsigned_intent);
+            alice_secondary
+                .client
+                .account_db()?
+                .persist_actor_state(&intent_key, &unsigned_intent)?;
+            let retained = queue(&alice_secondary.client)?;
+            assert!(
+                retained.is_empty()
+                    && !alice_secondary.client.account_db()?.actor_state_exists(&intent_key)?
+            );
+
+            let sec_root = alice_secondary.root.0.clone();
+            let mut sec_state = LocalBusDaemonState {
+                config: LocalBusConfig::new(sec_root.join("bus.sock"), &sec_root),
+                account_index: None,
+                nodes: crate::node::NodeStore::default(),
+                accounts: BTreeMap::from([(
+                    "alice-secondary".into(),
+                    LocalBusAccountState::disconnected(
+                        alice_secondary.client,
+                        alice_secondary.config,
+                        alice_root,
+                    ),
+                )]),
+                active_account_id: Some("alice-secondary".into()),
+                attended_accounts: BTreeSet::new(),
+                subscribers: BTreeMap::new(),
+            };
+            let add_req = LocalBusFrame::request(
+                "sec-add",
+                Some("alice-secondary".into()),
+                "contact",
+                "contact.add",
+                serde_json::json!({ "principal_id": bob.manifest.principal_id }),
+            );
+            let Err(add_err) = crate::bus::dispatch::contact::dispatch_contact_bus_request(
+                &add_req,
+                &mut sec_state,
+            )
+            .await
+            else {
+                return Err(
+                    "secondary human device must refuse unsigned stranger contact.add".into()
+                );
+            };
+            assert!(matches!(add_err, SdkError::PairingCode("PrimaryRequired")));
+            drop(sec_state);
+            drop(bob);
+            drop(alice);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn multi_device_peer_offline_secondary_unblocks_dm_after_primary_delivery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::client::native_test_support::watchdog::within(async {
+            let alice =
+                Box::pin(crate::client::native_test_support::Fixture::new("alice-dm-13b")).await?;
+            let mut bob =
+                Box::pin(crate::client::native_test_support::Fixture::new("bob-dm-13b")).await?;
+            let bob_offline_secondary =
+                Box::pin(bob.enroll_sibling("bob-secondary-13b", "offline-tablet")).await?;
+            let bob_root = bob.manifest.principal_commitment.clone();
+
+            alice.client.persist_observed_identity_directory_now(&bob.manifest)?;
+            assert_eq!(bob.manifest.devices.len(), 2);
+            let now = now_unix_timestamp();
+            alice.client.account_db()?.persist_contact_request(&ContactRequestRecord {
+                contact_identity_commitment: bob_root.clone(),
+                direction: "outbound".into(),
+                request_id: "req-13b".into(),
+                principal_id: bob.manifest.principal_id.clone(),
+                link_id: "link-13b".into(),
+                state: "pending".into(),
+                request_json: "{}".into(),
+                expires_at: now + 3600,
+                updated_at: now,
+            })?;
+            assert!(
+                !alice.client.any_verified_peer_device_received_request(&bob_root, "req-13b")?,
+                "zero delivered peer devices must fail closed"
+            );
+            let bob_primary_id = alice.client.device_identity_for_root(&bob_root, "primary")?;
+            let bob_primary_mat = material_hash(&alice.client, &bob_primary_id)?;
+            alice.client.account_db()?.mark_contact_request_delivered(
+                "req-13b",
+                &bob_primary_id,
+                &bob_primary_mat,
+                now,
+            )?;
+            assert!(alice.client.any_verified_peer_device_received_request(&bob_root, "req-13b")?);
+            assert!(
+                !alice
+                    .client
+                    .any_verified_peer_device_received_request(&bob_root, "req-different")?
+            );
+            drop(bob_offline_secondary);
+            drop(bob);
+            drop(alice);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
+}

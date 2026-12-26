@@ -120,7 +120,7 @@ impl GroupMediaBundle {
 impl FileDescriptor {
     /// Checks the signed native manifest and independently pinned registration receipt.
     pub(crate) fn bind(&self, seed: &[u8; 32], pin: &SourcePin<'_>) -> Result<BoundFile, Refusal> {
-        self.metadata.validate()?;
+        self.metadata.validate_for(&self.mime, self.thumbnail.is_some())?;
         super::thumbnail::validate(self.thumbnail.as_ref())?;
         if self.name.is_empty()
             || self.name.len() > 256
@@ -188,6 +188,8 @@ impl FileDescriptor {
             height: self.metadata.height,
             duration_ms: self.metadata.duration_ms,
             animated: self.metadata.animated,
+            voice_note: self.metadata.voice_note,
+            waveform: self.metadata.waveform.clone(),
             inline_thumbnail: self.thumbnail.as_ref().map(super::thumbnail::to_canonical),
             key_slots: Vec::new(),
             large_manifest: manifest,

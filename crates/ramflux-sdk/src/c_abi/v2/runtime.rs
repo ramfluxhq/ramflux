@@ -46,6 +46,8 @@ pub(super) struct Client {
     pub data_root: std::path::PathBuf,
     /// Same control the supervisor registered. Absent when media ownership is external.
     pub(super) media: Option<crate::bus::media::InProcessMediaControl>,
+    /// Shared host network monitor cloned from the supervisor config.
+    pub network_monitor: crate::NetworkMonitor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +152,7 @@ impl Client {
         let data_root = config.data_root.clone();
         let username_directory = config.username_directory.clone();
         let media = config.media_control();
+        let network_monitor = config.network_monitor.clone();
         let (commands, receiver) = mpsc::channel(MAX_OPERATIONS);
         let (lifecycle, lifecycle_rx) = mpsc::channel(4);
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -213,6 +216,7 @@ impl Client {
             close_wait,
             closing: AtomicBool::new(false),
             media,
+            network_monitor,
         }))
     }
 
@@ -437,7 +441,7 @@ async fn write_commands(
                 .is_some_and(|deadline| u128::from(deadline) <= super::super::current_millis())
             {
                 drop(state);
-                shared.complete(command.id, serde_json::json!({"code":10,"effects":"none"}));
+                shared.complete(command.id, expired_command_completion(&command));
                 WriteAction::Skip
             } else {
                 state.admitted = true;
@@ -468,6 +472,35 @@ async fn write_commands(
         }
     }
     Ok(())
+}
+
+fn expired_command_completion(command: &Command) -> serde_json::Value {
+    if matches!(
+        command.method.as_str(),
+        "account.delete" | "account.delete_with_recovery" | "device.unlink_self"
+    ) {
+        serde_json::json!({
+            "code": 10,
+            "effects": "none",
+            "response": {
+                "bus_protocol": "ramflux.local_bus.v1",
+                "kind": "error",
+                "request_id": command.id.to_string(),
+                "account_id": command.account_id,
+                "method": command.method,
+                "ok": false,
+                "error": {
+                    "code": "Timeout",
+                    "message": "home node did not respond before deadline_ms; local account data was preserved",
+                    "reason_code": "home_node_unreachable",
+                    "details": { "retryable": true }
+                },
+                "body": null
+            }
+        })
+    } else {
+        serde_json::json!({"code":10,"effects":"none"})
+    }
 }
 
 fn note_parent(command: &Command, shared: &Shared) -> Result<(), SdkError> {
@@ -607,9 +640,9 @@ fn handle_event(
         return Ok(());
     }
     let app_lock = method == Some("account.app_lock.changed");
-    let terminal = method == Some("stream.lagged")
-        && frame["body"]["terminal"] == true
-        && frame["body"]["reason"] == "app_locked";
+    let lagged = method == Some("stream.lagged");
+    let terminal =
+        lagged && frame["body"]["terminal"] == true && frame["body"]["reason"] == "app_locked";
     let generation = generation
         .ok_or_else(|| SdkError::LocalBus("event missing subscription generation".into()))?;
     super::native_error::frame(frame);
@@ -621,6 +654,22 @@ fn handle_event(
         shared.push_subscription_close(bytes, generation)?;
     } else {
         shared.push_event(bytes, generation);
+        if lagged {
+            let mut sub = shared
+                .subscription
+                .lock()
+                .map_err(|_| SdkError::LocalBus("subscription lock poisoned".into()))?;
+            let events = shared
+                .events
+                .lock()
+                .map_err(|_| SdkError::LocalBus("event queue lock poisoned".into()))?;
+            let release = events.generation == generation && sub.take().is_some();
+            drop(events);
+            drop(sub);
+            if release {
+                shared.close_bus_subscription();
+            }
+        }
     }
     Ok(())
 }

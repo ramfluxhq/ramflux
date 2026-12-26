@@ -331,6 +331,9 @@ fn prepare_candidate_leased(
             head
         } else {
             let account = load_account(root, &write.account_id, write.now)?;
+            if write.kind == HeadKind::Enroll {
+                super::require_enrollment_capacity(account.record())?;
+            }
             if write.kind == HeadKind::Revoke
                 && write.revoked_id.as_deref() == Some(write.local_ref.device_id.as_str())
             {
@@ -338,7 +341,11 @@ fn prepare_candidate_leased(
                 // sign/journal an unusable self-revocation candidate.
                 return Err(SdkError::PairingField("revoked_ref"));
             }
-            let primary = require_primary(&account, vault, &write.publisher_ref, &write.local_ref)?;
+            let primary = if matches!(write.kind, HeadKind::Layer(_)) {
+                require_layer_primary(&account, vault, &write.publisher_ref, &write.local_ref)?
+            } else {
+                require_primary(&account, vault, &write.publisher_ref, &write.local_ref)?
+            };
             let (range, accepted) = decode_epoch(account.record().body.device_set_epoch)?;
             let master = object_hash(&account.record().body.master_certificate)?;
             let revision =
@@ -440,6 +447,12 @@ fn require_resume_primary(
     if current_hash != head.base_record_hash && current_hash != head.candidate_hash {
         return Err(head_changed("prepare_resume_record"));
     }
+    if matches!(write.kind, HeadKind::Layer(_)) {
+        if account.local_layer_publisher_ref()? != publisher {
+            return Err(SdkError::PairingCode("PrimaryRequired"));
+        }
+        return account.layer_primary(vault);
+    }
     if account.local_device_id()? != publisher.device_id
         || account.record().body.master_certificate.body.primary_device_ref != publisher
     {
@@ -490,13 +503,15 @@ fn submit_and_ack(
             })?;
         }
     }
+    let custodian_publication = load_data_account(root, &write.account_id, write.now)?
+        .custodian_publication(root, write.now)?;
     journal(db, |db| {
         super::activate::refresh_authority(
             root,
             db,
             vault,
             &write.account_id,
-            &CustodyAuthority { publication: publication.clone(), custodian_publication: None },
+            &CustodyAuthority { publication: publication.clone(), custodian_publication },
             write.now,
         )
     })?;
@@ -590,6 +605,22 @@ fn prepared_head_row(
         revoked_ref,
         created_at: write.now,
     })
+}
+
+fn require_layer_primary(
+    account: &crate::custody::BornAccount,
+    vault: &dyn PrimaryVault,
+    publisher_ref: &DeviceRef,
+    local_ref: &DeviceRef,
+) -> Result<crate::custody::PrimarySigningLease, SdkError> {
+    if publisher_ref != local_ref {
+        return Err(SdkError::PairingCode("PrimaryRequired"));
+    }
+    let expected = account.local_layer_publisher_ref()?;
+    if &expected != publisher_ref {
+        return Err(SdkError::PairingCode("PrimaryRequired"));
+    }
+    account.layer_primary(vault)
 }
 
 fn require_primary(

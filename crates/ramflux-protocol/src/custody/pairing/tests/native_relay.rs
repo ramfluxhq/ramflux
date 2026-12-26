@@ -502,12 +502,12 @@ fn relay_cases() -> TestResult {
 }
 fn frame_cases(send: &Value, polled: &Value) -> TestResult {
     let mut channel = send.clone();
-    channel["frame"] = json!({"kind":"channel","counter":MAX_SAFE_JSON_INTEGER,"ciphertext":encode_base64url([1;11716])});
+    channel["frame"] = json!({"kind":"channel","counter":MAX_SAFE_JSON_INTEGER,"ciphertext":encode_base64url(vec![1;16_400])});
     round::<Send>(&channel)?;
     field::<Send>(
         &channel,
         "/frame/ciphertext",
-        json!(encode_base64url([1; 11717])),
+        json!(encode_base64url(vec![1; 16_401])),
         "ciphertext",
     )?;
     field::<Send>(&channel, "/frame/ciphertext", json!(encode_base64url([1; 15])), "ciphertext")?;
@@ -517,7 +517,7 @@ fn frame_cases(send: &Value, polled: &Value) -> TestResult {
     round::<Send>(&min)?;
     integer_case::<Send>(&channel, "/frame/counter", "counter")?;
     // Per-chunk exact geometry, both inclusive assembly maxima and all indices.
-    for (kind, max) in [("offer_chunk", 16384), ("reveal_chunk", 24576)] {
+    for (kind, max) in [("offer_chunk", 24576), ("reveal_chunk", 32768)] {
         for total in [1_u64, 8192, 8193, max] {
             let count = total.div_ceil(8192);
             for index in 0..count {
@@ -660,6 +660,8 @@ fn failure_cases() -> TestResult {
         "UpdateRequired",
         "VaultUnavailable",
         "NotFound",
+        "NodeMismatch",
+        "DeviceLimitReached",
     ] {
         let f = object(
             "Failure",

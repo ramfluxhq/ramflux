@@ -32,6 +32,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 pub(crate) type DurableIngressSnapshot = (u64, [u8; 32], u64, (u64, u64), usize);
 
+pub mod account_delete;
+pub use account_delete::{
+    AccountDeleteCoordinator, AccountDeleteOutboxEntryV1, DELETED_ACCOUNT_TOMBSTONE_SCHEMA,
+    DeletedAccountTombstoneV1,
+};
 mod agent_publish;
 mod custody;
 mod custody_accounts;
@@ -71,6 +76,7 @@ const ROUTER_WAL_ENABLED_ENV: &str = "RAMFLUX_ROUTER_WAL";
 const ROUTER_WAL_DIR_ENV: &str = "RAMFLUX_ROUTER_WAL_DIR";
 const CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV: &str = "RAMFLUX_CUSTODY_NEW_PRINCIPALS_PER_DAY";
 const CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV: &str = "RAMFLUX_CUSTODY_NEW_PRINCIPALS_PER_MINUTE";
+const DEFAULT_CUSTODY_NEW_PRINCIPALS_PER_MINUTE: u64 = 4_096;
 
 mod notify_owner;
 
@@ -597,12 +603,13 @@ impl RouterRedbStore {
             })?;
         }
         let db = Arc::new(
-            if create { redb::Database::create(path) } else { redb::Database::open(path) }
-                .map_err(|source| NodeCoreError::Redb(source.to_string()))?,
+            if create {
+                crate::redb_open::create_router(path)
+            } else {
+                crate::redb_open::open_router(path)
+            }
+            .map_err(|source| NodeCoreError::Redb(source.to_string()))?,
         );
-        if let Some(root) = wal_root {
-            RouterWalStore::validate_formats(root)?;
-        }
         Self::initialize_open_schema(&db)?;
         crate::send_authority::AuthorityOrigin::initialize(&db)?;
         let mut legacy_registry: IdentityRegistry =
@@ -624,15 +631,11 @@ impl RouterRedbStore {
             .map(|root| RouterWalStore::open_associated(root, Arc::clone(&db), path))
             .transpose()?;
         let custody_new_principals_per_day =
-            custody_budget_env(CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV, 256, 32, 65_536)?;
+            custody_budget_env(CUSTODY_NEW_PRINCIPALS_PER_DAY_ENV, 65_536, 32, 65_536)?;
         let custody_new_principals_per_prefix_per_day =
             custody_budget_policy::prefix_budget_env(custody_new_principals_per_day)?;
-        let custody_new_principals_per_minute = custody_budget_env(
-            CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV,
-            16,
-            1,
-            custody_new_principals_per_day,
-        )?;
+        let custody_new_principals_per_minute =
+            custody_minute_budget_env(custody_new_principals_per_day)?;
         migration_barrier::initialize_wal_view(&db, submission_wal.as_ref())?;
         Ok(Self {
             db: Arc::clone(&db),
@@ -674,6 +677,20 @@ impl RouterRedbStore {
             #[cfg(test)]
             attachment_verdict_hook: std::sync::Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_custody_budgets_for_test(
+        &mut self,
+        per_prefix_per_day: Option<u64>,
+        per_minute: Option<u64>,
+    ) {
+        if let Some(limit) = per_prefix_per_day {
+            self.custody_new_principals_per_prefix_per_day = Some(limit);
+        }
+        if let Some(limit) = per_minute {
+            self.custody_new_principals_per_minute = limit;
+        }
     }
 
     /// Shared ordinary/maintenance prelude, before pending or cursor reads.
@@ -935,13 +952,15 @@ impl RouterRedbStore {
         let save_started = Instant::now();
         let replay_started = Instant::now();
         let local_delivery = local_delivery_classification(entry, sender_root_commitment);
+        let mut backed_entry = None;
         if let Some(wal) = &self.submission_wal {
-            let _location = wal.record_submission_classified(
+            let (_location, backed) = wal.record_submission_classified_backed(
                 replay_key,
                 replay_expires_at,
                 entry,
                 local_delivery,
             )?;
+            backed_entry = backed;
         } else {
             self.commit_router_op(RouterCommitOp::Submission {
                 replay_key: replay_key.to_owned(),
@@ -956,6 +975,9 @@ impl RouterRedbStore {
         publication::operation::complete_unassigned();
         for write in writes {
             write.accepted_durable();
+        }
+        if let Some(backed) = backed_entry {
+            self.demote_published_entry(backed);
         }
         Ok(())
     }
@@ -1014,8 +1036,8 @@ impl RouterRedbStore {
         let replay_started = Instant::now();
         let local_delivery = local_delivery_classification(entry, sender_root_commitment);
         if let Some(wal) = &self.submission_wal {
-            let _location = wal
-                .record_submission_classified_with_lease_async(
+            let (_location, backed) = wal
+                .record_submission_classified_with_lease_backed_async(
                     replay_key,
                     replay_expires_at,
                     entry,
@@ -1023,6 +1045,9 @@ impl RouterRedbStore {
                     submission,
                 )
                 .await?;
+            if let Some(backed) = backed {
+                self.demote_published_entry(backed);
+            }
         } else {
             let _submission = submission;
             self.commit_router_op(RouterCommitOp::Submission {
@@ -1654,13 +1679,29 @@ impl RouterRedbStore {
         Ok(Some(router))
     }
 
+    fn demote_published_entry(&self, backed: crate::router_wal::WalBackedInboxEntry) {
+        let core =
+            self.publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(core) = core {
+            let target = backed.meta().target_delivery_id.clone();
+            let seq = backed.meta().inbox_seq;
+            core.demote_entry(&target, seq, backed);
+        }
+    }
+
     /// Mailbox entries, cursors and replay tuples from redb plus the submission WAL. Sequence
     /// watermarks of every logged record are observed, so no sequence is reissued.
     pub(crate) fn load_delivery_state(
         &self,
         now: i64,
     ) -> Result<(OpaqueDeviceInbox, NodeReplayGuardState), NodeCoreError> {
-        let mut incremental_entries = self.load_incremental_inbox_entries()?;
+        let mut incremental_rows = self
+            .load_incremental_inbox_entries()?
+            .into_iter()
+            .map(|(entry, retain_until)| {
+                (crate::inbox::PendingInboxRow::from_entry(entry), retain_until)
+            })
+            .collect::<Vec<_>>();
         let incremental_cursors = self.load_incremental_cursor_states()?;
         let mut incremental_replay_tuples = self.load_incremental_replay_tuples(now)?;
         let issued_watermarks =
@@ -1668,11 +1709,10 @@ impl RouterRedbStore {
         self.merge_wal_submissions(
             now,
             &incremental_cursors,
-            &mut incremental_entries,
+            &mut incremental_rows,
             &mut incremental_replay_tuples,
         )?;
-        let has_incremental_inbox =
-            !incremental_entries.is_empty() || !incremental_cursors.is_empty();
+        let has_incremental_inbox = !incremental_rows.is_empty() || !incremental_cursors.is_empty();
         let has_incremental_replay = !incremental_replay_tuples.is_empty();
         let mut inbox = if has_incremental_inbox {
             OpaqueDeviceInbox::new()
@@ -1680,8 +1720,8 @@ impl RouterRedbStore {
             load_snapshot(&self.db, ROUTER_SNAPSHOT_TABLE, ROUTER_INBOX_SLICE_KEY)?
                 .unwrap_or_default()
         };
-        for (entry, retain_until) in incremental_entries {
-            inbox.restore_pending_entry_until(entry, retain_until);
+        for (row, retain_until) in incremental_rows {
+            inbox.restore_pending_row_until(row, retain_until);
         }
         for cursor in incremental_cursors {
             inbox.restore_cursor_state(cursor);
@@ -1734,49 +1774,18 @@ impl RouterRedbStore {
         &self,
         now_unix_seconds: i64,
         incremental_cursors: &[CursorAckState],
-        incremental_entries: &mut Vec<(InboxEntry, i64)>,
+        incremental_rows: &mut Vec<(crate::inbox::PendingInboxRow, i64)>,
         incremental_replay_tuples: &mut Vec<(String, i64)>,
     ) -> Result<(), NodeCoreError> {
         let Some(wal) = &self.submission_wal else {
             return Ok(());
         };
-        let submissions = wal.submissions(now_unix_seconds);
-        for submission in submissions {
-            if submission.accepted_at.is_none()
-                || !crate::replay_guard::key_format::is_current_key(&submission.replay_key)
-            {
-                return Err(NodeCoreError::UnsupportedPersistedFormat("router WAL authority"));
-            }
-            if !incremental_replay_tuples
-                .iter()
-                .any(|(key, _expires_at)| key == &submission.replay_key)
-            {
-                incremental_replay_tuples
-                    .push((submission.replay_key.clone(), submission.replay_expires_at));
-            }
-            let retain_until = submission.retain_until();
-            let Some(entry) = submission.entry else {
-                continue;
-            };
-            if retain_until <= now_unix_seconds {
-                continue;
-            }
-            if incremental_cursors.iter().any(|cursor| {
-                cursor.target_delivery_id == entry.target_delivery_id
-                    && (cursor.acked_inbox_seqs.contains(&entry.inbox_seq)
-                        || entry.inbox_seq <= cursor.settled_inbox_seq)
-            }) {
-                continue;
-            }
-            if incremental_entries.iter().any(|(existing, _)| {
-                existing.target_delivery_id == entry.target_delivery_id
-                    && existing.inbox_seq == entry.inbox_seq
-            }) {
-                continue;
-            }
-            incremental_entries.push((entry, retain_until));
-        }
-        Ok(())
+        wal.recover_live_submissions(
+            now_unix_seconds,
+            incremental_cursors,
+            incremental_rows,
+            incremental_replay_tuples,
+        )
     }
 
     /// Seed an offline router fixture or initial import before live publication is bound.
@@ -1797,11 +1806,7 @@ impl RouterRedbStore {
         &self,
         router: &crate::RouterCoreSnapshot,
     ) -> Result<(), NodeCoreError> {
-        let pending_entries = router
-            .inbox
-            .pending_entries_with_deadline()
-            .map(|(entry, deadline)| (entry.clone(), deadline))
-            .collect::<Vec<_>>();
+        let pending_entries = router.inbox.materialize_pending_entries_with_deadline()?;
         let cursor_states = router.inbox.cursor_states().cloned().collect::<Vec<_>>();
         let replay_tuples = router
             .replay_guard_state
@@ -2076,6 +2081,29 @@ fn router_usize_env(name: &str, default: usize) -> usize {
 
 fn router_u64_env(name: &str, default: u64) -> u64 {
     crate::environment::parsed::<u64>(name).filter(|value| *value > 0).unwrap_or(default)
+}
+
+fn custody_minute_budget_env(daily: u64) -> Result<u64, NodeCoreError> {
+    custody_budget_env(
+        CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV,
+        DEFAULT_CUSTODY_NEW_PRINCIPALS_PER_MINUTE.min(daily),
+        1,
+        daily,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn custody_minute_budget_value(
+    value: Option<&str>,
+    daily: u64,
+) -> Result<u64, NodeCoreError> {
+    custody_budget_value(
+        CUSTODY_NEW_PRINCIPALS_PER_MINUTE_ENV,
+        value,
+        DEFAULT_CUSTODY_NEW_PRINCIPALS_PER_MINUTE.min(daily),
+        1,
+        daily,
+    )
 }
 
 fn custody_budget_env(

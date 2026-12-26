@@ -6,7 +6,7 @@ use crate::{MAX_SAFE_JSON_INTEGER, custody, domain};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
-pub const MAX_AGENT_PROFILE_BYTES: usize = 4096;
+pub const MAX_AGENT_PROFILE_BYTES: usize = 12 * 1024;
 
 /// Closed public sidecar body; contains neither persona plaintext nor execution grants.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,8 @@ pub struct AgentProfileV1 {
     pub model: String,
     pub persona_version: u64,
     pub persona_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_call_capable: Option<bool>,
 }
 
 pub type AgentProfileEnvelope = custody::Envelope<AgentProfileV1>;
@@ -71,6 +73,12 @@ fn binary(value: &str, count: usize, field: &'static str) -> Result<(), E> {
 }
 
 impl AgentProfileV1 {
+    /// Whether this public agent profile advertises live voice-call capability.
+    #[must_use]
+    pub fn is_voice_call_capable(&self) -> bool {
+        self.voice_call_capable.unwrap_or(false)
+    }
+
     /// Normalize permitted local Unicode text before validating or signing.
     /// # Errors
     /// Rejects invalid schema, binary fields, bounds, text or custodian relationships.
@@ -147,7 +155,7 @@ pub fn decode_agent_profile(bytes: &[u8]) -> Result<AgentProfileEnvelope, E> {
     let envelope: AgentProfileEnvelope =
         custody::decode(bytes, MAX_AGENT_PROFILE_BYTES).map_err(|_| E::Wire)?;
     envelope.body.validate()?;
-    binary(&envelope.signature, 64, "signature")?;
+    binary(&envelope.signature, custody::HYBRID_SIGNATURE_BYTES, "signature")?;
     if encode_agent_profile(&envelope)? != bytes {
         return Err(E::Noncanonical);
     }
@@ -159,7 +167,7 @@ pub fn decode_agent_profile(bytes: &[u8]) -> Result<AgentProfileEnvelope, E> {
 /// Rejects invalid fields, signatures or the envelope byte bound.
 pub fn encode_agent_profile(envelope: &AgentProfileEnvelope) -> Result<Vec<u8>, E> {
     envelope.body.validate()?;
-    binary(&envelope.signature, 64, "signature")?;
+    binary(&envelope.signature, custody::HYBRID_SIGNATURE_BYTES, "signature")?;
     let bytes = crate::canonical_json_bytes(envelope).map_err(|_| E::Wire)?;
     if bytes.len() > MAX_AGENT_PROFILE_BYTES {
         return Err(E::TooLarge);
@@ -201,8 +209,9 @@ mod tests {
                 model: "model".into(),
                 persona_version: 1,
                 persona_hash: anchor,
+                voice_call_capable: None,
             },
-            signature: crate::encode_base64url([0; 64]),
+            signature: crate::encode_base64url([0; custody::HYBRID_SIGNATURE_BYTES]),
         };
         let bytes = encode_agent_profile(&profile)?;
         assert_eq!(decode_agent_profile(&bytes)?, profile);

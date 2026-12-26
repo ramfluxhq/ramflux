@@ -1450,3 +1450,268 @@ async fn stream_transient_subscription_is_live_only_and_removed_on_resubscribe()
         })
         .await
 }
+
+fn signed_pairing_join_fixture(
+    now: u64,
+) -> Result<(String, serde_json::Value), Box<dyn std::error::Error>> {
+    use ramflux_protocol::custody::{
+        DeviceRef, Envelope,
+        pairing::{
+            local_dto::Join,
+            native::{Invitation, InviteToken, invitation_signing_bytes},
+        },
+    };
+    let node_seed = [0x52_u8; 32];
+    let node_key = ramflux_crypto::public_key_base64url_from_seed(&node_seed);
+    let anchor = ramflux_protocol::encode_base64url([0x31_u8; 32]);
+    let invitation_body = Invitation {
+        schema: "ramflux.pairing.Invitation.v2".into(),
+        version: 2,
+        invitation_id: ramflux_protocol::encode_base64url([0x32_u8; 32]),
+        issuer_seq: 1,
+        request_id: ramflux_protocol::encode_base64url([0x33_u8; 32]),
+        node_key: node_key.clone(),
+        public_origin: "https://vd2.example.org:8443".into(),
+        account_anchor: anchor.clone(),
+        primary_ref: DeviceRef {
+            account_anchor: anchor,
+            device_id: "phone".into(),
+            device_epoch: 1,
+        },
+        base_record_hash: ramflux_protocol::encode_base64url([0x34_u8; 32]),
+        base_epoch: 1,
+        purpose: "enroll".into(),
+        recipient_mode: "new".into(),
+        destination_ref: None,
+        capabilities: vec!["message".into(), "register".into(), "sync".into()],
+        lease_not_before: now,
+        lease_expires_at: now + 86_400,
+        data_selection: Vec::new(),
+        transfer_id: None,
+        created_at: now,
+        expires_at: now + 300,
+    };
+    let sig_bytes = invitation_signing_bytes(&invitation_body)
+        .map_err(|error| failure(&format!("invitation signing bytes: {error}")))?;
+    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(&sig_bytes, node_seed);
+    let join_body = serde_json::to_value(Join {
+        schema: "ramflux.pairing.Join.v2".into(),
+        version: 2,
+        token: InviteToken {
+            schema: "ramflux.pairing.InviteToken.v2".into(),
+            version: 2,
+            invitation: Envelope { body: invitation_body, signature },
+            recipient_token: ramflux_protocol::encode_base64url([0x35_u8; 32]),
+        },
+        display_name: "QA-Desktop".into(),
+        device_label: None,
+        platform: None,
+    })?;
+    Ok((node_key, join_body))
+}
+
+fn non_pairing_test_node_profile(node_key: String) -> crate::node::NodeProfile {
+    use crate::node::{NodeGateway, NodePinSource, NodeProfile, NodeRelay};
+    NodeProfile {
+        discovery_url: "https://vd2.example.org:8443".into(),
+        node_id: "vd2-live".into(),
+        node_public_key: node_key,
+        pin_source: NodePinSource::Tofu,
+        ca_cert_pem: String::new(),
+        gateway: NodeGateway {
+            quic_addr: "127.0.0.1:443".into(),
+            tcp_addr: "127.0.0.1:443".into(),
+            server_name: "ramflux-gateway".into(),
+        },
+        relay: NodeRelay {
+            quic_addr: "127.0.0.1:17447".into(),
+            server_name: "ramflux-relay".into(),
+        },
+        key_package_http_url: "https://vd2.example.org:8443".into(),
+        signaling_turn_addr: String::new(),
+        protocol_versions: vec!["2".into()],
+        client_capabilities: vec!["key_package".into()],
+        discovered_at: 0,
+        expires_at: u64::MAX,
+        enabled: true,
+        builtin: false,
+        safety_warnings: std::collections::BTreeSet::new(),
+    }
+}
+
+#[tokio::test]
+async fn failed_pairing_join_discards_shell_actor_and_recovers_after_selecting_default_node()
+-> Result<(), Box<dyn std::error::Error>> {
+    let work = crate::bus::credentials::contract_tests::deadline(Box::pin(async {
+        let root = root("pairing-join-node-poison");
+        std::fs::create_dir_all(&root)?;
+        let mut config = LocalBusConfig::new(root.join("bus.sock"), &root);
+        config.pairing =
+            Some(crate::custody::pairing::PairingConfig { enabled: true, extra_root_ca_pem: None });
+        let supervisor = Supervisor::from_initializers(&config, Vec::new(), None)?;
+        let (client, server) = client(Rc::clone(&supervisor), 1).await?;
+        let (node_key, join_body) = signed_pairing_join_fixture(crate::custody::network_now()?)?;
+
+        let first = client
+            .request_frame_response(request(
+                "join-1",
+                "qa-desktop",
+                "device.pair.join",
+                join_body.clone(),
+            ))
+            .await?;
+        assert_eq!(first.ok, Some(false), "join without default node must fail");
+        assert_eq!(
+            first.error.as_ref().map(|err| err.code.as_str()),
+            Some("NoNodeSelected"),
+            "expected NoNodeSelected on first join attempt, got {first:?}"
+        );
+        assert!(
+            !supervisor.accounts.borrow().contains_key("qa-desktop"),
+            "failed creating_pairing route must discard its unopen shell actor"
+        );
+
+        supervisor
+            .nodes
+            .borrow_mut()
+            .profiles
+            .insert("vd2-live".into(), non_pairing_test_node_profile(node_key));
+        let set_default = client
+            .request_frame_response(LocalBusFrame::request(
+                "set-node",
+                None,
+                "test",
+                "node.set_default",
+                serde_json::json!({ "node_id": "vd2-live" }),
+            ))
+            .await?;
+        assert_eq!(set_default.ok, Some(true), "node.set_default must succeed: {set_default:?}");
+
+        let second = client
+            .request_frame_response(request("join-2", "qa-desktop", "device.pair.join", join_body))
+            .await?;
+        assert_eq!(second.ok, Some(false));
+        assert_ne!(
+            second.error.as_ref().map(|err| err.code.as_str()),
+            Some("NoNodeSelected"),
+            "retry after node.set_default must not remain poisoned on NoNodeSelected: {second:?}"
+        );
+        assert!(
+            second.error.as_ref().is_some_and(|err| err.message.contains("device_pairing_v2")),
+            "retry must reach the newly selected node profile check, got {second:?}"
+        );
+        assert!(
+            !supervisor.accounts.borrow().contains_key("qa-desktop"),
+            "second failed join must also clean up its shell actor"
+        );
+
+        drop(client);
+        let _ = server.await;
+        supervisor.shutdown().await?;
+        drop(supervisor);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }));
+    Box::pin(tokio::task::LocalSet::new().run_until(Box::pin(work))).await
+}
+
+fn assert_pairing_vs_abandoned_account_list(listed: &LocalBusFrame) -> Result<(), SdkError> {
+    assert_eq!(listed.ok, Some(true), "account.list failed: {listed:?}");
+    let details = listed
+        .body
+        .get("account_details")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| failure("missing account_details array"))?;
+    let joining_row = details
+        .iter()
+        .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some("joining-device"))
+        .ok_or_else(|| failure("joining-device missing from account_details"))?;
+    assert_eq!(joining_row.get("setup_incomplete"), Some(&serde_json::json!(true)));
+    assert_eq!(joining_row.get("setup_failed"), Some(&serde_json::json!(false)));
+    assert!(
+        joining_row.get("setup_error").is_none_or(serde_json::Value::is_null),
+        "in-progress pairing row must not carry setup_error: {joining_row:?}"
+    );
+    let abandoned_row = details
+        .iter()
+        .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some("abandoned-genesis"))
+        .ok_or_else(|| failure("abandoned-genesis missing from account_details"))?;
+    assert_eq!(abandoned_row.get("setup_failed"), Some(&serde_json::json!(true)));
+    assert_eq!(abandoned_row.get("setup_error"), Some(&serde_json::json!("CustodySetupInvalid")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_unlock_during_pairing_staging_refuses_publication_pending_without_overwriting_reservation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let work = crate::bus::credentials::contract_tests::deadline(Box::pin(async {
+        let root = root("pairing-unlock-guard");
+        std::fs::create_dir_all(&root)?;
+        let joining_dir = root.join("custody_accounts").join("joining-device");
+        std::fs::create_dir_all(&joining_dir)?;
+        let reservation_path = joining_dir.join("pairing-reservation.json");
+        let original_bytes = br#"{"keep":true}"#;
+        std::fs::write(&reservation_path, original_bytes)?;
+        std::fs::create_dir_all(root.join("custody_accounts").join("abandoned-genesis"))?;
+
+        let config = LocalBusConfig::new(root.join("bus.sock"), &root);
+        let supervisor = Supervisor::from_initializers(&config, Vec::new(), None)?;
+        let (client, server) = client(Rc::clone(&supervisor), 1).await?;
+
+        let listed = client
+            .request_frame_response(LocalBusFrame::request(
+                "list-1",
+                None,
+                "account",
+                "account.list",
+                serde_json::json!({}),
+            ))
+            .await?;
+        assert_pairing_vs_abandoned_account_list(&listed)?;
+
+        for (req_id, body) in [
+            ("unlock-code", serde_json::json!({})),
+            ("unlock-pass", serde_json::json!({ "passphrase": "not-yet-published" })),
+        ] {
+            let reply = client
+                .request_frame_response(request(req_id, "joining-device", "account.unlock", body))
+                .await?;
+            assert_eq!(reply.ok, Some(false));
+            assert_eq!(
+                reply.error.as_ref().map(|err| err.code.as_str()),
+                Some("PublicationPending"),
+                "{req_id} during pairing staging must return PublicationPending: {reply:?}"
+            );
+            assert_eq!(std::fs::read(&reservation_path)?.as_slice(), original_bytes);
+            assert!(!supervisor.accounts.borrow().contains_key("joining-device"));
+        }
+
+        let unlock_abandoned = client
+            .request_frame_response(request(
+                "unlock-abandoned",
+                "abandoned-genesis",
+                "account.unlock",
+                serde_json::json!({ "passphrase": "unused" }),
+            ))
+            .await?;
+        assert_eq!(unlock_abandoned.ok, Some(false));
+        assert_eq!(
+            unlock_abandoned.error.as_ref().map(|err| err.code.as_str()),
+            Some("CustodySetupFailed"),
+            "abandoned genesis directory must still fail CustodySetupFailed: {unlock_abandoned:?}"
+        );
+        assert_eq!(
+            unlock_abandoned.error.as_ref().and_then(|err| err.reason_code.as_deref()),
+            Some("setup_failed_before_authority"),
+            "abandoned genesis directory must report setup_failed_before_authority: {unlock_abandoned:?}"
+        );
+
+        drop(client);
+        let _ = server.await;
+        supervisor.shutdown().await?;
+        drop(supervisor);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }));
+    Box::pin(tokio::task::LocalSet::new().run_until(Box::pin(work))).await
+}

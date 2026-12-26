@@ -19,9 +19,9 @@ fn cooperative_transfer_keeps_all_branch_keys_and_denials() -> TestResult {
         let mut branch = template.clone();
         branch.device_id = name.into();
         let seed = u8::try_from(index)? + 10;
-        let signing = crate::create_device_branch(&source.body.principal_id, name, 1, [seed; 32]);
-        branch.branch_signing_public_key =
-            encode_base64url(signing.signing_key.verifying_key().to_bytes());
+        let signing =
+            crate::create_custody_device_branch(&source.body.principal_id, name, 1, [seed; 32]);
+        branch.branch_signing_public_key = signing.hybrid_public_key()?;
         branch.agreement_identity_public_key =
             encode_base64url(crate::X25519KeyPair::from_seed([seed + 1; 32]).public);
         branch.cert_id = encode_base64url([seed; 32]);
@@ -45,14 +45,13 @@ fn cooperative_transfer_keeps_all_branch_keys_and_denials() -> TestResult {
         let new_branch = if fresh {
             let mut branch = template.clone();
             branch.device_id.clone_from(&destination.device_id);
-            let signing = crate::create_device_branch(
+            let signing = crate::create_custody_device_branch(
                 &source.body.principal_id,
                 &branch.device_id,
                 1,
                 [77; 32],
             );
-            branch.branch_signing_public_key =
-                encode_base64url(signing.signing_key.verifying_key().to_bytes());
+            branch.branch_signing_public_key = signing.hybrid_public_key()?;
             branch.agreement_identity_public_key =
                 encode_base64url(crate::X25519KeyPair::from_seed([78; 32]).public);
             Some(branch)
@@ -190,7 +189,7 @@ fn assert_exact_preservation_signature(
         expires_at: now + 300,
     };
     let signed = old.sign_cooperative_preservation(previous, candidate, body.clone(), now)?;
-    crate::verify_canonical_signature(
+    crate::custody::verify_hybrid_signature(
         &ramflux_protocol::custody::signing_bytes(&signed.body.schema, &signed.body)?,
         &signed.signature,
         &old.public_key(),
@@ -229,7 +228,7 @@ fn assert_full_preservation_signature(
         target_restrictions_root: encode_base64url([96; 32]),
     };
     let signed = old.sign_cooperative_full_preservation(previous, candidate, full.clone(), now)?;
-    crate::verify_canonical_signature(
+    crate::custody::verify_hybrid_signature(
         &ramflux_protocol::custody::signing_bytes(&signed.body.schema, &signed.body)?,
         &signed.signature,
         &old.public_key(),
@@ -248,7 +247,7 @@ fn assert_full_preservation_signature(
             _ => altered.target_restrictions_root = hash,
         }
         assert!(
-            crate::verify_canonical_signature(
+            crate::custody::verify_hybrid_signature(
                 &ramflux_protocol::custody::signing_bytes(&altered.schema, &altered)?,
                 &signed.signature,
                 &old.public_key(),

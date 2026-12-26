@@ -53,6 +53,7 @@ pub(super) const OPTIONAL_PEER_CAPABILITIES: [&str; 5] = [
 ];
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const PRE_RECOVERY_ORPHAN_GRACE: Duration = Duration::from_secs(10);
 enum PendingKind {
     Hello,
     Barrier,
@@ -66,6 +67,13 @@ enum PendingKind {
 struct Pending {
     kind: PendingKind,
     began: Instant,
+}
+
+const fn rfd_transient(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Bus | Error::Resync | Error::AccountRestorePending | Error::RateLimited { .. }
+    )
 }
 
 pub(super) async fn run(
@@ -99,7 +107,9 @@ pub(super) async fn run(
             }
             _ => {}
         }
-        if journal.disconnected().is_err() {
+        if !matches!(result, Err(ref error) if rfd_transient(error))
+            && journal.disconnected().is_err()
+        {
             journal.fail(0);
             return;
         }
@@ -213,6 +223,11 @@ async fn prepare_incoming(
     let admitted = super::unsolicited::admit(journal, method, params).await;
     match admitted.and_then(|()| super::mentions::check(journal, method, params)) {
         Ok(()) => Ok(true),
+        Err(error) if rfd_transient(&error) => {
+            write(writer, &wire::answer(&frame.id, Some(-32603))).await?;
+            diagnostics.answered(&frame.id);
+            Ok(false)
+        }
         Err(Error::Unauthorized | Error::EngineRejected | Error::Limit) => {
             write(writer, &wire::answer(&frame.id, Some(-32602))).await?;
             diagnostics.answered(&frame.id);
@@ -246,6 +261,7 @@ async fn session(
     let mut peers = Peers::default();
     let mut pending = BTreeMap::new();
     let mut ready = false;
+    let mut ready_at: Option<Instant> = None;
     let mut last_ping = Instant::now();
     let authorization = match config.authorization {
         BridgeAuthorization::Full => "full",
@@ -306,21 +322,21 @@ async fn session(
                 if attach::dispatch(journal, &mut frame, &file_tx)? { continue; }
                 if let Some(method) = frame.method.as_deref() {
                     incoming(&mut writer, journal, diagnostics, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
-                } else if response(frame, &mut writer, number, &mut pending, journal, config.authorization).await? { ready = true; }
+                } else if response(frame, &mut writer, number, &mut pending, journal, config.authorization).await? {
+                    ready = true;
+                    ready_at = Some(Instant::now());
+                }
             }
             _ = tick.tick() => {
                 diagnostics.tick(journal);
+                retire_expired_recovery_orphans(ready, ready_at, journal)?;
                 if !partial.is_draining() && pending.values().any(|item| item.began.elapsed() >= REQUEST_TIMEOUT) { return Err(Error::EngineTimeout); }
                 if ready && pending.len() < 16 {
                     send_approvals(&mut writer, number, &mut pending, journal).await?;
                     if pending.len() < 16 { send_input(&mut writer, number, &mut pending, journal, diagnostics).await?; }
                 }
-                if ready && pending.len() < 16 {
-                    send_lifecycle(&mut writer, number, &mut pending, journal).await?;
-                }
-                if ready && pending.len() < 16 {
-                    send_outbound(&mut writer, number, &mut pending, journal).await?;
-                }
+                if ready && pending.len() < 16 { send_lifecycle(&mut writer, number, &mut pending, journal).await?; }
+                if ready && pending.len() < 16 { send_outbound(&mut writer, number, &mut pending, journal).await?; }
                 if ready && last_ping.elapsed() >= Duration::from_secs(10) && pending.len() < 16 {
                     request(&mut writer, number, &mut pending, "bridge.ping", json!({}), PendingKind::Ping).await?;
                     last_ping = Instant::now();
@@ -328,6 +344,20 @@ async fn session(
             }
         }
     }
+}
+
+fn retire_expired_recovery_orphans(
+    ready: bool,
+    ready_at: Option<Instant>,
+    journal: &Journal,
+) -> Result<()> {
+    if ready
+        && ready_at.is_some_and(|at| at.elapsed() >= PRE_RECOVERY_ORPHAN_GRACE)
+        && journal.has_pre_recovery_turns()?
+    {
+        let _ = journal.retire_silent_recovery_orphans()?;
+    }
+    Ok(())
 }
 
 async fn send_input(

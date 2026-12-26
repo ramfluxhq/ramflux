@@ -11,9 +11,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod ack_candidate;
 #[cfg(test)]
 mod ijson_tests;
+mod pending_row;
 mod pending_rows;
 #[cfg(test)]
 mod settlement_tests;
+
+pub(crate) use pending_row::PendingInboxRow;
 
 pub const ROUTER_ACK_WINDOW: usize = 1024;
 /// NACKs accepted for one delivery before it leaves the redelivery window.
@@ -204,7 +207,7 @@ pub struct OpaqueDeviceInbox {
     /// One row per retained live delivery, rebuilt from durable rows at startup.
     /// ACK, NACK retirement, expiry, abort cleanup and target removal release it.
     #[serde(with = "pending_rows")]
-    pub(crate) pending: BTreeMap<String, BTreeMap<crate::inbox_page::SequenceKey, InboxEntry>>,
+    pub(crate) pending: BTreeMap<String, BTreeMap<crate::inbox_page::SequenceKey, PendingInboxRow>>,
     cursors: BTreeMap<String, CursorAckState>,
     /// At most `ROUTER_DEAD_LETTER_LIMIT` per target; rebuilt on restore, released
     /// on metadata eviction, expiry, snapshot filtering, or target removal.
@@ -332,7 +335,7 @@ impl OpaqueDeviceInbox {
         self.pending
             .entry(target_delivery_id.clone())
             .or_default()
-            .insert(entry.inbox_seq.into(), entry.clone());
+            .insert(entry.inbox_seq.into(), PendingInboxRow::from_entry(entry.clone()));
         self.cursors
             .entry(target_delivery_id.clone())
             .or_insert(CursorAckState { target_delivery_id, ..CursorAckState::default() })
@@ -341,14 +344,45 @@ impl OpaqueDeviceInbox {
         entry
     }
 
+    pub(crate) fn demote_pending_to_wal(
+        &mut self,
+        target: &str,
+        seq: u64,
+        wal: crate::router_wal::WalBackedInboxEntry,
+    ) {
+        if let Some(row) = self.pending.get_mut(target).and_then(|rows| rows.get_mut(&seq)) {
+            row.demote_to_wal(wal);
+        }
+    }
+
     /// Server retention deadline of a pending delivery.
     #[must_use]
     pub fn retain_until(&self, entry: &InboxEntry) -> i64 {
+        self.retain_until_seq(&entry.target_delivery_id, entry.inbox_seq)
+    }
+
+    #[must_use]
+    pub(crate) fn retain_until_seq(&self, target: &str, seq: u64) -> i64 {
         self.retain_until
-            .get(&entry.target_delivery_id)
-            .and_then(|deadlines| deadlines.get(&entry.inbox_seq))
+            .get(target)
+            .and_then(|deadlines| deadlines.get(&seq))
             .copied()
             .unwrap_or(i64::MIN)
+    }
+
+    #[must_use]
+    pub(crate) fn retain_until_row(&self, row: &PendingInboxRow) -> i64 {
+        self.retain_until_seq(&row.target_delivery_id, row.inbox_seq)
+    }
+
+    #[must_use]
+    pub(crate) fn pending_count(&self, target: &str) -> usize {
+        self.pending.get(target).map_or(0, BTreeMap::len)
+    }
+
+    #[must_use]
+    pub(crate) fn has_any_pending(&self) -> bool {
+        self.pending.values().any(|rows| !rows.is_empty())
     }
 
     pub(crate) fn set_deadline(&mut self, target: &str, seq: u64, deadline: i64) {
@@ -368,11 +402,11 @@ impl OpaqueDeviceInbox {
         }
         let mut due = BTreeSet::new();
         for entries in self.pending.values() {
-            for entry in entries.values() {
+            for row in entries.values() {
                 due.insert((
-                    self.retain_until(entry),
-                    entry.target_delivery_id.clone(),
-                    entry.inbox_seq,
+                    self.retain_until_row(row),
+                    row.target_delivery_id.clone(),
+                    row.inbox_seq,
                 ));
             }
         }
@@ -380,13 +414,13 @@ impl OpaqueDeviceInbox {
     }
 
     /// Removes one pending delivery and its deadline bookkeeping.
-    pub(crate) fn retire_pending(&mut self, target: &str, seq: u64) -> Option<InboxEntry> {
+    pub(crate) fn retire_pending(&mut self, target: &str, seq: u64) -> Option<PendingInboxRow> {
         let entries = self.pending.get_mut(target)?;
-        let entry = entries.remove(&seq)?;
+        let row = entries.remove(&seq)?;
         if entries.is_empty() {
             self.pending.remove(target);
         }
-        let deadline = self.retain_until(&entry);
+        let deadline = self.retain_until_row(&row);
         if let Some(deadlines) = self.retain_until.get_mut(target) {
             deadlines.remove(&seq);
             if deadlines.is_empty() {
@@ -396,7 +430,7 @@ impl OpaqueDeviceInbox {
         if self.expiry.ready {
             self.expiry.due.remove(&(deadline, target.to_owned(), seq));
         }
-        Some(entry)
+        Some(row)
     }
 
     #[must_use]
@@ -406,18 +440,37 @@ impl OpaqueDeviceInbox {
         after_inbox_seq: u64,
         limit: usize,
     ) -> Vec<InboxEntry> {
-        self.pending.get(target_delivery_id).map_or_default(|entries| {
-            entries
-                .range((
-                    std::ops::Bound::Excluded(crate::inbox_page::SequenceKey(after_inbox_seq)),
-                    std::ops::Bound::Unbounded,
-                ))
-                .map(|(_, entry)| entry)
-                .take_while(|entry| entry.inbox_seq <= self.published_limit(target_delivery_id))
-                .take(limit)
-                .cloned()
-                .collect()
-        })
+        self.pull_after_checked(target_delivery_id, after_inbox_seq, limit).unwrap_or_default()
+    }
+
+    /// Reads pending deliveries after `after_inbox_seq`, failing closed on storage corruption.
+    /// # Errors
+    /// Returns durability fence or WAL entry read errors without releasing partial data.
+    pub fn pull_after_checked(
+        &self,
+        target_delivery_id: &str,
+        after_inbox_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<InboxEntry>, NodeCoreError> {
+        crate::fatal_durability::check()?;
+        let Some(entries) = self.pending.get(target_delivery_id) else {
+            return Ok(Vec::new());
+        };
+        let published = self.published_limit(target_delivery_id);
+        let mut cache = crate::router_wal::RouterWalFileCache::default();
+        let mut out = Vec::new();
+        for (_, row) in entries
+            .range((
+                std::ops::Bound::Excluded(crate::inbox_page::SequenceKey(after_inbox_seq)),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(_, row)| row.inbox_seq <= published)
+            .take(limit)
+        {
+            let entry = row.resolve_cached(&mut cache)?;
+            out.push(entry.into_owned());
+        }
+        Ok(out)
     }
 
     /// Reads only deliveries still inside their retention deadline, without mutating the shard.
@@ -435,8 +488,23 @@ impl OpaqueDeviceInbox {
         limit: usize,
         now: i64,
     ) -> Vec<InboxEntry> {
+        self.pull_live_after_checked(target_delivery_id, after_inbox_seq, limit, now)
+            .unwrap_or_default()
+    }
+
+    /// Checked variant of [`Self::pull_live_after`] that fails closed on storage read errors.
+    /// # Errors
+    /// Returns durability fence or WAL entry read errors without releasing an empty page.
+    pub fn pull_live_after_checked(
+        &self,
+        target_delivery_id: &str,
+        after_inbox_seq: u64,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<InboxEntry>, NodeCoreError> {
+        crate::fatal_durability::check()?;
         let Some(entries) = self.pending.get(target_delivery_id) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let published = self.published_limit(target_delivery_id);
         let live = entries
@@ -444,15 +512,17 @@ impl OpaqueDeviceInbox {
                 std::ops::Bound::Excluded(crate::inbox_page::SequenceKey(after_inbox_seq)),
                 std::ops::Bound::Unbounded,
             ))
-            .map(|(_, entry)| entry)
-            .take_while(|entry| entry.inbox_seq <= published)
-            .filter(|entry| self.retain_until(entry) > now)
+            .map(|(_, row)| row)
+            .take_while(|row| row.inbox_seq <= published)
+            .filter(|row| self.retain_until_row(row) > now)
             .take(limit);
+        let mut cache = crate::router_wal::RouterWalFileCache::default();
         let mut page = Vec::new();
         let mut bytes = 0_usize;
-        for entry in live {
+        for row in live {
+            let entry = row.resolve_cached(&mut cache)?;
             // Entries are separated by one comma inside the JSON array.
-            let added = crate::entry_bound::serialized_size(entry)
+            let added = crate::entry_bound::serialized_size(entry.as_ref())
                 .unwrap_or(usize::MAX)
                 .saturating_add(usize::from(!page.is_empty()));
             let total = bytes.saturating_add(added);
@@ -460,9 +530,9 @@ impl OpaqueDeviceInbox {
                 break;
             }
             bytes = total;
-            page.push(entry.clone());
+            page.push(entry.into_owned());
         }
-        page
+        Ok(page)
     }
 
     /// # Errors
@@ -507,8 +577,8 @@ impl OpaqueDeviceInbox {
             }
         };
         let pending = self.pending.get(target).and_then(|entries| entries.get(&entry_seq));
-        if let Some(entry) = pending {
-            if entry.envelope.envelope_id != ack.envelope_id {
+        if let Some(row) = pending {
+            if row.envelope_id != ack.envelope_id {
                 return Err(NodeCoreError::EnvelopeNotFound(ack.envelope_id.clone()));
             }
         } else if !self.cursors.get(target).is_some_and(|cursor| {
@@ -600,11 +670,11 @@ impl OpaqueDeviceInbox {
             .pending
             .get(target)
             .and_then(|entries| entries.get(&seq))
-            .map(|entry| self.retain_until(entry))
+            .map(|row| self.retain_until_row(row))
         else {
             return;
         };
-        let Some(entry) = self.retire_pending(target, seq) else {
+        let Some(row) = self.retire_pending(target, seq) else {
             return;
         };
         let cursor = self.cursors.entry(target.into()).or_insert(CursorAckState {
@@ -616,10 +686,10 @@ impl OpaqueDeviceInbox {
             cursor.acked_inbox_seqs.insert(seq);
         }
         cursor.retired_inbox_seqs.push(seq);
-        let dead_envelope_id = entry.envelope.envelope_id.clone();
+        let dead_envelope_id = row.envelope_id.clone();
         cursor.dead_letters.push_back(DeadLetterRecord {
             inbox_seq: seq,
-            envelope_id: entry.envelope.envelope_id,
+            envelope_id: row.envelope_id,
             reason,
             retain_until,
         });
@@ -681,7 +751,7 @@ impl OpaqueDeviceInbox {
         }
         .filter(|seq| {
             self.pending.get(target).is_some_and(|entries| {
-                entries.get(seq).is_some_and(|entry| entry.envelope.envelope_id == nack.envelope_id)
+                entries.get(seq).is_some_and(|row| row.envelope_id == nack.envelope_id)
             })
         });
         let cursor = self.cursors.entry(target.into()).or_insert(CursorAckState {
@@ -762,11 +832,11 @@ impl OpaqueDeviceInbox {
 
     /// Removes deliveries whose server deadline has passed, visiting only due index entries.
     pub(crate) fn expire(&mut self, now: i64) -> usize {
-        self.expire_entries(now).len()
+        self.expire_rows(now).len()
     }
 
-    /// Like [`Self::expire`], returning the removed deliveries.
-    pub(crate) fn expire_entries(&mut self, now: i64) -> Vec<InboxEntry> {
+    /// Removes due deliveries without reading disk-backed payloads, returning `(target, envelope_id)`.
+    pub(crate) fn expire_rows(&mut self, now: i64) -> Vec<(String, String)> {
         self.ensure_expiry_index();
         let mut removed = Vec::new();
         let mut touched = BTreeSet::new();
@@ -775,8 +845,38 @@ impl OpaqueDeviceInbox {
                 break;
             }
             self.expiry.due.pop_first();
-            if let Some(entry) = self.retire_pending(&target, seq) {
-                removed.push(entry);
+            if let Some(row) = self.retire_pending(&target, seq) {
+                removed.push((row.target_delivery_id, row.envelope_id));
+            }
+            touched.insert(target);
+        }
+        for target in touched {
+            self.advance_settled(&target);
+            if let Some(cursor) = self.cursors.get_mut(&target) {
+                cursor.dead_letters.retain(|record| record.retain_until > now);
+            }
+            self.rebuild_dead_letter_index(&target);
+            self.checkpoint_due.insert(target);
+        }
+        removed
+    }
+
+    /// Like [`Self::expire`], returning the removed deliveries for offline/test callers.
+    #[cfg(test)]
+    pub(crate) fn expire_entries(&mut self, now: i64) -> Vec<InboxEntry> {
+        self.ensure_expiry_index();
+        let mut cache = crate::router_wal::RouterWalFileCache::default();
+        let mut removed = Vec::new();
+        let mut touched = BTreeSet::new();
+        while let Some((deadline, target, seq)) = self.expiry.due.first().cloned() {
+            if deadline > now {
+                break;
+            }
+            self.expiry.due.pop_first();
+            if let Some(row) = self.retire_pending(&target, seq)
+                && let Ok(entry) = row.resolve_cached(&mut cache)
+            {
+                removed.push(entry.into_owned());
             }
             touched.insert(target);
         }
@@ -865,13 +965,43 @@ impl OpaqueDeviceInbox {
         self.incarnations.insert(target.into(), id);
     }
 
-    pub(crate) fn pending_entries(&self) -> impl Iterator<Item = &InboxEntry> {
+    pub(crate) fn pending_rows(&self) -> impl Iterator<Item = &PendingInboxRow> {
         self.pending.values().flat_map(BTreeMap::values)
     }
 
+    pub(crate) fn pending_rows_with_deadline(
+        &self,
+    ) -> impl Iterator<Item = (&PendingInboxRow, i64)> {
+        self.pending_rows().map(|row| (row, self.retain_until_row(row)))
+    }
+
+    pub(crate) fn materialize_pending_entries_with_deadline(
+        &self,
+    ) -> Result<Vec<(InboxEntry, i64)>, NodeCoreError> {
+        let mut cache = crate::router_wal::RouterWalFileCache::default();
+        self.pending_rows()
+            .map(|row| {
+                let entry = row.resolve_cached(&mut cache)?.into_owned();
+                Ok((entry, self.retain_until_row(row)))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::expect_used, reason = "test-only pending row inspection fails closed")]
+    pub(crate) fn pending_entries(&self) -> impl Iterator<Item = std::borrow::Cow<'_, InboxEntry>> {
+        self.pending_rows().map(|row| row.resolve().expect("test: materialize pending row"))
+    }
+
     /// Pending deliveries with their server retention deadlines.
-    pub(crate) fn pending_entries_with_deadline(&self) -> impl Iterator<Item = (&InboxEntry, i64)> {
-        self.pending_entries().map(|entry| (entry, self.retain_until(entry)))
+    #[cfg(test)]
+    #[allow(clippy::expect_used, reason = "test-only pending row inspection fails closed")]
+    pub(crate) fn pending_entries_with_deadline(
+        &self,
+    ) -> impl Iterator<Item = (std::borrow::Cow<'_, InboxEntry>, i64)> {
+        self.pending_rows().map(|row| {
+            (row.resolve().expect("test: materialize pending row"), self.retain_until_row(row))
+        })
     }
 
     pub(crate) fn cursor_states(&self) -> impl Iterator<Item = &CursorAckState> {
@@ -879,22 +1009,26 @@ impl OpaqueDeviceInbox {
     }
 
     /// Restores a current delivery with its persisted server-assigned deadline.
+    #[cfg(test)]
     pub(crate) fn restore_pending_entry_until(&mut self, entry: InboxEntry, retain_until: i64) {
-        let cursor = self.cursors.entry(entry.target_delivery_id.clone()).or_insert_with(|| {
-            CursorAckState {
-                target_delivery_id: entry.target_delivery_id.clone(),
+        self.restore_pending_row_until(PendingInboxRow::from_entry(entry), retain_until);
+    }
+
+    pub(crate) fn restore_pending_row_until(&mut self, row: PendingInboxRow, retain_until: i64) {
+        let cursor =
+            self.cursors.entry(row.target_delivery_id.clone()).or_insert_with(|| CursorAckState {
+                target_delivery_id: row.target_delivery_id.clone(),
                 ..CursorAckState::default()
-            }
-        });
-        cursor.issued_inbox_seq = cursor.issued_inbox_seq.max(entry.inbox_seq);
-        let next_seq = self.next_seq.entry(entry.target_delivery_id.clone()).or_insert(1);
-        *next_seq = (*next_seq).max(entry.inbox_seq.saturating_add(1));
-        let target = entry.target_delivery_id.clone();
-        let seq = entry.inbox_seq;
+            });
+        cursor.issued_inbox_seq = cursor.issued_inbox_seq.max(row.inbox_seq);
+        let next_seq = self.next_seq.entry(row.target_delivery_id.clone()).or_insert(1);
+        *next_seq = (*next_seq).max(row.inbox_seq.saturating_add(1));
+        let target = row.target_delivery_id.clone();
+        let seq = row.inbox_seq;
         let deadline = retain_until;
         let entries = self.pending.entry(target.clone()).or_default();
         if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(seq.into()) {
-            slot.insert(entry);
+            slot.insert(row);
             self.set_deadline(&target, seq, deadline);
         }
     }
@@ -960,9 +1094,10 @@ impl OpaqueDeviceInbox {
         self.cursors.get(target).is_some_and(|cursor| {
             cursor.acked_envelope_ids.contains(envelope_id)
                 || cursor.nacked_envelope_ids.contains_key(envelope_id)
-        }) || self.pending.get(target).is_some_and(|entries| {
-            entries.values().any(|entry| entry.envelope.envelope_id == envelope_id)
-        })
+        }) || self
+            .pending
+            .get(target)
+            .is_some_and(|entries| entries.values().any(|row| row.envelope_id == envelope_id))
     }
 
     pub(crate) fn record_evicted_envelope_id(&mut self, target: &str, envelope_id: String) {
@@ -978,8 +1113,8 @@ impl OpaqueDeviceInbox {
     pub(crate) fn merge_from(&mut self, other: &Self) {
         self.incarnations.extend(other.incarnations.clone());
         self.aborted_ranges.extend(other.aborted_ranges.clone());
-        for (entry, deadline) in other.pending_entries_with_deadline() {
-            self.restore_pending_entry_until(entry.clone(), deadline);
+        for (row, deadline) in other.pending_rows_with_deadline() {
+            self.restore_pending_row_until(row.clone(), deadline);
         }
         for cursor in other.cursor_states().cloned() {
             self.restore_cursor_state(cursor);
@@ -1002,12 +1137,14 @@ impl OpaqueDeviceInbox {
         pending_count.saturating_add(cursor_count).saturating_add(seq_count)
     }
 
+    pub(crate) fn clear_pending_for_self_revoked_target(&mut self, target_delivery_id: &str) {
+        self.dead_letter_index.remove(target_delivery_id);
+        self.pending.remove(target_delivery_id);
+    }
+
     pub(crate) fn target_for_envelope(&self, envelope_id: &str) -> Option<String> {
         self.pending.iter().find_map(|(target, entries)| {
-            entries
-                .values()
-                .any(|entry| entry.envelope.envelope_id == envelope_id)
-                .then(|| target.clone())
+            entries.values().any(|row| row.envelope_id == envelope_id).then(|| target.clone())
         })
     }
 }

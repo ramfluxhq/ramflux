@@ -3,6 +3,7 @@
 
 //! Private, expiring conversation sends held by MLS establishment; resumed on the account writer.
 use crate::attachment_send::send_journal;
+use crate::bus::connection_manager::CooperativeYield;
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,8 @@ struct Pending {
     conversation: String,
     message: String,
     body: String,
+    #[serde(default)]
+    accept_seq: u64,
     expires_at: i64,
 }
 #[derive(Default, Deserialize, Serialize)]
@@ -94,6 +97,9 @@ pub(super) fn queue(
         if body.len() > MAX_BODY {
             return Err(SdkError::LocalBus("pending conversation send exceeds frame bound".into()));
         }
+        let seq_key = "conversation-intent-accept-seq";
+        let accept_seq = db.load_actor_state::<u64>(seq_key)?.unwrap_or(0).saturating_add(1);
+        db.persist_actor_state(seq_key, &accept_seq)?;
         db.persist_message_actor_state(
             message,
             &key,
@@ -103,6 +109,7 @@ pub(super) fn queue(
                 conversation: conversation.into(),
                 message: message.into(),
                 body: body.to_string(),
+                accept_seq,
                 expires_at: receipt.expires_at.min(now_unix_timestamp().saturating_add(
                     i64::try_from(super::conversation_security::STRANGER_TTL).unwrap_or(i64::MAX),
                 )),
@@ -144,16 +151,38 @@ pub(super) fn complete(
     })
 }
 
-pub(super) async fn drain(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
+pub(super) async fn drain(
+    account: &mut LocalBusAccountState,
+    yield_signal: Option<CooperativeYield<'_>>,
+) -> Result<(), SdkError> {
     let now = now_unix_timestamp();
     let db = account.client.account_db()?;
     db.expire_actor_states(PREFIX, now)?;
     let keys = db.actor_state_key_page(PREFIX, super::conversation_journal::LIMIT)?;
+    let mut ordered = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(pending) = db.load_actor_state::<Pending>(&key)? {
+            ordered.push((pending.accept_seq, key));
+        }
+    }
+    ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let ordered_keys: Vec<String> = ordered.into_iter().map(|(_, key)| key).collect();
     let cursor = db.load_actor_state::<Cursor>(CURSOR)?.unwrap_or_default();
-    let start = keys.partition_point(|key| *key <= cursor.key);
-    let selected: Vec<_> =
-        keys.iter().skip(start).chain(keys.iter().take(start)).take(BATCH).cloned().collect();
+    let start = ordered_keys
+        .iter()
+        .position(|key| *key == cursor.key)
+        .map_or(0, |idx| (idx + 1) % ordered_keys.len().max(1));
+    let selected: Vec<_> = ordered_keys
+        .iter()
+        .skip(start)
+        .chain(ordered_keys.iter().take(start))
+        .take(BATCH)
+        .cloned()
+        .collect();
     for key in selected {
+        if yield_signal.is_some_and(CooperativeYield::requested) {
+            break;
+        }
         let db = account.client.account_db()?;
         db.persist_actor_state(
             CURSOR,
@@ -165,7 +194,7 @@ pub(super) async fn drain(account: &mut LocalBusAccountState) -> Result<(), SdkE
                 .load_actor_state::<send_journal::SendRecord>(&send_journal::key(
                     &pending.operation,
                 ))?
-                .is_some_and(|receipt| receipt.completed)
+                .is_some_and(|receipt| receipt.completed || receipt.cancelled)
         {
             complete(&account.client, &pending.operation, &pending.conversation)?;
             continue;
@@ -182,13 +211,41 @@ pub(super) async fn drain(account: &mut LocalBusAccountState) -> Result<(), SdkE
             body,
         );
         request.operation_id = Some(pending.operation.clone());
+        let was_sealing = account.send_flight.sealing;
+        account.send_flight.sealing = true;
         let result = Box::pin(super::conversation_send::send_account(&request, account)).await;
+        account.send_flight.sealing = was_sealing;
         super::super::secrets::wipe(&mut request.body);
-        if let Err(error) = result {
-            tracing::debug!(
-                error_code = crate::bus::io::local_bus_error_code(&error),
-                "pending conversation send deferred"
-            );
+        match result {
+            Ok(outcome) => {
+                let staged =
+                    account.send_flight.staged.iter().any(|row| row.operation == pending.operation);
+                if !staged
+                    && outcome
+                        .response_body
+                        .get("delivery_state")
+                        .and_then(serde_json::Value::as_str)
+                        != Some("pending")
+                {
+                    complete(&account.client, &pending.operation, &pending.conversation)?;
+                }
+            }
+            Err(error) => {
+                let code = crate::bus::io::local_bus_error_code(&error);
+                if matches!(
+                    code,
+                    "TargetDeleted"
+                        | "cancelled"
+                        | "expired"
+                        | "layout_invalid"
+                        | "file_too_large"
+                        | "manifest_too_large"
+                ) {
+                    complete(&account.client, &pending.operation, &pending.conversation)?;
+                } else {
+                    tracing::debug!(error_code = code, "pending conversation send deferred");
+                }
+            }
         }
     }
     Ok(())

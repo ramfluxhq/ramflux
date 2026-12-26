@@ -22,15 +22,15 @@ pub struct AttachmentPolicy {
 impl Default for AttachmentPolicy {
     fn default() -> Self {
         Self {
-            quota_bytes: 20 * 1024 * 1024 * 1024,
+            quota_bytes: u64::MAX,
             max_plaintext_bytes: ramflux_protocol::large_attachment::MAX_FILE_BYTES,
             retention_seconds: 7 * 24 * 60 * 60,
             pending_lease_seconds: 3600,
             pending_max_seconds: 86_400,
-            max_records_per_owner: 16384,
-            max_identity_fences_per_owner: 65_536,
-            max_terminal_objects_per_owner: 1 << 18,
-            max_terminal_objects_global: 1 << 24,
+            max_records_per_owner: super::terminal::HARD_SLOTS_PER_OWNER,
+            max_identity_fences_per_owner: super::terminal::HARD_SLOTS_PER_OWNER,
+            max_terminal_objects_per_owner: super::terminal::HARD_SLOTS_PER_OWNER,
+            max_terminal_objects_global: super::terminal::HARD_SLOTS_GLOBAL,
             max_terminal_owners: 65_536,
         }
     }

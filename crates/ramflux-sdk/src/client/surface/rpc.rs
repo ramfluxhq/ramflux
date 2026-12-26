@@ -10,7 +10,32 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 const RETENTION_SECONDS: i64 = 24 * 60 * 60;
 const MAX_ENTRIES: u32 = 256;
-const CALLS_PER_MINUTE: u32 = 8;
+pub(super) const CALLS_PER_MINUTE: u32 = 6_000;
+#[cfg(test)]
+thread_local! {
+    static CALLS_PER_MINUTE_OVERRIDE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(super) struct SmallRpcBudget;
+#[cfg(test)]
+pub(super) fn small_rpc_calls_per_minute(calls: u32) -> SmallRpcBudget {
+    CALLS_PER_MINUTE_OVERRIDE.with(|cell| cell.set(Some(calls)));
+    SmallRpcBudget
+}
+#[cfg(test)]
+impl Drop for SmallRpcBudget {
+    fn drop(&mut self) {
+        CALLS_PER_MINUTE_OVERRIDE.with(|cell| cell.set(None));
+    }
+}
+fn calls_per_minute() -> u32 {
+    #[cfg(test)]
+    if let Some(calls) = CALLS_PER_MINUTE_OVERRIDE.with(std::cell::Cell::get) {
+        return calls;
+    }
+    CALLS_PER_MINUTE
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scope {
@@ -221,7 +246,7 @@ impl RamfluxClient {
         if now >= window.started_at.saturating_add(60) {
             window = Window { started_at: now, count: 0 };
         }
-        if window.count >= CALLS_PER_MINUTE {
+        if window.count >= calls_per_minute() {
             return Ok(false);
         }
         window.count += 1;

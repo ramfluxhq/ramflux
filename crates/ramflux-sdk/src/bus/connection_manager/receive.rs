@@ -5,6 +5,7 @@
 
 #[path = "receive_progress.rs"]
 mod progress;
+pub(crate) use progress::Progress;
 #[path = "receive_ledger.rs"]
 mod receive_ledger;
 
@@ -144,6 +145,15 @@ pub(super) async fn run(
     }
 }
 
+fn arm_pending_receive_pass(
+    handle: &ConnectionHandle,
+    slot: &mut Option<super::ActiveReceivePass>,
+) {
+    if slot.is_none() {
+        *slot = Some(handle.enter_receive_pass());
+    }
+}
+
 /// Candidate P23 loop: Connected catch-up within 100 ms, then an anchored sweep.
 /// Activated sessions (`session_push_advertise`) run this in place of [`run`].
 pub(crate) async fn run_anchored(
@@ -157,6 +167,7 @@ pub(crate) async fn run_anchored(
     let mut stop = handle.stop.subscribe();
     let mut planner = Planner::new(&setting, mode);
     let mut mode_locked = false;
+    let mut pending_receive_pass: Option<super::ActiveReceivePass> = None;
     let origin = handle.receive_origin();
     loop {
         let snapshot = handle.snapshot();
@@ -179,14 +190,16 @@ pub(crate) async fn run_anchored(
             if handle.reorder().in_flight() {
                 handle.reorder().note_hint(hint_of(kind));
             }
+            arm_pending_receive_pass(&handle, &mut pending_receive_pass);
             if handle.in_flight_calls() > 0 {
                 if !wait_engine_idle(&handle, &mut stop).await {
                     break;
                 }
                 continue;
             }
+            let _active_pass = pending_receive_pass.take();
             let trigger = trigger_of(Some(kind));
-            match Box::pin(run_one_anchored(
+            let Some((ok, paused)) = Box::pin(run_one_anchored(
                 &handle,
                 &work,
                 &limits,
@@ -195,30 +208,30 @@ pub(crate) async fn run_anchored(
                 &mut stop,
             ))
             .await
-            {
-                None => break,
-                Some((ok, paused)) => {
-                    let finished_ms = handle.receive_now_ms();
-                    if trigger == ReceiveTrigger::Resync && ok && !paused {
-                        handle.reorder().finish_resync_pull(finished_ms);
-                    } else {
-                        handle.reorder().finish_catch_up(finished_ms);
-                    }
-                    if ok {
-                        handle.note_catch_up_finished(finished_ms);
-                    }
-                    planner.finish(now_ms, finished_ms, snapshot.generation, ok, paused);
-                }
+            else {
+                break;
+            };
+            let finished_ms = handle.receive_now_ms();
+            if trigger == ReceiveTrigger::Resync && ok && !paused {
+                handle.reorder().finish_resync_pull(finished_ms);
+            } else {
+                handle.reorder().finish_catch_up(finished_ms);
             }
+            if ok {
+                handle.note_catch_up_finished(finished_ms);
+            }
+            planner.finish(now_ms, finished_ms, snapshot.generation, ok, paused);
             continue;
         }
         if reorder_catch_up_due(&handle, now_ms) {
+            arm_pending_receive_pass(&handle, &mut pending_receive_pass);
             if handle.in_flight_calls() > 0 {
                 if !wait_engine_idle(&handle, &mut stop).await {
                     break;
                 }
                 continue;
             }
+            let _active_pass = pending_receive_pass.take();
             let Some(_) = Box::pin(run_one_anchored(
                 &handle,
                 &work,
@@ -235,6 +248,7 @@ pub(crate) async fn run_anchored(
             handle.reorder().finish_catch_up(finished_ms);
             continue;
         }
+        pending_receive_pass = None;
         let wait = anchored_wait(&handle, origin, now_ms, &planner, snapshot.state);
         tokio::select! {biased;
             _ = stop.changed() => break,
@@ -339,6 +353,7 @@ async fn run_one_anchored(
         .push((trigger, false));
     let epoch = handle.resync_epoch();
     let (progress, observed) = progress::Progress::start();
+    let _active_progress = handle.bind_receive_progress(progress.clone());
     let pass = progress::until_stalled(
         limits.sync,
         observed,
@@ -360,6 +375,16 @@ async fn run_one_anchored(
         }
         result = pass => result
     };
+    Some(record_anchored_pass_outcome(handle, generation, trigger, epoch, result))
+}
+
+fn record_anchored_pass_outcome(
+    handle: &ConnectionHandle,
+    generation: u64,
+    trigger: ReceiveTrigger,
+    epoch: u64,
+    result: Result<Result<(bool, bool), SdkError>, tokio::time::error::Elapsed>,
+) -> (bool, bool) {
     let (ok, paused) = match &result {
         Ok(Ok((_, paused))) => (true, *paused),
         _ => (false, false),
@@ -379,6 +404,16 @@ async fn run_one_anchored(
         }
         Ok(Err(error)) => {
             tracing::debug!(%error, "receive pass deferred");
+            let cid = crate::diag::events::new_cid();
+            crate::diag::events::recv_pass_end(
+                &cid,
+                serde_json::json!({
+                    "outcome": "deferred",
+                    "generation": generation,
+                    "trigger": format!("{trigger:?}"),
+                    "error": error.to_string(),
+                }),
+            );
             #[cfg(test)]
             {
                 *handle
@@ -390,6 +425,15 @@ async fn run_one_anchored(
         }
         Err(_) => {
             tracing::debug!("receive pass deadline expired");
+            let cid = crate::diag::events::new_cid();
+            crate::diag::events::recv_pass_end(
+                &cid,
+                serde_json::json!({
+                    "outcome": "deadline_expired",
+                    "generation": generation,
+                    "trigger": format!("{trigger:?}"),
+                }),
+            );
             #[cfg(test)]
             {
                 *handle
@@ -404,7 +448,7 @@ async fn run_one_anchored(
     if ok && !paused {
         handle.note_initial_receive_complete(generation);
     }
-    Some((ok, paused))
+    (ok, paused)
 }
 
 async fn pass(
@@ -415,9 +459,10 @@ async fn pass(
     call_timeout: std::time::Duration,
 ) -> Result<bool, SdkError> {
     let _work_span = crate::client::call::signal_trace::Work::start("receive_pass", None);
+    let _active_pass = handle.enter_receive_pass();
     let (active, _, backpressure) =
         Box::pin(catch_up(handle, work, generation, trigger, call_timeout, None)).await?;
-    let (more, _) = rescan(handle, work, generation, call_timeout, backpressure).await?;
+    let (more, _) = rescan(handle, work, generation, call_timeout, backpressure, None).await?;
     Ok(active || more)
 }
 
@@ -431,9 +476,10 @@ async fn pass_anchored(
     progress: Option<&progress::Progress>,
 ) -> Result<(bool, bool), SdkError> {
     let _work_span = crate::client::call::signal_trace::Work::start("receive_pass_anchored", None);
+    let _active_pass = handle.enter_receive_pass();
     let (active, paused, backpressure) =
         Box::pin(catch_up(handle, work, generation, trigger, call_timeout, progress)).await?;
-    let (more, _) = rescan(handle, work, generation, call_timeout, backpressure).await?;
+    let (more, _) = rescan(handle, work, generation, call_timeout, backpressure, progress).await?;
     if !paused {
         flush_acks(
             handle,
@@ -463,7 +509,8 @@ async fn catch_up(
             Ok(())
         })
         .await?;
-    let result = catch_up_inner(handle, work, generation, trigger, call_timeout, progress).await;
+    let result =
+        Box::pin(catch_up_inner(handle, work, generation, trigger, call_timeout, progress)).await;
     let mut empty = false;
     if result.as_ref().is_ok_and(|(_, paused, _)| !paused) {
         let cursor = writer
@@ -617,6 +664,42 @@ pub(crate) async fn test_pass_anchored(
     Box::pin(pass_anchored(handle, work, generation, trigger, call_timeout, None)).await
 }
 
+/// Test entry running `pass_anchored` under the real `until_stalled` progress watchdog.
+#[cfg(test)]
+pub(crate) async fn test_pass_anchored_until_stalled(
+    handle: &ConnectionHandle,
+    work: &crate::bus::connection_manager::WorkSender,
+    generation: u64,
+    trigger: ReceiveTrigger,
+    sync_budget: std::time::Duration,
+    call_timeout: std::time::Duration,
+) -> Result<Result<(bool, bool), SdkError>, tokio::time::error::Elapsed> {
+    let (progress, observed) = progress::Progress::start();
+    let _active_progress = handle.bind_receive_progress(progress.clone());
+    progress::until_stalled(
+        sync_budget,
+        observed,
+        Box::pin(pass_anchored(handle, work, generation, trigger, call_timeout, Some(&progress))),
+    )
+    .await
+}
+
+/// Negative-control probe confirming `until_stalled` still expires when progress does not advance.
+#[cfg(test)]
+pub(crate) async fn test_until_stalled_probe(
+    sync_budget: std::time::Duration,
+    observed: tokio::sync::watch::Receiver<tokio::time::Instant>,
+    progress: progress::Progress,
+) -> Result<(), tokio::time::error::Elapsed> {
+    progress::until_stalled(sync_budget, observed, async move {
+        progress.advanced(10, 10);
+        std::future::pending::<()>().await;
+    })
+    .await
+}
+
+const RESCAN_COMMIT_BATCH: usize = 4;
+
 /// Contact capacity can leave an unacknowledged range behind the live cursor. Redrive one
 /// bounded page with the same durable floor and per-pass root deduplication as normal receive.
 async fn rescan(
@@ -625,6 +708,7 @@ async fn rescan(
     generation: u64,
     call_timeout: std::time::Duration,
     mut backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
+    progress: Option<&progress::Progress>,
 ) -> Result<ReceiveAcked, SdkError> {
     let _work_span = crate::client::call::signal_trace::Work::start("receive_rescan", None);
     let writer = crate::bus::couriers::writer::Writer::new(work.clone(), generation);
@@ -651,20 +735,46 @@ async fn rescan(
     page.retain(|entry| entry.inbox_seq <= until);
     let last = page.iter().map(|entry| entry.inbox_seq).max();
     let mut active = false;
+    let mut highest_source_seq = cursor;
+    let mut committed_cursor = cursor;
+    let mut batch_count = 0usize;
+    let mut batch_last: Option<u64> = None;
     for entry in page {
-        let (accepted, next) = apply_entry(
+        let seq = entry.inbox_seq;
+        let (accepted, next) = apply_entry_tracked(TrackedEntryApply {
             handle,
             work,
             generation,
-            ReceiveEntry { entry, retry_key: None, replay: true, turn: None },
+            entry: ReceiveEntry { entry, retry_key: None, replay: true, turn: None },
             call_timeout,
             backpressure,
-        )
+            source_progress: progress.map(|p| (p, &mut highest_source_seq)),
+        })
         .await?;
         active |= accepted;
         backpressure = next;
+        batch_last = Some(batch_last.map_or(seq, |prev| prev.max(seq)));
+        batch_count = batch_count.saturating_add(1);
+        if batch_count >= RESCAN_COMMIT_BATCH {
+            if let Some(step_last) = batch_last {
+                backpressure = writer
+                    .apply(move |account| {
+                        backpressure.advance_scan_cursor(&account.client, step_last)?;
+                        Ok(backpressure)
+                    })
+                    .await?;
+                if let Some(p) = progress
+                    && step_last > committed_cursor
+                {
+                    p.advanced(committed_cursor, step_last);
+                    committed_cursor = step_last;
+                }
+            }
+            batch_count = 0;
+        }
+        tokio::task::yield_now().await;
     }
-    writer
+    let result = writer
         .apply(move |account| {
             backpressure.scanned(
                 &account.client,
@@ -674,11 +784,28 @@ async fn rescan(
             )?;
             Ok((active, backpressure))
         })
-        .await
+        .await?;
+    if let Some(final_last) = last
+        && let Some(p) = progress
+        && final_last > committed_cursor
+    {
+        p.advanced(committed_cursor, final_last);
+    }
+    Ok(result)
 }
 
 pub(crate) fn entry_id(entry: &crate::GatewayInboxEntry) -> (String, u64, String) {
     (entry.envelope.envelope_id.clone(), entry.inbox_seq, entry.envelope.payload_hash.clone())
+}
+
+pub(crate) struct TrackedEntryApply<'a> {
+    pub handle: &'a ConnectionHandle,
+    pub work: &'a crate::bus::connection_manager::WorkSender,
+    pub generation: u64,
+    pub entry: ReceiveEntry,
+    pub call_timeout: std::time::Duration,
+    pub backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
+    pub source_progress: Option<(&'a progress::Progress, &'a mut u64)>,
 }
 
 pub(crate) async fn apply_entry(
@@ -689,7 +816,32 @@ pub(crate) async fn apply_entry(
     call_timeout: std::time::Duration,
     backpressure: Box<crate::bus::contact_backpressure::Backpressure>,
 ) -> Result<ReceiveAcked, SdkError> {
+    apply_entry_tracked(TrackedEntryApply {
+        handle,
+        work,
+        generation,
+        entry,
+        call_timeout,
+        backpressure,
+        source_progress: None,
+    })
+    .await
+}
+
+pub(crate) async fn apply_entry_tracked(
+    job: TrackedEntryApply<'_>,
+) -> Result<ReceiveAcked, SdkError> {
+    let TrackedEntryApply {
+        handle,
+        work,
+        generation,
+        entry,
+        call_timeout,
+        backpressure,
+        source_progress,
+    } = job;
     let _work_span = crate::client::call::signal_trace::Work::start("receive_apply_entry", None);
+    let sequence = entry.entry.inbox_seq;
     let writer = crate::bus::couriers::writer::Writer::new(work.clone(), generation);
     #[cfg(test)]
     let source_started = {
@@ -700,7 +852,14 @@ pub(crate) async fn apply_entry(
         crate::bus::sync_driver::source::prepare(&writer, entry, backpressure).await?;
     #[cfg(test)]
     handle.test_record_receive("source", source_started.elapsed());
+    if let Some((progress, highest_source_seq)) = source_progress
+        && sequence > *highest_source_seq
+    {
+        progress.advanced(*highest_source_seq, sequence);
+        *highest_source_seq = sequence;
+    }
     let ledger = entry.turn.is_some();
+    handle.clear_committed_receive_cursor();
     let (reply, response) = oneshot::channel();
     work.send(AccountWork::ApplyPage {
         generation,

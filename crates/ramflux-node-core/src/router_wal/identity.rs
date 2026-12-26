@@ -279,7 +279,12 @@ impl RouterWalStore {
             pipeline,
             Some(&association),
         )?;
-        Ok(Self { root: root.into(), state, writer, association: Some(association) })
+        Ok(Self {
+            reader: super::RouterWalEntryReader::new(root.into()),
+            state,
+            writer,
+            association: Some(association),
+        })
     }
     pub(crate) fn reserve_incarnation(&self, target: &str) -> Result<String, NodeCoreError> {
         self.association

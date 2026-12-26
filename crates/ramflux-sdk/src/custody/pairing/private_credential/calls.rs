@@ -18,6 +18,9 @@ use std::{
     },
 };
 type Key = (PathBuf, String);
+/// Synthetic local account correlation key for `account.delete_with_recovery` (`account_id: None`).
+pub(crate) const RECOVERY_DELETE_CREDENTIAL_ACCOUNT: &str = "recovery-account-delete";
+
 /// The local method that owns this input window. It is never reconstructed from relay bytes.
 #[derive(Clone)]
 pub enum PrivateCredentialCallKind {
@@ -31,6 +34,12 @@ pub enum PrivateCredentialCallKind {
     },
     /// Re-authentication before the app lock is weakened; asks the same `unlock` credential.
     Reauth,
+    /// Account deletion (`action == "unlock"` or `"phrase"` when `allow_phrase` is set).
+    AccountDelete {
+        allow_phrase: bool,
+    },
+    /// Stateless recovery-phrase account deletion (`account_id == None`, `action == "phrase"`).
+    AccountDeleteWithRecovery,
 }
 struct Call {
     active: AtomicBool,
@@ -186,6 +195,16 @@ impl Call {
                 scope.request().action == "phrase"
                     && scope.operation_id() == Some(operation_id.as_str())
             }
+            PrivateCredentialCallKind::AccountDelete { allow_phrase } => {
+                scope.operation_id().is_none()
+                    && (scope.request().action == "unlock"
+                        || (*allow_phrase && scope.request().action == "phrase"))
+            }
+            PrivateCredentialCallKind::AccountDeleteWithRecovery => {
+                scope.operation_id().is_none()
+                    && scope.request().action == "phrase"
+                    && scope.request().local_account_id == RECOVERY_DELETE_CREDENTIAL_ACCOUNT
+            }
         };
         if permitted { Ok(()) } else { Err(invalid()) }
     }
@@ -212,7 +231,11 @@ impl Drop for CallbackLease<'_> {
 }
 impl LocalCredentialProvider for RoutedProvider {
     fn provide(&self, request: &CredentialRequest) -> Result<CredentialOutcome, SdkError> {
-        let scope = PrivateCredentialScope::data(request.clone(), None)?;
+        let scope = if request.action == "phrase" {
+            PrivateCredentialScope::account_delete_phrase(request.clone())?
+        } else {
+            PrivateCredentialScope::data(request.clone(), None)?
+        };
         self.provide_scoped(request, &scope)
     }
     fn provide_scoped(

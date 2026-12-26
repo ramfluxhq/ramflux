@@ -15,6 +15,7 @@ mod authority;
 mod ban;
 mod ban_evidence;
 mod ban_policy;
+mod card_surface;
 mod closure;
 mod commit;
 mod commit_blob;
@@ -38,7 +39,7 @@ mod join_result;
 mod json_out;
 mod leave;
 mod lifecycle;
-mod media;
+pub(crate) mod media;
 mod members;
 mod mutation;
 mod mutation_privacy;
@@ -51,13 +52,18 @@ mod policy_snapshot;
 mod post;
 mod presentation;
 mod read_sync;
+#[cfg(test)]
+pub(crate) use read_sync::seed_test_group_for_mark_read;
+pub(crate) use read_sync::{
+    clear_deferred as clear_deferred_read_sync, flush_deferred as flush_deferred_read_sync,
+};
 mod remove_refusal;
 mod revocation;
 pub(super) mod roster;
 mod rotation;
 mod routes;
 pub(crate) mod session;
-mod store;
+pub(crate) mod store;
 mod sweep;
 mod tokens;
 pub(crate) mod transport_cause;
@@ -135,7 +141,7 @@ pub(crate) struct Parts<'a> {
 }
 
 pub(crate) struct GroupEngine<'a> {
-    client: &'a RamfluxClient,
+    pub(crate) client: &'a RamfluxClient,
     runtime: &'a MlsRuntime,
     events: RefCell<Vec<GroupEvent>>,
     media_due: RefCell<std::collections::BTreeSet<[u8; 32]>>,
@@ -330,7 +336,8 @@ impl<'a> GroupEngine<'a> {
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         let result = match apply::apply(&parts, group_id, now_ms).await {
-            Ok(events) => {
+            Ok(mut events) => {
+                card_surface::project_replayed_cards(self.client, &store, group_id, &mut events)?;
                 if let Some(group) = store.group(group_id)?
                     && (group.dissolved_seq.is_some() || group.removed)
                 {
@@ -376,13 +383,21 @@ impl<'a> GroupEngine<'a> {
                 group_id,
             )?;
             crate::attachment_send::group_journal::fence_group(self.client, group_id)?;
+            read_sync::clear_deferred(self.client, group_id)?;
+            crate::client::voice_played::clear_deferred_group(self.client, group_id)?;
         } else if result.is_ok() && media::has_pending(&store, group_id)? {
             self.media_due.borrow_mut().insert(*group_id);
         }
         if let Ok(events) = &result {
             for event in events.iter().filter(|event| event.kind == "post_deleted") {
                 if let Some(post) = &event.post_id {
-                    crate::attachment_send::fence_group_post(group_id, &parse_id16(post)?);
+                    let post_bytes = parse_id16(post)?;
+                    crate::attachment_send::fence_group_post(group_id, &post_bytes);
+                    crate::client::voice_played::clear_group_post_deferred(
+                        self.client,
+                        group_id,
+                        &post_bytes,
+                    )?;
                 }
             }
         }
@@ -397,18 +412,30 @@ impl<'a> GroupEngine<'a> {
         let store = self.store_handle()?;
         let mut group = commit::load_group(&store, group_id)?;
         ownership::require_active(&group)?;
-        if log_seq > group.log_seq {
-            return Err(host::fail("bad_request", "read position exceeds group log"));
-        }
-        if log_seq > group.read_log_seq {
-            group.read_log_seq = log_seq;
+        let known_log_seq = store.observed_log_seq(&group)?;
+        let target_log_seq = log_seq.min(known_log_seq);
+        if target_log_seq > group.read_log_seq {
+            group.read_log_seq = target_log_seq;
             self.client.account_db()?.join_write(|| {
-                store.put_group_progress(&group)?;
-                read_sync::stage(self.client, group_id, log_seq)
+                let previous: u64 = store.read(read_sync::POSITION, group_id)?.unwrap_or(0);
+                if target_log_seq > previous {
+                    store.write(read_sync::POSITION, group_id, &target_log_seq)?;
+                }
+                store.put_group_progress(&group)
             })?;
+            read_sync::stage_or_defer(self.client, group_id, target_log_seq)?;
         }
-        let unread = group.log_seq.saturating_sub(group.read_log_seq);
-        Ok(events::read_event(&group.group_id, group.read_log_seq, unread, 0))
+        let (unread, mentions) = if group.read_log_seq >= known_log_seq {
+            (0, 0)
+        } else {
+            let parts = Parts {
+                mls: self.runtime.mls(),
+                store: &store,
+                root: join::data_root(self.client)?,
+            };
+            json_out::unread_counts(self, &parts, &group)?
+        };
+        Ok(events::read_event(&group.group_id, group.read_log_seq, unread, mentions))
     }
 
     pub(crate) fn pending_joins(&self) -> Result<Vec<PendingRow>, SdkError> {

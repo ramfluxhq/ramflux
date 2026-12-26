@@ -76,12 +76,29 @@ impl Children {
         if let Some(cancel) = self.cancel.take() {
             cancel.send_replace(true);
         }
-        let running = std::mem::take(&mut self.running);
-        for task in running.values() {
-            task.abort();
-        }
-        for (_, task) in running {
-            let _ = task.await;
+        let mut running = std::mem::take(&mut self.running);
+        let mut current: Option<JoinHandle<()>> = None;
+        let drained = tokio::time::timeout(Duration::from_millis(50), async {
+            while let Some((_, task)) = running.pop_first() {
+                let slot = current.insert(task);
+                let _ = slot.await;
+                current = None;
+            }
+        })
+        .await;
+        if drained.is_err() {
+            if let Some(task) = &current {
+                task.abort();
+            }
+            for task in running.values() {
+                task.abort();
+            }
+            if let Some(task) = current {
+                let _ = task.await;
+            }
+            for (_, task) in running {
+                let _ = task.await;
+            }
         }
     }
 }
@@ -196,7 +213,7 @@ async fn run_account(
                 tokio::select! {
                     biased;
                     _=stopping.changed()=>break,
-                    _=networks.changed()=>continue 'account,
+                    _=networks.changed()=>{retry.reset_on_network_change();continue 'account;},
                     ()=tokio::time::sleep_until(not_before)=>{},
                     call=calls.recv()=>{if let Some(call)=call {let _=call.reply.send(Err(handle.pending()));}}
                     child=registrations.recv()=>{if let Some(child)=child {children.factories.insert(child.name,child.factory);}}
@@ -210,7 +227,7 @@ async fn run_account(
             }
             let result = tokio::select! {
                 biased;
-                _ = networks.changed() => continue,
+                _ = networks.changed() => { retry.reset_on_network_change(); continue; },
                 result = connect_attempt(handle, config, connector, timeouts, stopping, retry) => result,
             };
             let Some(result) = result else {
@@ -219,22 +236,8 @@ async fn run_account(
             match result {
                 Ok(connected) => *engine = Some(connected),
                 Err(error) => {
-                    retry.record(&error, Instant::now());
-                    // Every failed admission needs a future retry boundary, including
-                    // frame/transport errors without a server-provided cooldown.
-                    if retry.not_before().is_none_or(|at| at <= Instant::now()) {
-                        retry.record(
-                            &SdkError::NodeTimeout {
-                                retry_after_ms: crate::node::NODE_RETRY_AFTER_MS,
-                            },
-                            Instant::now(),
-                        );
-                    }
-                    failed(handle, retry, &error);
-                    if let Some(work) = &handle.shared.account_work {
-                        let failed =
-                            super::AccountWork::Failed { generation: handle.generation(), error };
-                        tokio::select! {biased;_=stopping.changed()=>break,_=work.send(failed)=>{}}
+                    if handle_connect_error(handle, retry, stopping, error).await {
+                        break;
                     }
                     continue;
                 }
@@ -263,13 +266,65 @@ async fn run_account(
         retire_resident(handle, &resident, reason, generation);
         let why = resident.terminal_why.clone();
         resident.shutdown_transport().await;
+        if why.as_deref() == Some("account_deleted") {
+            notify_worker_account_deleted(handle).await;
+            break;
+        }
         if matches!(reason, DisconnectReason::Stop | DisconnectReason::Lock) {
             break;
         }
+        note_session_end(retry, was_stable, network_changed);
         if reconnect_immediately(network_changed, was_stable, reason, why.as_deref()) {
             continue;
         }
         reconnect_after_retirement(handle, retry, reason, why.as_deref(), generation);
+    }
+}
+
+async fn notify_worker_account_deleted(handle: &ConnectionHandle) {
+    handle.signal_stop();
+    if let Some(work) = &handle.shared.account_work {
+        let _ = work.send(super::AccountWork::RemoteDeleted).await;
+    }
+}
+
+async fn handle_connect_error(
+    handle: &ConnectionHandle,
+    retry: &mut AdmissionRetry,
+    stopping: &mut watch::Receiver<bool>,
+    error: SdkError,
+) -> bool {
+    if error.custody_refusal() == Some(ramflux_protocol::custody::CustodyRefusal::AccountDeleted) {
+        notify_worker_account_deleted(handle).await;
+        return true;
+    }
+    retry.record(&error, Instant::now());
+    // Every failed admission needs a future retry boundary, including
+    // frame/transport errors without a server-provided cooldown.
+    if retry.not_before().is_none_or(|at| at <= Instant::now()) {
+        retry.record(
+            &SdkError::NodeTimeout { retry_after_ms: crate::node::NODE_RETRY_AFTER_MS },
+            Instant::now(),
+        );
+    }
+    failed(handle, retry, &error);
+    if let Some(work) = &handle.shared.account_work {
+        let failed = super::AccountWork::Failed { generation: handle.generation(), error };
+        tokio::select! {
+            biased;
+            _ = stopping.changed() => return true,
+            _ = work.send(failed) => {}
+        }
+    }
+    false
+}
+
+fn note_session_end(retry: &mut AdmissionRetry, was_stable: bool, network_changed: bool) {
+    if was_stable {
+        retry.reset_attempts();
+    }
+    if network_changed {
+        retry.reset_on_network_change();
     }
 }
 
@@ -452,6 +507,7 @@ pub(super) fn publish_metadata(handle: &ConnectionHandle, engine: &GatewaySessio
             session: engine.session().clone(),
             mode: engine.mode.clone(),
             generation: handle.generation(),
+            established_manifest: None,
         });
 }
 fn failed(handle: &ConnectionHandle, retry: &AdmissionRetry, error: &SdkError) {
@@ -571,7 +627,8 @@ async fn connect_attempt(
             let prepared_config=prepare(handle,config.clone(),deadline).await?;
             let mut connected=connector.connect(prepared_config,deadline).await?;
             reconcile_receive_epoch(handle, &mut connected).await?;
-            install(handle,SessionMetadata {ephemeral_negotiated:connected.ephemeral_negotiated,config:connected.config.clone(),session:connected.session().clone(),mode:connected.mode.clone(),generation:handle.generation()}).await?;
+            let established_manifest = connected.established_manifest.take();
+            install(handle,SessionMetadata {ephemeral_negotiated:connected.ephemeral_negotiated,config:connected.config.clone(),session:connected.session().clone(),mode:connected.mode.clone(),generation:handle.generation(),established_manifest}).await?;
             Ok(connected)
         })=>match result {
             Ok(result)=>result,
@@ -659,7 +716,10 @@ async fn reconcile_receive_epoch(
         return Ok(());
     };
     let page = match engine.resume_page(0, 64).await? {
-        crate::gateway::push_resume::PageReply::Page(page) => page,
+        crate::gateway::push_resume::PageReply::Page(page) => {
+            let _ = engine.take_pending_deliveries();
+            page
+        }
         crate::gateway::push_resume::PageReply::Refused(reason) => {
             return Err(SdkError::GatewaySessionRejected(reason.as_str().into()));
         }

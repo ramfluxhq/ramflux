@@ -56,7 +56,20 @@ pub struct ErasureView {
 pub struct ReactionView {
     pub token: String,
     pub count: u32,
+    pub mine: bool,
     pub actors: Vec<PersonMarker>,
+}
+
+/// Structured Voice Note summary surfaced on `MessageView` when a message carries a voice note.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VoiceNoteView {
+    pub object_id: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub duration_ms: u64,
+    pub duration_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<Vec<u8>>,
 }
 
 /// A device sequence rendered as a zero-padded 20-digit decimal string.
@@ -128,6 +141,10 @@ impl RamfluxClient {
 pub struct MessageView {
     /// Base64url of the 32-byte original event identifier.
     pub id: String,
+    /// Deterministic local `client_message_id` returned by fast-accept `conversation.send` or
+    /// `conversation.start` when this message was authored on the local device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
     pub conversation_id: String,
     pub author: Option<AuthorView>,
     /// Mention anchors resolved from the signed message, each with its verified class.
@@ -158,6 +175,10 @@ pub struct MessageView {
     pub edited: bool,
     pub reactions: Vec<ReactionView>,
     pub receipts: Vec<ramflux_storage::MessageReceiptState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_note: Option<VoiceNoteView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_played: Option<bool>,
 }
 
 /// Newest-first bounded page.
@@ -521,8 +542,15 @@ impl RamfluxClient {
             .identity
             .ok_or_else(|| SdkError::InboundRejected("generated update identity missing".into()))?;
         let id = ramflux_protocol::encode_base64url(&identity.id);
+        let client_message_id = if message.is_own && !message.deleted {
+            self.account_db()?
+                .load_actor_state::<String>(&format!("routed/client-message-id/{id}"))?
+        } else {
+            None
+        };
         let mut view = MessageView {
             id: id.clone(),
+            client_message_id,
             conversation_id: identity.conversation_id,
             author: identity.author.map(|author| self.verified_author_view(author)).transpose()?,
             mentions: Vec::new(),
@@ -542,6 +570,8 @@ impl RamfluxClient {
             edited: false,
             reactions: Vec::new(),
             receipts: Vec::new(),
+            voice_note: None,
+            voice_played: None,
         };
         match update.state {
             Some(g::message_update::State::Tombstone(delete)) => {
@@ -567,6 +597,24 @@ impl RamfluxClient {
                     let (mentions, reply_author) = person_markers(self, body)?;
                     view.mentions = mentions;
                     view.reply_author = reply_author;
+                    if let Some(voice) =
+                        body.media.iter().find(|media| media.voice_note == Some(true))
+                    {
+                        let duration_ms = voice.duration_ms.unwrap_or(0);
+                        view.voice_note = Some(VoiceNoteView {
+                            object_id: voice.object_id.clone(),
+                            mime_type: voice.mime_type.clone(),
+                            size: voice.size,
+                            duration_ms,
+                            duration_text: g::media_metadata::format_voice_duration(duration_ms),
+                            waveform: voice.waveform.clone(),
+                        });
+                        view.voice_played = Some(crate::client::voice_played::is_dm_played(
+                            self.account_db()?,
+                            &view.conversation_id,
+                            &id,
+                        )?);
+                    }
                 }
                 if let Some(direction) = crate::client::call::history::present(self, &mut content) {
                     view.text = Some(direction);
@@ -619,16 +667,19 @@ fn marker(client: &RamfluxClient, anchor: &str) -> Result<PersonMarker, SdkError
 }
 
 fn reaction_views(client: &RamfluxClient, message_id: &str) -> Result<Vec<ReactionView>, SdkError> {
-    let mut grouped = std::collections::BTreeMap::<String, (u32, Vec<PersonMarker>)>::new();
+    let own_anchor = client.own_account_anchor().ok();
+    let mut grouped = std::collections::BTreeMap::<String, (u32, bool, Vec<PersonMarker>)>::new();
     for row in client.generated_visible_reaction_rows(message_id)? {
+        let is_mine = own_anchor.as_deref() == Some(row.anchor.as_str());
         let actor = marker(client, &row.anchor)?;
         let entry = grouped.entry(row.reaction.token).or_default();
         entry.0 = entry.0.saturating_add(1);
-        entry.1.push(actor);
+        entry.1 |= is_mine;
+        entry.2.push(actor);
     }
     Ok(grouped
         .into_iter()
-        .map(|(token, (count, actors))| ReactionView { token, count, actors })
+        .map(|(token, (count, mine, actors))| ReactionView { token, count, mine, actors })
         .collect())
 }
 

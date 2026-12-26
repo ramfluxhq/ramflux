@@ -15,6 +15,7 @@ const GROUP: &str = "rf/lg/group";
 const INVITE: &str = "rf/lg/invite";
 const OUTBOX: &str = "rf/lg/outbox";
 const HISTORY: &str = "rf/lg/history";
+const HISTORY_MAX_SEQ: &str = "rf/lg/history-max-seq";
 const PENDING: &str = "rf/lg/pending";
 const JOIN_SK: &str = "rf/lg/join_sk";
 const TOKENS: &str = "rf/lg/tokens";
@@ -25,6 +26,7 @@ pub(crate) const ROSTER: &str = "rf/lg/roster";
 pub(crate) const ROUTE: &str = "rf/lg/route";
 pub(crate) const PUSH: &str = "rf/lg/push";
 pub(crate) const FAN: &str = "rf/lg/fan";
+pub(crate) const SEND_OP: &str = "rf/lg/send_op";
 
 const UPSERT: &str = "INSERT INTO mls_kv(label,key,value) VALUES(?1,?2,?3) \
     ON CONFLICT(label,key) DO UPDATE SET value=excluded.value";
@@ -60,6 +62,7 @@ pub(crate) struct GroupRow {
     pub genesis: Vec<u8>,
     pub token_root_pk: [u8; 32],
     pub warnings: Vec<super::presentation::WarningRow>,
+    #[serde(default)]
     pub open_per_day: u32,
     pub open_spent: u32,
     pub member: bool,
@@ -120,6 +123,18 @@ pub(crate) struct GroupFileRef {
     pub size: u64,
     pub expires_at: u64,
     pub thumb: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_note: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,7 +306,7 @@ impl Store {
         Self { kv, overlay: None, owner: None }
     }
 
-    pub(super) fn with_owner(kv: MlsKvStore, owner: String) -> Self {
+    pub(crate) fn with_owner(kv: MlsKvStore, owner: String) -> Self {
         Self { kv, overlay: None, owner: Some(owner) }
     }
 
@@ -381,7 +396,28 @@ impl Store {
         if envelope.header.kind == ramflux_crypto::large_group::EnvKind::Commit {
             self.write("rf/lg/accepted-roster", &key, &self.roster(group)?)?;
         }
+        let previous: u64 = self.read("rf/lg/accepted-seq", group)?.unwrap_or(0);
+        if seq > previous {
+            self.write("rf/lg/accepted-seq", group, &seq)?;
+        }
         self.write("rf/lg/accepted", &key, blake3::hash(bytes).as_bytes())
+    }
+
+    pub(crate) fn observed_log_seq(&self, group: &GroupRow) -> Result<u64, SdkError> {
+        if super::commit::departure_state(group).is_some() {
+            return Ok(group.log_seq);
+        }
+        let accepted = self.read::<u64>("rf/lg/accepted-seq", &group.group_id)?.unwrap_or(0);
+        let history_max = match self.read::<u64>(HISTORY_MAX_SEQ, &group.group_id)? {
+            Some(max_seq) => max_seq,
+            None => self
+                .history(&group.group_id)?
+                .iter()
+                .filter_map(|item| item.log_seq)
+                .max()
+                .unwrap_or(0),
+        };
+        Ok(group.log_seq.max(accepted).max(history_max))
     }
 
     pub(crate) fn accepted(
@@ -432,8 +468,18 @@ impl Store {
         row.read_log_seq = row.read_log_seq.max(read_position);
         if row.removed || !row.member {
             row.warnings.retain(|warning| {
-                !matches!(warning.code.as_str(), "host_ip_visible" | "admission_needs_online")
+                !matches!(
+                    warning.code.as_str(),
+                    "host_ip_visible"
+                        | "admission_needs_online"
+                        | "host_unusual"
+                        | super::unconfirmed::WARNING_CODE
+                )
             });
+            self.remove(super::presentation::HOST_UNUSUAL_AT, &row.group_id)?;
+            self.remove(super::unconfirmed::REFUSALS_LABEL, &row.group_id)?;
+            self.remove(SEND_OP, &row.group_id)?;
+            self.remove("rf/lg/tree-anchors", &row.group_id)?;
         }
         if let Some(fresh) = self.group(&row.group_id)? {
             if fresh.dissolved_seq.is_some() && row.dissolved_seq != fresh.dissolved_seq {
@@ -443,7 +489,8 @@ impl Store {
             row.read_log_seq = row.read_log_seq.max(fresh.read_log_seq);
             super::presentation::warning_changes(self, &fresh, &row)?;
         }
-        row.read_log_seq = row.read_log_seq.min(row.log_seq);
+        let ceiling = self.observed_log_seq(&row)?;
+        row.read_log_seq = row.read_log_seq.min(ceiling);
         super::presentation::catch_up(self, &row)?;
         self.put_group(&row)
     }
@@ -492,7 +539,7 @@ impl Store {
     }
 
     /// Presentation-only tombstones never alter canonical ordered replay state.
-    pub(super) fn visible_history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
+    pub(crate) fn visible_history(&self, group: &[u8; 32]) -> Result<Vec<HistoryRow>, SdkError> {
         let mut rows = self.history(group)?;
         for row in &mut rows {
             if super::media::deleted_seq(self, group, &row.post_id)?.is_some() {
@@ -511,7 +558,10 @@ impl Store {
         group: &[u8; 32],
         rows: &[HistoryRow],
     ) -> Result<(), SdkError> {
-        self.write(HISTORY, group, &rows)
+        let max_seq = rows.iter().filter_map(|item| item.log_seq).max().unwrap_or(0);
+        self.write(HISTORY_MAX_SEQ, group, &max_seq)?;
+        self.write(HISTORY, group, &rows)?;
+        crate::client::voice_played::promote_early_group_posts(self, group, rows)
     }
 
     pub(crate) fn pending(&self) -> Result<Vec<PendingRow>, SdkError> {
@@ -596,7 +646,7 @@ impl Store {
         Ok(value)
     }
 
-    pub(super) fn read<T: for<'de> Deserialize<'de>>(
+    pub(crate) fn read<T: for<'de> Deserialize<'de>>(
         &self,
         label: &str,
         key: &[u8],
@@ -612,7 +662,7 @@ impl Store {
         }
     }
 
-    pub(super) fn write<T: Serialize>(
+    pub(crate) fn write<T: Serialize>(
         &self,
         label: &str,
         key: &[u8],
@@ -706,7 +756,34 @@ impl Store {
         self.write(FAN, group, row)
     }
 
-    pub(super) fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {
+    pub(crate) fn lookup_or_bind_send_op(
+        &self,
+        group: &[u8; 32],
+        op_hash: &str,
+        fingerprint: &str,
+        draw: impl FnOnce() -> Result<[u8; 16], SdkError>,
+    ) -> Result<[u8; 16], SdkError> {
+        const MAX_SEND_OPS: usize = 128;
+        let mut rows: Vec<(String, [u8; 16], String)> =
+            self.read(SEND_OP, group)?.unwrap_or_default();
+        if let Some((_, post_id, saved_fp)) = rows.iter().find(|(k, _, _)| k == op_hash) {
+            if saved_fp != fingerprint {
+                return Err(SdkError::OperationReconciliationRequired(
+                    "group.send operation_id reused with different request".into(),
+                ));
+            }
+            return Ok(*post_id);
+        }
+        let drawn = draw()?;
+        if rows.len() >= MAX_SEND_OPS {
+            rows.drain(..rows.len().saturating_sub(MAX_SEND_OPS - 1));
+        }
+        rows.push((op_hash.to_owned(), drawn, fingerprint.to_owned()));
+        self.write(SEND_OP, group, &rows)?;
+        Ok(drawn)
+    }
+
+    pub(crate) fn remove(&self, label: &str, key: &[u8]) -> Result<(), crate::SdkError> {
         if let Some(overlay) = &self.overlay {
             overlay
                 .borrow_mut()

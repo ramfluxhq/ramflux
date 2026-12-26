@@ -165,7 +165,7 @@ fn runtime_with_pending(
         }
     });
     let (connection_sender, connection_work) =
-        crate::bus::connection_manager::WorkSender::channel(2);
+        crate::bus::connection_manager::WorkSender::channel_with_urgent(2);
     let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     let (_lifecycle_sender, lifecycle) = mpsc::channel(4);
     let (_preempt_sender, preempt) = watch::channel(0);
@@ -179,6 +179,7 @@ fn runtime_with_pending(
             timeouts: crate::bus::runtime_limits::RuntimeTimeouts::default(),
             lifecycle,
             preempt,
+            journal_wake: watch::channel(0_u64).0,
             command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             connection_sender,
             connection_work,

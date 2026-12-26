@@ -20,7 +20,7 @@ fn wall_ms() -> u64 {
 
 #[derive(Default)]
 pub(in crate::bus) struct TransientHost {
-    generation: Option<u64>,
+    pub(in crate::bus) generation: Option<u64>,
     consumer: Option<EphemeralConsumer>,
 }
 
@@ -70,14 +70,23 @@ impl AccountRuntime {
             return;
         }
         self.clear_transient_host();
-        self.transient = TransientHost { generation, consumer: None };
         if let Some(account) = self.state.accounts.get(&self.id) {
             account.client.reset_transient_content();
         }
-        if let Some(mut session) = session
-            && session.ephemeral_negotiated()
-        {
-            self.transient.consumer = session.take_ephemeral_consumer().await.ok().flatten();
+        if let Some(mut session) = session {
+            if session.ephemeral_negotiated() {
+                if let Ok(consumer) = session.take_ephemeral_consumer().await {
+                    self.transient = TransientHost { generation, consumer };
+                } else {
+                    // Leave generation unrecorded so the next idle turn retries without blocking
+                    // queued foreground commands behind a busy session exchange.
+                    self.transient = TransientHost { generation: None, consumer: None };
+                }
+            } else {
+                self.transient = TransientHost { generation, consumer: None };
+            }
+        } else {
+            self.transient = TransientHost { generation: None, consumer: None };
         }
     }
 
@@ -166,7 +175,12 @@ impl AccountRuntime {
             })
             .collect::<Vec<_>>();
         let (accepted, _done) = tokio::sync::oneshot::channel();
-        permit.send(crate::bus::events::EventBatch { events, access: Some(access), accepted });
+        permit.send(crate::bus::events::EventBatch {
+            events,
+            access: Some(access),
+            accepted,
+            remote_deleted: None,
+        });
     }
 
     pub(super) fn publish_transient_updates(&self) {
@@ -213,6 +227,11 @@ impl AccountRuntime {
             return;
         }
         let (accepted, _done) = tokio::sync::oneshot::channel();
-        permit.send(crate::bus::events::EventBatch { events, access: Some(access), accepted });
+        permit.send(crate::bus::events::EventBatch {
+            events,
+            access: Some(access),
+            accepted,
+            remote_deleted: None,
+        });
     }
 }

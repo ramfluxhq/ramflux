@@ -102,6 +102,9 @@ impl AccountRuntime {
             ));
             return;
         }
+        if let Some(nodes) = &command.nodes {
+            self.state.nodes = nodes.clone();
+        }
         match adapter::prepare(&command.request, &self.state) {
             Ok(prepared) => {
                 let deadline = command.admission.as_ref().map_or_else(
@@ -185,10 +188,14 @@ impl AccountRuntime {
                         &result.response_body,
                     )?;
                 }
+                let nodes_changed = command.nodes.as_ref().is_none_or(|before| {
+                    before.profiles != self.state.nodes.profiles
+                        || before.default_node_id != self.state.nodes.default_node_id
+                });
                 Ok(ActorResponse {
                     body: result.response_body,
                     events: Vec::new(),
-                    nodes: None,
+                    nodes: nodes_changed.then(|| self.state.nodes.clone()),
                     owner_copy: None,
                 })
             });

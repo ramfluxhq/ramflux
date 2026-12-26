@@ -5,6 +5,7 @@ use crate::{
     SdkError,
     custody::{BornAccount, PrimaryVault},
 };
+use ed25519_dalek::Signer as _;
 use ramflux_protocol::large_attachment::{AttachmentRegistrationReceipt, AttachmentRetirement};
 use ramflux_storage::{
     AccountDb, AccountIndex, NativeGrantAssociation, PendingAttachmentRetirement, StorageError,
@@ -173,15 +174,7 @@ impl<'a> AttachmentRetirementOutbox<'a> {
                 operation_id: ramflux_crypto::random_32()?,
                 issued_at: now,
             };
-            let signature: [u8; 64] = ramflux_protocol::decode_base64url(
-                &ramflux_crypto::sign_canonical_bytes_with_device_branch(
-                    &request.signing_bytes().map_err(refused)?,
-                    &credentials.signing,
-                ),
-            )
-            .map_err(refused)?
-            .try_into()
-            .map_err(refused)?;
+            let signature = key.sign(&request.signing_bytes().map_err(refused)?).to_bytes();
             requests.push(
                 AttachmentRetirement::verify(
                     &request.canonical_bytes().map_err(refused)?,
@@ -217,15 +210,11 @@ impl<'a> AttachmentRetirementOutbox<'a> {
                 continue;
             }
             let request = row.signed.request();
-            let signature: [u8; 64] = ramflux_protocol::decode_base64url(
-                &ramflux_crypto::sign_canonical_bytes_with_device_branch(
-                    &request.signing_bytes().map_err(refused)?,
-                    &credentials.signing,
-                ),
-            )
-            .map_err(refused)?
-            .try_into()
-            .map_err(refused)?;
+            let signature = credentials
+                .signing
+                .signing_key
+                .sign(&request.signing_bytes().map_err(refused)?)
+                .to_bytes();
             row.signed = AttachmentRetirement::verify(
                 &request.canonical_bytes().map_err(refused)?,
                 &signature,

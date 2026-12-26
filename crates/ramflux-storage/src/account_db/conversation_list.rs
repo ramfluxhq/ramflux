@@ -147,16 +147,6 @@ impl AccountDb {
                        FROM direct_message_projection m
                       WHERE m.conversation_id = ids.conversation_id AND m.deleted = 0)
                         AS message_count,
-                    (SELECT m.message_id
-                       FROM direct_message_projection m
-                      WHERE m.conversation_id = ids.conversation_id AND m.deleted = 0
-                      ORDER BY m.created_at DESC, m.message_id DESC
-                      LIMIT 1) AS last_message_id,
-                    (SELECT m.created_at
-                       FROM direct_message_projection m
-                      WHERE m.conversation_id = ids.conversation_id AND m.deleted = 0
-                      ORDER BY m.created_at DESC, m.message_id DESC
-                      LIMIT 1) AS last_activity_at,
                     ls.archived AS archived,
                     ls.pin_order AS pin_order
                FROM (
@@ -165,20 +155,47 @@ impl AccountDb {
                     SELECT conversation_id FROM conversation_list_state
                ) AS ids
                LEFT JOIN conversation_list_state ls
-                      ON ls.conversation_id = ids.conversation_id
-              ORDER BY last_activity_at DESC, conversation_id ASC",
+                      ON ls.conversation_id = ids.conversation_id",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok(ConversationSummaryRecord {
-                conversation_id: row.get(0)?,
-                message_count: row.get::<_, u64>(1)?,
-                last_message_id: row.get(2)?,
-                last_activity_at: row.get(3)?,
-                is_archived: row.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0,
-                pin_order: row.get(5)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+        let base_rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut summaries = Vec::with_capacity(base_rows.len());
+        for (conversation_id, message_count, is_archived, pin_order) in base_rows {
+            let last_message_id = crate::conversation_helpers::latest_visible_projection(
+                &self.connection,
+                &conversation_id,
+                i64::MIN,
+            )?
+            .map(|(id, _)| id);
+            let last_activity_at = crate::conversation_helpers::latest_any_projection(
+                &self.connection,
+                &conversation_id,
+                i64::MIN,
+            )?
+            .map(|(_, at)| at);
+            summaries.push(ConversationSummaryRecord {
+                conversation_id,
+                message_count,
+                last_message_id,
+                last_activity_at,
+                is_archived,
+                pin_order,
+            });
+        }
+        summaries.sort_by(|a, b| {
+            b.last_activity_at
+                .cmp(&a.last_activity_at)
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
+        Ok(summaries)
     }
 
     pub(crate) fn ensure_conversation_list_state(

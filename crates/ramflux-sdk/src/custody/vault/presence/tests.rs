@@ -85,7 +85,7 @@ impl Items for Store {
     }
     fn journal(&self, reference: &str, bytes: &[u8]) -> std::result::Result<(), SdkError> {
         self.step()?;
-        assert!(bytes.len() <= 1024);
+        assert!(bytes.len() <= 4096);
         self.entries.borrow_mut().insert(
             reference.into(),
             Entry { bytes: Zeroizing::new(bytes.to_vec()), presence: false },

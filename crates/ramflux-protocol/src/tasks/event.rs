@@ -125,8 +125,11 @@ impl TaskEvent {
         Ok(signed_bytes(self)?)
     }
     /// Verifies against the caller's authenticated key/principal/role binding.
+    ///
+    /// When `signer.public_key_base64url` is a 1,984-byte (2,646-char) composite hybrid key,
+    /// strictly requires a full 3,373-byte (4,498-char) composite `Ed25519 + ML-DSA-65` signature.
     /// # Errors
-    /// Rejects framing, key ids or Ed25519 signatures.
+    /// Rejects framing, key ids or invalid signatures.
     pub fn verify(&self, signer: &TaskSigner<'_>) -> Result<(), TaskReject> {
         self.validate()?;
         if signer.principal_id.is_empty() || self.0.signed.signing_key_id != signer.signing_key_id {

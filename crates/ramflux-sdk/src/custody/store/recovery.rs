@@ -280,6 +280,7 @@ fn replacement_branch(
         format!("device-{}", ramflux_protocol::encode_base64url(*crate::custody::random()?))
     };
     let mut seeds = Zeroizing::new([0; 64]);
+    let (signing_half, agreement_half) = seeds.split_at_mut(32);
     if current.branch_pending() {
         let credentials = vault.load_branch(
             &current.stored.branch_vault_ref,
@@ -290,17 +291,17 @@ fn replacement_branch(
                 device_epoch: 1,
             },
         )?;
-        seeds[..32].copy_from_slice(&credentials.signing.signing_key.to_bytes());
-        seeds[32..].copy_from_slice(&credentials.agreement.secret.to_bytes());
+        signing_half.copy_from_slice(&*credentials.signing.authority_seed()?);
+        agreement_half.copy_from_slice(&credentials.agreement.secret.to_bytes());
     } else {
-        seeds[..32].copy_from_slice(&*crate::custody::random()?);
-        seeds[32..].copy_from_slice(&*crate::custody::random()?);
+        signing_half.copy_from_slice(&*crate::custody::random()?);
+        agreement_half.copy_from_slice(&*crate::custody::random()?);
     }
-    let signing = Zeroizing::new(seeds[..32].try_into().map_err(|_| invalid())?);
-    let agreement = Zeroizing::new(seeds[32..].try_into().map_err(|_| invalid())?);
+    let signing = Zeroizing::new(<[u8; 32]>::try_from(&*signing_half).map_err(|_| invalid())?);
+    let agreement = Zeroizing::new(<[u8; 32]>::try_from(&*agreement_half).map_err(|_| invalid())?);
     Ok((
         device.clone(),
-        ramflux_crypto::create_device_branch(
+        ramflux_crypto::create_custody_device_branch(
             &current.record().body.principal_id,
             &device,
             1,

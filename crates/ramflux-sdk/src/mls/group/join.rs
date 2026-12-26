@@ -7,7 +7,7 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use openmls_traits::types::HpkeCiphertext;
-use ramflux_crypto::custody::{DeviceChainCapability, verify_device_chain};
+use ramflux_crypto::custody::{DeviceChainCapability, HybridVerifyingKey, verify_device_chain};
 use ramflux_crypto::large_group::{
     JoinKind, JoinRequest, LgReader, LgWriter, TokenBucket, invite_proof_message, join_bind,
     join_proof_sign, key_ack_sign, key_ack_verify,
@@ -52,7 +52,7 @@ struct IdentityMaterial {
     device_epoch: u64,
     device_set_epoch: u64,
     signer: Box<dyn ramflux_mls::DeviceCertSigner>,
-    signing_pk: [u8; 32],
+    signing_pk: Box<[u8; ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES]>,
     chain: Vec<u8>,
     ai_flag: u8,
 }
@@ -88,7 +88,7 @@ fn credential_bytes(id: &IdentityMaterial, p: &[u8; 32]) -> Result<Vec<u8>, SdkE
     enc.u8(ramflux_mls::CREDENTIAL_VERSION);
     put_var(&mut enc, id.anchor.as_bytes());
     put_var(&mut enc, id.device_id.as_bytes());
-    enc.u64(id.device_epoch).u64(id.device_set_epoch).fixed(&id.signing_pk).fixed(&signature);
+    enc.u64(id.device_epoch).u64(id.device_set_epoch).fixed(&*id.signing_pk).fixed(&*signature);
     Ok(enc.finish())
 }
 
@@ -128,8 +128,9 @@ pub(crate) fn parse_opened(plain: &[u8]) -> Result<OpenedRoster, SdkError> {
         split_key_ack(plain).ok_or_else(|| fail("bad_request", "roster truncated"))?;
     let mut dec = LgReader::new(body);
     let p = read_fixed::<32>(&mut dec)?;
-    let credential = read_var(&mut dec, 16 * 1024)?.to_vec();
-    let device_chain = read_var(&mut dec, 4 * 1024)?.to_vec();
+    let credential = read_var(&mut dec, ramflux_mls::MAX_CREDENTIAL_BYTES)?.to_vec();
+    let device_chain =
+        read_var(&mut dec, ramflux_crypto::custody::MAX_DEVICE_CHAIN_BYTES)?.to_vec();
     let ai_flag = dec.u8().map_err(|error| fail("bad_request", error.to_string()))?;
     let role = dec.u8().map_err(|error| fail("bad_request", error.to_string()))?;
     let mention_key = read_fixed::<32>(&mut dec)?;
@@ -171,8 +172,10 @@ pub(crate) fn roster_checks(
     let device = read_var(&mut dec, 256)?;
     let epoch = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
     let _device_set_epoch = dec.u64().map_err(|error| fail("bad_request", error.to_string()))?;
-    let pk = read_fixed::<32>(&mut dec)?;
-    let signature = read_fixed::<64>(&mut dec)?;
+    let pk =
+        Box::new(read_fixed::<{ ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES }>(&mut dec)?);
+    let signature =
+        Box::new(read_fixed::<{ ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES }>(&mut dec)?);
     let anchor = std::str::from_utf8(anchor).map_err(|_| fail("bad_request", "anchor"))?;
     let device = std::str::from_utf8(device).map_err(|_| fail("bad_request", "device"))?;
     let message = ramflux_mls::credential::device::cert_message(
@@ -182,9 +185,9 @@ pub(crate) fn roster_checks(
         device,
         epoch,
     );
-    ed25519_dalek::VerifyingKey::from_bytes(&pk)
+    HybridVerifyingKey::from_bytes(&*pk)
         .map_err(|_| fail("credential_rejected", "device signing key"))?
-        .verify_strict(&message, &ed25519_dalek::Signature::from_bytes(&signature))
+        .verify(&message, &*signature)
         .map_err(|_| {
             fail("credential_rejected", "device certificate does not bind this group pseudonym")
         })?;
@@ -735,6 +738,7 @@ pub(crate) async fn welcome_poll(
     group.join_pk = replacement_join_key.unwrap_or(genesis.join_pk_0);
     group.join_sk = [0; 32];
     super::authority::verify_head(&group, accepted)?;
+    super::presentation::sync_stored_warnings(store, &mut group)?;
     let checkpoint = store.staging();
     checkpoint.write("rf/lg/admin-chain", group_id, &page.admin_chain)?;
     checkpoint.write("rf/lg/head-cursor", group_id, &(accepted.seq, accepted.head))?;
@@ -792,6 +796,13 @@ fn welcome_bootstrap(
     group.admin = false;
     if fresh {
         store.put_group(&group)?;
+    } else {
+        super::presentation::clear_warning(&mut group, "rejoin_needed");
+        super::presentation::clear_warning(&mut group, "undecryptable");
+        super::presentation::clear_warning(&mut group, "head_commit_rejected");
+        let _ = super::presentation::clear_host_unusual(store, &mut group)?;
+        super::unconfirmed::clear(store, &mut group)?;
+        store.put_group_progress(&group)?;
     }
     Ok((group, commit_seq, blob_ref, total, size))
 }
@@ -867,7 +878,7 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
         genesis: Vec::new(),
         token_root_pk: [0; 32],
         warnings: Vec::new(),
-        open_per_day: super::host::OPEN_PER_DAY_PLACEHOLDER,
+        open_per_day: 0,
         open_spent: 0,
         member: false,
         removed: false,

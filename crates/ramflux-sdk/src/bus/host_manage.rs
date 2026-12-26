@@ -7,7 +7,7 @@
 use super::custody_setup::Incoming;
 use crate::custody::pairing::private_credential::PrivateCredentialChannel;
 use crate::prx_host::{self, Action, Request};
-use crate::{LocalBusFrameKind, SdkError};
+use crate::{LocalBusFrame, LocalBusFrameKind, SdkError};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -50,13 +50,10 @@ pub(super) async fn respond(
 ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
     let request = incoming.frame()?;
     if request.kind != LocalBusFrameKind::Request {
-        return super::custody_response::error(
-            request,
-            &prx_host::refused("field_invalid", "request"),
-        );
+        return error_frame(request, &prx_host::refused("field_invalid", "request"));
     }
     if let Err(error) = super::requests::deadline(request) {
-        return super::custody_response::error(request, &error);
+        return error_frame(request, &error);
     }
     let mut raw = std::mem::take(&mut request.body);
     let parsed = decode(&mut raw);
@@ -66,19 +63,27 @@ pub(super) async fn respond(
             match apply(body, &channel).await {
                 Ok(status) => {
                     if let Err(error) = supervisor.configure_agent_hosts(&status, &action).await {
-                        return super::custody_response::error(request, &error);
+                        return error_frame(request, &error);
                     }
                     let mut result = serde_json::to_value(status)?;
                     if let Some(result) = result.as_object_mut() {
                         result.insert("agent_hosts".into(), supervisor.agent_host_status());
                     }
-                    super::custody_response::success(request, result)
+                    super::io::encode_local_bus_frame(&super::io::local_bus_response(
+                        request, result,
+                    ))
+                    .map(Zeroizing::new)
                 }
-                Err(error) => super::custody_response::error(request, &error),
+                Err(error) => error_frame(request, &error),
             }
         }
-        Err(error) => super::custody_response::error(request, &error),
+        Err(error) => error_frame(request, &error),
     }
+}
+
+fn error_frame(request: &LocalBusFrame, error: &SdkError) -> Result<Zeroizing<Vec<u8>>, SdkError> {
+    super::io::encode_local_bus_frame(&super::io::local_bus_error(request, error))
+        .map(Zeroizing::new)
 }
 
 fn decode(body: &mut Value) -> Result<Body, SdkError> {

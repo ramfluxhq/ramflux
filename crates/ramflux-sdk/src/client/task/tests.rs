@@ -303,11 +303,13 @@ fn out_of_order_task_revisions_wait_durably_and_apply_after_the_missing_start() 
     )?;
     assert!(project(&f.human, &update)?.pending);
     assert_eq!(f.human.task_get(Some("thread"), "task")?, serde_json::Value::Null);
+    assert_eq!(f.human.account_db()?.task_state_usage("task/pending/")?.0, 1);
+    assert_eq!(f.human.retry_pending_tasks(crate::time::now_unix_timestamp())?, 0);
     let start = sign(&f.human, "thread", "start", start("task", "thread"))?;
     assert!(project(&f.human, &start)?.accepted);
-    assert_eq!(f.human.retry_pending_tasks(crate::time::now_unix_timestamp())?, 1);
     assert_eq!(f.human.task_get(Some("thread"), "task")?["version"], 2);
     assert_eq!(f.human.account_db()?.task_state_usage("task/pending/")?.0, 0);
+    assert_eq!(f.human.retry_pending_tasks(crate::time::now_unix_timestamp())?, 0);
     Ok(())
 }
 #[test]
@@ -359,6 +361,7 @@ fn task_holdback_is_bounded_and_one_expired_task_does_not_block_another_conversa
 }
 #[test]
 fn an_envelope_clock_or_random_task_ids_cannot_bypass_principal_admission_limits() -> TestResult {
+    let _rate = super::quota::small_task_rate_budget(512, 128, 64);
     let f = Fixture::new()?;
     for index in 0..128 {
         // Invalid assignee still consumes the principal budget, without creating task histories.

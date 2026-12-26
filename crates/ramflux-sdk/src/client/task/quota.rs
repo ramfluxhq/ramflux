@@ -9,11 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 const SIGNER_QUOTA: &str = "task signer history quota reached";
-/// Per-signer history byte budget, per account and per conversation.
-pub(super) const SIGNER_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
+/// Per-signer history byte budget, per account and per conversation (anti-DoS ceiling only).
+pub(super) const SIGNER_HISTORY_BYTES: u64 = 1024 * 1024 * 1024;
 #[cfg(test)]
 thread_local! {
     static BYTE_BUDGET_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static RATE_BUDGET_OVERRIDE: std::cell::Cell<Option<(u64, u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+    static ACTIVE_BUDGET_OVERRIDE: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
 }
 /// Test-only: lowers the signer byte budget on the current thread until the guard drops.
 /// Task projection runs synchronously on the calling thread, so no other test sees it.
@@ -30,12 +34,52 @@ impl Drop for SmallBudget {
         BYTE_BUDGET_OVERRIDE.with(|cell| cell.set(None));
     }
 }
+#[cfg(test)]
+pub(super) struct SmallRateBudget;
+#[cfg(test)]
+pub(super) fn small_task_rate_budget(account: u64, principal: u64, task: u64) -> SmallRateBudget {
+    RATE_BUDGET_OVERRIDE.with(|cell| cell.set(Some((account, principal, task))));
+    SmallRateBudget
+}
+#[cfg(test)]
+impl Drop for SmallRateBudget {
+    fn drop(&mut self) {
+        RATE_BUDGET_OVERRIDE.with(|cell| cell.set(None));
+    }
+}
+#[cfg(test)]
+pub(super) struct SmallActiveBudget;
+#[cfg(test)]
+pub(super) fn small_active_task_budget(global: usize, local: usize) -> SmallActiveBudget {
+    ACTIVE_BUDGET_OVERRIDE.with(|cell| cell.set(Some((global, local))));
+    SmallActiveBudget
+}
+#[cfg(test)]
+impl Drop for SmallActiveBudget {
+    fn drop(&mut self) {
+        ACTIVE_BUDGET_OVERRIDE.with(|cell| cell.set(None));
+    }
+}
+fn active_task_limits() -> (usize, usize) {
+    #[cfg(test)]
+    if let Some(limits) = ACTIVE_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+        return limits;
+    }
+    (4096, 1024)
+}
 fn signer_history_bytes() -> u64 {
     #[cfg(test)]
     if let Some(bytes) = BYTE_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
         return bytes;
     }
     SIGNER_HISTORY_BYTES
+}
+fn ordinary_rate_limits() -> (u64, u64, u64) {
+    #[cfg(test)]
+    if let Some(limits) = RATE_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+        return limits;
+    }
+    (65_536, 16_384, 16_384)
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Usage {
@@ -83,7 +127,10 @@ fn history_requester(history: &TaskHistory) -> Result<Option<String>, SdkError> 
     for accepted in &history.events {
         if matches!(
             accepted.carrier.event()?.event(),
-            TaskEventBody::Start(_) | TaskEventBody::Accept(_)
+            TaskEventBody::Start(_)
+                | TaskEventBody::Accept(_)
+                | TaskEventBody::Decline(_)
+                | TaskEventBody::Cancel(_)
         ) {
             return Ok(Some(accepted.carrier.principal_id.clone()));
         }
@@ -107,11 +154,18 @@ impl RamfluxClient {
         c: &Carrier,
         history: &TaskHistory,
     ) -> Result<bool, SdkError> {
-        Ok(matches!(c.event()?.event(), TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_))
-            && history
-                .state()?
-                .task()
-                .is_some_and(|t| t.requester.as_deref() == Some(&c.principal_id)))
+        let event = c.event()?;
+        if !matches!(event.event(), TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_)) {
+            return Ok(false);
+        }
+        Ok(history.state()?.task().is_some_and(|t| {
+            t.requester.as_deref() == Some(&c.principal_id)
+                || (matches!(event.event(), TaskEventBody::Cancel(_))
+                    && t.state == ramflux_protocol::TaskStatus::Proposed
+                    && t.requester.is_none()
+                    && t.proposer.as_deref() != Some(&c.principal_id)
+                    && t.assignee != c.principal_id)
+        }))
     }
     pub(super) fn check_task_capacity(
         &self,
@@ -141,7 +195,8 @@ impl RamfluxClient {
         if !history.events.iter().any(|e| {
             e.carrier.message_id == c.message_id && e.carrier.principal_id == c.principal_id
         }) {
-            let requester = history_requester(history)?;
+            let requester =
+                history_requester(history)?.or_else(|| control.then(|| c.principal_id.clone()));
             usage.entry(c.principal_id.clone()).or_default().charge(
                 c,
                 u64::try_from(c.bytes()?.len()).unwrap_or(u64::MAX),
@@ -184,11 +239,12 @@ impl RamfluxClient {
             .collect::<Vec<_>>();
         let local_active =
             active.iter().filter(|r| r["conversation_id"] == c.conversation_id).count();
+        let (active_cap, local_active_cap) = active_task_limits();
         if control {
-            if current.decisions > 32
-                || current.decision_bytes > 64 * 1024
-                || total.decisions > 512
-                || total.decision_bytes > 1024 * 1024
+            if current.decisions > 65_536
+                || current.decision_bytes > 64 * 1024 * 1024
+                || total.decisions > 1_048_576
+                || total.decision_bytes > 256 * 1024 * 1024
             {
                 return Err(crate::task_refusal::refused(
                     crate::TaskRefusalCode::SignerQuotaExhausted,
@@ -197,10 +253,10 @@ impl RamfluxClient {
             }
         } else if total.bytes > signer_history_bytes()
             || conversation.bytes > signer_history_bytes()
-            || total.events > 8192
-            || conversation.events > 4096
+            || total.events > 1_048_576
+            || conversation.events > 1_048_576
             || (matches!(c.event()?.event(), TaskEventBody::Start(_) | TaskEventBody::Proposal(_))
-                && (active.len() >= 32 || local_active >= 16))
+                && (active.len() >= active_cap || local_active >= local_active_cap))
         {
             return Err(crate::task_refusal::refused(
                 crate::TaskRefusalCode::SignerQuotaExhausted,
@@ -266,7 +322,7 @@ impl RamfluxClient {
                 "resolve"
             };
             vec![
-                (format!("{class}:{}", c.principal_id), 64),
+                (format!("{class}:{}", c.principal_id), 4_096),
                 (
                     format!(
                         "{class}:{}:{}:{}",
@@ -274,13 +330,14 @@ impl RamfluxClient {
                         c.conversation_id,
                         c.event()?.event().task_id()
                     ),
-                    8,
+                    1_024,
                 ),
             ]
         } else {
+            let (account_cap, principal_cap, task_cap) = ordinary_rate_limits();
             vec![
-                (format!("account:{}", c.principal_id), 512),
-                (format!("principal:{}", c.principal_id), 128),
+                (format!("account:{}", c.principal_id), account_cap),
+                (format!("principal:{}", c.principal_id), principal_cap),
                 (
                     format!(
                         "task:{}:{}:{}",
@@ -288,7 +345,7 @@ impl RamfluxClient {
                         c.event()?.event().task_id(),
                         c.principal_id
                     ),
-                    64,
+                    task_cap,
                 ),
             ]
         };

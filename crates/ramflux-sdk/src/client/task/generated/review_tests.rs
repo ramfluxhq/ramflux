@@ -129,30 +129,67 @@ fn generated_approval_request_and_distinct_endpoint_roles() -> TestResult {
 fn generated_task_delivery_cap_accepts_exact_boundary() -> TestResult {
     let cap = super::super::super::MAX_DELIVERY_BYTES;
     super::super::super::check_delivery_size(cap)?;
-    let mut native = event(body_variants().remove(0))?;
-    let mut generated =
-        g::TaskEvent::decode(RamfluxClient::encode_generated_task_event(&native)?.as_slice())?;
-    generated.ext = Some(g::Ext {
-        ext: Some(g::JsonObject {
-            members: vec![g::JsonMember {
-                key: "padding".into(),
-                value: Some(g::JsonValue {
-                    value: Some(g::json_value::Value::Text("x".repeat(cap))),
-                }),
-            }],
-        }),
-    });
-    let padding = cap.checked_sub(generated.encoded_len() - cap).ok_or("padding overhead")?;
-    native = native.with_extensions(Ext {
-        ext: [("padding".into(), Value::String("x".repeat(padding)))].into(),
-    })?;
-    let signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
-        &native.signing_bytes()?,
-        &device(),
-    );
-    let native = native.with_signature(signature)?;
-    let bytes = RamfluxClient::encode_generated_task_event(&native)?;
+    let mut client = RamfluxClient::new();
+    client.create_identity_root("human", [22; 32]);
+    client.create_device_branch("human", "device", 1, [23; 32]);
+    let mut history = super::super::history_tests::fixture(&client)?;
+    let public_key = client.task_signer_key("human", "device")?;
+    let make_accepted =
+        |pad: usize, id: &str| -> Result<g::TaskAcceptedEvent, Box<dyn std::error::Error>> {
+            let mut native = event(body_variants().remove(1))?;
+            native = native.with_extensions(Ext {
+                ext: [("padding".into(), Value::String("x".repeat(pad)))].into(),
+            })?;
+            let bytes = client.encode_generated_task_carrier(native, id.into())?;
+            Ok(g::TaskAcceptedEvent {
+                carrier: Some(client.decode_generated_task_carrier(&bytes)?),
+                public_key: public_key.clone(),
+                actor_kind_verified: true,
+                received_at: -17,
+                decision_certificate: None,
+                membership: None,
+            })
+        };
+    let chunk = make_accepted(42_000, "pad-chunk")?;
+    for _ in 0..10 {
+        history
+            .packets
+            .first_mut()
+            .and_then(|packet| packet.history.as_mut())
+            .ok_or("history")?
+            .events
+            .push(chunk.clone());
+    }
+    let mut padding = 20_000;
+    for _ in 0..5 {
+        let mut probe = history.clone();
+        probe
+            .packets
+            .first_mut()
+            .and_then(|packet| packet.history.as_mut())
+            .ok_or("history")?
+            .events
+            .push(make_accepted(padding, "pad-tail")?);
+        let len = g::Task { payload: Some(g::task::Payload::OwnHistory(probe)) }.encoded_len();
+        if len == cap {
+            break;
+        }
+        padding = (padding + cap).checked_sub(len).ok_or("padding overhead")?;
+    }
+    history
+        .packets
+        .first_mut()
+        .and_then(|packet| packet.history.as_mut())
+        .ok_or("history")?
+        .events
+        .push(make_accepted(padding, "pad-tail")?);
+    let bytes = client.encode_generated_task_history_export(&history)?;
     assert_eq!(bytes.len(), cap);
-    assert_eq!(RamfluxClient::encode_generated_task_event(&decode(&bytes)?)?, bytes);
+    assert_eq!(
+        client.encode_generated_task_history_export(
+            &client.decode_generated_task_history_export(&bytes)?
+        )?,
+        bytes
+    );
     Ok(())
 }

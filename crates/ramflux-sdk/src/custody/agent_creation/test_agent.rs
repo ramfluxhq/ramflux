@@ -21,7 +21,6 @@ use crate::SdkError;
 use crate::custody::PrimaryVault;
 use crate::custody::store::{load_account, replace_rebound_authority};
 use ramflux_crypto::X25519KeyPair;
-use ramflux_crypto::create_device_branch_from_seed;
 use ramflux_protocol::custody::{
     AgentRegisterProfile, BranchCertificate, Device, DeviceRef, DeviceSet, Envelope,
     MAX_BRANCH_LEASE_SECONDS, MigrationState, RegisterOutcome, object_hash,
@@ -82,8 +81,13 @@ pub(crate) fn enroll_desktop(
     }
     let primary = human_vault.load_primary(account.primary_vault_ref())?;
     let seed = Zeroizing::new([27_u8; 32]);
-    let branch = create_device_branch_from_seed(human_principal, DESKTOP_DEVICE_ID, 1, &seed);
-    let signing = encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    let branch = ramflux_crypto::create_custody_device_branch_from_seed(
+        human_principal,
+        DESKTOP_DEVICE_ID,
+        1,
+        &seed,
+    );
+    let signing = branch.hybrid_public_key().map_err(|_| SdkError::CustodySetupInvalid)?;
     let agreement = encode_base64url(X25519KeyPair::from_seed([28_u8; 32]).public);
     let (signing_commitment, agreement_commitment) =
         ramflux_crypto::device_key_commitments(&signing, &agreement)

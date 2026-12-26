@@ -24,14 +24,14 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
         family.restrictive = true;
     }
     forward.source_signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&forward.manifest.signing_bytes()?, [7; 32]);
+        super::super::stage_tests::hybrid_sign(&forward.manifest.signing_bytes()?, 7)?;
     record.base_manifest_hash = ramflux_protocol::encode_base64url(manifest_hash(&forward)?);
     let mut reverse = forward.clone();
     reverse.manifest.source_ref = record.grant.destination_ref.clone();
     reverse.manifest.destination_ref = record.grant.source_ref.clone();
     reverse.manifest.snapshot_id = ramflux_protocol::encode_base64url([99; 32]);
     reverse.source_signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&reverse.manifest.signing_bytes()?, [8; 32]);
+        super::super::stage_tests::hybrid_sign(&reverse.manifest.signing_bytes()?, 8)?;
     Ok((record, forward, reverse, plaintext))
 }
 #[test]

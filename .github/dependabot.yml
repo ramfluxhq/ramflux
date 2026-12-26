@@ -2,6 +2,7 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
+    target-branch: "next"
     schedule:
       interval: weekly
       day: saturday
@@ -12,8 +13,26 @@ updates:
       cargo-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      # Pinned until vendor/rtc-* and vendor/webrtc patches are retired upstream (>0.21.4).
+      - dependency-name: "rtc"
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+      # Pinned to 0.23.46 while vendor/quinn-proto uses rustls::quic::Connection::read_hs under -D deprecated.
+      - dependency-name: "rustls"
+        update-types: ["version-update:semver-patch"]
+      # Pinned < 0.2.190 while nix 0.31 (via rtc-shared) requires SYSPROTO_CONTROL / UTUN_OPT_IFNAME on aarch64-apple-ios.
+      - dependency-name: "libc"
+        update-types: ["version-update:semver-patch"]
+      - dependency-name: "dbus-secret-service"
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "socket2"
+        update-types: ["version-update:semver-patch"]
+      # Keep ICU4X 2.1.1 cohort unified across icu_locale_core / icu_decimal / icu_plurals / icu_datetime.
+      - dependency-name: "icu_locale_core"
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
   - package-ecosystem: github-actions
     directory: /
+    target-branch: "next"
     schedule:
       interval: weekly
       day: saturday

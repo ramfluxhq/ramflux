@@ -86,6 +86,69 @@ impl CenterClient {
         rpc::center(&self.node, &self.pin, &signer, evidence, root, request)
     }
 
+    pub fn delete_account_with_snapshot(
+        &self,
+        root: &str,
+        authorization: ramflux_protocol::custody::AccountDeleteAuthorizationV1,
+        node_tombstone_committed_at: u64,
+        history: ResolveResult,
+        reach: Option<ramflux_protocol::account_reach::ReachRecord>,
+    ) -> Result<ramflux_protocol::custody::CentralAccountDeleteReceiptV1> {
+        let _slot = Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| error("username exchange capacity"))?;
+        self.directory.abort_and_tombstone(root)?;
+        self.verify_history(root, &history)?;
+        let now = crate::now_unix_seconds()?;
+        let signer = self.secret.with_bytes(directory::DirectorySigner::from_seed);
+        let service = signer.home_service(directory::HomeServiceAddress {
+            version: 1,
+            node: self.discovery.node_id.clone(),
+            public_key: self.discovery.node_public_key.clone(),
+            origin: self.service.origin.clone(),
+            tls_server_name: self.service.tls_server_name.clone(),
+            ca_cert_pem: self.discovery.node_ca_cert_pem.clone(),
+            issued_at: now,
+            expires_at: now.checked_add(86400).ok_or_else(|| error("username clock"))?,
+        })?;
+        let reach = match reach {
+            Some(record) => Some(record),
+            None => self.directory.reach_commit(root).ok().flatten(),
+        };
+        let evidence = directory::ReportingEvidence {
+            reach,
+            discovery: self.discovery.well_known_record()?,
+            history,
+            service,
+        };
+        let request = directory::DirectoryRequest::DeleteAccount {
+            authorization: Box::new(authorization),
+            node_tombstone_committed_at,
+        };
+        match rpc::center(&self.node, &self.pin, &signer, evidence, root, &request)? {
+            directory::AuthorityResponse::AccountDeleted { receipt } => {
+                ramflux_crypto::custody::verify_central_account_delete_receipt(
+                    &receipt,
+                    &self.pin.id,
+                    &self.pin.public_key,
+                )?;
+                if receipt.body.account_anchor != root {
+                    return Err(error("username account delete receipt anchor mismatch"));
+                }
+                Ok(*receipt)
+            }
+            directory::AuthorityResponse::Refused { failure } => {
+                tracing::warn!(
+                    code = failure.code.as_str(),
+                    center_url = %self.pin.url,
+                    "username centre account delete refused"
+                );
+                Err(directory::CheckpointError::Directory(failure.code).into())
+            }
+            _ => Err(error("username account delete response mismatch")),
+        }
+    }
+
     pub fn revalidate(
         &self,
         home: &directory::HomeDirectory,
@@ -139,7 +202,11 @@ impl directory::UsernameCenterClient for CenterClient {
             tokio::task::spawn_blocking(move || {
                 // Keep cancellation from releasing the concurrency charge before IO actually ends.
                 let _permit = permit;
-                let mutation = matches!(request, directory::DirectoryRequest::Mutate { .. });
+                let mutation = matches!(
+                    request,
+                    directory::DirectoryRequest::Mutate { .. }
+                        | directory::DirectoryRequest::DeleteAccount { .. }
+                );
                 let result = owner.exchange_admitted(&root, &request).map_err(|error| {
                     tracing::warn!(%error, "username centre exchange failed");
                     directory::CheckpointError::Directory(

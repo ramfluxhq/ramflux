@@ -75,7 +75,7 @@ pub(crate) async fn read(
     })
     .await??;
     let bytes = ramflux_protocol::canonical_json_bytes(&reply)?;
-    if bytes.len() > 65536 {
+    if bytes.len() > 2 * 1024 * 1024 + 131_072 {
         anyhow::bail!("authority reply too large");
     }
     Ok(ramflux_transport::GatewayQuicResponse { status: 200, body: serde_json::to_value(reply)? })

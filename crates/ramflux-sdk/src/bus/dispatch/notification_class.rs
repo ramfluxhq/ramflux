@@ -58,6 +58,34 @@ pub(crate) fn dispatch(
 /// # Errors
 /// `presence_required` when the proof is missing, replayed, foreign, expired, or bound to
 /// another reference. The caller must not store a decision after this error.
+pub(crate) fn verify_approved_proof_present(
+    client: &RamfluxClient,
+    account_id: &str,
+    reference: &str,
+    body: &Value,
+) -> Result<(), SdkError> {
+    let Some(proof) = body.get("presence_proof").and_then(Value::as_str) else {
+        return Err(presence_required(reference));
+    };
+    let Some(key) = proof_key(proof) else {
+        return Err(presence_required(reference));
+    };
+    let db = client.account_db()?;
+    let Some(note) = db.load_actor_state::<PresenceNote>(&key)? else {
+        return Err(presence_required(reference));
+    };
+    let now = crate::time::now_unix_timestamp();
+    if note.account_id != account_id
+        || note.reference != reference
+        || note.decision != "approved"
+        || note.consumed
+        || note_expired(note.issued_at, now)
+    {
+        return Err(presence_required(reference));
+    }
+    Ok(())
+}
+
 pub(crate) fn require_approved_proof(
     client: &RamfluxClient,
     account_id: &str,

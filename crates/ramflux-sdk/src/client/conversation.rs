@@ -292,6 +292,7 @@ impl RamfluxClient {
             }
             let tombstone =
                 db.delete_direct_message(conversation_id, message_id, "local", tombstone_id)?;
+            crate::client::voice_played::clear_dm_played(db, conversation_id, message_id)?;
             if db.actor_state_exists(&format!("routed/generated-identity/{message_id}"))? {
                 let row = db.direct_message_by_id(message_id)?.ok_or_else(|| {
                     SdkError::InboundRejected("local erase target missing".into())

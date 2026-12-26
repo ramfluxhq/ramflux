@@ -32,6 +32,15 @@ impl ramflux_transport::GatewaySessionFrameSink for Wire {
                 GatewayClientFrame::Resume { .. } => {
                     GatewayServerFrame::Resume { entries: Vec::new() }
                 }
+                GatewayClientFrame::DmOrder {
+                    request: crate::mls::order::DmOrderOp::Since(_),
+                    ..
+                } => GatewayServerFrame::DmOrder {
+                    reply: crate::mls::order::DmOrderReply::Commits {
+                        entries: Vec::new(),
+                        more: false,
+                    },
+                },
                 GatewayClientFrame::PrekeyFetch { device_id } => GatewayServerFrame::Prekey {
                     response: crate::prekey::SdkPrekeyResponse {
                         device_id: device_id.clone(),

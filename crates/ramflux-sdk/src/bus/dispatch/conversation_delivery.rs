@@ -46,6 +46,18 @@ pub(super) async fn send(
     } else {
         Vec::new()
     };
+    if is_reaction_event(prepared)? {
+        account.client.project_authored_reaction_locally(
+            crate::client::routed::LocalReactionProjection {
+                conversation_id: &identity.conversation_id,
+                event_id: &event,
+                peer_root: &peer_root,
+                created_at: prepared.created_at,
+                exact: &prepared.exact,
+                recipients: &recipients,
+            },
+        )?;
+    }
     let mut deliveries = Vec::new();
     for route in routes {
         let target = route.member_id.clone();
@@ -79,6 +91,11 @@ pub(super) async fn send(
 fn carries_no_own_copy(prepared: &Prepared) -> Result<bool, SdkError> {
     let (_, content) = RamfluxClient::decode_generated_inner(&prepared.exact)?;
     Ok(matches!(content.value, Some(ramflux_protocol::message::content::Value::Edit(_))))
+}
+
+fn is_reaction_event(prepared: &Prepared) -> Result<bool, SdkError> {
+    let (_, content) = RamfluxClient::decode_generated_inner(&prepared.exact)?;
+    Ok(matches!(content.value, Some(ramflux_protocol::message::content::Value::Reaction(_))))
 }
 
 /// Messages addressing the sender's other active devices that are non-revoked members of this DM

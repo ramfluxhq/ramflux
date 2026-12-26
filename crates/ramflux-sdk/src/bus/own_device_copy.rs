@@ -9,8 +9,19 @@ use serde_json::json;
 mod targets;
 use targets::Target;
 const PREFIX: &str = "own-device/send/";
-const MAX_PENDING: u32 = 256;
-const MAX_PENDING_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_PENDING: u32 = 256;
+const MAX_PENDING_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const CAPACITY_EXCEEDED: &str = "own-device retry capacity exceeded";
+
+#[must_use]
+pub(crate) fn is_capacity_exceeded(error: &SdkError) -> bool {
+    matches!(error, SdkError::LocalBus(msg) if msg == CAPACITY_EXCEEDED)
+}
+
+pub(crate) fn has_stage_headroom(client: &RamfluxClient) -> Result<bool, SdkError> {
+    let (rows, bytes) = client.account_db()?.own_copy_actor_usage(PREFIX)?;
+    Ok(rows < u64::from(MAX_PENDING) && bytes < MAX_PENDING_BYTES)
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Intent {
     payload_kind: crate::client::own_device_copy::OwnPayloadKind,
@@ -76,6 +87,15 @@ pub(crate) fn status(client: &RamfluxClient, id: &str) -> Result<String, SdkErro
         .and_then(|value| value["state"].as_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".into()))
 }
+pub(crate) fn clear_failed_status(client: &RamfluxClient, id: &str) -> Result<(), SdkError> {
+    let cid = copy_id(client, id)?;
+    let key = format!("{PREFIX}{cid}");
+    let db = client.account_db()?;
+    if !db.actor_state_exists(&key)? && status(client, id)? == "failed" {
+        db.remove_actor_state(&format!("own-device/status/{cid}"))?;
+    }
+    Ok(())
+}
 pub(crate) fn stage(
     client: &RamfluxClient,
     input: OwnMessageInput<'_>,
@@ -110,6 +130,7 @@ pub(crate) fn stage_coalesced(
                 current = true;
                 continue;
             }
+            state(client, &work, "not_needed", false)?;
             db.remove_actor_state(key)?;
             db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
         }
@@ -119,6 +140,164 @@ pub(crate) fn stage_coalesced(
         return Ok(());
     }
     stage(client, input, owner_record)
+}
+
+/// Queues a `SelfSync` `ReadThrough` `RawInner` packet, replacing any older unsealed broadcast
+/// `ReadThrough` packet in the same conversation while leaving `Sent`, `Surface`, `Task`,
+/// `Control`, and non-`ReadThrough` `RawInner` packets untouched.
+/// # Errors
+/// Same as [`stage`].
+pub(crate) fn stage_coalesced_read_through(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+    owner_record: Option<(&str, &str)>,
+) -> Result<(), SdkError> {
+    let encoded = ramflux_protocol::encode_base64url(input.body);
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    let mut current = false;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            if work.held
+                || work.intent.conversation != input.conversation
+                || work.audience.is_some()
+                || sealed(&work)
+                || !matches!(
+                    work.intent.payload_kind,
+                    crate::client::own_device_copy::OwnPayloadKind::RawInner
+                )
+                || !is_read_through_body(&work.intent.body)
+            {
+                continue;
+            }
+            if work.intent.body == encoded {
+                current = true;
+                continue;
+            }
+            state(client, &work, "not_needed", false)?;
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })?;
+    if current {
+        return Ok(());
+    }
+    stage(client, input, owner_record)
+}
+
+fn is_read_through_body(encoded: &str) -> bool {
+    use ramflux_protocol::message::{self as g, self_sync::Operation};
+    let Ok(bytes) = ramflux_protocol::decode_base64url(encoded) else {
+        return false;
+    };
+    let Ok((_, content)) = RamfluxClient::decode_generated_inner(&bytes) else {
+        return false;
+    };
+    matches!(
+        content.value,
+        Some(g::content::Value::SelfSync(sync)) if sync.operation == Operation::ReadThrough as u32
+    )
+}
+
+/// Queues a control packet, replacing any older unsealed broadcast control packet in the same
+/// conversation whose `intent.id` shares `id_prefix`. When the own-device queue is at
+/// `MAX_PENDING`, an ephemeral `agent-progress:` packet also evicts the oldest unsealed
+/// `agent-progress:` broadcast packet across conversations. Sealed, message, surface, and
+/// non-matching control copies stay untouched.
+/// # Errors
+/// Same as [`stage`].
+pub(crate) fn stage_coalesced_control_prefix(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+    id_prefix: &str,
+) -> Result<(), SdkError> {
+    const EPHEMERAL_PROGRESS_PREFIX: &str = "agent-progress:live:";
+    let encoded = ramflux_protocol::encode_base64url(input.body);
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    let mut current = false;
+    db.join_write(|| {
+        let mut oldest_ephemeral: Option<(u64, String, String)> = None;
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            let is_unsealed_broadcast_control = !work.held
+                && work.audience.is_none()
+                && !sealed(&work)
+                && matches!(
+                    work.intent.payload_kind,
+                    crate::client::own_device_copy::OwnPayloadKind::Control
+                );
+            if (id_prefix.starts_with(EPHEMERAL_PROGRESS_PREFIX)
+                || id_prefix.starts_with("agent-progress:final:"))
+                && is_unsealed_broadcast_control
+                && work.intent.id.starts_with(EPHEMERAL_PROGRESS_PREFIX)
+                && (work.intent.conversation != input.conversation
+                    || !work.intent.id.starts_with(id_prefix))
+                && oldest_ephemeral.as_ref().is_none_or(|(seq, _, _)| work.intent.sequence < *seq)
+            {
+                oldest_ephemeral =
+                    Some((work.intent.sequence, key.clone(), work.intent.copy_id.clone()));
+            }
+            if work.intent.conversation != input.conversation
+                || !is_unsealed_broadcast_control
+                || !work.intent.id.starts_with(id_prefix)
+            {
+                continue;
+            }
+            if work.intent.body == encoded {
+                current = true;
+                continue;
+            }
+            state(client, &work, "not_needed", false)?;
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        if !current
+            && let Some((_, evict_key, evict_copy_id)) = oldest_ephemeral
+            && db.own_copy_actor_usage(PREFIX)?.0 >= u64::from(MAX_PENDING)
+        {
+            db.remove_actor_state(&evict_key)?;
+            db.remove_actor_state(&format!("own-device/status/{evict_copy_id}"))?;
+        }
+        Ok::<(), SdkError>(())
+    })?;
+    if current {
+        return Ok(());
+    }
+    stage(client, input, None)
+}
+
+pub(crate) fn drop_unsealed_control_prefix(
+    client: &RamfluxClient,
+    conversation: &str,
+    id_prefix: &str,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            let is_unsealed_broadcast_control = !work.held
+                && work.audience.is_none()
+                && !sealed(&work)
+                && matches!(
+                    work.intent.payload_kind,
+                    crate::client::own_device_copy::OwnPayloadKind::Control
+                );
+            if work.intent.conversation != conversation
+                || !is_unsealed_broadcast_control
+                || !work.intent.id.starts_with(id_prefix)
+            {
+                continue;
+            }
+            state(client, &work, "not_needed", false)?;
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })
 }
 pub(crate) fn stage_to(
     client: &RamfluxClient,
@@ -154,6 +333,16 @@ pub(crate) fn stage_held(
     message: &str,
 ) -> Result<(), SdkError> {
     stage_inner(client, input, Some(("message", message)), true, None)
+}
+#[cfg(test)]
+pub(crate) fn mark_key_sealed_for_test(client: &RamfluxClient, key: &str) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let Some(mut work) = db.load_actor_state::<Work>(key)? else {
+        return Err(SdkError::LocalBus("missing staged own-device work".into()));
+    };
+    work.generated = Some(Vec::new());
+    db.persist_actor_state(key, &work)?;
+    Ok(())
 }
 fn stage_inner(
     client: &RamfluxClient,
@@ -200,7 +389,7 @@ fn stage_inner(
             || rows >= u64::from(MAX_PENDING)
             || bytes.saturating_add(work_bytes(&work)?) > MAX_PENDING_BYTES
         {
-            return Err(SdkError::LocalBus("own-device retry capacity exceeded".into()));
+            return Err(SdkError::LocalBus(CAPACITY_EXCEEDED.into()));
         }
         let sequence = db
             .load_actor_state::<u64>("own-device/sequence")?
@@ -397,6 +586,8 @@ pub(crate) fn finish_held(
 }
 
 mod background;
+#[cfg(test)]
+pub(crate) use background::accept_own_copy_manifest;
 pub(crate) use background::{OwnCopyWork, apply as apply_background, run as run_background};
 
 #[cfg(test)]
@@ -429,6 +620,71 @@ mod retention_compatibility_tests {
         let intent: Intent = serde_json::from_value(stored.clone())?;
         assert_eq!(intent.expiry(), 900, "the stored expiry is the only lifetime");
         assert_eq!(serde_json::to_value(intent)?, stored, "the intent must round trip unchanged");
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_progress_never_evicts_an_already_sealed_progress_packet_at_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::native_test_support::people::{
+            install_native_directories, native_person, native_sibling,
+        };
+        use crate::client::own_device_copy::OwnPayloadKind;
+
+        const DM_A: &str = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        const DM_B: &str = "dm:aZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+        let mut phone = native_person("owner-sealed-guard", "primary")?;
+        let desktop = native_sibling(&mut phone, "owner-sealed-desk", "desktop")?;
+        install_native_directories(&[&phone, &desktop])?;
+
+        stage_coalesced_control_prefix(
+            &phone.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: "agent-progress:sealed-1",
+                created_at: 1_760_000_000,
+                conversation: DM_A,
+                body: b"sealed-progress",
+            },
+            "agent-progress:",
+        )?;
+        let sealed_key = send_key(&phone.client, "agent-progress:sealed-1")?;
+        let db = phone.client.account_db()?;
+        let mut work = db.load_actor_state::<Work>(&sealed_key)?.ok_or("missing staged work")?;
+        work.generated = Some(Vec::new());
+        db.persist_actor_state(&sealed_key, &work)?;
+
+        for slot in 1..MAX_PENDING {
+            stage(
+                &phone.client,
+                OwnMessageInput {
+                    payload_kind: OwnPayloadKind::RawInner,
+                    id: &format!("durable-{slot}"),
+                    created_at: 1_760_000_000,
+                    conversation: DM_A,
+                    body: b"durable",
+                },
+                None,
+            )?;
+        }
+        assert_eq!(db.actor_state_keys(PREFIX)?.len(), MAX_PENDING as usize);
+
+        let attempt = stage_coalesced_control_prefix(
+            &phone.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: "agent-progress:new-2",
+                created_at: 1_760_000_001,
+                conversation: DM_B,
+                body: b"fresh-progress",
+            },
+            "agent-progress:",
+        );
+        assert!(attempt.is_err(), "full queue with only a sealed progress row must refuse stage");
+        assert!(
+            db.actor_state_exists(&sealed_key)?,
+            "negative control: sealed progress packet must never be evicted"
+        );
         Ok(())
     }
 }

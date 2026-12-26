@@ -35,6 +35,9 @@ enum Origin {
     ClientTls(Option<String>),
 }
 
+mod account_delete;
+#[cfg(test)]
+mod account_delete_tests;
 mod admission;
 mod agent_session;
 use admission::{ProofAttempt, SessionRequest};
@@ -58,6 +61,8 @@ pub struct CustodyService {
     migration: Option<crate::HomeMigrationService>,
     username: Option<crate::username_directory::NativeUsernameService>,
     pairing: Option<Arc<Mutex<crate::pairing_relay::PairingRelayStore>>>,
+    account_delete_coordinator: Option<Arc<dyn crate::AccountDeleteCoordinator>>,
+    account_delete_signer: Option<crate::NodeServiceSigningKey>,
 }
 pub(crate) struct ProofFailure {
     code: CustodyRefusal,
@@ -98,6 +103,7 @@ pub(crate) fn publication_failure(error: crate::NodeCoreError) -> ProofFailure {
         crate::NodeCoreError::AgentAuthorizationRequired => {
             CustodyRefusal::AgentAuthorizationRequired.into()
         }
+        crate::NodeCoreError::AccountDeleted => CustodyRefusal::AccountDeleted.into(),
         crate::NodeCoreError::AgentPublishRefused(refusal) => refusal.into(),
         error => persistence(error).into(),
     }
@@ -191,7 +197,33 @@ impl CustodyService {
             migration: None,
             username: None,
             pairing: None,
+            account_delete_coordinator: None,
+            account_delete_signer: None,
         })
+    }
+
+    /// Attach the same-node 7-service account deletion mesh coordinator.
+    #[must_use]
+    pub fn with_account_delete_coordinator(
+        mut self,
+        coordinator: Arc<dyn crate::AccountDeleteCoordinator>,
+    ) -> Self {
+        self.account_delete_coordinator = Some(coordinator);
+        self
+    }
+
+    /// Attach the local node Ed25519 receipt signer for [`ramflux_protocol::custody::NodeAccountDeleteReceiptV1`].
+    /// # Errors
+    /// Rejects a signer whose public key disagrees with the verified custody node record.
+    pub fn with_account_delete_signer(
+        mut self,
+        signer: crate::NodeServiceSigningKey,
+    ) -> Result<Self, CustodyRefusal> {
+        if signer.public_key_base64url() != self.node.envelope().body.node_signing_public_key {
+            return Err(CustodyRefusal::BindingRefused);
+        }
+        self.account_delete_signer = Some(signer);
+        Ok(self)
     }
     /// Attach the process-local pairing relay. Issue/Create stay on the verified proof path.
     #[must_use]
@@ -431,6 +463,17 @@ impl CustodyService {
             CustodyMeshRequest::Prove { action, proof, receipt, connection_id } => {
                 self.prove(scope, ProofAttempt { action, proof, receipt, connection_id })
             }
+            CustodyMeshRequest::DeleteAccount { authorization, proof, receipt, connection_id } => {
+                self.prove(
+                    scope,
+                    ProofAttempt {
+                        action: CustodyProofAction::AccountDelete { authorization },
+                        proof,
+                        receipt,
+                        connection_id,
+                    },
+                )
+            }
             CustodyMeshRequest::Request { session_id, request, action, connection_id } => self
                 .request(
                     scope,
@@ -464,8 +507,6 @@ pub(crate) fn validate_bundle(
     let cert = authority.authorize(reference, capability, now).map_err(invalid)?;
     let bytes = ramflux_protocol::canonical_json_bytes(value).map_err(invalid)?;
     let bundle: ramflux_crypto::PrekeyBundle = decode(&bytes, 64 * 1024).map_err(invalid)?;
-    let key = ramflux_crypto::verifying_key_from_base64url(&cert.branch_signing_public_key)
-        .map_err(invalid)?;
     if bundle.device_id != reference.device_id
         || bundle.device_epoch != reference.device_epoch
         || bundle.identity_commitment != authority.envelope().body.principal_id
@@ -476,7 +517,8 @@ pub(crate) fn validate_bundle(
     {
         return Err(CustodyRefusal::InvalidInput);
     }
-    ramflux_crypto::verify_prekey_bundle(&key, &bundle).map_err(invalid)
+    ramflux_crypto::verify_custody_prekey_bundle(&cert.branch_signing_public_key, &bundle)
+        .map_err(invalid)
 }
 
 impl CustodyService {
@@ -507,6 +549,7 @@ impl CustodyService {
         self.tls_with_permit(router, store, frame, context, (now, None))
     }
     /// Direct ingress with a listener-owned grant fence.
+    #[allow(clippy::too_many_lines, reason = "direct TLS custody frame translation table")]
     #[must_use]
     pub fn tls_with_permit(
         &self,
@@ -563,6 +606,20 @@ impl CustodyService {
                     }
                     CustodyMeshRequest::Prove {
                         action,
+                        proof,
+                        receipt: None,
+                        connection_id: context.connection_id.into(),
+                    }
+                }
+                CustodyClientFrame::DeleteAccount { authorization, proof } => {
+                    if proof.body.binding_mode != context.mode {
+                        return Err(binding_refused("tls_proof_mode"));
+                    }
+                    if observed.is_none() {
+                        return Err(binding_refused("tls_exporter_missing"));
+                    }
+                    CustodyMeshRequest::DeleteAccount {
+                        authorization,
                         proof,
                         receipt: None,
                         connection_id: context.connection_id.into(),

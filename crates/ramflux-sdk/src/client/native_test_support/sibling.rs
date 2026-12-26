@@ -23,8 +23,12 @@ impl Fixture {
         getrandom::fill(&mut *seeds).map_err(|_| SdkError::CustodyRandomUnavailable)?;
         let signing: [u8; 32] = seeds[..32].try_into()?;
         let agreement: [u8; 32] = seeds[32..].try_into()?;
-        let branch =
-            ramflux_crypto::create_device_branch(&self.manifest.principal_id, device, 1, signing);
+        let branch = ramflux_crypto::create_custody_device_branch(
+            &self.manifest.principal_id,
+            device,
+            1,
+            signing,
+        );
         let agreement = ramflux_crypto::X25519KeyPair::from_seed(agreement);
         let mut certificate = native.publication.record.body.devices[0]
             .branch_certificate
@@ -33,8 +37,11 @@ impl Fixture {
             .body
             .clone();
         certificate.device_id = device.into();
-        certificate.branch_signing_public_key =
-            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+        certificate.capabilities = ramflux_protocol::custody::LINKED_SECONDARY_BRANCH_CAPABILITIES
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        certificate.branch_signing_public_key = branch.hybrid_public_key()?;
         certificate.agreement_identity_public_key =
             ramflux_protocol::encode_base64url(&agreement.public);
         certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);

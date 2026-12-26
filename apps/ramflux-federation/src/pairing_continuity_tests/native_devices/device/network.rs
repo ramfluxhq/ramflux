@@ -162,6 +162,7 @@ fn session_config(
         target_delivery_id: delivery,
         prekey_http_url: Some(node.key_package_http_url.clone()),
     })
+    .with_tcp_gateway_addr(stack.gateway_public.parse()?)
     .with_native_custody(GatewayCustodyConfig {
         account_root: local.root.path().into(),
         account_id: local.id.clone(),

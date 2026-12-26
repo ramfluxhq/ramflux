@@ -54,7 +54,8 @@ impl NativeDevice {
             MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[seed; 32]).map_err(error)?)
                 .map_err(error)?;
         let primary = SelfSigningKey::from_vault_seed(&zeroize::Zeroizing::new([seed + 1; 32]));
-        let branch = ramflux_crypto::create_device_branch(principal, "primary", 1, [seed + 2; 32]);
+        let branch =
+            ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
         let agreement = ramflux_crypto::X25519KeyPair::from_seed([seed + 3; 32]);
         let record = create_genesis(
             &master,
@@ -110,10 +111,13 @@ impl NativeDevice {
             CallIntentAction, CallIntentKind, CallIntentV1, GATEWAY_CALL_INTENT_AUDIENCE,
             SignedCallIntentV1, WakeSignatureAlg, call_intent_signing_bytes, encode_base64url,
         };
+        let signing_key_id = ramflux_crypto::device_signing_key_commitment(
+            self.branch.hybrid_public_key_bytes().map_err(error)?.as_slice(),
+        );
         let body = CallIntentV1 {
             version: 1,
-            signing_key_id: encode_base64url(self.branch.signing_key.verifying_key().to_bytes()),
-            signature_alg: WakeSignatureAlg::Ed25519,
+            signing_key_id,
+            signature_alg: WakeSignatureAlg::Ed25519MlDsa65,
             audience: GATEWAY_CALL_INTENT_AUDIENCE.into(),
             sender_device: self.target.clone(),
             sender_epoch: 1,
@@ -309,6 +313,7 @@ fn agent_profile(
         model: "model".into(),
         persona_version: 1,
         persona_hash: ramflux_protocol::encode_base64url([7; 32]),
+        voice_call_capable: None,
     };
     Ok(agent.primary.sign_agent_profile(body, agent_verified, human_verified, now)?)
 }
@@ -557,9 +562,7 @@ impl NativeScenario {
         self.gateway.bind_call_wake_id(&caller.target, 1, "invite", &target.target, &wake_id)?;
         let body = ramflux_protocol::WakeV2 {
             version: 2,
-            signing_key_id: ramflux_protocol::encode_base64url(
-                caller.branch.signing_key.verifying_key().to_bytes(),
-            ),
+            signing_key_id: ramflux_crypto::public_key_base64url_from_seed(&[73; 32]),
             signature_alg: ramflux_protocol::WakeSignatureAlg::Ed25519,
             audience: ramflux_protocol::NOTIFY_WAKE_AUDIENCE.into(),
             action: ramflux_protocol::WakeAction::Enqueue,
@@ -572,9 +575,9 @@ impl NativeScenario {
             expires_at: now + 30,
             call_intent_digest: Some(digest),
         };
-        let signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+        let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
             &ramflux_protocol::wake_signing_bytes(&body)?,
-            &caller.branch,
+            [73; 32],
         );
         let signed = ramflux_protocol::SignedWakeV2 { body, signature };
         Ok((caller, target, signed))

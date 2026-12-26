@@ -131,8 +131,8 @@ fn verify_independent_requester_capacity(
 fn an_assignees_updates_beyond_the_signer_byte_budget_cannot_spend_the_requesters_quota_or_prevent_cancellation()
 -> TestResult {
     // The invariant does not depend on the exact production budget, only on the assignee
-    // exceeding it; 288 KiB keeps the signed payload volume small. Production stays 8 MiB.
-    assert_eq!(super::super::quota::SIGNER_HISTORY_BYTES, 8 * 1024 * 1024);
+    // exceeding it; 288 KiB keeps the signed payload volume small. Production stays 1 GiB.
+    assert_eq!(super::super::quota::SIGNER_HISTORY_BYTES, 1024 * 1024 * 1024);
     let _budget = super::super::quota::small_signer_budget(288 * 1024);
     let mut f = Fixture::new()?;
     seed_large_assignee_history(&f)?;
@@ -368,6 +368,7 @@ fn twenty_one_peer_terminal_rounds_compact_only_that_peers_history() -> TestResu
 }
 #[test]
 fn four_senders_at_their_rate_limits_cannot_spend_the_local_senders_rate_budget() -> TestResult {
+    let _rate = super::super::quota::small_task_rate_budget(512, 128, 64);
     let f = Fixture::new()?;
     let mut peers = Vec::new();
     for index in 0..4u8 {

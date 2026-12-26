@@ -10,7 +10,7 @@ impl<E: EngineProvider> AgentHost<E> {
     ///
     /// # Errors
     /// Returns only identity/storage loss or a transport/stream failure requiring reconnect.
-    pub(crate) async fn poll(&mut self, bus: &mut impl AgentBus, now_ms: u64) -> Result<()> {
+    pub async fn poll(&mut self, bus: &mut impl AgentBus, now_ms: u64) -> Result<()> {
         self.poll_with(bus, now_ms, true).await
     }
 
@@ -40,6 +40,10 @@ impl<E: EngineProvider> AgentHost<E> {
             }
         }
         self.recover_pending(bus).await?;
+        for signal in self.voice.drain_ready_signals() {
+            self.process_voice_signal(bus, signal, now_ms).await?;
+        }
+        self.voice.pump_bus_fallback(bus).await;
         let seq = self.state.cursor.unwrap_or(0);
         let provider_events = if jobs || self.engine.is_bridge() {
             self.engine.poll_with_bus(bus, now_ms).await?
@@ -48,9 +52,11 @@ impl<E: EngineProvider> AgentHost<E> {
         } else {
             Vec::new()
         };
+        self.flush_voice_speech_deltas()?;
         self.save_engine_state_if_changed()?;
         self.commit_submission_seqs()?;
         self.handle_engine_events(bus, provider_events, seq, now_ms).await?;
+        self.flush_voice_speech_deltas()?;
         for note in self.engine.take_stop_notices()? {
             let conversation =
                 note.get("conversation_id").and_then(|value| value.as_str()).unwrap_or("");
@@ -61,8 +67,14 @@ impl<E: EngineProvider> AgentHost<E> {
             }
         }
         for note in self.engine.pending_progress()? {
-            bus.request("agent.progress", note.clone(), None).await?;
-            self.engine.acknowledge_progress(&note)?;
+            match bus.request("agent.progress", note.clone(), None).await {
+                Ok(_) => self.engine.acknowledge_progress(&note)?,
+                Err(Error::SurfaceRefused(refusal)) => {
+                    eprintln!("agent-host retiring refused progress event ({refusal:?})");
+                    self.engine.acknowledge_progress(&note)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let approval_events = self.drive_approvals(bus, now_ms).await?;
         self.handle_engine_events(bus, approval_events, seq, now_ms).await?;

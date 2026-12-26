@@ -39,9 +39,7 @@ fn initialize_own_identity(account: &LocalBusAccountState) -> Result<(), SdkErro
     let mut device = devices.iter().find(|d|d["device_id"]==config.device_id).cloned().unwrap_or_else(||json!({"id":config.device_id,"device_id":config.device_id,"label":null,"last_seen":null}));
     device["target_delivery_id"] = json!(config.target_delivery_id);
     if let Some(branch) = &account.client.device_branch {
-        device["signing_public_key"] = json!(ramflux_protocol::encode_base64url(
-            branch.signing_key.verifying_key().to_bytes()
-        ));
+        device["signing_public_key"] = json!(branch.public_key_base64url());
     }
     if let Some(native) = &account.client.born_v3_account
         && let Some(certificate) = native

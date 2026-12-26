@@ -67,12 +67,24 @@ pub(crate) fn verify_native_card_head(
         {
             return Err(ContactReason::ManifestInvalid.into());
         }
+        let expected_kind =
+            crate::contact_card_native::principal_kind_str(record.body.principal_kind);
+        if record.body.principal_kind != record.body.master_certificate.body.principal_kind
+            || card.kind_asserted.as_deref() != Some(expected_kind)
+        {
+            return Err(ContactReason::ManifestInvalid.into());
+        }
         let epoch = record.body.device_set_epoch;
         if epoch < chain.epoch
             || (epoch == chain.epoch
                 && ramflux_protocol::custody::object_hash(record)? != chain.head_hash)
         {
             return Err(ContactReason::AuthorityStale.into());
+        }
+        if epoch == chain.epoch
+            && card.display_name.as_deref() != Some(record.body.profile.display_name.as_str())
+        {
+            return Err(ContactReason::ManifestInvalid.into());
         }
     }
     Ok(())
@@ -116,7 +128,8 @@ impl RamfluxClient {
         }
         if let Some(card) = card
             && (card.root_commitment != root
-                || crate::identity_root_public_key_commitment(&card.root_public_key)? != root)
+                || (!(card.version == 3 && card.root_public_key.is_empty())
+                    && crate::identity_root_public_key_commitment(&card.root_public_key)? != root))
         {
             return Err(ContactReason::RootConflict.into());
         }
@@ -252,7 +265,7 @@ impl RamfluxClient {
             )?;
 
             db.persist_client_record("identity", principal, &identity)?;
-            self.stage_own_contact(&manifest, &link_id)?;
+            self.stage_own_contact_or_defer(&manifest, &link_id)?;
             self.ensure_direct_conversation(&manifest.principal_commitment, principal)?;
             if send_request {
                 self.resolve_contact_consent(&manifest, &link_id, request_note)?;
@@ -346,11 +359,77 @@ impl RamfluxClient {
             |kind| json!(kind),
         );
         let warnings = self.identity_name_warnings(principal, display_name.as_str())?;
-        let mut entry = json!({"principal_id":principal,"kind_verified":profile.is_some(),"display_name_confusable_with":warnings["display_name_confusable_with"],"mixed_script":warnings["mixed_script"],"display_name":display_name,"reachable":reachable,"verified":verified,"kind_asserted":asserted,"root_commitment":commitment,"root_source":self.contact_root_source(&identity)?,"node":identity["node"],"request_state":request_state,"request_id":request_id});
+        let voice_call_capable = self.principal_voice_call_capable(principal, commitment);
+        let mut entry = json!({"principal_id":principal,"kind_verified":profile.is_some(),"display_name_confusable_with":warnings["display_name_confusable_with"],"mixed_script":warnings["mixed_script"],"display_name":display_name,"reachable":reachable,"verified":verified,"kind_asserted":asserted,"root_commitment":commitment,"root_source":self.contact_root_source(&identity)?,"node":identity["node"],"request_state":request_state,"request_id":request_id,"voice_call_capable":voice_call_capable});
         entry[crate::VerifiedClassification::FIELD] =
             json!(self.verified_classification(principal)?);
         super::trust_pins::apply_identity(&mut entry, self, commitment, verified)?;
         Ok(entry)
+    }
+
+    /// True when `principal` / `commitment` resolves to an active voice-capable agent in the
+    /// owner's local `AgentRecordStore` or a verified `AgentProfileEnvelope` projection in
+    /// `AccountDb`.
+    #[must_use]
+    pub(crate) fn principal_voice_call_capable(
+        &self,
+        principal: &str,
+        commitment: Option<&str>,
+    ) -> bool {
+        if let Ok(store) = self.agent_record_store() {
+            for candidate in [commitment, Some(principal)].into_iter().flatten() {
+                if crate::custody::valid_id(candidate).is_ok()
+                    && let Ok(Some(record)) = store.load(candidate)
+                {
+                    return record.voice_call_capable();
+                }
+            }
+        }
+        let Ok(db) = self.account_db() else {
+            return false;
+        };
+        for candidate in [commitment, Some(principal)].into_iter().flatten() {
+            if let Ok(Some(bytes)) =
+                db.load_actor_state::<Vec<u8>>(&format!("identity/agent-profile/{candidate}"))
+                && let Ok(envelope) = ramflux_protocol::agent_profile::decode_agent_profile(&bytes)
+            {
+                return envelope.body.is_voice_call_capable();
+            }
+        }
+        false
+    }
+
+    /// Verifies `profile_bytes` against `agent` and `human` and persists the authenticated
+    /// `AgentProfileEnvelope` bytes under `identity/agent-profile/<agent_anchor>` so contact
+    /// and identity directory projections surface `voice_call_capable`.
+    ///
+    /// # Errors
+    /// Returns [`SdkError::CustodySetupInvalid`] if cryptographic signature verification or
+    /// canonical `AgentProfileEnvelope` decoding fails, or storage errors if `AccountDb` is locked.
+    pub fn observe_verified_agent_profile(
+        &self,
+        profile_bytes: &[u8],
+        agent: &ramflux_crypto::custody::VerifiedRecord,
+        human: &ramflux_crypto::custody::VerifiedRecord,
+        now: u64,
+    ) -> Result<bool, SdkError> {
+        ramflux_crypto::agent_profile::verify_agent_profile(profile_bytes, agent, human, now)
+            .map_err(|_| SdkError::CustodySetupInvalid)?;
+        let envelope = ramflux_protocol::agent_profile::decode_agent_profile(profile_bytes)
+            .map_err(|_| SdkError::CustodySetupInvalid)?;
+        let anchor = &envelope.body.agent_anchor;
+        let key = format!("identity/agent-profile/{anchor}");
+        let db = self.account_db()?;
+        if let Some(existing_bytes) = db.load_actor_state::<Vec<u8>>(&key)?
+            && let Ok(existing) =
+                ramflux_protocol::agent_profile::decode_agent_profile(&existing_bytes)
+            && existing.body.agent_custody_hash == envelope.body.agent_custody_hash
+            && envelope.body.profile_epoch < existing.body.profile_epoch
+        {
+            return Err(SdkError::CustodySetupInvalid);
+        }
+        db.persist_actor_state(&key, &profile_bytes.to_vec())?;
+        Ok(envelope.body.is_voice_call_capable())
     }
 }
 
@@ -369,16 +448,13 @@ pub(crate) struct ContactResolution<'a> {
     pub directory_base: Option<&'a str>,
 }
 
-async fn resolve_directory_manifest(
+pub(crate) async fn fetch_directory_manifest_by_root(
     gateway: &GatewaySessionConfig,
-    engine: &mut impl GatewaySessionAccess,
-    root_hint: Option<&str>,
-    selector: &str,
+    root: &str,
     directory_base: Option<&str>,
 ) -> Result<SdkDeviceManifestResponse, SdkError> {
     let started = std::time::Instant::now();
     let manifest = if let Some(base) = directory_base {
-        let root = root_hint.ok_or(ContactReason::UnknownPrincipal)?;
         crate::prekey::http_async::get::<Option<SdkDeviceManifestResponse>>(
             base,
             &format!("/mvp1/device-manifest/{root}"),
@@ -386,13 +462,27 @@ async fn resolve_directory_manifest(
         )
         .await
         .map_err(lookup_failure)?
-    } else if let Some(root) = root_hint {
+    } else {
         sdk_gateway_get_json(gateway, &format!("/mvp1/device-manifest/{root}"))
             .await
             .map_err(lookup_failure)?
-    } else {
-        engine.fetch_principal_manifest(selector).await.map_err(lookup_failure)?
     };
+    Ok(manifest.ok_or(ContactReason::UnknownPrincipal)?.fetched_from(started))
+}
+
+async fn resolve_directory_manifest(
+    gateway: &GatewaySessionConfig,
+    engine: &mut impl GatewaySessionAccess,
+    root_hint: Option<&str>,
+    selector: &str,
+    directory_base: Option<&str>,
+) -> Result<SdkDeviceManifestResponse, SdkError> {
+    if directory_base.is_some() || root_hint.is_some() {
+        let root = root_hint.ok_or(ContactReason::UnknownPrincipal)?;
+        return fetch_directory_manifest_by_root(gateway, root, directory_base).await;
+    }
+    let started = std::time::Instant::now();
+    let manifest = engine.fetch_principal_manifest(selector).await.map_err(lookup_failure)?;
     Ok(manifest.ok_or(ContactReason::UnknownPrincipal)?.fetched_from(started))
 }
 

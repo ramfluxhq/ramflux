@@ -56,11 +56,12 @@ pub enum GatewaySessionTransportKind {
 /// How [`GatewaySessionTransportKind::Auto`] orders its carriers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ConnectionRace {
-    /// QUIC for `quic_fallback_timeout`, then TCP + TLS. The desktop default.
-    #[default]
+    /// QUIC for `quic_fallback_timeout`, then TCP + TLS. Available via
+    /// `with_connection_race(ConnectionRace::Serial)`.
     Serial,
     /// QUIC first, TCP + TLS 300 ms later, the first completed TLS handshake wins, and the
-    /// winner is remembered per network for ten minutes. Required on phones.
+    /// winner is remembered per network for ten minutes. Default across platforms.
+    #[default]
     Raced,
 }
 

@@ -95,7 +95,10 @@ pub use replay::{
     MAX_CLOCK_SKEW_SECONDS, MAX_ENVELOPE_TTL_SECONDS, MAX_ENVELOPE_TTL_SECONDS_U32,
     REPLAY_WINDOW_SECONDS, ReplayGuard,
 };
-pub use signature::{verify_canonical_signature, verify_json_signature, verify_signed_fields};
+pub use signature::{
+    verify_canonical_signature, verify_hybrid_signature, verify_json_signature,
+    verify_signed_fields,
+};
 pub use state::{CursorState, EventOrderingState, EventSortKey, event_sort_key};
 pub use surfaces::{
     A2iControlEvent, ActorType, BotEventBody, BotInstallGrant, BotManifest, ControlDomain,

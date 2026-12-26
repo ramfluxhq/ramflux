@@ -273,10 +273,14 @@ async fn dispatch_local_bus_remainder(
         method if method.starts_with("bot.") => dispatch_bot_bus_request(request, state),
         method if method.starts_with("a2i.") => dispatch_a2i_bus_request(request, state).await,
         method if method.starts_with("mcp.") => {
-            dispatch_mcp_bus_request(request, state, connection)
+            let out = dispatch_mcp_bus_request(request, state, connection)?;
+            super::dispatch::task_approval::settle_inline_task_resolve(request, state).await?;
+            Ok(out)
         }
         method if method.starts_with("grant.") => {
-            dispatch_grant_bus_request(request, state, connection)
+            let out = dispatch_grant_bus_request(request, state, connection)?;
+            super::dispatch::task_approval::settle_inline_task_resolve(request, state).await?;
+            Ok(out)
         }
         method if method.starts_with("daemon.") => dispatch_daemon_bus_request(request, state),
         method if method.starts_with("diag.") => {
@@ -699,6 +703,12 @@ mod production_migration_approval_tests {
             .err()
             .ok_or("production build exposed migration approval")?;
         assert!(error.to_string().contains("unsupported local bus method"));
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            assert!(!crate::custody::mobile_gate::MOBILE_PRIMARY_BUILD);
+            assert!(!crate::custody::mobile_primary_build_allowed());
+            assert!(!crate::custody::mobile_primary_allowed(&state.config));
+        }
         Ok(())
     }
 }

@@ -5,8 +5,13 @@
 mod bus;
 mod ceremony;
 mod commit_gate;
+pub(crate) mod mobile_gate;
 pub use bus::{ConfirmedAccount, CustodyBusClient};
 pub(crate) use commit_gate::CommitGate;
+pub(crate) use mobile_gate::{
+    AccountDeleteCapabilities, is_local_human_primary, mobile_client_required,
+    mobile_primary_allowed, mobile_primary_build_allowed, primary_lacks_mobile_delete_capability,
+};
 pub mod agent_creation;
 pub mod pairing;
 mod primary_signing;
@@ -16,26 +21,27 @@ pub(crate) use secret_buffer::serialize_secret;
 pub(crate) mod home_authorization;
 mod store;
 pub(crate) use store::record_trace;
-mod vault;
+pub(crate) mod vault;
 pub use ceremony::{CreateInput, CreationCeremony};
 pub use home_authorization::HomeAuthorizationRequest;
 pub use store::RecoveryCeremony;
 pub(crate) use store::load_account_after_install;
 pub(crate) use store::pairing::{
-    matches_generation_install, matches_install, matches_local_install_owners,
-    verify_generation_keys, verify_local as verify_pairing_local,
+    discard_unpublished_pairing_account, matches_generation_install, matches_install,
+    matches_local_install_owners, verify_generation_keys, verify_local as verify_pairing_local,
     write_authority as write_pairing_authority, write_generation_authority,
 };
 #[cfg(test)]
 pub(crate) use store::sibling_fixture::{SiblingSetup, install_sibling_fixture};
 pub use store::{AgentProvisioningBundle, BornAccount, CreationState, load_account};
 pub(crate) use store::{
-    PublicAuthorityCache, accept_publication, account_exists, custody_vault_reference,
-    export_agent_credentials, failed_setup, failed_setup_error, list_accounts,
-    load_account_with_cache, load_data_account, pending_head_fence_blocks,
-    reconcile_incomplete_markers, remember_issued_layers, remember_pending_conflict,
-    remember_refresh_conflict, remember_refresh_observation, remove_custody_tree,
-    reserve_pairing_account, retarget_agent_custodian, stored_custodian_id, with_anchor_ceremony,
+    PublicAuthorityCache, accept_publication, account_exists, authority_exists,
+    custody_vault_reference, export_agent_credentials, failed_setup, failed_setup_error,
+    list_accounts, load_account_with_cache_and_hash, load_data_account, pairing_setup_in_progress,
+    pending_head_fence_blocks, reconcile_incomplete_markers, remember_issued_layers,
+    remember_pending_conflict, remember_refresh_conflict, remember_refresh_observation,
+    remove_custody_tree, reserve_pairing_account, retarget_agent_custodian, stored_custodian_id,
+    with_anchor_ceremony,
 };
 pub(crate) use store::{finish_recovery, pending_restore, previous_vault_refs};
 #[cfg(feature = "c-abi")]
@@ -59,7 +65,7 @@ use crate::SdkError;
 fn invalid() -> SdkError {
     SdkError::CustodySetupInvalid
 }
-fn random() -> Result<zeroize::Zeroizing<[u8; 32]>, SdkError> {
+pub(crate) fn random() -> Result<zeroize::Zeroizing<[u8; 32]>, SdkError> {
     let mut seed = zeroize::Zeroizing::new([0; 32]);
     getrandom::fill(&mut *seed).map_err(|_| SdkError::CustodyRandomUnavailable)?;
     Ok(seed)

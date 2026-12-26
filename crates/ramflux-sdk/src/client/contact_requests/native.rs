@@ -43,7 +43,7 @@ impl Carrier<'_> {
                 .device_epoch,
         };
         let certificate = current.authorize(&source, "message", now)?;
-        crate::client::routed::verify_sender_record(
+        self.client.verify_sender_record_cached(
             self.entry,
             &serde_json::json!({
                 "principal_id":current.envelope().body.principal_id,
@@ -117,7 +117,7 @@ fn authenticate(
     {
         return Err(invalid("native consent transport root mismatch"));
     }
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::custody::verify_hybrid_signature(
         &ramflux_protocol::custody::signing_bytes(
             ramflux_protocol::domain::CONTACT_REQUEST_V2,
             &carrier.consent.body,

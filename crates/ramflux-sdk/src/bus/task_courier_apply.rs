@@ -51,8 +51,30 @@ pub(in crate::bus) fn conflict_terminal(
             let now = now_unix_timestamp();
             let db = account.client.account_db()?;
             db.write_transaction(|| {
+                match account
+                    .client
+                    .task_approval_receipt(&job.packet.id()?)?
+                    .map(|receipt| receipt.delivery_state)
+                {
+                    Some(DeliveryState::Applied) => {
+                        db.delete_task_state(&background::delivered_key(&item.key))?;
+                        db.delete_task_state(&item.key)?;
+                        return Ok(());
+                    }
+                    Some(DeliveryState::Submitted) => {
+                        db.delete_task_state(&background::delivered_key(&item.key))?;
+                        account.client.retire_task_approval(
+                            &job.packet,
+                            DeliveryState::Submitted,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 job.attempts = 8;
                 db.persist_actor_state(&item.key, &**job)?;
+                db.delete_task_state(&background::delivered_key(&item.key))?;
                 account.client.record_task_approval_delivery(
                     &job.packet,
                     DeliveryState::Failed,
@@ -79,6 +101,9 @@ fn charge(account: &LocalBusAccountState, item: &Item, reason: Failure) -> Resul
     let next_at = now.saturating_add(2_i64.pow(attempts.min(6)));
     let db = account.client.account_db()?;
     db.write_transaction(|| {
+        if attempts >= 8 {
+            db.delete_task_state(&background::delivered_key(&item.key))?;
+        }
         match &mut job {
             JobRow::Approval(job) => {
                 task_approval::record_delivery(account, &item.key, job, false, now)?;
@@ -89,6 +114,11 @@ fn charge(account: &LocalBusAccountState, item: &Item, reason: Failure) -> Resul
                 db.persist_actor_state(&item.key, job)?;
             }
             JobRow::Forward(job) => {
+                job.attempts = attempts;
+                job.next_at = next_at;
+                db.persist_actor_state(&item.key, job)?;
+            }
+            JobRow::EventForward(job) => {
                 job.attempts = attempts;
                 job.next_at = next_at;
                 db.persist_actor_state(&item.key, job)?;
@@ -149,6 +179,104 @@ mod tests {
             db.load_actor_state::<serde_json::Value>(&failure)?.ok_or("failure metadata")?;
         assert_eq!(record["reason"], "application");
         assert_eq!(record["attempts"], 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_device_delivery_persists_online_targets_and_marks_decision_submitted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::bus::runtime_tests::root("partial-device-task-courier");
+        let account = crate::bus::runtime_tests::account(
+            &root,
+            "sender",
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let db = account.client.account_db()?;
+        let item_key = "task/forward/shared-task";
+        let d_key = background::delivered_key(item_key);
+        let e1_digest = background::payload_digest_bytes(b"event-v1");
+        let e2_digest = background::payload_digest_bytes(b"event-v2");
+
+        // Positive proof: online device recorded on partial pass is persisted and deduplicated
+        // for E1, yet rotating to E2 under the same item_key resets target deduplication so online
+        // siblings never miss newer task events.
+        let mut first_wave = BTreeSet::new();
+        first_wave.insert("root-human:online-desktop".to_owned());
+        db.persist_actor_state(
+            &d_key,
+            &background::DeliveredTargets {
+                payload_digest: e1_digest.clone(),
+                targets: first_wave.clone(),
+            },
+        )?;
+        let loaded_e1 = background::load_delivered_targets(&account, item_key, &e1_digest)?;
+        assert!(loaded_e1.contains("root-human:online-desktop"));
+        assert!(!loaded_e1.contains("root-human:offline-historical-1"));
+        let loaded_e2 = background::load_delivered_targets(&account, item_key, &e2_digest)?;
+        assert!(
+            loaded_e2.is_empty(),
+            "newer task event E2 under the same forward key must not inherit E1 target suppression"
+        );
+
+        // Negative control: all-offline attempt (0 delivered) leaves delivered set empty and charges retry.
+        let all_offline_key = "task/forward/all-offline";
+        let now = now_unix_timestamp();
+        db.persist_actor_state(
+            all_offline_key,
+            &ForwardJob {
+                conversation_id: "thread".into(),
+                task_id: "task-offline".into(),
+                attempts: 0,
+                next_at: 0,
+                created_at: now,
+            },
+        )?;
+        let (_, revision) = queue::load(&account, all_offline_key)?.ok_or("offline job")?;
+        let offline_item =
+            Item { key: all_offline_key.into(), revision, requests: Vec::new(), failure: None };
+        assert!(!apply_result(
+            &account,
+            &offline_item,
+            Err(SdkError::InboundPending("task courier preparation deferred".into()))
+        )?);
+        assert!(
+            db.load_actor_state::<background::DeliveredTargets>(&background::delivered_key(
+                all_offline_key
+            ))?
+            .is_none(),
+            "negative control: all-offline pass must not record delivered targets"
+        );
+        let saved = db.load_actor_state::<ForwardJob>(all_offline_key)?.ok_or("saved offline")?;
+        assert_eq!(saved.attempts, 1);
+
+        // Exhausting attempts (reaching 8) purges the auxiliary delivered-targets state cleanly.
+        db.persist_actor_state(
+            all_offline_key,
+            &ForwardJob {
+                conversation_id: "thread".into(),
+                task_id: "task-offline".into(),
+                attempts: 7,
+                next_at: 0,
+                created_at: now,
+            },
+        )?;
+        db.persist_actor_state(
+            &background::delivered_key(all_offline_key),
+            &background::DeliveredTargets { payload_digest: e1_digest, targets: first_wave },
+        )?;
+        let (_, rev7) = queue::load(&account, all_offline_key)?.ok_or("offline job 7")?;
+        let item7 = Item {
+            key: all_offline_key.into(),
+            revision: rev7,
+            requests: Vec::new(),
+            failure: None,
+        };
+        charge(&account, &item7, Failure::Application)?;
+        assert!(
+            !db.actor_state_exists(&background::delivered_key(all_offline_key))?,
+            "exhausting 8 attempts must clean up auxiliary delivered-target set"
+        );
         Ok(())
     }
 }

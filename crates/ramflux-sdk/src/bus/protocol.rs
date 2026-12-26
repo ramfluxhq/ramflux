@@ -22,6 +22,13 @@ pub struct LocalBusConfig {
     pub pairing: Option<crate::custody::pairing::PairingConfig>,
     #[cfg(any(test, feature = "itest-memory-vault", feature = "c-abi"))]
     pub custody_vault: Option<std::sync::Arc<dyn crate::custody::PrimaryVault + Send + Sync>>,
+    /// Simulate a non-mobile Desktop/Web L1 target in unit and non-production integration tests.
+    #[cfg(all(
+        any(test, debug_assertions),
+        not(ramflux_release_profile),
+        not(ramflux_production)
+    ))]
+    pub simulate_desktop_l1: bool,
     #[cfg(test)]
     pub(crate) custody_confirm_completed: Option<std::sync::Arc<tokio::sync::Notify>>,
     #[cfg(test)]
@@ -958,6 +965,12 @@ impl LocalBusConfig {
             data_root: data_root.into(),
             background: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             credential_callback: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(all(
+                any(test, debug_assertions),
+                not(ramflux_release_profile),
+                not(ramflux_production),
+            ))]
+            simulate_desktop_l1: false,
             #[cfg(test)]
             test_retry_budget: None,
             #[cfg(test)]
@@ -993,6 +1006,15 @@ impl LocalBusConfig {
     #[must_use]
     pub(crate) fn media_ownership(&self) -> MediaOwnership {
         self.media_ownership
+    }
+
+    #[must_use]
+    pub(crate) fn pcm_carrier(&self) -> crate::client::call::media_owner::PcmCarrier {
+        self.media_control
+            .as_ref()
+            .map_or(crate::client::call::media_owner::PcmCarrier::Bridge, |control| {
+                control.carrier()
+            })
     }
 
     /// Attach a loopback PRX client and its explicitly selected workspace.

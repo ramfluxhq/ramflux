@@ -13,7 +13,7 @@ use ramflux_crypto::custody::pairing::{
     verify_full_tail_authority,
 };
 use ramflux_crypto::custody::{VerifiedNodeRecord, VerifiedRecord};
-use ramflux_crypto::{CryptoError, random_32, verify_canonical_signature};
+use ramflux_crypto::{CryptoError, random_32};
 use ramflux_protocol::custody::Envelope;
 use ramflux_protocol::custody::pairing::{
     PairingWire,
@@ -307,7 +307,7 @@ impl FullResumeServer {
             .map_err(|error| crypto(&error))?;
         admission.verify(&offer.lease.body.grant, now)?;
         b32(&offer.epoch)?;
-        offer.hpke_keys.validate().map_err(|error| wire(&error))
+        offer.hpke_keys.validate_hpke().map_err(|error| wire(&error))
     }
     pub(super) fn stats(&self) -> Result<FullResumeStats, PairingRelayError> {
         Ok(FullResumeStats {
@@ -466,7 +466,7 @@ impl FullResumeServer {
         let mono = self.clock.monotonic_ms();
         let signer = role(&proof.body.role)?;
         proof.body.validate().map_err(|error| wire(&error))?;
-        if proof.signature.len() != 86 {
+        if proof.signature.len() != ramflux_protocol::custody::HYBRID_SIGNATURE_BASE64URL_LEN {
             return Err(PairingRelayError::WrongContext);
         }
         let hash = proof_hash(proof)?;
@@ -520,7 +520,7 @@ impl FullResumeServer {
         } else {
             &pending.lease.body.grant.branch_keys.destination
         };
-        verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &proof.body.signing_bytes().map_err(|error| wire(&error))?,
             &proof.signature,
             key,
@@ -635,7 +635,7 @@ impl FullResumeServer {
         };
         let key =
             if signer == 0 { &grant.branch_keys.source } else { &grant.branch_keys.destination };
-        verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &proof.body.signing_bytes().map_err(|error| wire(&error))?,
             &proof.signature,
             key,

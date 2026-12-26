@@ -17,7 +17,8 @@ pub(super) fn native(principal: &str, seed: u8) -> TestResult<crate::CustodyPubl
 fn native_at(principal: &str, seed: u8, now: u64) -> TestResult<crate::CustodyPublication> {
     let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[seed; 32])?)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
-    let branch = ramflux_crypto::create_device_branch(principal, "primary", 1, [seed + 2; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
     let agreement = ramflux_crypto::X25519KeyPair::from_seed([seed + 3; 32]);
     let record = create_genesis(
         &master,
@@ -41,7 +42,8 @@ fn native_with_message_layer(
     now: u64,
 ) -> TestResult<(crate::CustodyPublication, ramflux_protocol::custody::SignedLayerDeclaration)> {
     let mut publication = native_at(principal, seed, now)?;
-    let branch = ramflux_crypto::create_device_branch(principal, "primary", 1, [seed + 2; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
     let declaration = ramflux_protocol::custody::LayerDeclaration {
         device: ramflux_protocol::custody::DeviceRef {
             account_anchor: publication.record.body.account_anchor.clone(),
@@ -59,10 +61,7 @@ fn native_with_message_layer(
     )?;
     let signed = ramflux_protocol::custody::SignedLayerDeclaration {
         declaration,
-        branch_signature: ramflux_crypto::sign_canonical_bytes_with_device_branch(
-            &declaration_bytes,
-            &branch,
-        ),
+        branch_signature: branch.sign_hybrid(&declaration_bytes)?,
     };
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
     let mut body = publication.record.body.clone();
@@ -153,7 +152,8 @@ fn custody_publication_prefix_budget_and_incremental_head_survive_restart() -> T
     let source = "192.0.2.1".parse()?;
     let first = native("budget-0", 10)?;
     {
-        let store = RouterRedbStore::open_without_wal(&path)?;
+        let mut store = RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(Some(8), None);
         let router = RouterCore::new();
         store.bootstrap_router(&router)?;
         router.publish_custody_record_from(&first, now, &store, source)?;
@@ -190,7 +190,8 @@ fn custody_publication_prefix_budget_and_incremental_head_survive_restart() -> T
         )?;
     }
     {
-        let store = RouterRedbStore::open_without_wal(&path)?;
+        let mut store = RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(Some(8), None);
         let router = store.load_router()?.ok_or("missing router")?;
         assert_eq!(
             router.custody_record(&first.record.body.account_anchor, now)?,
@@ -217,7 +218,8 @@ fn custody_global_principal_rate_is_shared_across_prefixes_and_durable() -> Test
     let path = temp_store_path("custody-global-principal-rate")?;
     let now = 1_760_000_000;
     {
-        let store = RouterRedbStore::open_without_wal(&path)?;
+        let mut store = RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(None, Some(16));
         let router = RouterCore::new();
         store.bootstrap_router(&router)?;
         for n in 0_u8..8 {
@@ -240,7 +242,8 @@ fn custody_global_principal_rate_is_shared_across_prefixes_and_durable() -> Test
         }
     }
     {
-        let store = RouterRedbStore::open_without_wal(&path)?;
+        let mut store = RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(None, Some(16));
         let router = store.load_router()?.ok_or("router")?;
         let honest = native("global-honest", 130)?;
         router.publish_custody_record_from(&honest, now, &store, "203.0.113.1".parse()?)?;
@@ -348,11 +351,13 @@ fn custody_ordinary_directory_uses_native_authority_and_current_signed_prekeys()
     let path = temp_store_path("custody-ordinary-directory")?;
     let now = crate::now_unix_seconds();
     let (publication, signed_declaration) = native_with_message_layer("ordinary-alice", 10, now)?;
-    let branch = ramflux_crypto::create_device_branch("ordinary-alice", "primary", 1, [12; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("ordinary-alice", "primary", 1, [12; 32]);
     let agreement = ramflux_crypto::X25519KeyPair::from_seed([13; 32]);
     let signed = ramflux_crypto::X25519KeyPair::from_seed([99; 32]);
-    let bundle =
-        ramflux_crypto::create_prekey_bundle(&branch, &agreement, "signed-1", &signed, None, None)?;
+    let bundle = ramflux_crypto::create_custody_prekey_bundle(
+        &branch, &agreement, "signed-1", &signed, None, None,
+    )?;
     let address =
         ramflux_protocol::qualified_device_id(&publication.record.body.account_anchor, "primary")?;
     {
@@ -364,16 +369,16 @@ fn custody_ordinary_directory_uses_native_authority_and_current_signed_prekeys()
             .message_layer
             .as_mut()
             .ok_or("layer declaration")?
-            .branch_signature = ramflux_protocol::encode_base64url([0; 64]);
+            .branch_signature = ramflux_protocol::encode_base64url(
+            [0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES],
+        );
         invalid.record.body.section_hashes =
             ramflux_protocol::custody::section_hashes(&invalid.record.body)?;
-        invalid.record.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-            &ramflux_protocol::custody::signing_bytes(
+        invalid.record.signature = ramflux_crypto::custody::HybridSigningKey::from_seed(&[11; 32])?
+            .try_sign_base64url(&ramflux_protocol::custody::signing_bytes(
                 ramflux_protocol::domain::SIGNED_DEVICE_SET_V3,
                 &invalid.record.body,
-            )?,
-            [11; 32],
-        );
+            )?)?;
         assert!(matches!(
             router.publish_custody_record(&invalid, now, &store),
             Err(NodeCoreError::ItestHttp(reason))
@@ -451,8 +456,12 @@ fn native_registered_envelope_uses_current_custody_without_a_legacy_device_set()
     let router = RouterCore::new();
     store.bootstrap_router(&router)?;
     router.publish_custody_record(&publication, now, &store)?;
-    let branch =
-        ramflux_crypto::create_device_branch("native-envelope-alice", "primary", 1, [seed + 2; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(
+        "native-envelope-alice",
+        "primary",
+        1,
+        [seed + 2; 32],
+    );
     let mut envelope =
         envelope("native-envelope", "recipient", ramflux_protocol::DeliveryClass::Message);
     envelope.source_principal_id = branch.principal_id.clone();
@@ -510,8 +519,12 @@ fn forwarded_unregistered_at_b_v3_sender_is_admitted_via_native_foreign_authorit
     let b = RouterCore::new();
     b_store.bootstrap_router(&b)?;
     a.publish_custody_record(&publication, now, &a_store)?;
-    let branch =
-        ramflux_crypto::create_device_branch("foreign-native-sender", "primary", 1, [seed + 2; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(
+        "foreign-native-sender",
+        "primary",
+        1,
+        [seed + 2; 32],
+    );
     let mut message =
         envelope("native-forward", "recipient", ramflux_protocol::DeliveryClass::Message);
     message.source_principal_id = branch.principal_id.clone();
@@ -575,8 +588,12 @@ fn forwarded_evidence_with_newer_revocation_or_fork_floor_persists_floor_and_ref
     let b = RouterCore::new();
     b_store.bootstrap_router(&b)?;
     a.publish_custody_record(&publication, now, &a_store)?;
-    let branch =
-        ramflux_crypto::create_device_branch("forwarded-floors", "primary", 1, [seed + 2; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(
+        "forwarded-floors",
+        "primary",
+        1,
+        [seed + 2; 32],
+    );
     let mut message =
         envelope("native-floors", "recipient", ramflux_protocol::DeliveryClass::Message);
     message.source_principal_id = branch.principal_id.clone();
@@ -641,5 +658,134 @@ fn forwarded_evidence_with_newer_revocation_or_fork_floor_persists_floor_and_ref
     drop((a, b, reopened, a_store, b_store));
     std::fs::remove_file(a_path)?;
     std::fs::remove_file(b_path)?;
+    Ok(())
+}
+
+fn eight_device_born_pq_publication(
+    principal: &str,
+    seed: u8,
+    now: u64,
+) -> TestResult<(crate::CustodyPublication, ramflux_crypto::DeviceBranch)> {
+    let (mut publication, _) = native_with_message_layer(principal, seed, now)?;
+    let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
+    let primary_branch =
+        ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
+    let template = publication
+        .record
+        .body
+        .devices
+        .first()
+        .and_then(|d| d.branch_certificate.as_ref())
+        .ok_or("primary branch cert")?
+        .body
+        .clone();
+    for idx in 1..ramflux_protocol::custody::MAX_ACTIVE_DEVICES {
+        let dev_seed = seed.wrapping_add(10).wrapping_add(u8::try_from(idx)?);
+        let device_id = format!("sibling-{idx}");
+        let branch =
+            ramflux_crypto::create_custody_device_branch(principal, &device_id, 1, [dev_seed; 32]);
+        let agreement = ramflux_crypto::X25519KeyPair::from_seed([dev_seed.wrapping_add(40); 32]);
+        let mut cert_body = template.clone();
+        cert_body.device_id = device_id;
+        cert_body.device_epoch = 1;
+        cert_body.branch_signing_public_key = branch.public_key_base64url();
+        cert_body.agreement_identity_public_key =
+            ramflux_protocol::encode_base64url(agreement.public);
+        cert_body.capabilities =
+            vec!["group".into(), "message".into(), "register".into(), "sync".into()];
+        cert_body.cert_id = ramflux_protocol::encode_base64url([dev_seed.wrapping_add(80); 32]);
+        let certified = primary.certify_branch(cert_body)?;
+        let layer = ramflux_crypto::custody::sign_enrollment_layer(&branch, &certified.body)?;
+        let verified =
+            ramflux_crypto::custody::verify_record(&publication.record, now, None, None)?;
+        publication.record = primary.enroll_device(&verified, certified, layer, now)?;
+    }
+    Ok((publication, primary_branch))
+}
+
+#[test]
+fn eight_device_born_pq_registered_envelope_passes_entry_bound_and_resume_page() -> TestResult {
+    let now = crate::now_unix_seconds();
+    let (publication, branch) = eight_device_born_pq_publication("eight-dev-alice", 70, now)?;
+    assert_eq!(publication.record.body.devices.len(), 8);
+    let path = temp_store_path("eight-device-born-pq-entry-bound")?;
+    let store = RouterRedbStore::open_without_wal(&path)?;
+    let router = RouterCore::new();
+    store.bootstrap_router(&router)?;
+    router.publish_custody_record(&publication, now, &store)?;
+
+    let anchor = publication.record.body.account_anchor.clone();
+    let target = ramflux_protocol::qualified_device_id(&anchor, "sibling-7")?;
+    let sidecar = serde_json::to_vec(&serde_json::json!({
+        "schema": "ramflux.sdk.dm_x3dh_envelope.v2",
+        "version": 2,
+        "x3dh": null,
+        "ciphertext": { "ciphertext": [], "canonical_header_bytes": [] }
+    }))?;
+    // 192 KiB compact payload matches a 7/8-device Born-PQ SelfGroup MLS Welcome frame.
+    let compact = ramflux_protocol::message::outer::encode_compact_cryptobox(
+        &vec![0x5a_u8; 192 * 1024],
+        &sidecar,
+    )?;
+    let encrypted_payload = ramflux_protocol::encode_base64url(&compact);
+    let payload_hash = ramflux_crypto::blake3_256_base64url(
+        ramflux_protocol::domain::ENVELOPE,
+        encrypted_payload.as_bytes(),
+    );
+    let mut welcome_env =
+        envelope("eight-dev-welcome", &target, ramflux_protocol::DeliveryClass::Message);
+    welcome_env.schema = ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.to_owned();
+    welcome_env.version = 2;
+    welcome_env.domain = ramflux_protocol::message::outer::CANDIDATE_ENVELOPE_SCHEMA.to_owned();
+    welcome_env.source_principal_id = branch.principal_id.clone();
+    welcome_env.source_device_id = branch.device_id.clone();
+    welcome_env.created_at = i64::try_from(now)?;
+    welcome_env.encrypted_payload = encrypted_payload;
+    welcome_env.payload_hash = payload_hash;
+    welcome_env.delivery_mode = Some("durable".into());
+    welcome_env.collapse_tag = Some(ramflux_protocol::encode_base64url([0x11_u8; 32]));
+    welcome_env.report_commitment = Some(ramflux_protocol::encode_base64url([0x22_u8; 32]));
+    welcome_env.ext.ext.insert("source_root_commitment".into(), serde_json::json!(anchor));
+    welcome_env.signed.signature =
+        ramflux_crypto::sign_protocol_object_with_device_branch(&branch, &welcome_env)?;
+
+    let source = router.authenticated_envelope_source_durable(&welcome_env, &store)?;
+    router.refresh_registered_envelope_authority(&mut welcome_env)?;
+    let sizes =
+        ramflux_protocol::message::outer::IngressSizes::measure_wire(&welcome_env, 0, &[], &[])?;
+    assert!(
+        sizes.outer_metadata_bytes > 64 * 1024,
+        "8-device Born-PQ source_device_authority must exceed the retired 64 KiB cap: {}",
+        sizes.outer_metadata_bytes
+    );
+    assert!(
+        sizes.outer_metadata_bytes <= ramflux_protocol::message::outer::MAX_OUTER_METADATA_BYTES
+    );
+    crate::check_entry_bound(&welcome_env)?;
+
+    let outcome = router.submit_envelope_at(&source, welcome_env.clone(), i64::try_from(now)?);
+    assert!(
+        matches!(outcome, crate::RouterSubmitOutcome::OfflineQueued(_)),
+        "8-device Born-PQ Welcome envelope must be admitted, got {outcome:?}"
+    );
+    let page = router.resume_page(&target, 0, 16, i64::try_from(now)?)?;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.oversize_next, None);
+
+    // Negative control: exceeding MAX_OUTER_METADATA_BYTES by 1+ bytes must still fail closed.
+    let mut over = welcome_env;
+    let pad_len = ramflux_protocol::message::outer::MAX_OUTER_METADATA_BYTES
+        .saturating_sub(sizes.outer_metadata_bytes)
+        .saturating_add(16);
+    over.ext.ext.insert("pad".into(), serde_json::Value::String("p".repeat(pad_len)));
+    assert!(matches!(crate::check_entry_bound(&over), Err(NodeCoreError::PayloadTooLarge)));
+    assert!(matches!(
+        router.submit_envelope_at(&source, over, i64::try_from(now)?),
+        crate::RouterSubmitOutcome::RejectedSecurity { ref reason, .. }
+            if reason == "payload_too_large"
+    ));
+
+    drop((router, store));
+    std::fs::remove_file(path)?;
     Ok(())
 }
