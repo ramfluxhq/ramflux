@@ -593,6 +593,9 @@ async fn local_method(
             super::host_manage::respond(incoming, Arc::clone(channel), supervisor).await?,
         ));
     }
+    if method == "aura.host.manage" {
+        return Ok(Some(super::aura_manage::respond(incoming).await?));
+    }
     if super::custody_setup::handles(&method) {
         return Ok(Some(
             custody_response(incoming, supervisor, ceremony, recovery, disconnected).await?,

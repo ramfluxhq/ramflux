@@ -171,6 +171,7 @@ pub struct RamfluxClient {
     /// [`Self::fix_in_process_media_ownership`] binds it. Never serialized.
     pub(crate) media_ownership: crate::bus::protocol::MediaOwnership,
     pub(crate) media_ownership_bound: bool,
+    pub(crate) pcm_carrier: call::media_owner::PcmCarrier,
     /// The one in-process media session for this account writer. Boxed so an empty
     /// account does not carry the session in every moved client future.
     pub(crate) in_process_media: Option<Box<call::media_owner::OwnedMedia>>,
@@ -237,6 +238,7 @@ impl Default for RamfluxClient {
             voice_calls: BTreeMap::new(),
             media_ownership: crate::bus::protocol::MediaOwnership::External,
             media_ownership_bound: false,
+            pcm_carrier: call::media_owner::PcmCarrier::Bridge,
             in_process_media: None,
             voice: call::voice_link::VoiceHub::new(),
             media_reservation: std::cell::RefCell::default(),

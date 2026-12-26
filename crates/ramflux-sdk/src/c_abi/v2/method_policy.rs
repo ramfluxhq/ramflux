@@ -93,6 +93,7 @@ policies! {
     "agent.group.leave" => ("agent", true, true, false, false),
     "agent.get" => ("agent", false, false, false, false),
     "agent.host.manage" => ("agent", false, false, false, false),
+    "aura.host.manage" => ("aura", false, false, false, false),
     "agent.list" => ("agent", false, false, false, false),
     "agent.operation.get" => ("agent", false, false, false, false),
     "agent.pause" => ("agent", false, false, false, false),
@@ -134,6 +135,7 @@ policies! {
     "call.media.close" => ("call", true, true, false, false),
     "call.media.open" => ("call", true, true, false, false),
     "call.media.set_muted" => ("call", true, true, false, false),
+    "call.media.set_translation" => ("call", true, true, false, false),
     "call.media.set_video" => ("call", true, true, false, false),
     "call.media.status" => ("call", true, true, false, false),
 
@@ -393,7 +395,7 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "64477ea209817c6fc4bc2c48a94fa24ef82a8dc5d3acbe51e021cd3cee8ef39e";
+    "259d7ae9b7a927f3d4ca1c200a23b275cdc8eb913ba7f17e5fff6bf3cfefe622";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
 pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "a5547b0fa3b249604513a82f8a2254df0d86ce41";
 

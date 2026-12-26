@@ -412,6 +412,9 @@ impl EngineProvider for BridgeEngine {
     fn take_stop_notices(&mut self) -> Result<Vec<serde_json::Value>> {
         self.journal()?.take_stop_notices()
     }
+    fn take_speech_deltas(&mut self) -> Result<Vec<crate::SpeechDelta>> {
+        self.journal()?.take_speech_deltas()
+    }
     fn forward_surface_action(
         &mut self,
         action: &SurfaceAction,

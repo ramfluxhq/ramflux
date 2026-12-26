@@ -304,6 +304,7 @@ fn admit_native_account(
         id,
     )?;
     account.client.bind_process_media_ownership(state.config.media_ownership())?;
+    account.client.bind_process_pcm_carrier(state.config.pcm_carrier());
     state.accounts.insert(id.into(), account);
     state.active_account_id = Some(id.into());
     Ok(result)

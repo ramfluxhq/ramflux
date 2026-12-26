@@ -403,6 +403,7 @@ impl RamfluxClient {
                     metadata: &MessageMetadata::default(),
                     created_at: packet.authored_at.unwrap_or(at),
                 })?;
+                self.mark_projection_owned_by_own_author(&id, source)?;
             }
         }
         if history.as_ref().is_some_and(|row| row.deleted) || alias_deleted {

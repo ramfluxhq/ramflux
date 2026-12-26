@@ -49,7 +49,12 @@ fn refuse_bad_config(config: &g::AgentConfigData) -> Result<(), SdkError> {
         autonomy,
         config.prompt.as_deref(),
         Some(config.tools.as_slice()),
-    ) && fields::limits_ok(turns, cost);
+    ) && fields::limits_ok(turns, cost)
+        && config
+            .voice_preset
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .is_none_or(fields::voice_preset_ok);
     if ok { Ok(()) } else { Err(refuse("field_invalid")) }
 }
 
@@ -68,6 +73,8 @@ fn copy_config(intent: &mut crate::agent_record::AgentIntent, config: &g::AgentC
         intent.max_concurrent_turns = limits.max_concurrent_turns;
         intent.max_cost_per_day_cents = limits.max_cost_per_day_cents;
     }
+    intent.voice_enabled = config.voice_enabled;
+    intent.voice_preset = config.voice_preset.clone().filter(|text| !text.is_empty());
 }
 
 /// The human authority read at one instant, with this device named in it.

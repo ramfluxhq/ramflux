@@ -34,6 +34,7 @@ mod runner_retry;
 mod runner_run_approval;
 mod runner_surface;
 mod surface_plan;
+mod voice_call;
 pub use bridge::BridgeEngine;
 pub use bus::{AgentBus, RfdBus};
 pub use checkpoint::{Checkpoint, CheckpointStore, OutputRefusal};
@@ -44,7 +45,7 @@ pub use config::{
 pub use engine::{
     ActionInput, ConversationInput, CustodianApprovalScope, EngineApproval, EngineApprovalDecider,
     EngineApprovalOutcome, EngineEvent, EngineFailure, EngineInput, EngineProvider,
-    InboundDisposition, Intent, RuleEngine,
+    InboundDisposition, Intent, RuleEngine, SpeechDelta,
 };
 pub use owner_stream::OwnerStream;
 pub use provisioning::{CredentialVault, import_provisioning_bundle, unlock_provisioned_account};

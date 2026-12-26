@@ -272,9 +272,11 @@ impl AccountDb {
     }
 
     /// Reconciles historical own-account sibling message projections whose authenticated
-    /// `routed/generated-identity/<message_id>` (`$.author.accountAnchor`) or identity-less
-    /// `raw_inner_owner` (`source_anchor`) belongs to this account (`runtime_account_identity`),
-    /// healing stale `is_own = 0` rows on warm databases without touching peer projections.
+    /// `routed/generated-identity/<message_id>` (`$.author.accountAnchor` / `$.author.account_anchor`),
+    /// `raw_inner_owner` (`source_anchor`), or `routed/own-sent-attestation/<message_id>/...`
+    /// belongs to this account (`runtime_account_identity`), healing stale `is_own = 0` rows
+    /// (including `OwnSentAttestation` unsupported projections) on warm databases without
+    /// touching peer projections.
     fn reconcile_own_sibling_message_projections(&self) -> Result<(), StorageError> {
         if self.principal_commitment.is_empty() {
             return Ok(());
@@ -297,20 +299,23 @@ impl AccountDb {
                           FROM runtime_actor_state a
                          WHERE a.state_kind = 'routed/generated-identity/' || direct_message_projection.message_id
                            AND json_valid(CAST(a.state_json AS TEXT))
-                           AND json_extract(CAST(a.state_json AS TEXT), '$.author.accountAnchor') = ?1
+                           AND COALESCE(
+                                   json_extract(CAST(a.state_json AS TEXT), '$.author.accountAnchor'),
+                                   json_extract(CAST(a.state_json AS TEXT), '$.author.account_anchor')
+                               ) = ?1
                     )
-                    OR (
-                        NOT EXISTS (
-                            SELECT 1
-                              FROM runtime_actor_state a
-                             WHERE a.state_kind = 'routed/generated-identity/' || direct_message_projection.message_id
-                        )
-                        AND EXISTS (
-                            SELECT 1
-                              FROM raw_inner_owner o
-                             WHERE o.owner_id = direct_message_projection.message_id
-                               AND o.source_anchor = ?1
-                        )
+                    OR EXISTS (
+                        SELECT 1
+                          FROM raw_inner_owner o
+                         WHERE o.owner_id = direct_message_projection.message_id
+                           AND o.source_anchor = ?1
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                          FROM raw_inner_copy c
+                         WHERE c.owner_id = direct_message_projection.message_id
+                           AND c.copy_id >= 'routed/own-sent-attestation/' || direct_message_projection.message_id || '/'
+                           AND c.copy_id <  'routed/own-sent-attestation/' || direct_message_projection.message_id || '0'
                     )
                 )",
             params![self.principal_commitment],

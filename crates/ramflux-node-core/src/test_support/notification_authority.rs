@@ -313,6 +313,7 @@ fn agent_profile(
         model: "model".into(),
         persona_version: 1,
         persona_hash: ramflux_protocol::encode_base64url([7; 32]),
+        voice_call_capable: None,
     };
     Ok(agent.primary.sign_agent_profile(body, agent_verified, human_verified, now)?)
 }

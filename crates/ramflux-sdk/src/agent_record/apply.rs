@@ -23,6 +23,8 @@ pub(crate) fn metadata_of(record: &StoredAgentRecord) -> g::AgentMetadata {
         access: Some(record.access.clone()),
         role: record.role.clone(),
         parent: record.parent.clone(),
+        voice_enabled: record.voice_enabled,
+        voice_preset: record.voice_preset.clone(),
     }
 }
 
@@ -68,6 +70,8 @@ pub(crate) fn apply_metadata(
         revision: None,
         max_concurrent_turns: None,
         max_cost_per_day_cents: None,
+        voice_enabled: metadata.voice_enabled,
+        voice_preset: metadata.voice_preset.clone().filter(|preset| !preset.is_empty()),
     };
     check_record(&candidate).map_err(|_| refused())?;
     let Some(current) = store.load(&metadata.agent_anchor)? else {

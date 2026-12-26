@@ -359,11 +359,77 @@ impl RamfluxClient {
             |kind| json!(kind),
         );
         let warnings = self.identity_name_warnings(principal, display_name.as_str())?;
-        let mut entry = json!({"principal_id":principal,"kind_verified":profile.is_some(),"display_name_confusable_with":warnings["display_name_confusable_with"],"mixed_script":warnings["mixed_script"],"display_name":display_name,"reachable":reachable,"verified":verified,"kind_asserted":asserted,"root_commitment":commitment,"root_source":self.contact_root_source(&identity)?,"node":identity["node"],"request_state":request_state,"request_id":request_id});
+        let voice_call_capable = self.principal_voice_call_capable(principal, commitment);
+        let mut entry = json!({"principal_id":principal,"kind_verified":profile.is_some(),"display_name_confusable_with":warnings["display_name_confusable_with"],"mixed_script":warnings["mixed_script"],"display_name":display_name,"reachable":reachable,"verified":verified,"kind_asserted":asserted,"root_commitment":commitment,"root_source":self.contact_root_source(&identity)?,"node":identity["node"],"request_state":request_state,"request_id":request_id,"voice_call_capable":voice_call_capable});
         entry[crate::VerifiedClassification::FIELD] =
             json!(self.verified_classification(principal)?);
         super::trust_pins::apply_identity(&mut entry, self, commitment, verified)?;
         Ok(entry)
+    }
+
+    /// True when `principal` / `commitment` resolves to an active voice-capable agent in the
+    /// owner's local `AgentRecordStore` or a verified `AgentProfileEnvelope` projection in
+    /// `AccountDb`.
+    #[must_use]
+    pub(crate) fn principal_voice_call_capable(
+        &self,
+        principal: &str,
+        commitment: Option<&str>,
+    ) -> bool {
+        if let Ok(store) = self.agent_record_store() {
+            for candidate in [commitment, Some(principal)].into_iter().flatten() {
+                if crate::custody::valid_id(candidate).is_ok()
+                    && let Ok(Some(record)) = store.load(candidate)
+                {
+                    return record.voice_call_capable();
+                }
+            }
+        }
+        let Ok(db) = self.account_db() else {
+            return false;
+        };
+        for candidate in [commitment, Some(principal)].into_iter().flatten() {
+            if let Ok(Some(bytes)) =
+                db.load_actor_state::<Vec<u8>>(&format!("identity/agent-profile/{candidate}"))
+                && let Ok(envelope) = ramflux_protocol::agent_profile::decode_agent_profile(&bytes)
+            {
+                return envelope.body.is_voice_call_capable();
+            }
+        }
+        false
+    }
+
+    /// Verifies `profile_bytes` against `agent` and `human` and persists the authenticated
+    /// `AgentProfileEnvelope` bytes under `identity/agent-profile/<agent_anchor>` so contact
+    /// and identity directory projections surface `voice_call_capable`.
+    ///
+    /// # Errors
+    /// Returns [`SdkError::CustodySetupInvalid`] if cryptographic signature verification or
+    /// canonical `AgentProfileEnvelope` decoding fails, or storage errors if `AccountDb` is locked.
+    pub fn observe_verified_agent_profile(
+        &self,
+        profile_bytes: &[u8],
+        agent: &ramflux_crypto::custody::VerifiedRecord,
+        human: &ramflux_crypto::custody::VerifiedRecord,
+        now: u64,
+    ) -> Result<bool, SdkError> {
+        ramflux_crypto::agent_profile::verify_agent_profile(profile_bytes, agent, human, now)
+            .map_err(|_| SdkError::CustodySetupInvalid)?;
+        let envelope = ramflux_protocol::agent_profile::decode_agent_profile(profile_bytes)
+            .map_err(|_| SdkError::CustodySetupInvalid)?;
+        let anchor = &envelope.body.agent_anchor;
+        let key = format!("identity/agent-profile/{anchor}");
+        let db = self.account_db()?;
+        if let Some(existing_bytes) = db.load_actor_state::<Vec<u8>>(&key)?
+            && let Ok(existing) =
+                ramflux_protocol::agent_profile::decode_agent_profile(&existing_bytes)
+            && existing.body.agent_custody_hash == envelope.body.agent_custody_hash
+            && envelope.body.profile_epoch < existing.body.profile_epoch
+        {
+            return Err(SdkError::CustodySetupInvalid);
+        }
+        db.persist_actor_state(&key, &profile_bytes.to_vec())?;
+        Ok(envelope.body.is_voice_call_capable())
     }
 }
 

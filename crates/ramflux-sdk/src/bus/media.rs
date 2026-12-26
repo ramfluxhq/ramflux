@@ -41,6 +41,10 @@ impl InProcessMediaControl {
         self.carrier = PcmCarrier::Bus;
     }
 
+    pub(crate) const fn carrier(&self) -> PcmCarrier {
+        self.carrier
+    }
+
     pub(super) fn register(&self, account: &str, actor: AccountActor) {
         self.actors
             .lock()
@@ -178,16 +182,16 @@ pub(super) fn apply(
     let client = &mut account.client;
     match command {
         MediaCommand::Open { call_id, expected_seq } => {
-            let id = session_account(client);
+            let carrier = account_carrier(account);
             let control = account
                 .native_setup
                 .as_ref()
                 .and_then(super::protocol::LocalBusConfig::media_control);
-            let carrier = control.as_ref().map_or(PcmCarrier::Bridge, |control| control.carrier);
-            let status = client.start_owned_media(&call_id, expected_seq, carrier)?;
+            let id = session_account(&account.client);
+            let status = account.client.start_owned_media(&call_id, expected_seq, carrier)?;
             if let Some(control) = control
                 && let Some(id) = id
-                && let Some(owned) = client.in_process_media.as_ref()
+                && let Some(owned) = account.client.in_process_media.as_ref()
             {
                 control.publish_video(&id, &call_id, owned.video_handle());
             }
@@ -260,6 +264,14 @@ fn open_on_bus(
         control.publish_video(&id, call_id, owned.video_handle());
     }
     Ok(())
+}
+
+pub(crate) fn account_carrier(account: &super::state::LocalBusAccountState) -> PcmCarrier {
+    account
+        .native_setup
+        .as_ref()
+        .and_then(super::protocol::LocalBusConfig::media_control)
+        .map_or(account.client.pcm_carrier, |control| control.carrier)
 }
 
 /// The account that owns this client's media session. One daemon serves several accounts and

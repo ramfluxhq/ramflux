@@ -288,6 +288,16 @@ pub struct RunApprovalPost {
     pub cause: Option<String>,
 }
 
+/// Real-time text delta emitted by a streaming provider (`reply.text`) for live TTS playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechDelta {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub message_id: String,
+    pub text_delta: String,
+    pub is_final: bool,
+}
+
 pub trait EngineProvider {
     /// Whether this output belongs to a peer-initiated turn rather than an RF input.
     /// # Errors
@@ -542,6 +552,13 @@ pub trait EngineProvider {
     /// # Errors
     /// Rejects corrupt provider state.
     fn take_stop_notices(&mut self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    /// Real-time streaming speech deltas emitted by the provider since the last drain.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state.
+    fn take_speech_deltas(&mut self) -> Result<Vec<SpeechDelta>> {
         Ok(Vec::new())
     }
     /// Forward one accepted surface action to the bridge. The default provider keeps it local.

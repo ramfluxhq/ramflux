@@ -25,12 +25,12 @@ fn parse<T: DeserializeOwned>(body: &Value) -> Result<T, SdkError> {
 }
 
 /// Entry for every `call.media.*` method. Refuses unless this process owns in-process media,
-/// except `call.media.set_video`, which updates call signaling state for external media too.
-pub(super) fn dispatch(
+/// except `call.media.set_video` and `call.media.set_translation`, which operate for external media too.
+pub(super) async fn dispatch(
     account: &mut LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    if request.method != "call.media.set_video"
+    if !matches!(request.method.as_str(), "call.media.set_video" | "call.media.set_translation")
         && account.client.media_ownership != MediaOwnership::InProcess
     {
         return Err(SdkError::LocalBusPermissionDenied);
@@ -44,6 +44,7 @@ pub(super) fn dispatch(
         "call.media.status" => status(account, parse::<TokenBody>(&request.body)?.media_token)?,
         "call.media.set_muted" => set_muted(account, &parse(&request.body)?)?,
         "call.media.set_video" => set_video(account, &parse(&request.body)?)?,
+        "call.media.set_translation" => set_translation(account, &parse(&request.body)?).await?,
         "call.media.audio_active" => audio_active(account, &parse(&request.body)?)?,
         "call.media.audio_route" => audio_route(account, &parse(&request.body)?)?,
         "call.media.close" => close(account, parse::<TokenBody>(&request.body)?.media_token)?,
@@ -57,6 +58,77 @@ pub(super) fn dispatch(
 struct VideoBody {
     call_id: String,
     enabled: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TranslationBody {
+    call_id: String,
+    enabled: bool,
+    #[serde(default)]
+    near_lang: Option<String>,
+    #[serde(default)]
+    far_lang: Option<String>,
+    #[serde(default)]
+    near_mix_policy: Option<String>,
+    #[serde(default)]
+    far_mix_policy: Option<String>,
+    #[serde(default)]
+    voice_id: Option<String>,
+    #[serde(default)]
+    peer_voice_cloning: bool,
+}
+
+async fn set_translation(
+    account: &mut LocalBusAccountState,
+    body: &TranslationBody,
+) -> Result<Value, SdkError> {
+    let call =
+        account.client.voice_calls.get(&body.call_id).ok_or_else(|| invalid("call not live"))?;
+    if call.row.state != "active" || (body.enabled && call.media_held) {
+        return Err(invalid("translation requires an answered call"));
+    }
+    if !body.enabled {
+        let detached = account.client.voice.translations.detach(&body.call_id);
+        let _ = account.client.reconcile_in_process_media();
+        return Ok(json!({
+            "call_id": body.call_id,
+            "enabled": false,
+            "detached": detached,
+        }));
+    }
+    account.client.current_call_media_authority(call)?;
+    let transport = account.client.voice.transport(&body.call_id)?;
+    let near_mix_policy = match body.near_mix_policy.as_deref() {
+        None => crate::aura_host::LocalMixPolicy::TranslationOnly,
+        Some(raw) => crate::aura_host::LocalMixPolicy::parse(raw)
+            .ok_or_else(|| crate::aura_host::refused("field_invalid", "near_mix_policy"))?,
+    };
+    let far_mix_policy = match body.far_mix_policy.as_deref() {
+        None => crate::aura_host::LocalMixPolicy::TranslationOnly,
+        Some(raw) => crate::aura_host::LocalMixPolicy::parse(raw)
+            .ok_or_else(|| crate::aura_host::refused("field_invalid", "far_mix_policy"))?,
+    };
+    let attached = account
+        .client
+        .voice
+        .translations
+        .attach(
+            crate::aura_host::TranslationAttachSpec {
+                call_id: body.call_id.clone(),
+                near_lang: body.near_lang.clone().unwrap_or_else(|| "zh".to_owned()),
+                far_lang: body.far_lang.clone().unwrap_or_else(|| "en".to_owned()),
+                near_mix_policy,
+                far_mix_policy,
+                voice_id: body.voice_id.clone().filter(|text| !text.is_empty()),
+                peer_voice_cloning: body.peer_voice_cloning,
+                socket_path: None,
+            },
+            transport,
+        )
+        .await?;
+    let _ = account.client.reconcile_in_process_media();
+    Ok(attached)
 }
 
 fn set_video(account: &mut LocalBusAccountState, body: &VideoBody) -> Result<Value, SdkError> {
@@ -187,7 +259,8 @@ fn audio_active(account: &mut LocalBusAccountState, body: &ActiveBody) -> Result
         // Host readiness is required to activate, never to grant: the SDK gate decides.
         let owned = owned_by_token(account, body.media_token)?;
         if !owned.host_state().ready_for_audio()
-            || !pcm_bridge::fenced(body.media_token, body.io_generation)
+            || (owned.uses_pcm_bridge()
+                && !pcm_bridge::fenced(body.media_token, body.io_generation))
         {
             return Err(invalid("audio route or permission not ready"));
         }
@@ -245,7 +318,7 @@ mod tests {
             "call.media.set_video",
             json!({"call_id": id, "enabled": false}),
         );
-        let result = dispatch(account, &set_video_req)?;
+        let result = dispatch(account, &set_video_req).await?;
         assert_eq!(result.response_body["call_id"], id);
         assert_eq!(result.response_body["video"]["local_revision"], 1);
 
@@ -256,10 +329,20 @@ mod tests {
             "call.media.set_muted",
             json!({"media_token": 1, "io_generation": 1, "muted": true}),
         );
-        let muted = dispatch(account, &set_muted_req);
+        let muted = dispatch(account, &set_muted_req).await;
         assert!(
             matches!(muted, Err(SdkError::LocalBusPermissionDenied)),
             "audio media methods must still require InProcess ownership"
+        );
+
+        let override_sock = parse::<TranslationBody>(&json!({
+            "call_id": id,
+            "enabled": true,
+            "socket_path": "/tmp/untrusted.sock"
+        }));
+        assert!(
+            override_sock.is_err(),
+            "wire call.media.set_translation must reject arbitrary socket_path overrides"
         );
 
         drop(state);

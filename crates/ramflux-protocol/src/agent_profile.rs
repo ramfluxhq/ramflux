@@ -25,6 +25,8 @@ pub struct AgentProfileV1 {
     pub model: String,
     pub persona_version: u64,
     pub persona_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_call_capable: Option<bool>,
 }
 
 pub type AgentProfileEnvelope = custody::Envelope<AgentProfileV1>;
@@ -71,6 +73,12 @@ fn binary(value: &str, count: usize, field: &'static str) -> Result<(), E> {
 }
 
 impl AgentProfileV1 {
+    /// Whether this public agent profile advertises live voice-call capability.
+    #[must_use]
+    pub fn is_voice_call_capable(&self) -> bool {
+        self.voice_call_capable.unwrap_or(false)
+    }
+
     /// Normalize permitted local Unicode text before validating or signing.
     /// # Errors
     /// Rejects invalid schema, binary fields, bounds, text or custodian relationships.
@@ -201,6 +209,7 @@ mod tests {
                 model: "model".into(),
                 persona_version: 1,
                 persona_hash: anchor,
+                voice_call_capable: None,
             },
             signature: crate::encode_base64url([0; custody::HYBRID_SIGNATURE_BYTES]),
         };

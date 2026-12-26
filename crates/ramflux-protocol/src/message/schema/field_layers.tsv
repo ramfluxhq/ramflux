@@ -888,3 +888,8 @@ OwnVoiceNotePlayed	message_id	2	7
 OwnVoiceNotePlayed	group_id	3	7
 OwnVoiceNotePlayed	post_id	4	7
 OwnVoiceNotePlayed	played_at	5	7
+AgentConfigData	voice_enabled	9	7
+AgentConfigData	voice_preset	10	7
+AgentMetadata	voice_enabled	10	7
+AgentMetadata	voice_preset	11	7
+AgentRecord	voice_call_capable	15	7

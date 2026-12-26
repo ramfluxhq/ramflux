@@ -51,6 +51,8 @@ pub(crate) fn create_from_plan(
         revision: intent.revision.clone(),
         max_concurrent_turns: intent.max_concurrent_turns,
         max_cost_per_day_cents: intent.max_cost_per_day_cents,
+        voice_enabled: intent.voice_enabled,
+        voice_preset: intent.voice_preset.clone(),
     };
     store.save(&mut record)?;
     Ok(record)
@@ -92,6 +94,8 @@ pub(crate) fn seed_for_test(
         revision: None,
         max_concurrent_turns: None,
         max_cost_per_day_cents: None,
+        voice_enabled: None,
+        voice_preset: None,
     };
     store.save(&mut record)?;
     Ok(record)

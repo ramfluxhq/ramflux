@@ -1008,6 +1008,15 @@ impl LocalBusConfig {
         self.media_ownership
     }
 
+    #[must_use]
+    pub(crate) fn pcm_carrier(&self) -> crate::client::call::media_owner::PcmCarrier {
+        self.media_control
+            .as_ref()
+            .map_or(crate::client::call::media_owner::PcmCarrier::Bridge, |control| {
+                control.carrier()
+            })
+    }
+
     /// Attach a loopback PRX client and its explicitly selected workspace.
     /// The URL must be `http://127.0.0.1` or `http://[::1]`, and the token file mode must be `0600`.
     /// The desktop bridge workspace must exist; its location is independent of the token file.

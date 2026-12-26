@@ -220,6 +220,9 @@ pub(super) struct State {
     // Accepted turns inherited from before the current `bridge.hello` handshake.
     #[serde(skip)]
     pub(super) pre_recovery_turns: BTreeSet<String>,
+    // In-memory streaming text deltas for active Aura voice call TTS playback.
+    #[serde(skip)]
+    pub(super) speech_deltas: VecDeque<crate::SpeechDelta>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -255,6 +258,7 @@ impl State {
             retired: BTreeMap::new(),
             recovery_armed: false,
             pre_recovery_turns: BTreeSet::new(),
+            speech_deltas: VecDeque::new(),
         }
     }
     pub(super) fn restore(value: &Value, account: &str) -> Result<Self> {
@@ -540,6 +544,7 @@ impl State {
         turn.text.push_str(&text);
         turn.mentions = mentions;
         turn.phase = TurnPhase::Running;
+        let turn_message = turn.message.clone();
         if reply.final_ {
             turn.saw_final = true;
             let text = std::mem::take(&mut turn.text);
@@ -547,6 +552,18 @@ impl State {
             if !text.is_empty() {
                 turn.output_reply(text, mentions)?;
             }
+        }
+        if !text.is_empty() || reply.final_ {
+            if self.speech_deltas.len() >= 1024 {
+                self.speech_deltas.pop_front();
+            }
+            self.speech_deltas.push_back(crate::SpeechDelta {
+                conversation_id: reply.conversation_id.clone(),
+                turn_id: reply.turn_id.clone(),
+                message_id: turn_message,
+                text_delta: text,
+                is_final: reply.final_,
+            });
         }
         self.remember(params)
     }
@@ -1159,5 +1176,9 @@ impl Journal {
     }
     pub(super) fn take_stop_notices(&self) -> Result<Vec<Value>> {
         self.update(|state| Ok(state.stop_notices.drain(..).collect()))
+    }
+    pub(super) fn take_speech_deltas(&self) -> Result<Vec<crate::SpeechDelta>> {
+        let mut guard = self.state.lock().map_err(|_| Error::Storage)?;
+        Ok(guard.speech_deltas.drain(..).collect())
     }
 }

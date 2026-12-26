@@ -29,6 +29,8 @@ const UPDATE_FIELDS: &[&str] = &[
     "confirm_high_risk",
     "parent",
     "confirmed",
+    "voice_enabled",
+    "voice_preset",
 ];
 const SWITCH_FIELDS: &[&str] = &["agent_anchor", "revision"];
 
@@ -96,6 +98,10 @@ struct Change {
     #[allow(clippy::option_option)]
     parent: Option<Option<String>>,
     confirmed: bool,
+    voice_enabled: Option<bool>,
+    /// `Some(None)` clears the voice preset. Absent leaves the voice preset as it is.
+    #[allow(clippy::option_option)]
+    voice_preset: Option<Option<String>>,
 }
 
 struct Parsed {
@@ -163,7 +169,18 @@ async fn change(
         let now = super::super::custody_setup::now()?;
         account(request, state)?.agent_set_parent(&parsed.anchor, parent, now)?;
     }
-    Ok(local_bus_ok(answer(&parsed.anchor, &readback, applied)))
+    let stored = if parsed.change.voice_enabled.is_some() || parsed.change.voice_preset.is_some() {
+        let now = super::super::custody_setup::now()?;
+        Some(account(request, state)?.agent_set_voice(
+            &parsed.anchor,
+            parsed.change.voice_enabled,
+            parsed.change.voice_preset.clone(),
+            now,
+        )?)
+    } else {
+        account(request, state)?.agent_record_store()?.load(&parsed.anchor)?
+    };
+    Ok(local_bus_ok(answer(&parsed.anchor, &readback, applied, stored.as_ref())))
 }
 
 async fn read(
@@ -329,18 +346,35 @@ fn overlay(mut config: AgentConfig, change: &Change) -> Result<AgentConfig, SdkE
     if ok { Ok(config) } else { Err(field_invalid("config")) }
 }
 
-fn answer(anchor: &str, readback: &AgentReadback, applied: &str) -> Value {
+fn answer(
+    anchor: &str,
+    readback: &AgentReadback,
+    applied: &str,
+    stored: Option<&crate::agent_record::StoredAgentRecord>,
+) -> Value {
     let status = match readback.status {
         AgentStatus::Active => "active",
         AgentStatus::Disabled => "disabled",
         AgentStatus::Retired => "retired",
     };
+    let voice_call_capable =
+        stored.is_some_and(crate::agent_record::StoredAgentRecord::voice_call_capable);
+    let mut config = config_json(&readback.config);
+    if let (Some(record), Some(object)) = (stored, config.as_object_mut()) {
+        if let Some(voice_enabled) = record.voice_enabled {
+            object.insert("voice_enabled".into(), json!(voice_enabled));
+        }
+        if let Some(voice_preset) = &record.voice_preset {
+            object.insert("voice_preset".into(), json!(voice_preset));
+        }
+    }
     json!({
         "agent_anchor": anchor,
         "revision": fields::agent_revision(&readback.config),
         "status": status,
         "applied": applied,
-        "config": config_json(&readback.config),
+        "voice_call_capable": voice_call_capable,
+        "config": config,
     })
 }
 
@@ -388,6 +422,8 @@ fn parse(body: &Value, switch: Option<bool>) -> Result<Parsed, SdkError> {
         confirm_high_risk: flag_of(body, "confirm_high_risk")?.unwrap_or(false),
         parent: parent_of(body)?,
         confirmed: flag_of(body, "confirmed")?.unwrap_or(false),
+        voice_enabled: flag_of(body, "voice_enabled")?,
+        voice_preset: voice_preset_of(body)?,
     };
     Ok(Parsed { anchor, revision, change })
 }
@@ -428,6 +464,16 @@ fn parent_of(body: &Value) -> Result<Option<Option<String>>, SdkError> {
         Some(Value::Null) => Ok(Some(None)),
         Some(Value::String(text)) => Ok(Some(Some(text.clone()))),
         Some(_) => Err(field_invalid("parent")),
+    }
+}
+
+#[allow(clippy::option_option)]
+fn voice_preset_of(body: &Value) -> Result<Option<Option<String>>, SdkError> {
+    match body.get("voice_preset") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) if fields::voice_preset_ok(text) => Ok(Some(Some(text.clone()))),
+        Some(_) => Err(field_invalid("voice_preset")),
     }
 }
 

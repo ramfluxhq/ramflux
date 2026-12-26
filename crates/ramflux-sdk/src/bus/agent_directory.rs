@@ -169,6 +169,7 @@ fn wire_hosted(custodian: &str, row: &HostedAgent) -> g::AgentRecord {
         base: None,
         parent: None,
         children: Vec::new(),
+        voice_call_capable: Some(false),
     }
 }
 

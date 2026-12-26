@@ -83,6 +83,13 @@ pub(crate) fn fields_ok(
         && text <= CONFIG_TEXT_MAX_BYTES
 }
 
+/// A bounded ASCII voice preset identifier (`[A-Za-z0-9_.-]{1,128}`).
+pub(crate) fn voice_preset_ok(preset: &str) -> bool {
+    !preset.is_empty()
+        && preset.len() <= TEXT_MAX_BYTES
+        && preset.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// The config fields of a stored record are inside the closed shapes.
 pub(crate) fn record_config_ok(record: &StoredAgentRecord) -> bool {
     fields_ok(
@@ -93,6 +100,7 @@ pub(crate) fn record_config_ok(record: &StoredAgentRecord) -> bool {
         record.tools.as_deref(),
     ) && limits_ok(record.max_concurrent_turns, record.max_cost_per_day_cents)
         && record.revision.as_deref().is_none_or(revision_ok)
+        && record.voice_preset.as_deref().is_none_or(voice_preset_ok)
 }
 
 fn revision_ok(text: &str) -> bool {

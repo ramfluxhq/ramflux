@@ -401,6 +401,7 @@ fn device_level_open(method: &str) -> bool {
             "diag.export"
                 | "diag.snapshot"
                 | "agent.host.manage"
+                | "aura.host.manage"
                 | "account.restore.verify"
                 | "account.restore.install"
                 | "account.delete_with_recovery"

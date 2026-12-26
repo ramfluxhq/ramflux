@@ -48,6 +48,7 @@ pub(crate) mod delivery_receipts;
 pub mod dispatch;
 mod events;
 pub(crate) use events::stamp_group_event;
+pub(crate) mod aura_manage;
 #[expect(dead_code, reason = "resume fence port follows in the next integration round")]
 mod gateway_resume;
 mod generated_typing;

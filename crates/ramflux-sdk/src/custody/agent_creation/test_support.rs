@@ -98,6 +98,8 @@ pub(crate) fn create_body(confirmed: Option<bool>) -> g::AgentCreate {
             tools: vec!["*".into()],
             enabled: Some(true),
             limits: None,
+            voice_enabled: None,
+            voice_preset: None,
         }),
         confirmed,
         access: Some(g::AgentAccessPolicy {

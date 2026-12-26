@@ -205,6 +205,44 @@ impl RamfluxClient {
         Ok(record)
     }
 
+    /// Updates `voice_enabled` / `voice_preset` on `agent` and broadcasts the updated metadata
+    /// across all devices of this owner root.
+    ///
+    /// # Errors
+    /// `agent_not_found`, `agent_retired`, `stale_base`, or closed-shape validation refusals.
+    #[allow(clippy::option_option)]
+    pub(crate) fn agent_set_voice(
+        &self,
+        agent: &str,
+        voice_enabled: Option<bool>,
+        voice_preset: Option<Option<String>>,
+        now: u64,
+    ) -> Result<StoredAgentRecord, SdkError> {
+        let current = self.agent_record_get(agent)?;
+        let next_enabled = voice_enabled.or(current.voice_enabled);
+        let next_preset = match voice_preset {
+            Some(preset) => preset,
+            None => current.voice_preset.clone(),
+        };
+        if next_enabled == current.voice_enabled && next_preset == current.voice_preset {
+            return Ok(current);
+        }
+        let author = self.own_device_ref()?;
+        let record = edit_record(
+            &self.agent_record_store()?,
+            agent,
+            &current.identity,
+            &author,
+            now,
+            |record| {
+                record.voice_enabled = next_enabled;
+                record.voice_preset = next_preset;
+            },
+        )?;
+        self.stage_agent_metadata(&record, now)?;
+        Ok(record)
+    }
+
     fn metadata_packet_bytes(
         &self,
         record: &StoredAgentRecord,

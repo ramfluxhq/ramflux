@@ -624,6 +624,7 @@ pub(super) fn adopt_installed(
     index.set_account_unlocked(account_id, true)?;
     index.set_active_account(account_id)?;
     account.client.bind_process_media_ownership(state.config.media_ownership())?;
+    account.client.bind_process_pcm_carrier(state.config.pcm_carrier());
     state.accounts.insert(account_id.into(), account);
     state.active_account_id = Some(account_id.into());
     let account = state.accounts.get(account_id).ok_or(SdkError::CustodySetupInvalid)?;

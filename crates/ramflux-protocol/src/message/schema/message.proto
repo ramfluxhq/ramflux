@@ -408,6 +408,8 @@ message AgentConfigData {
   reserved "memory";
   optional bool enabled = 7;
   optional AgentLimits limits = 8;
+  optional bool voice_enabled = 9;
+  optional string voice_preset = 10;
 }
 message AgentHostRef {
   QualifiedDevice device = 1;
@@ -482,6 +484,7 @@ message AgentRecord {
   // Rf agent id of the parent. Absent is top-level. `children` is filled on read, never stored.
   optional string parent = 13;
   repeated string children = 14;
+  optional bool voice_call_capable = 15;
 }
 
 // The owner metadata broadcast (contract 4): RF-owned persona, access and identity, ordered by the
@@ -497,6 +500,8 @@ message AgentMetadata {
   string role = 8;
   // Rf agent id of the parent. Absent is top-level. Children are derived on each device.
   optional string parent = 9;
+  optional bool voice_enabled = 10;
+  optional string voice_preset = 11;
 }
 
 // Bus bodies of the remaining agent methods (contract 2; AGENT-IDENTITY-01 E1). ProtoJSON, closed.

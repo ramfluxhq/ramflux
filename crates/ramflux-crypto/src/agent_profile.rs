@@ -170,6 +170,7 @@ mod tests {
             model: "model".into(),
             persona_version: 1,
             persona_hash: encode_base64url([7; 32]),
+            voice_call_capable: None,
         })
     }
 

@@ -186,9 +186,11 @@ pub(crate) fn has_unread_after_read(
     Ok(count > 0)
 }
 
-/// True when a projection row is a non-chat state/control frame (`KIND 6..=10 | 12`, bit-63
-/// own-only control sequence other than `CallSummary` `kind = 2`, or a non-chat / identity-less
-/// `routed/unsupported/<id>` placeholder) that must never inflate user-visible unread badges.
+/// True when a projection row is a non-chat state/control/service frame (`KIND 2..=10 | 12`
+/// per `ramflux_protocol::message::registry`, bit-63 own-only control sequence other than `Call`
+/// `kind = 11`, a non-chat / identity-less `routed/unsupported/<id>` placeholder, or a body-free
+/// generated placeholder without `runtime_message_content`) that must never inflate user-visible
+/// unread badges.
 fn is_non_chat_unread_excluded_frame(
     connection: &Connection,
     message_id: &str,
@@ -204,10 +206,10 @@ fn is_non_chat_unread_excluded_frame(
         .optional()?;
     if let Some(body) = body {
         if let Ok(scanned) = ramflux_protocol::message::validation::scan_inner(&body) {
-            if matches!(scanned.kind, 6..=10 | 12) {
+            if matches!(scanned.kind, 2..=10 | 12) {
                 return Ok(true);
             }
-            if scanned.kind == 2 {
+            if scanned.kind == 11 {
                 return Ok(false);
             }
         }
@@ -235,11 +237,14 @@ fn is_non_chat_unread_excluded_frame(
             return Ok(true);
         }
         return Ok(match kind_opt {
-            Some(kind) => matches!(kind, 6..=10 | 12),
+            Some(kind) => matches!(kind, 2..=10 | 12),
             None => true,
         });
     }
-    Ok(false)
+    // A generated-identity projection row with neither `runtime_message_content` nor
+    // `routed/unsupported/<id>` is a body-free structural placeholder and never a peer chat unread;
+    // legacy storage-only rows (`order.is_none()`) remain countable for raw projection tests.
+    Ok(order.is_some())
 }
 
 fn is_non_preview_state_frame(
@@ -253,17 +258,15 @@ fn is_non_preview_state_frame(
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(body) = body {
-        return Ok(ramflux_protocol::message::validation::scan_inner(&body)
-            .is_ok_and(|scanned| matches!(scanned.kind, 6..=10 | 12)));
-    }
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_actor_state WHERE state_kind = ?1)",
-            params![format!("routed/unsupported/{message_id}")],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(StorageError::from)
+    let Some(body) = body else {
+        // Any row lacking `runtime_message_content` (whether `routed/unsupported/<id>` exists or
+        // not) renders as `PreviewClass::Unsupported` (blank preview) in `list_facts.rs`; skip it
+        // in favor of an earlier real chat/voice/call row (`latest_visible_projection` still falls
+        // back to `ordered.first()` if no content-bearing row exists).
+        return Ok(true);
+    };
+    Ok(ramflux_protocol::message::validation::scan_inner(&body)
+        .is_ok_and(|scanned| matches!(scanned.kind, 2..=10 | 12)))
 }
 
 pub(crate) fn load_visible_rows_descending(
@@ -369,6 +372,35 @@ mod tests {
     fn canonical_task_inner() -> Vec<u8> {
         let layer = u8::try_from(g::registry::COMPILED_LAYER).unwrap_or(7);
         vec![0x08, layer, 0x10, 10, 0x22, 0x03, 0x9a, 0x01, 0x00]
+    }
+
+    fn wrap_inner(content: &g::Content) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let (kind, body) = g::registry::encode_body(content)?;
+        let layer = u8::try_from(g::registry::COMPILED_LAYER)?;
+        let kind_u8 = u8::try_from(kind)?;
+        let len_u8 = u8::try_from(body.len())?;
+        let mut inner = vec![0x08, layer, 0x10, kind_u8, 0x22, len_u8];
+        inner.extend_from_slice(&body);
+        Ok(inner)
+    }
+
+    fn canonical_service_inner() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        wrap_inner(&g::Content {
+            value: Some(g::content::Value::Service(g::Service { action: 1, ..Default::default() })),
+        })
+    }
+
+    fn canonical_call_inner() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        wrap_inner(&g::Content {
+            value: Some(g::content::Value::Call(g::Call {
+                payload: Some(g::call::Payload::Control(g::CallControl {
+                    body: Some(g::CallAction {
+                        value: Some(g::call_action::Value::Ringing(g::CallActionRinging {})),
+                    }),
+                    ..Default::default()
+                })),
+            })),
+        })
     }
 
     fn canonical_text_message_inner(text: &str) -> Vec<u8> {
@@ -713,7 +745,178 @@ mod tests {
         );
         assert_eq!(
             db.latest_visible_message(conversation_id)?,
-            Some((newer_chat_id, same_second + 1))
+            Some((newer_chat_id.clone(), same_second + 1))
+        );
+        db.mark_read(conversation_id, &reader, &newer_chat_id)?;
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+
+        // Round 18C Positive Control C: Trailing KIND_SERVICE=2 frame AND trailing body-free
+        // generated projection row (no `runtime_message_content`, no `routed/unsupported/<id>`)
+        // must BOTH leave unread at 0 and preserve `newer_chat_id` preview!
+        let raw_service = [0x81_u8; 32];
+        let service_id = ramflux_protocol::encode_base64url(raw_service);
+        let service_identity = synthetic_event_identity(
+            raw_service,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            446,
+            1_798_274_770_100,
+        );
+        let service_inner = canonical_service_inner()?;
+        assert_eq!(g::validation::scan_inner(&service_inner)?.kind, 2);
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &service_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &service_inner,
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 2,
+        })?;
+        db.store_message_content(conversation_id, &service_id, &service_inner)?;
+        db.persist_message_actor_state(
+            &service_id,
+            &format!("routed/generated-identity/{service_id}"),
+            &service_identity,
+        )?;
+
+        let raw_bodyless = [0x82_u8; 32];
+        let bodyless_id = ramflux_protocol::encode_base64url(raw_bodyless);
+        let bodyless_identity = synthetic_event_identity(
+            raw_bodyless,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            447,
+            1_798_274_770_200,
+        );
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &bodyless_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: b"wire-placeholder",
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 2,
+        })?;
+        db.persist_message_actor_state(
+            &bodyless_id,
+            &format!("routed/generated-identity/{bodyless_id}"),
+            &bodyless_identity,
+        )?;
+
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+        assert_eq!(
+            db.latest_visible_message(conversation_id)?,
+            Some((newer_chat_id.clone(), same_second + 1)),
+            "trailing KIND_SERVICE=2 and body-free projection rows must not clobber chat preview"
+        );
+
+        // Round 18C Negative Sensitivity Control 3: Genuine KIND_CALL=11 summary frame from peer
+        // MUST increment unread to 1 (proving Call=11 is distinguished from Service=2) and clear
+        // on `mark_read`!
+        let raw_call = [0x83_u8; 32];
+        let call_id = ramflux_protocol::encode_base64url(raw_call);
+        let call_identity = synthetic_event_identity(
+            raw_call,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            448,
+            1_798_274_770_300,
+        );
+        let call_inner = canonical_call_inner()?;
+        assert_eq!(g::validation::scan_inner(&call_inner)?.kind, 11);
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &call_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &call_inner,
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 3,
+        })?;
+        db.store_message_content(conversation_id, &call_id, &call_inner)?;
+        db.persist_message_actor_state(
+            &call_id,
+            &format!("routed/generated-identity/{call_id}"),
+            &call_identity,
+        )?;
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 1);
+        db.mark_read(conversation_id, &reader, &call_id)?;
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+
+        // Round 18C Positive Control D (Warm-DB Self-Healing): Historical sibling OwnSentAttestation
+        // row imported with `is_own = 0` heals to `is_own = 1` (`0` unread) upon reopening `AccountDb`,
+        // while peer rows stay `is_own = 0`.
+        let raw_own_att = [0x84_u8; 32];
+        let own_att_id = ramflux_protocol::encode_base64url(raw_own_att);
+        let own_att_identity = synthetic_event_identity(
+            raw_own_att,
+            conversation_id,
+            &own_anchor,
+            "qa-desktop-5",
+            449,
+            1_798_274_770_400,
+        );
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &own_att_id,
+            sender_id: "qa-desktop-5",
+            encrypted_body: &[],
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 4,
+        })?;
+        db.persist_message_actor_state(
+            &own_att_id,
+            &format!("routed/generated-identity/{own_att_id}"),
+            &own_att_identity,
+        )?;
+        db.write_transaction(|| {
+            db.put_unsupported_raw_copy(crate::RawInnerCopyWrite {
+                owner_id: &own_att_id,
+                verified_source_anchor: &own_anchor,
+                copy_id: &format!("routed/own-sent-attestation/{own_att_id}/{own_att_id}/inner"),
+                kind: crate::RawInnerCopyKind::OuterInner,
+                bytes: &[0x08, 99, 0x10, 99, 0x22, 0x00],
+                bounded_metadata: &[],
+            })
+        })?;
+        db.persist_message_actor_state(
+            &own_att_id,
+            &format!("routed/unsupported/{own_att_id}"),
+            &g::UnsupportedView {
+                layer: 99,
+                kind: 99,
+                raw_digest: vec![0x99; 32],
+                raw_length: 6,
+                raw_handle: Vec::new(),
+                reason: "higher_layer".into(),
+            },
+        )?;
+        // Before reopen, stale `is_own = 0` would count as 1 unread:
+        assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 1);
+        drop(db);
+
+        let reopened = AccountDb::open(&index, "acct", &key)?;
+        assert_eq!(
+            reopened.client_conversation_totals(Some(&reader))?.unread,
+            0,
+            "warm AccountDb::open must heal historical sibling OwnSentAttestation is_own=0 rows to is_own=1"
+        );
+        assert!(
+            reopened
+                .direct_messages(conversation_id)?
+                .iter()
+                .find(|r| r.message_id == own_att_id)
+                .is_some_and(|r| r.is_own),
+            "sibling OwnSentAttestation row must be healed to is_own = true"
+        );
+        assert!(
+            reopened
+                .direct_messages(conversation_id)?
+                .iter()
+                .find(|r| r.message_id == chat_msg_id)
+                .is_some_and(|r| !r.is_own),
+            "peer rows must remain is_own = false after warm-DB self-healing"
         );
         Ok(())
     }

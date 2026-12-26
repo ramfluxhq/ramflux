@@ -165,6 +165,7 @@ fn fixture(name: &str) -> Result<Fixture> {
         model: "model".into(),
         persona_version: 1,
         persona_hash: encode_base64url([7; 32]),
+        voice_call_capable: None,
     };
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([AGENT_SEED + 1; 32]));
     let profile = primary.sign_agent_profile(body, &agent_verified, &human_verified, NOW)?;
@@ -710,6 +711,7 @@ fn enroll_foreign_agent(fx: &Fixture) -> Result<(Driver, Driver)> {
             model: "model".into(),
             persona_version: 1,
             persona_hash: encode_base64url([7; 32]),
+            voice_call_capable: None,
         },
         &v_agent,
         &v_human,

@@ -21,6 +21,10 @@ pub struct AgentConfigData {
     pub enabled: ::core::option::Option<bool>,
     #[prost(message, optional, tag = "8")]
     pub limits: ::core::option::Option<AgentLimits>,
+    #[prost(bool, optional, tag = "9")]
+    pub voice_enabled: ::core::option::Option<bool>,
+    #[prost(string, optional, tag = "10")]
+    pub voice_preset: ::core::option::Option<::prost::alloc::string::String>,
 }
 impl serde::Serialize for AgentConfigData {
     #[allow(deprecated)]
@@ -51,6 +55,12 @@ impl serde::Serialize for AgentConfigData {
         if self.limits.is_some() {
             len += 1;
         }
+        if self.voice_enabled.is_some() {
+            len += 1;
+        }
+        if self.voice_preset.is_some() {
+            len += 1;
+        }
         let mut struct_ser =
             serializer.serialize_struct("ramflux.message.v1.AgentConfigData", len)?;
         if !self.provider.is_empty() {
@@ -74,6 +84,12 @@ impl serde::Serialize for AgentConfigData {
         if let Some(v) = self.limits.as_ref() {
             struct_ser.serialize_field("limits", v)?;
         }
+        if let Some(v) = self.voice_enabled.as_ref() {
+            struct_ser.serialize_field("voiceEnabled", v)?;
+        }
+        if let Some(v) = self.voice_preset.as_ref() {
+            struct_ser.serialize_field("voicePreset", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -83,8 +99,19 @@ impl<'de> serde::Deserialize<'de> for AgentConfigData {
     where
         D: serde::Deserializer<'de>,
     {
-        const FIELDS: &[&str] =
-            &["provider", "model", "prompt", "autonomy", "tools", "enabled", "limits"];
+        const FIELDS: &[&str] = &[
+            "provider",
+            "model",
+            "prompt",
+            "autonomy",
+            "tools",
+            "enabled",
+            "limits",
+            "voice_enabled",
+            "voiceEnabled",
+            "voice_preset",
+            "voicePreset",
+        ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Provider,
@@ -94,6 +121,8 @@ impl<'de> serde::Deserialize<'de> for AgentConfigData {
             Tools,
             Enabled,
             Limits,
+            VoiceEnabled,
+            VoicePreset,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -122,6 +151,8 @@ impl<'de> serde::Deserialize<'de> for AgentConfigData {
                             "tools" => Ok(GeneratedField::Tools),
                             "enabled" => Ok(GeneratedField::Enabled),
                             "limits" => Ok(GeneratedField::Limits),
+                            "voiceEnabled" | "voice_enabled" => Ok(GeneratedField::VoiceEnabled),
+                            "voicePreset" | "voice_preset" => Ok(GeneratedField::VoicePreset),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -146,6 +177,8 @@ impl<'de> serde::Deserialize<'de> for AgentConfigData {
                 let mut tools__ = None;
                 let mut enabled__ = None;
                 let mut limits__ = None;
+                let mut voice_enabled__ = None;
+                let mut voice_preset__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -194,6 +227,18 @@ impl<'de> serde::Deserialize<'de> for AgentConfigData {
                             }
                             limits__ = map_.next_value()?;
                         }
+                        GeneratedField::VoiceEnabled => {
+                            if voice_enabled__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("voiceEnabled"));
+                            }
+                            voice_enabled__ = map_.next_value()?;
+                        }
+                        GeneratedField::VoicePreset => {
+                            if voice_preset__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("voicePreset"));
+                            }
+                            voice_preset__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(AgentConfigData {
@@ -204,6 +249,8 @@ impl<'de> serde::Deserialize<'de> for AgentConfigData {
                     tools: tools__.unwrap_or_default(),
                     enabled: enabled__,
                     limits: limits__,
+                    voice_enabled: voice_enabled__,
+                    voice_preset: voice_preset__,
                 })
             }
         }

@@ -158,6 +158,7 @@ pub(super) fn agent_profile_bytes(
         model: plan.profile.model.clone(),
         persona_version: plan.profile.persona_version,
         persona_hash: plan.profile.persona_hash.clone(),
+        voice_call_capable: None,
     };
     let profile = primary
         .sign_agent_profile(body, &agent, human, now)

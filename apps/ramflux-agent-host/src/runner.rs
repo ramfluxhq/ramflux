@@ -36,6 +36,10 @@ pub struct AgentHost<E> {
     pub(crate) session_started_ms: Option<u64>,
     /// `(decision_id, first_seen_ms)` when a resolved task first awaited an in-flight signed packet.
     pub(crate) resolved_awaiting_signature_ms: std::collections::BTreeMap<String, (String, u64)>,
+    /// Optional override for the local Aura voice-host Unix Domain Socket.
+    pub(crate) aura_socket: Option<std::path::PathBuf>,
+    /// Active real-time full-duplex Aura voice call bridge state.
+    pub(crate) voice: crate::voice_call::VoiceCallManager,
 }
 struct IntentDelivery<'a> {
     conversation_id: &'a str,
@@ -104,6 +108,8 @@ impl<E: EngineProvider> AgentHost<E> {
             catchup_head_seq: None,
             session_started_ms: None,
             resolved_awaiting_signature_ms: std::collections::BTreeMap::new(),
+            aura_socket: None,
+            voice: crate::voice_call::VoiceCallManager::default(),
         })
     }
 
@@ -152,6 +158,11 @@ impl<E: EngineProvider> AgentHost<E> {
         &self.state
     }
 
+    /// Mutable access to the underlying provider engine.
+    pub fn engine_mut(&mut self) -> &mut E {
+        &mut self.engine
+    }
+
     /// The human custodian, when this agent account names one.
     #[must_use]
     pub fn owner_account(&self) -> Option<&str> {
@@ -166,6 +177,7 @@ impl<E: EngineProvider> AgentHost<E> {
     /// # Errors
     /// Returns a provider or checkpoint error. A remote cancel that cannot be confirmed is not an error.
     pub async fn cancel_live_runs(&mut self) -> Result<()> {
+        self.voice.close_active().await;
         let conversations = self.engine.active_conversations();
         for conversation_id in &conversations {
             self.engine.cancel(conversation_id).await?;
@@ -186,6 +198,7 @@ impl<E: EngineProvider> AgentHost<E> {
     /// # Errors
     /// Rejects revoked/human accounts, unavailable snapshots, stream gaps and state I/O failures.
     pub async fn start(&mut self, bus: &mut impl AgentBus) -> Result<()> {
+        self.voice.close_active().await;
         self.owner_account =
             participant::identity(bus, &mut self.state, &self.config.account_id).await?;
         self.initialize_approval_policy(bus).await?;
@@ -201,7 +214,8 @@ impl<E: EngineProvider> AgentHost<E> {
             "task.changed",
             "account.locked",
             "agent.approval",
-            "agent.turn.stop"
+            "agent.turn.stop",
+            "call.changed"
         ]);
         let subscription = bus
             .request("bus.subscribe", json!({"topics":topics,"since_seq":self.state.cursor}), None)
@@ -266,6 +280,7 @@ impl<E: EngineProvider> AgentHost<E> {
             for conversation_id in self.engine.active_conversations() {
                 self.engine.cancel(&conversation_id).await?;
             }
+            self.voice.close_active().await;
             self.state.approvals.clear();
             self.save_state()?;
             return Err(Error::IdentityLost);
@@ -317,6 +332,9 @@ impl<E: EngineProvider> AgentHost<E> {
                     publish_stop_miss(bus, &self.config.account_id, conversation, turn).await?;
                 }
             }
+        }
+        if event.method == "call.changed" {
+            self.handle_call_changed(bus, event).await?;
         }
         if event.method == "conversation.changed" {
             self.cancel_removed_conversations(bus, seq, now_ms).await?;
@@ -606,6 +624,9 @@ impl<E: EngineProvider> AgentHost<E> {
                     decision_id,
                     approval,
                 } => {
+                    let approval_tool = approval.tool.clone();
+                    let approval_conv = conversation_id.clone();
+                    let approval_dec = decision_id.clone();
                     let start = async {
                         if !self.engine.signed_bridge_approvals()
                             || self
@@ -640,6 +661,13 @@ impl<E: EngineProvider> AgentHost<E> {
                             continue;
                         }
                     };
+                    if started {
+                        self.notify_voice_approval_required(
+                            &approval_conv,
+                            &approval_dec,
+                            &approval_tool,
+                        );
+                    }
                     if !started && !self.engine.signed_bridge_approvals() {
                         let EngineEvent::ApprovalRequired { conversation_id, message_id, .. } =
                             &acknowledged
@@ -687,6 +715,18 @@ impl<E: EngineProvider> AgentHost<E> {
                 .await?
         {
             self.complete_resumed_task(bus, delivery.conversation_id, true).await?;
+        }
+        if crate::voice_call::is_voice_turn_message(delivery.message_id) {
+            self.flush_voice_speech_deltas()?;
+            self.handle_voice_turn_intents(
+                delivery.conversation_id,
+                delivery.message_id,
+                &delivery.intents,
+            );
+            if !bridge {
+                self.complete_resumed_task(bus, conversation, true).await?;
+            }
+            return Ok(());
         }
         if !delivery.intents.is_empty() {
             self.emit_intents(bus, delivery).await?;
@@ -752,6 +792,13 @@ impl<E: EngineProvider> AgentHost<E> {
             // Bridge approval closures are delivered by their existing card-update event.
             return Ok(());
         }
+        if crate::voice_call::is_voice_turn_message(message_id) {
+            self.handle_voice_turn_failure(conversation_id, message_id, &reason.reply());
+            if !bridge && *reason != crate::EngineFailure::Busy {
+                self.complete_resumed_task(bus, conversation_id, false).await?;
+            }
+            return Ok(());
+        }
         self.emit_intents(
             bus,
             IntentDelivery {
@@ -774,6 +821,12 @@ impl<E: EngineProvider> AgentHost<E> {
         seq: u64,
         now_ms: u64,
     ) -> Result<()> {
+        if let Some((active_call_id, active_conv_id)) = self.voice.active_call_and_conversation()
+            && participant::conversation(bus, &self.state, &active_conv_id).await?.is_none()
+        {
+            self.voice.close_active().await;
+            let _ = bus.request("call.hangup", json!({"call_id": active_call_id}), None).await;
+        }
         let conversations = self.engine.active_conversations();
         for conversation_id in conversations {
             if participant::conversation(bus, &self.state, &conversation_id).await?.is_none() {
@@ -981,6 +1034,9 @@ impl<E: EngineProvider> AgentHost<E> {
                     tokio::select! {
                         event = bus.next_event() => {
                             self.accept_bus_event(bus, event?).await?;
+                        }
+                        Some(signal) = self.voice.next_signal() => {
+                            self.process_voice_signal(bus, signal, crate::bus::now_ms()).await?;
                         }
                         event = &mut event => break event,
                         _ = tick.tick() => {
