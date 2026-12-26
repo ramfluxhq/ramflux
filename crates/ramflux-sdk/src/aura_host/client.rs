@@ -26,6 +26,11 @@ use super::protocol::{
 /// Bounded connect and synchronous control-RPC timeout for fail-closed probing (`< 1s` for fast probe).
 pub const FAST_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 
+/// Bounded deadline for `SessionOpen` after socket connection succeeds, accommodating cold/warm
+/// native Metal/GGUF model loading (`qwen3-tts-1.7b` + `qwen3-asr-0.6b` + `silero-vad-6.2`) while
+/// keeping offline socket connection probes strictly at [`FAST_PROBE_TIMEOUT`] (`< 1s`).
+pub const VOICE_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// Errors produced by [`VoiceHostClient`] and framed Unix socket I/O.
 #[derive(Debug, thiserror::Error)]
 pub enum VoiceClientError {

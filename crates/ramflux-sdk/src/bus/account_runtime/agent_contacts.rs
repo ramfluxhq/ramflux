@@ -17,6 +17,7 @@ impl AccountRuntime {
     /// refusal (networking not ready, node unreachable) leaves nothing behind and is retried on the
     /// next sync pass. Any other account is left alone.
     pub(super) async fn maintain_agent_owner_contact(&mut self) {
+        self.fanout_published_agent_profile().await;
         let Some((principal_id, anchor)) = self.local_custodian() else { return };
         match self.contact_known(&anchor) {
             Ok(false) => {}
@@ -80,6 +81,200 @@ impl AccountRuntime {
             || db.contact_request(anchor, "outbound")?.is_some()
             || db.contact_request(anchor, "inbound")?.is_some())
     }
+
+    fn load_verified_published_agent_profile(
+        &self,
+    ) -> Option<(Vec<u8>, ramflux_protocol::agent_profile::AgentProfileEnvelope)> {
+        use std::io::Read as _;
+        let path = self
+            .state
+            .config
+            .data_root
+            .join("custody_accounts")
+            .join(&self.id)
+            .join(crate::client::agent_record_sync::PUBLISHED_AGENT_PROFILE_FILE);
+        let file = std::fs::File::open(&path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(ramflux_protocol::agent_profile::MAX_AGENT_PROFILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > ramflux_protocol::agent_profile::MAX_AGENT_PROFILE_BYTES {
+            return None;
+        }
+        let envelope = ramflux_protocol::agent_profile::decode_agent_profile(&bytes).ok()?;
+        let now = super::super::custody_setup::now().ok()?;
+        let account = self.state.accounts.get(&self.id)?;
+        let born = account.client.born_v3_account.as_ref()?;
+        if born.record().body.principal_kind != ramflux_protocol::PrincipalKind::HeadlessAi
+            || born.record().body.account_anchor != envelope.body.agent_anchor
+        {
+            return None;
+        }
+        let human_verified = if let Ok(Some(verified)) =
+            account.client.current_custody_authority(&envelope.body.custodian_anchor, now)
+        {
+            verified
+        } else {
+            let custodian_id = born.custodian_account_id()?;
+            load_account(&self.state.config.data_root, custodian_id, now).ok()?.verified().clone()
+        };
+        ramflux_crypto::agent_profile::verify_agent_profile(
+            &bytes,
+            born.verified(),
+            &human_verified,
+            now,
+        )
+        .ok()?;
+        Some((bytes, envelope))
+    }
+
+    async fn fanout_published_agent_profile(&mut self) {
+        let Some((bytes, envelope)) = self.load_verified_published_agent_profile() else {
+            return;
+        };
+        let Some(account) = self.state.accounts.get_mut(&self.id) else { return };
+        let state_key = format!("agent-profile/fanout-epoch/{}", envelope.body.agent_custody_hash);
+        let already = account
+            .client
+            .account_db()
+            .ok()
+            .and_then(|db| db.load_actor_state::<u64>(&state_key).ok().flatten())
+            .unwrap_or(0);
+        if envelope.body.profile_epoch <= already {
+            return;
+        }
+        let own_anchor = envelope.body.agent_anchor.clone();
+        let Ok(links) = account.client.account_db().and_then(|db| Ok(db.friend_links()?)) else {
+            return;
+        };
+        let peers: Vec<String> = links
+            .into_iter()
+            .filter(|link| link.state == "accepted" && !link.blocked)
+            .filter_map(|link| {
+                if link.requester_id == own_anchor && link.target_id != own_anchor {
+                    Some(link.target_id)
+                } else if link.target_id == own_anchor && link.requester_id != own_anchor {
+                    Some(link.requester_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        let Ok(mut engine) = account.session_client().await else { return };
+        let Ok(control) = crate::client::generated_control::control_from_payload(
+            ramflux_protocol::message::control::Payload::Avatar(
+                ramflux_protocol::message::AvatarAuthor { signed_record_json: bytes },
+            ),
+        ) else {
+            return;
+        };
+        let content = ramflux_protocol::message::Content {
+            value: Some(ramflux_protocol::message::content::Value::Control(control)),
+        };
+        let Ok(own_device) = account.client.owned_device_identity() else { return };
+        let mut all_ok = true;
+        for friend in &peers {
+            if !send_agent_profile_to_friend(
+                account,
+                &mut engine,
+                &own_device,
+                friend,
+                &envelope,
+                &content,
+            )
+            .await
+            {
+                all_ok = false;
+            }
+        }
+        account.apply_session_metadata(engine);
+        if all_ok && let Ok(db) = account.client.account_db() {
+            let _ = db.persist_actor_state(&state_key, &envelope.body.profile_epoch);
+        }
+    }
+}
+
+async fn send_agent_profile_to_friend(
+    account: &LocalBusAccountState,
+    engine: &mut crate::bus::connection_manager::SessionClient,
+    own_device: &ramflux_crypto::RootQualifiedDeviceRef,
+    friend: &str,
+    envelope: &ramflux_protocol::agent_profile::AgentProfileEnvelope,
+    content: &ramflux_protocol::message::Content,
+) -> bool {
+    let Ok(manifest) = account
+        .client
+        .cache_verified_device_manifest(&engine.config, friend, "agent-profile")
+        .await
+    else {
+        return false;
+    };
+    let mut ok = true;
+    for device in &manifest.devices {
+        let message =
+            match build_agent_profile_direct_message(account, own_device, friend, device, envelope)
+            {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(_) => {
+                    ok = false;
+                    continue;
+                }
+            };
+        if account
+            .client
+            .send_generated_content_via_gateway(engine, message, content)
+            .await
+            .is_err()
+        {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn build_agent_profile_direct_message(
+    account: &LocalBusAccountState,
+    own_device: &ramflux_crypto::RootQualifiedDeviceRef,
+    friend: &str,
+    device: &crate::prekey::SdkDeviceManifestEntry,
+    envelope: &ramflux_protocol::agent_profile::AgentProfileEnvelope,
+) -> Result<Option<crate::gateway::engine::GatewayDirectMessage>, SdkError> {
+    let Ok(qualified) = ramflux_protocol::qualified_device_id(friend, &device.device_id) else {
+        return Ok(None);
+    };
+    let Ok(peer_dev) = account.client.device_identity(&qualified) else {
+        return Ok(None);
+    };
+    let Ok(conversation) = account.client.generated_direct_conversation_id(&peer_dev) else {
+        return Ok(None);
+    };
+    let token = ramflux_protocol::encode_base64url(
+        blake3::hash(
+            format!(
+                "agent-profile:{friend}:{}:{}:{}",
+                device.device_id, envelope.body.agent_anchor, envelope.body.profile_epoch
+            )
+            .as_bytes(),
+        )
+        .as_bytes(),
+    );
+    Ok(Some(crate::gateway::engine::GatewayDirectMessage {
+        conversation_id: conversation,
+        message_id: token,
+        envelope_id: String::new(),
+        source_principal_id: own_device.root_commitment().to_owned(),
+        sender_id: own_device.device_id().to_owned(),
+        recipient_device_id: Some(device.device_id.clone()),
+        recipient_principal_commitment: Some(friend.to_owned()),
+        target_delivery_id: device.target_delivery_id.clone(),
+        encrypted_body: Vec::new(),
+        created_at: crate::time::now_unix_timestamp(),
+        ttl: account.client.content_ttl()?,
+    }))
 }
 
 fn ensure_owner_home_pinned_in_state(

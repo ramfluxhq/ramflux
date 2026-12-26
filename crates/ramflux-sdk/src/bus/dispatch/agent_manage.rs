@@ -161,15 +161,27 @@ async fn change(
         }
         (base_from_record(&record, &parsed.change)?, None)
     };
+    let previous_enabled = record.enabled;
     let new = overlay(base, &parsed.change)?;
     let (readback, applied) =
         apply(&client, &caps, &name, &new, reviewed.as_ref(), &parsed).await?;
     mirror(request, state, &parsed.anchor, &readback, parsed.change.prompt == Some(None))?;
+    let enabled_changed = previous_enabled != Some(readback.config.enabled);
+    if enabled_changed {
+        let now = super::super::custody_setup::now()?;
+        let _ = account(request, state)?.agent_broadcast_enabled_change(
+            &parsed.anchor,
+            readback.config.enabled,
+            now,
+        )?;
+    }
     if let Some(parent) = parsed.change.parent.clone() {
         let now = super::super::custody_setup::now()?;
         account(request, state)?.agent_set_parent(&parsed.anchor, parent, now)?;
     }
-    let stored = if parsed.change.voice_enabled.is_some() || parsed.change.voice_preset.is_some() {
+    let voice_changed =
+        parsed.change.voice_enabled.is_some() || parsed.change.voice_preset.is_some();
+    let stored = if voice_changed {
         let now = super::super::custody_setup::now()?;
         Some(account(request, state)?.agent_set_voice(
             &parsed.anchor,
@@ -180,6 +192,23 @@ async fn change(
     } else {
         account(request, state)?.agent_record_store()?.load(&parsed.anchor)?
     };
+    if (enabled_changed || voice_changed || parsed.change.parent.is_some())
+        && let Some(ref record_after) = stored
+    {
+        let now = super::super::custody_setup::now()?;
+        let vault = super::super::custody_setup::primary_provider(&state.config);
+        let _ = account(request, state)?.resign_and_stage_agent_profile(
+            vault.as_ref(),
+            record_after,
+            now,
+        );
+        let account_id = request_account_id(request)?;
+        if let Ok(acct) = local_bus_account(state, account_id)
+            && let Some(conn) = &acct.connection
+        {
+            conn.wake_courier("own-device-copy");
+        }
+    }
     Ok(local_bus_ok(answer(&parsed.anchor, &readback, applied, stored.as_ref())))
 }
 

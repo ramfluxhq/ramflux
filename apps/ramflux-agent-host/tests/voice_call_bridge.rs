@@ -384,8 +384,17 @@ struct MockAuraCapture {
     inject_tx: mpsc::Sender<VoiceFrame>,
 }
 
+type OpenGate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+
 fn spawn_mock_aura(
     ready: bool,
+) -> std::result::Result<MockAuraCapture, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_mock_aura_gated(ready, None)
+}
+
+fn spawn_mock_aura_gated(
+    ready: bool,
+    open_gate: Option<OpenGate>,
 ) -> std::result::Result<MockAuraCapture, Box<dyn std::error::Error + Send + Sync>> {
     let dir = tempfile::Builder::new().prefix("ah-aura-").tempdir()?;
     let aura_root = dir.path().join("aura");
@@ -402,6 +411,7 @@ fn spawn_mock_aura(
     let far_pcm = Arc::new(Mutex::new(Vec::new()));
     let (inject_tx, inject_rx) = mpsc::channel::<VoiceFrame>(64);
     let inject_slot = Arc::new(tokio::sync::Mutex::new(Some(inject_rx)));
+    let open_gate_slot = Arc::new(tokio::sync::Mutex::new(open_gate));
 
     let conn_ctr = Arc::clone(&connections);
     let ctrl_sink = Arc::clone(&controls);
@@ -413,6 +423,7 @@ fn spawn_mock_aura(
             let ctrl_sink = Arc::clone(&ctrl_sink);
             let pcm_sink = Arc::clone(&pcm_sink);
             let mut opt_rx = inject_slot.lock().await.take();
+            let mut opt_gate = open_gate_slot.lock().await.take();
             tokio::spawn(async move {
                 let (mut reader, mut writer) = stream.into_split();
                 let mut seq = 1_u32;
@@ -428,6 +439,10 @@ fn spawn_mock_aura(
                                         .unwrap_or_else(PoisonError::into_inner)
                                         .push(ctrl.clone());
                                     if let ClientControl::SessionOpen(req) = ctrl {
+                                        if let Some((seen_tx, release_rx)) = opt_gate.take() {
+                                            let _ = seen_tx.send(());
+                                            let _ = release_rx.await;
+                                        }
                                         let ev = if ready {
                                             HostEvent::SessionOpened {
                                                 session_id: req.session_id,
@@ -1220,6 +1235,85 @@ async fn voice_call_auto_answers_streams_pcm_and_prx_deltas_handles_barge_in_and
         bus.task["state"],
         json!("done"),
         "DM task must complete to done after spoken result"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn voice_call_allows_cold_gguf_session_open_above_probe_timeout_while_offline_socket_fails_closed_under_one_second()
+-> TestResult {
+    let dir = tempfile::Builder::new().prefix("ah-cold-open-").tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let prx_sock = dir.path().join("prx.sock");
+    let _prx_listener = UnixListener::bind(&prx_sock)?;
+    std::fs::set_permissions(&prx_sock, std::fs::Permissions::from_mode(0o600))?;
+
+    // Negative control: offline / missing voice-host.sock must still fail closed via `call.reject`
+    // in < 1s (`FAST_PROBE_TIMEOUT = 750 ms`), never hanging for the 25s session-open budget.
+    let missing_aura_sock = dir.path().join("missing-aura/run/voice-host.sock");
+    let mut bus_offline = MockVoiceBus::new(Some(true), "owner");
+    let mut host_offline = build_host(
+        &dir.path().join("offline"),
+        prx_sock.clone(),
+        missing_aura_sock,
+        &bus_offline.record,
+    )?;
+    let offline_t0 = Instant::now();
+    let offline_ring = bus_offline.call_ringing_event(
+        1,
+        "call-offline-fast-reject",
+        &bus_offline.dm_conversation_id.clone(),
+        OWNER_PRINCIPAL,
+    );
+    host_offline.apply(&mut bus_offline, offline_ring, 1_000).await?;
+    assert!(
+        offline_t0.elapsed() < Duration::from_secs(1),
+        "offline rfa-voice-host socket must fail closed in < 1s (actual {:?})",
+        offline_t0.elapsed()
+    );
+    assert_eq!(bus_offline.rejected_calls, vec!["call-offline-fast-reject".to_owned()]);
+    assert!(bus_offline.answered_calls.is_empty(), "offline rfa-voice-host must never auto-answer");
+
+    // Positive control: online rfa-voice-host taking 1,200 ms (> 750 ms FAST_PROBE_TIMEOUT) to
+    // load GGUF/Metal weights during `SessionOpen(AgentWork)` succeeds and auto-answers cleanly.
+    let (open_seen_tx, open_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let (open_release_tx, open_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let aura_cold = spawn_mock_aura_gated(true, Some((open_seen_tx, open_release_rx)))?;
+    let mut bus_cold = MockVoiceBus::new(Some(true), "owner");
+    let mut host_cold = build_host(
+        &dir.path().join("cold-load"),
+        prx_sock,
+        aura_cold.socket_path.clone(),
+        &bus_cold.record,
+    )?;
+    let cold_t0 = tokio::time::Instant::now();
+    let cold_ring = bus_cold.call_ringing_event(
+        1,
+        "call-cold-gguf-load",
+        &bus_cold.dm_conversation_id.clone(),
+        OWNER_PRINCIPAL,
+    );
+    let release_driver = async move {
+        let _ = open_seen_rx.await;
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let _ = open_release_tx.send(());
+    };
+    let (apply_res, ()) =
+        tokio::join!(host_cold.apply(&mut bus_cold, cold_ring, 2_000), release_driver);
+    apply_res?;
+    assert!(
+        cold_t0.elapsed() >= Duration::from_millis(1_200),
+        "SessionOpen must wait across 1,200 ms (> 750 ms probe timeout) cold model load (actual {:?})",
+        cold_t0.elapsed()
+    );
+    assert_eq!(
+        bus_cold.answered_calls,
+        vec![("call-cold-gguf-load".to_owned(), false)],
+        "SessionOpen exceeding 750 ms probe budget must auto-answer under 25s VOICE_SESSION_OPEN_TIMEOUT"
+    );
+    assert!(
+        bus_cold.rejected_calls.is_empty(),
+        "cold model load within 25s budget must not trigger call.reject"
     );
     Ok(())
 }

@@ -10,9 +10,10 @@
 //!    unauthorized callers are rejected immediately via `call.reject` with zero frames sent to
 //!    `rfa-voice-host` and zero turns submitted to `prx`.
 //! 3. `AgentRecord.config.voice_enabled == Some(true)` required before probing `rfa-voice-host`.
-//! 4. Local `rfa-voice-host` online and models ready (`SessionMode::AgentWork`,
-//!    `baseline_context_tokens >= 1,048_576`) within `< 1s` (`750 ms` budget); any unready or
-//!    offline state fails closed with `call.reject` (never silent answer or synthetic buzzer audio).
+//! 4. Local `rfa-voice-host` online (`< 1s` / `750 ms` socket connect probe) and models ready
+//!    (`SessionMode::AgentWork`, `baseline_context_tokens >= 1,048_576`, `25s` `SessionOpen`
+//!    budget for cold/warm GGUF/Metal loading); any offline or unready state fails closed with
+//!    `call.reject` (never silent answer or synthetic buzzer audio).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use ramflux_protocol::{decode_base64url, encode_base64url};
 use ramflux_sdk::aura_host::client::{
-    FAST_PROBE_TIMEOUT, VoiceHostClient, VoiceHostFrame, VoiceHostReader, VoiceHostWriter,
+    FAST_PROBE_TIMEOUT, VOICE_SESSION_OPEN_TIMEOUT, VoiceHostClient, VoiceHostFrame,
+    VoiceHostReader, VoiceHostWriter,
 };
 use ramflux_sdk::aura_host::{
     HostEvent, Lane, LocalMixPolicy, SessionMode, SessionOpenRequest,
@@ -744,16 +746,16 @@ impl<E: EngineProvider> AgentHost<E> {
             voice_id: agent_cfg.voice_preset.clone(),
             peer_voice_cloning: false,
         };
-        let opened = tokio::time::timeout(FAST_PROBE_TIMEOUT, async {
-            let mut client = VoiceHostClient::connect(&aura_socket).await?;
-            let _ = client.open_session(open_req, FAST_PROBE_TIMEOUT).await?;
-            Ok::<VoiceHostClient, ramflux_sdk::aura_host::client::VoiceClientError>(client)
-        })
-        .await;
-        let Ok(Ok(voice_client)) = opened else {
+        let Ok(mut voice_client) =
+            VoiceHostClient::connect_timeout(&aura_socket, FAST_PROBE_TIMEOUT).await
+        else {
             reject_call(bus, call_id).await;
             return Ok(());
         };
+        if voice_client.open_session(open_req, VOICE_SESSION_OPEN_TIMEOUT).await.is_err() {
+            reject_call(bus, call_id).await;
+            return Ok(());
+        }
 
         // All 4 fail-closed gates passed: pace auto-answer to ~200 ms and answer audio-only (`video: false`).
         if let Some(wait) = AUTO_ANSWER_PACING.checked_sub(ring_started.elapsed())

@@ -19,8 +19,44 @@ pub(super) fn attach_conversation(
 ) -> Result<(), SdkError> {
     row["peer_kind"] = json!(peer_kind(client, row)?);
     row[crate::VerifiedClassification::FIELD] = json!(peer_flag(client, row)?);
+    row["voice_call_capable"] = json!(peer_voice_call_capable(client, row));
     row["preview"] = preview(client, conversation_id)?;
     Ok(())
+}
+
+fn peer_voice_call_capable(client: &RamfluxClient, row: &Value) -> bool {
+    if is_group(row) {
+        return false;
+    }
+    let route_commitment = row
+        .pointer("/direct_route/recipient_principal_commitment")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let peer = other_principal(row);
+    let stored_commitment = match (route_commitment, peer.as_deref()) {
+        (Some(commitment), _) => Some(commitment.to_owned()),
+        (None, Some(principal)) => client
+            .read_profile_facts(principal)
+            .map(|facts| facts.profile.principal_commitment.clone())
+            .or_else(|| {
+                client
+                    .account_db()
+                    .ok()
+                    .and_then(|db| db.client_record("identity", principal).ok().flatten())
+                    .and_then(|saved| {
+                        saved
+                            .get("contact_identity_commitment")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+            }),
+        (None, None) => None,
+    };
+    let Some(principal_or_anchor) = peer.as_deref().or(stored_commitment.as_deref()) else {
+        return false;
+    };
+    client.principal_voice_call_capable(principal_or_anchor, stored_commitment.as_deref())
 }
 
 fn peer_flag(client: &RamfluxClient, row: &Value) -> Result<Option<bool>, SdkError> {
@@ -224,4 +260,184 @@ fn bound_text(text: &str) -> String {
         end = end.saturating_sub(1);
     }
     text.get(..end).unwrap_or("").to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ramflux_crypto::custody::{
+        GenesisInput, MasterKey, RecoveryPhrase, SelfSigningKey, create_genesis, verify_record,
+    };
+    use ramflux_protocol::{
+        agent_profile::{AgentProfileV1, encode_agent_profile},
+        custody::object_hash,
+        domain, encode_base64url,
+    };
+    use zeroize::Zeroizing;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const TEST_NOW: u64 = 1_700_000_000;
+
+    struct VoiceAgentAuthorityFixture {
+        human: ramflux_crypto::custody::VerifiedRecord,
+        agent: ramflux_crypto::custody::VerifiedRecord,
+        agent_primary: SelfSigningKey,
+        agent_anchor: String,
+        agent_hash: String,
+    }
+
+    fn build_voice_agent_authority()
+    -> Result<VoiceAgentAuthorityFixture, Box<dyn std::error::Error>> {
+        let human_master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[31; 32])?)?;
+        let human_primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([32; 32]));
+        let human_branch =
+            ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [33; 32]);
+        let human_agree = ramflux_crypto::X25519KeyPair::from_seed([34; 32]);
+        let human_env = create_genesis(
+            &human_master,
+            &human_primary,
+            &human_branch,
+            &human_agree,
+            GenesisInput {
+                principal_kind: PrincipalKind::Human,
+                display_name: "Owner".into(),
+                issued_at: TEST_NOW,
+                master_cert_id: encode_base64url([35; 32]),
+                branch_cert_id: encode_base64url([36; 32]),
+                external_human_primary: None,
+            },
+        )?;
+        let human = verify_record(&human_env, TEST_NOW, None, None)?;
+
+        let agent_master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[41; 32])?)?;
+        let agent_primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([42; 32]));
+        let agent_branch =
+            ramflux_crypto::create_custody_device_branch("vector.example", "agent-1", 1, [43; 32]);
+        let agent_agree = ramflux_crypto::X25519KeyPair::from_seed([44; 32]);
+        let custodian_ref =
+            human.envelope().body.master_certificate.body.primary_device_ref.clone();
+        let agent_env = create_genesis(
+            &agent_master,
+            &agent_primary,
+            &agent_branch,
+            &agent_agree,
+            GenesisInput {
+                principal_kind: PrincipalKind::HeadlessAi,
+                display_name: "Voice Agent".into(),
+                issued_at: TEST_NOW,
+                master_cert_id: encode_base64url([45; 32]),
+                branch_cert_id: encode_base64url([46; 32]),
+                external_human_primary: Some(custodian_ref),
+            },
+        )?;
+        let agent = verify_record(&agent_env, TEST_NOW, None, Some(&human))?;
+        let agent_anchor = agent.envelope().body.account_anchor.clone();
+        let agent_hash = object_hash(agent.envelope())?;
+        Ok(VoiceAgentAuthorityFixture { human, agent, agent_primary, agent_anchor, agent_hash })
+    }
+
+    #[test]
+    fn attach_conversation_and_principal_lookup_project_voice_call_capable_from_agent_profile_and_identity_record()
+    -> TestResult {
+        let VoiceAgentAuthorityFixture { human, agent, agent_primary, agent_anchor, agent_hash } =
+            build_voice_agent_authority()?;
+        let custodian_ref =
+            human.envelope().body.master_certificate.body.primary_device_ref.clone();
+
+        let mk_profile =
+            |epoch: u64, capable: bool| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+                let body = AgentProfileV1 {
+                    schema: domain::AGENT_PROFILE.into(),
+                    version: 1,
+                    agent_anchor: agent_anchor.clone(),
+                    agent_custody_hash: agent_hash.clone(),
+                    custodian_anchor: human.envelope().body.account_anchor.clone(),
+                    custodian_primary: custodian_ref.clone(),
+                    kind: "headless_ai".into(),
+                    profile_epoch: epoch,
+                    responsibility: "Voice assistant".into(),
+                    provider: "local".into(),
+                    model: "prx".into(),
+                    persona_version: 1,
+                    persona_hash: encode_base64url([47; 32]),
+                    voice_call_capable: Some(capable),
+                };
+                Ok(encode_agent_profile(
+                    &agent_primary.sign_agent_profile(body, &agent, &human, TEST_NOW)?,
+                )?)
+            };
+
+        let dir = tempfile::tempdir()?;
+        let index = ramflux_storage::AccountIndex::open(dir.path())?;
+        index.create_account("secondary", &human.envelope().body.account_anchor)?;
+        let key = ramflux_storage::AccountDbKey::derive("secondary", b"secondary-secret");
+        let db = ramflux_storage::AccountDb::open(&index, "secondary", &key)?;
+        let agent_principal = "p_voice_agent_1";
+        db.persist_client_record(
+            "identity",
+            agent_principal,
+            &json!({
+                "principal_id": agent_principal,
+                "contact_identity_commitment": agent_anchor,
+                "kind": "headless_ai",
+                "display_name": "Voice Agent"
+            }),
+        )?;
+        db.persist_client_record(
+            "identity",
+            "p_human_peer",
+            &json!({
+                "principal_id": "p_human_peer",
+                "contact_identity_commitment": human.envelope().body.account_anchor,
+                "kind": "human",
+                "display_name": "Owner"
+            }),
+        )?;
+
+        let mut client = RamfluxClient::new();
+        client.active_account_db = Some(db);
+        client.observe_verified_agent_profile(&mk_profile(1, true)?, &agent, &human, TEST_NOW)?;
+
+        assert!(
+            client.principal_voice_call_capable(agent_principal, None),
+            "principal_voice_call_capable must resolve contact_identity_commitment from AccountDb identity record"
+        );
+
+        let mut dm_row = json!({
+            "id": "dm-agent-1",
+            "kind": "direct",
+            "peer_principal_id": agent_principal,
+        });
+        attach_conversation(&client, "dm-agent-1", &mut dm_row)?;
+        assert_eq!(dm_row["peer_kind"], json!("agent"));
+        assert_eq!(dm_row["voice_call_capable"], json!(true));
+
+        let mut human_row = json!({
+            "id": "dm-human-1",
+            "kind": "direct",
+            "peer_principal_id": "p_human_peer",
+        });
+        attach_conversation(&client, "dm-human-1", &mut human_row)?;
+        assert_eq!(human_row["voice_call_capable"], json!(false));
+
+        let mut group_row = json!({
+            "id": "grp-1",
+            "kind": "group",
+            "group_id": "grp-1",
+            "peer_principal_id": agent_principal,
+        });
+        attach_conversation(&client, "grp-1", &mut group_row)?;
+        assert_eq!(group_row["voice_call_capable"], json!(false));
+
+        client.observe_verified_agent_profile(&mk_profile(2, false)?, &agent, &human, TEST_NOW)?;
+        let mut dm_row_disabled = json!({
+            "id": "dm-agent-1",
+            "kind": "direct",
+            "peer_principal_id": agent_principal,
+        });
+        attach_conversation(&client, "dm-agent-1", &mut dm_row_disabled)?;
+        assert_eq!(dm_row_disabled["voice_call_capable"], json!(false));
+        Ok(())
+    }
 }

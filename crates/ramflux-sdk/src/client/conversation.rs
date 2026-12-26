@@ -389,7 +389,14 @@ impl RamfluxClient {
         for summary in self.conversation_list()? {
             let mut row = serde_json::to_value(&summary)?;
             if let Some(peer) = self.direct_list_peer(&summary.conversation_id)? {
+                let voice_capable = peer
+                    .get("anchor")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|anchor| self.principal_voice_call_capable(anchor, Some(anchor)));
+                row["voice_call_capable"] = serde_json::json!(voice_capable);
                 row["peer"] = peer;
+            } else {
+                row["voice_call_capable"] = serde_json::json!(false);
             }
             rows.push(row);
         }

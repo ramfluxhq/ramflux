@@ -186,35 +186,97 @@ pub(crate) fn has_unread_after_read(
     Ok(count > 0)
 }
 
-/// True when a projection row is a non-chat state/control/service frame (`KIND 2..=10 | 12`
-/// per `ramflux_protocol::message::registry`, bit-63 own-only control sequence other than `Call`
-/// `kind = 11`, a non-chat / identity-less `routed/unsupported/<id>` placeholder, or a body-free
-/// generated placeholder without `runtime_message_content`) that must never inflate user-visible
-/// unread badges.
+fn has_task_or_surface_actor_state(
+    connection: &Connection,
+    message_id: &str,
+) -> Result<bool, StorageError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+               FROM message_footprint
+              WHERE message_id = ?1
+                AND kind = 'actor'
+                AND (locator GLOB 'task/*' OR locator GLOB 'surface/*')
+         )",
+        params![message_id],
+        |row| row.get(0),
+    )?)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreviewEligibility {
+    /// Real renderable chat/edit/voice/attachment message.
+    Chat,
+    /// Valid `CallSummary` or upgradeable future-layer chat `routed/unsupported/<id>` placeholder;
+    /// used only when no `Chat` row exists in the conversation.
+    FallbackOnly,
+    /// Non-chat state/control/undecodable/empty frame that must never become a preview.
+    Excluded,
+}
+
+enum BoundedContentRow {
+    Missing,
+    Oversized,
+    Bytes(Vec<u8>),
+}
+
+fn load_bounded_message_content(
+    connection: &Connection,
+    message_id: &str,
+) -> Result<BoundedContentRow, StorageError> {
+    let max_len =
+        i64::try_from(ramflux_protocol::message::validation::MAX_INNER_BYTES).unwrap_or(524_252);
+    let row: Option<(Option<Vec<u8>>, bool)> = connection
+        .query_row(
+            "SELECT CASE WHEN length(body) <= ?2 THEN body ELSE NULL END,
+                    length(body) > ?2
+               FROM runtime_message_content
+              WHERE message_id = ?1",
+            params![message_id, max_len],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        None => BoundedContentRow::Missing,
+        Some((_, true) | (None, false)) => BoundedContentRow::Oversized,
+        Some((Some(bytes), false)) => BoundedContentRow::Bytes(bytes),
+    })
+}
+
+/// True when a projection row fails full canonical `Inner` renderability decoding or is a
+/// non-chat state/control/service/placeholder row that `message.read` cannot expose as a
+/// `mark_read`-eligible chat/call-summary item.
 fn is_non_chat_unread_excluded_frame(
     connection: &Connection,
     message_id: &str,
     order: Option<&EventOrder>,
 ) -> Result<bool, StorageError> {
+    if has_task_or_surface_actor_state(connection, message_id)? {
+        return Ok(true);
+    }
     let is_bit63_own_seq = order.is_some_and(|o| o.device_sequence & (1_u64 << 63) != 0);
-    let body: Option<Vec<u8>> = connection
-        .query_row(
-            "SELECT body FROM runtime_message_content WHERE message_id = ?1",
-            params![message_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(body) = body {
-        if let Ok(scanned) = ramflux_protocol::message::validation::scan_inner(&body) {
-            if matches!(scanned.kind, 2 | 4..=10 | 12) {
-                return Ok(true);
+    match load_bounded_message_content(connection, message_id)? {
+        BoundedContentRow::Oversized => return Ok(true),
+        BoundedContentRow::Bytes(body) => {
+            if order.is_some() {
+                return Ok(matches!(
+                    ramflux_protocol::message::classify_renderable_inner(&body),
+                    ramflux_protocol::message::RenderableInnerClass::Excluded
+                ));
             }
-            if matches!(scanned.kind, 1 | 3 | 11) {
-                return Ok(false);
-            }
-            return Ok(is_bit63_own_seq);
+            return match ramflux_protocol::message::classify_renderable_inner(&body) {
+                ramflux_protocol::message::RenderableInnerClass::ChatMessage
+                | ramflux_protocol::message::RenderableInnerClass::ValidCallSummary => Ok(false),
+                ramflux_protocol::message::RenderableInnerClass::Excluded => {
+                    if ramflux_protocol::message::validation::scan_inner(&body).is_ok() {
+                        Ok(true)
+                    } else {
+                        Ok(is_bit63_own_seq)
+                    }
+                }
+            };
         }
-        return Ok(order.is_some() || is_bit63_own_seq);
+        BoundedContentRow::Missing => {}
     }
     if is_bit63_own_seq {
         return Ok(true);
@@ -242,12 +304,6 @@ fn is_non_chat_unread_excluded_frame(
             None => true,
         });
     }
-    // Every user-visible generated chat/call message populates `runtime_message_content`, and
-    // every unread-eligible future-layer chat placeholder populates `routed/unsupported/<id>`.
-    // Any generated row (`order.is_some()`) lacking both is a body-free state/control/placeholder
-    // projection whose `direct_message_projection.encrypted_body` holds wire ciphertext (never
-    // plaintext `Inner` protobuf) and is omitted from `message.read`, so it must never inflate
-    // unread counts.
     if order.is_some() {
         return Ok(true);
     }
@@ -274,37 +330,54 @@ fn is_non_chat_unread_excluded_frame(
     Ok(false)
 }
 
-fn is_non_preview_state_frame(
+fn preview_eligibility(
     connection: &Connection,
     message_id: &str,
     order: Option<&EventOrder>,
-) -> Result<bool, StorageError> {
+) -> Result<PreviewEligibility, StorageError> {
+    if has_task_or_surface_actor_state(connection, message_id)? {
+        return Ok(PreviewEligibility::Excluded);
+    }
     let has_unsupported: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_actor_state WHERE state_kind = ?1)",
         params![format!("routed/unsupported/{message_id}")],
         |row| row.get(0),
     )?;
     if has_unsupported {
-        return Ok(true);
+        return Ok(PreviewEligibility::Excluded);
     }
-    let body: Option<Vec<u8>> = connection
-        .query_row(
-            "SELECT body FROM runtime_message_content WHERE message_id = ?1",
-            params![message_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(body) = body else {
-        // Any row lacking `runtime_message_content` (whether `routed/unsupported/<id>` exists or
-        // not) renders as `PreviewClass::Unsupported` (blank preview) in `list_facts.rs`; skip it
-        // in favor of an earlier real chat/voice/attachment row (`latest_visible_projection` still
-        // falls back to `ordered.first()` if no content-bearing row exists).
-        return Ok(true);
+    let body = match load_bounded_message_content(connection, message_id)? {
+        BoundedContentRow::Missing | BoundedContentRow::Oversized => {
+            return Ok(PreviewEligibility::Excluded);
+        }
+        BoundedContentRow::Bytes(bytes) => bytes,
     };
-    match ramflux_protocol::message::validation::scan_inner(&body) {
-        Ok(scanned) => Ok(matches!(scanned.kind, 2 | 4..=12)),
-        Err(_) => Ok(order.is_some()),
+    if order.is_some() {
+        return Ok(match ramflux_protocol::message::classify_renderable_inner(&body) {
+            ramflux_protocol::message::RenderableInnerClass::ChatMessage => {
+                PreviewEligibility::Chat
+            }
+            ramflux_protocol::message::RenderableInnerClass::ValidCallSummary => {
+                PreviewEligibility::FallbackOnly
+            }
+            ramflux_protocol::message::RenderableInnerClass::Excluded => {
+                PreviewEligibility::Excluded
+            }
+        });
     }
+    Ok(match ramflux_protocol::message::classify_renderable_inner(&body) {
+        ramflux_protocol::message::RenderableInnerClass::ChatMessage => PreviewEligibility::Chat,
+        ramflux_protocol::message::RenderableInnerClass::ValidCallSummary => {
+            PreviewEligibility::FallbackOnly
+        }
+        ramflux_protocol::message::RenderableInnerClass::Excluded => {
+            if ramflux_protocol::message::validation::scan_inner(&body).is_ok() {
+                PreviewEligibility::Excluded
+            } else {
+                PreviewEligibility::Chat
+            }
+        }
+    })
 }
 
 pub(crate) fn load_visible_rows_descending(
@@ -378,13 +451,18 @@ pub(crate) fn latest_visible_projection(
     cleared_at: i64,
 ) -> Result<Option<(String, i64)>, StorageError> {
     let ordered = load_visible_rows_descending(connection, conversation_id, cleared_at)?;
-    let fallback = ordered.first().map(|row| (row.message_id.clone(), row.created_at));
+    let empty_fallback = ordered.first().map(|row| (row.message_id.clone(), row.created_at));
+    let mut call_fallback = None;
     for row in &ordered {
-        if !is_non_preview_state_frame(connection, &row.message_id, row.order.as_ref())? {
-            return Ok(Some((row.message_id.clone(), row.created_at)));
+        match preview_eligibility(connection, &row.message_id, row.order.as_ref())? {
+            PreviewEligibility::Chat => return Ok(Some((row.message_id.clone(), row.created_at))),
+            PreviewEligibility::FallbackOnly if call_fallback.is_none() => {
+                call_fallback = Some((row.message_id.clone(), row.created_at));
+            }
+            PreviewEligibility::FallbackOnly | PreviewEligibility::Excluded => {}
         }
     }
-    Ok(fallback)
+    Ok(call_fallback.or(empty_fallback))
 }
 
 /// Latest visible projection row in canonical `EventIdentity` HLC order across all addressable
@@ -412,75 +490,110 @@ mod tests {
         vec![0x08, layer, 0x10, 10, 0x22, 0x03, 0x9a, 0x01, 0x00]
     }
 
-    fn wrap_inner(content: &g::Content) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let (kind, body) = g::registry::encode_body(content)?;
-        let layer = u8::try_from(g::registry::COMPILED_LAYER)?;
-        let kind_u8 = u8::try_from(kind)?;
-        let mut inner = vec![0x08, layer, 0x10, kind_u8, 0x22];
-        let len = body.len();
-        if len < 0x80 {
-            inner.push(u8::try_from(len)?);
-        } else {
-            inner.push(u8::try_from((len & 0x7f) | 0x80)?);
-            inner.push(u8::try_from(len >> 7)?);
-        }
-        inner.extend_from_slice(&body);
-        Ok(inner)
+    fn wrap_inner(
+        identity: Option<EventIdentity>,
+        content: &g::Content,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        Ok(g::renderable::encode_canonical_inner(identity, content)?)
     }
 
-    fn canonical_service_inner() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        wrap_inner(&g::Content {
-            value: Some(g::content::Value::Service(g::Service { action: 1, ..Default::default() })),
-        })
-    }
-
-    fn canonical_call_inner() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        wrap_inner(&g::Content {
-            value: Some(g::content::Value::Call(g::Call {
-                payload: Some(g::call::Payload::Control(g::CallControl {
-                    body: Some(g::CallAction {
-                        value: Some(g::call_action::Value::Ringing(g::CallActionRinging {})),
-                    }),
+    fn canonical_service_inner(
+        identity: &EventIdentity,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        wrap_inner(
+            Some(identity.clone()),
+            &g::Content {
+                value: Some(g::content::Value::Service(g::Service {
+                    action: 1,
                     ..Default::default()
                 })),
-            })),
-        })
+            },
+        )
+    }
+
+    fn canonical_call_summary_inner(
+        identity: &EventIdentity,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        wrap_inner(
+            Some(identity.clone()),
+            &g::Content {
+                value: Some(g::content::Value::Call(g::Call {
+                    payload: Some(g::call::Payload::Summary(g::CallSummary {
+                        call_id: vec![0x77; 16],
+                        outcome: g::CallSummaryOutcome::Missed as i32,
+                        created_at: 1_798_274_770,
+                        ended_at: 1_798_274_773,
+                        ..Default::default()
+                    })),
+                })),
+            },
+        )
+    }
+
+    fn canonical_call_control_inner(
+        identity: &EventIdentity,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        wrap_inner(
+            Some(identity.clone()),
+            &g::Content {
+                value: Some(g::content::Value::Call(g::Call {
+                    payload: Some(g::call::Payload::Control(g::CallControl {
+                        call_id: "call-ringing-1".into(),
+                        seq: 1,
+                        body: Some(g::CallAction {
+                            value: Some(g::call_action::Value::Ringing(g::CallActionRinging {})),
+                        }),
+                        ..Default::default()
+                    })),
+                })),
+            },
+        )
     }
 
     fn canonical_edit_inner(
+        identity: &EventIdentity,
         conversation_id: &str,
         target_raw_id: [u8; 32],
         text: &str,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        wrap_inner(&g::Content {
-            value: Some(g::content::Value::Edit(g::Edit {
-                target: Some(g::MessageRef {
-                    id: target_raw_id.to_vec(),
-                    conversation_id: conversation_id.to_owned(),
-                    author_anchor: String::new(),
-                }),
-                revision: 1,
-                previous_content_digest: vec![0x33; 32],
-                replacement: Some(g::Message {
-                    text: text.to_owned(),
-                    erasure_nonce: vec![0x44; 32],
-                    ..Default::default()
-                }),
-            })),
-        })
+        wrap_inner(
+            Some(identity.clone()),
+            &g::Content {
+                value: Some(g::content::Value::Edit(g::Edit {
+                    target: Some(g::MessageRef {
+                        id: target_raw_id.to_vec(),
+                        conversation_id: conversation_id.to_owned(),
+                        author_anchor: identity
+                            .author
+                            .as_ref()
+                            .map_or_else(|| "a".repeat(43), |author| author.account_anchor.clone()),
+                    }),
+                    revision: 1,
+                    previous_content_digest: vec![0x33; 32],
+                    replacement: Some(g::Message {
+                        text: text.to_owned(),
+                        erasure_nonce: vec![0x44; 32],
+                        ..Default::default()
+                    }),
+                })),
+            },
+        )
     }
 
-    fn canonical_text_message_inner(text: &str) -> Vec<u8> {
-        let layer = u8::try_from(g::registry::COMPILED_LAYER).unwrap_or(7);
-        let text_bytes = text.as_bytes();
-        let text_len = u8::try_from(text_bytes.len()).unwrap_or(0);
-        // Message body: tag 1 `text` (2 + text_len) + tag 17 `revision_nonce` (3 + 32 = 35).
-        let body_len = text_len.saturating_add(2).saturating_add(35);
-        let mut inner = vec![0x08, layer, 0x10, 1, 0x22, body_len, 0x0a, text_len];
-        inner.extend_from_slice(text_bytes);
-        inner.extend_from_slice(&[0x8a, 0x01, 0x20]);
-        inner.extend_from_slice(&[0x55; 32]);
-        inner
+    fn canonical_text_message_inner(
+        identity: &EventIdentity,
+        text: &str,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        wrap_inner(
+            Some(identity.clone()),
+            &g::Content {
+                value: Some(g::content::Value::Message(g::Message {
+                    text: text.to_owned(),
+                    erasure_nonce: vec![0x55; 32],
+                    ..Default::default()
+                })),
+            },
+        )
     }
 
     fn synthetic_event_identity(
@@ -564,7 +677,7 @@ mod tests {
             442,
             1_798_274_769_203,
         );
-        let chat_inner = canonical_text_message_inner("Deployment complete");
+        let chat_inner = canonical_text_message_inner(&chat_identity, "Deployment complete")?;
         assert_eq!(g::validation::scan_inner(&chat_inner)?.kind, 1);
 
         db.import_direct_message_projection(DirectMessageWrite {
@@ -785,7 +898,8 @@ mod tests {
             445,
             1_798_274_769_900,
         );
-        let newer_chat_inner = canonical_text_message_inner("Follow-up summary");
+        let newer_chat_inner =
+            canonical_text_message_inner(&newer_chat_identity, "Follow-up summary")?;
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id,
             message_id: &newer_chat_id,
@@ -832,7 +946,7 @@ mod tests {
             446,
             1_798_274_770_100,
         );
-        let service_inner = canonical_service_inner()?;
+        let service_inner = canonical_service_inner(&service_identity)?;
         assert_eq!(g::validation::scan_inner(&service_inner)?.kind, 2);
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id,
@@ -903,7 +1017,7 @@ mod tests {
             448,
             1_798_274_770_300,
         );
-        let call_inner = canonical_call_inner()?;
+        let call_inner = canonical_call_summary_inner(&call_identity)?;
         assert_eq!(g::validation::scan_inner(&call_inner)?.kind, 11);
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id,
@@ -941,15 +1055,16 @@ mod tests {
             1,
             1_798_274_770_320,
         );
+        let sole_call_inner = canonical_call_summary_inner(&sole_call_identity)?;
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id: sole_call_conv,
             message_id: &sole_call_id,
             sender_id: "principal-qa-bot-r4",
-            encrypted_body: &call_inner,
+            encrypted_body: &sole_call_inner,
             metadata: &MessageMetadata::default(),
             created_at: same_second + 3,
         })?;
-        db.store_message_content(sole_call_conv, &sole_call_id, &call_inner)?;
+        db.store_message_content(sole_call_conv, &sole_call_id, &sole_call_inner)?;
         db.persist_message_actor_state(
             &sole_call_id,
             &format!("routed/generated-identity/{sole_call_id}"),
@@ -976,8 +1091,12 @@ mod tests {
             449,
             1_798_274_770_350,
         );
-        let edited_inner =
-            canonical_edit_inner(conversation_id, raw_edited_chat, "Edited summary")?;
+        let edited_inner = canonical_edit_inner(
+            &edited_chat_identity,
+            conversation_id,
+            raw_edited_chat,
+            "Edited summary",
+        )?;
         assert_eq!(g::validation::scan_inner(&edited_inner)?.kind, 3);
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id,
@@ -1012,7 +1131,8 @@ mod tests {
             0x8000_0000_0000_01c2,
             1_798_274_770_380,
         );
-        let bit63_chat_inner = canonical_text_message_inner("Bit-63 peer chat");
+        let bit63_chat_inner =
+            canonical_text_message_inner(&bit63_chat_identity, "Bit-63 peer chat")?;
         db.import_direct_message_projection(DirectMessageWrite {
             conversation_id,
             message_id: &bit63_chat_id,
@@ -1034,6 +1154,135 @@ mod tests {
         );
         db.mark_read(conversation_id, &reader, &bit63_chat_id)?;
         assert_eq!(db.client_conversation_totals(Some(&reader))?.unread, 0);
+
+        // Round 18E Positive Controls:
+        // (1) Derived/undecodable generated row where outer `scan_inner` passes (`kind == 1`),
+        //     but full `decode_generated_inner` fails (missing 32-byte `identity`);
+        // (2) Empty-text & empty-media `Message` (`kind == 1`);
+        // (3) Raw `CallControl` signaling frame (`kind == 11`, NOT a `CallSummary`);
+        // (4) Identity-less `task/control.rs` `replace_surface_message_content` fallback row
+        //     (`order == None`, `task/message/...` actor state, plain UTF-8 `[Task ...]`).
+        // ALL 4 must be excluded from both unread count (staying 0) and `latest_visible_message`
+        // (preserving `bit63_chat_id` preview)!
+        let raw_no_id_inner = [0x88_u8; 32];
+        let no_id_msg_id = ramflux_protocol::encode_base64url(raw_no_id_inner);
+        let no_id_identity = synthetic_event_identity(
+            raw_no_id_inner,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            450,
+            1_798_274_770_385,
+        );
+        let outer_ok_inner_fail = wrap_inner(
+            None,
+            &g::Content {
+                value: Some(g::content::Value::Message(g::Message {
+                    text: "Missing inner identity".into(),
+                    erasure_nonce: vec![0x55; 32],
+                    ..Default::default()
+                })),
+            },
+        )?;
+        assert_eq!(g::validation::scan_inner(&outer_ok_inner_fail)?.kind, 1);
+        assert_eq!(
+            g::classify_renderable_inner(&outer_ok_inner_fail),
+            g::RenderableInnerClass::Excluded
+        );
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &no_id_msg_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &outer_ok_inner_fail,
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 3,
+        })?;
+        db.store_message_content(conversation_id, &no_id_msg_id, &outer_ok_inner_fail)?;
+        db.persist_message_actor_state(
+            &no_id_msg_id,
+            &format!("routed/generated-identity/{no_id_msg_id}"),
+            &no_id_identity,
+        )?;
+
+        let raw_empty_msg = [0x89_u8; 32];
+        let empty_msg_id = ramflux_protocol::encode_base64url(raw_empty_msg);
+        let empty_msg_identity = synthetic_event_identity(
+            raw_empty_msg,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            451,
+            1_798_274_770_390,
+        );
+        let empty_msg_inner = canonical_text_message_inner(&empty_msg_identity, "   ")?;
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &empty_msg_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &empty_msg_inner,
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 3,
+        })?;
+        db.store_message_content(conversation_id, &empty_msg_id, &empty_msg_inner)?;
+        db.persist_message_actor_state(
+            &empty_msg_id,
+            &format!("routed/generated-identity/{empty_msg_id}"),
+            &empty_msg_identity,
+        )?;
+
+        let raw_call_ctrl = [0x8a_u8; 32];
+        let call_ctrl_id = ramflux_protocol::encode_base64url(raw_call_ctrl);
+        let call_ctrl_identity = synthetic_event_identity(
+            raw_call_ctrl,
+            conversation_id,
+            &bot_anchor,
+            "qa-bot-r4-host",
+            452,
+            1_798_274_770_395,
+        );
+        let call_ctrl_inner = canonical_call_control_inner(&call_ctrl_identity)?;
+        assert_eq!(g::validation::scan_inner(&call_ctrl_inner)?.kind, 11);
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: &call_ctrl_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &call_ctrl_inner,
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 3,
+        })?;
+        db.store_message_content(conversation_id, &call_ctrl_id, &call_ctrl_inner)?;
+        db.persist_message_actor_state(
+            &call_ctrl_id,
+            &format!("routed/generated-identity/{call_ctrl_id}"),
+            &call_ctrl_identity,
+        )?;
+
+        let task_fallback_id = "task:round18e-derived-timeline";
+        db.import_direct_message_projection(DirectMessageWrite {
+            conversation_id,
+            message_id: task_fallback_id,
+            sender_id: "principal-qa-bot-r4",
+            encrypted_body: &[],
+            metadata: &MessageMetadata::default(),
+            created_at: same_second + 4,
+        })?;
+        db.replace_surface_message_content(conversation_id, task_fallback_id, b"[Task completed]")?;
+        db.persist_message_actor_state(
+            task_fallback_id,
+            &format!("task/message/{conversation_id}/{task_fallback_id}"),
+            &serde_json::json!({"content_type": "task", "accepted": true}),
+        )?;
+
+        assert_eq!(
+            db.client_conversation_totals(Some(&reader))?.unread,
+            0,
+            "undecodable Inner, empty Message, CallControl, and identity-less task fallback rows must all keep unread at 0"
+        );
+        assert_eq!(
+            db.latest_visible_message(conversation_id)?,
+            Some((bit63_chat_id.clone(), same_second + 3)),
+            "unrenderable/derived trailing rows must never clobber the latest real chat preview"
+        );
 
         // Round 18C Positive Control D (Warm-DB Self-Healing): Historical sibling OwnSentAttestation
         // row imported with `is_own = 0` heals to `is_own = 1` (`0` unread) upon reopening `AccountDb`,

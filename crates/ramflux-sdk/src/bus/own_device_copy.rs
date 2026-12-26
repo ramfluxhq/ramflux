@@ -269,6 +269,38 @@ pub(crate) fn stage_coalesced_control_prefix(
     stage(client, input, None)
 }
 
+pub(crate) fn drop_unsealed_targeted_control(
+    client: &RamfluxClient,
+    conversation: &str,
+    target: &ramflux_crypto::RootQualifiedDeviceRef,
+) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            let matches_target = !work.held
+                && !sealed(&work)
+                && matches!(
+                    work.intent.payload_kind,
+                    crate::client::own_device_copy::OwnPayloadKind::Control
+                )
+                && work.intent.conversation == conversation
+                && work.audience.as_ref().is_some_and(|aud| {
+                    aud.account_anchor == target.root_commitment()
+                        && aud.device_id == target.device_id()
+                });
+            if !matches_target {
+                continue;
+            }
+            state(client, &work, "not_needed", false)?;
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })
+}
+
 pub(crate) fn drop_unsealed_control_prefix(
     client: &RamfluxClient,
     conversation: &str,

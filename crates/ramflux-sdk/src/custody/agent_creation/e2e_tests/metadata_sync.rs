@@ -298,3 +298,218 @@ fn broadcast_own_agent_records_delivers_existing_record_to_newly_paired_sibling_
         Ok(())
     })
 }
+
+#[test]
+fn agent_set_voice_fans_out_per_sibling_resigns_profile_preserves_creation_record_and_verifies_avatar_delivery()
+-> TestResult {
+    use super::super::test_support::{DesktopSteps, TestNode, root_of, store_of, vault_of};
+    use super::primary_phone::complete_agent;
+    use crate::custody::{PrimaryVault, load_data_account};
+    use ramflux_crypto::RootQualifiedDeviceRef;
+    use ramflux_protocol::custody::{CustodyManifest, decode_register_plan};
+    use std::sync::Arc;
+
+    let mut pair: Pair = pair("voice-profile-fanout")?;
+    on_runtime(crate::bus::credentials::contract_tests::deadline(Box::pin(async {
+        let laptop_root = root_of(&pair.laptop)?;
+        let laptop_id = pair.laptop.client.account_db()?.local_account_id.clone();
+        let desk_vault: Arc<dyn PrimaryVault> = vault_of(&pair.laptop.client)?;
+        let node = TestNode::start(2, None).await?;
+        let mut steps = DesktopSteps {
+            node: &node,
+            root: &laptop_root,
+            human: &laptop_id,
+            vault: desk_vault.clone(),
+            connections: Vec::new(),
+        };
+        let (agent_id, complete, router) = complete_agent(&mut pair, &node, &mut steps).await?;
+        let original_profile_b64 = complete
+            .profile_b64
+            .clone()
+            .ok_or("test: completed agent creation must carry profile_b64")?;
+        let plan = decode_register_plan(&complete.plan_bytes()?)?;
+        let agent_anchor = plan.agent_anchor.clone();
+        let at = now()?;
+
+        let agent_loaded = load_data_account(&laptop_root, &agent_id, at)?;
+        let agent_source = RootQualifiedDeviceRef::from_custody_record(
+            agent_loaded.verified(),
+            &plan.agent_device.device_id,
+        )?;
+        let human_pub = pair
+            .phone
+            .client
+            .born_v3_account
+            .as_ref()
+            .ok_or("test: phone born account")?
+            .publication();
+        let agent_manifest = CustodyManifest {
+            publication: agent_loaded.publication(),
+            custodian_publication: Some(human_pub),
+            devices: Vec::new(),
+        };
+        pair.phone.client.observe_custody_manifest(&agent_manifest, &agent_anchor, at)?;
+        let laptop_source = pair.laptop.client.owned_device_identity()?;
+
+        let (profile_v2, profile_v3) = exercise_sibling_voice_fanout_and_resign(
+            &mut pair,
+            &router,
+            desk_vault.as_ref(),
+            &agent_anchor,
+            &agent_id,
+            at,
+        )
+        .await?;
+
+        let reloaded_creation = store_of(&laptop_root, &laptop_id)?
+            .load(&complete.request_id)?
+            .ok_or("test: creation record must still exist")?;
+        assert_eq!(
+            reloaded_creation.profile_b64.as_deref(),
+            Some(original_profile_b64.as_str()),
+            "resign_and_stage_agent_profile must never overwrite AgentCreationRecord.profile_b64"
+        );
+
+        verify_external_contact_profile_fanout_and_replay(&ExternalProfileCheck {
+            agent_manifest: &agent_manifest,
+            agent_anchor: &agent_anchor,
+            agent_source: &agent_source,
+            laptop_source: &laptop_source,
+            profile_v2: &profile_v2,
+            profile_v3: &profile_v3,
+            at,
+        })
+        .await?;
+
+        drop(steps);
+        node.finish().await
+    })))
+}
+
+async fn exercise_sibling_voice_fanout_and_resign(
+    pair: &mut Pair,
+    router: &OwnRouter,
+    desk_vault: &dyn crate::custody::PrimaryVault,
+    agent_anchor: &str,
+    agent_id: &str,
+    at: u64,
+) -> TestResult<(Vec<u8>, Vec<u8>)> {
+    use super::super::test_support::root_of;
+    use ramflux_protocol::agent_profile::decode_agent_profile;
+
+    let laptop_root = root_of(&pair.laptop)?;
+    let seeded_rec = pair.laptop.client.agent_record_get(agent_anchor)?;
+    let author = pair.laptop.client.own_device_ref()?;
+    crate::agent_record::edit_record(
+        &pair.laptop.client.agent_record_store()?,
+        agent_anchor,
+        &seeded_rec.identity,
+        &author,
+        at,
+        |r| {
+            r.provider = Some("local".into());
+            r.model = Some("prx".into());
+            r.enabled = Some(true);
+        },
+    )?;
+
+    let enabled_rec = pair.laptop.client.agent_set_voice(
+        agent_anchor,
+        Some(true),
+        Some(Some("aura-warm".into())),
+        at,
+    )?;
+    assert!(enabled_rec.voice_call_capable());
+    router.route(&mut pair.laptop, &mut pair.phone, 10).await?;
+    assert!(stored(&pair.phone.client, agent_anchor)?.voice_call_capable());
+    assert!(pair.phone.client.principal_voice_call_capable(agent_anchor, Some(agent_anchor)));
+
+    let profile_v2 = pair
+        .laptop
+        .client
+        .resign_and_stage_agent_profile(desk_vault, &enabled_rec, at)?
+        .ok_or("test: resign_and_stage_agent_profile must sign epoch 2")?;
+    let decoded_v2 = decode_agent_profile(&profile_v2)?;
+    assert_eq!(decoded_v2.body.profile_epoch, 2);
+    assert_eq!(decoded_v2.body.voice_call_capable, Some(true));
+    let published_path = laptop_root
+        .join("custody_accounts")
+        .join(agent_id)
+        .join(crate::client::agent_record_sync::PUBLISHED_AGENT_PROFILE_FILE);
+    assert_eq!(std::fs::read(&published_path)?, profile_v2);
+
+    router.route(&mut pair.laptop, &mut pair.phone, 11).await?;
+    let phone_profile_bytes: Vec<u8> = pair
+        .phone
+        .client
+        .account_db()?
+        .load_actor_state(&format!("identity/agent-profile/{agent_anchor}"))?
+        .ok_or("test: phone must receive signed AgentProfileEnvelope over own Control::Avatar")?;
+    assert_eq!(decode_agent_profile(&phone_profile_bytes)?.body.profile_epoch, 2);
+
+    let disabled_rec =
+        pair.laptop.client.agent_set_voice(agent_anchor, Some(false), None, at + 1)?;
+    assert!(!disabled_rec.voice_call_capable());
+    router.route(&mut pair.laptop, &mut pair.phone, 12).await?;
+
+    let profile_v3 = pair
+        .laptop
+        .client
+        .resign_and_stage_agent_profile(desk_vault, &disabled_rec, at + 1)?
+        .ok_or("test: resign_and_stage_agent_profile must sign epoch 3")?;
+    assert_eq!(decode_agent_profile(&profile_v3)?.body.profile_epoch, 3);
+    router.route(&mut pair.laptop, &mut pair.phone, 13).await?;
+    assert!(!pair.phone.client.principal_voice_call_capable(agent_anchor, Some(agent_anchor)));
+    let phone_profile_v3: Vec<u8> = pair
+        .phone
+        .client
+        .account_db()?
+        .load_actor_state(&format!("identity/agent-profile/{agent_anchor}"))?
+        .ok_or("test: phone must store epoch 3 profile")?;
+    assert_eq!(decode_agent_profile(&phone_profile_v3)?.body.profile_epoch, 3);
+    Ok((profile_v2, profile_v3))
+}
+
+struct ExternalProfileCheck<'a> {
+    agent_manifest: &'a ramflux_protocol::custody::CustodyManifest,
+    agent_anchor: &'a str,
+    agent_source: &'a ramflux_crypto::RootQualifiedDeviceRef,
+    laptop_source: &'a ramflux_crypto::RootQualifiedDeviceRef,
+    profile_v2: &'a [u8],
+    profile_v3: &'a [u8],
+    at: u64,
+}
+
+async fn verify_external_contact_profile_fanout_and_replay(
+    check: &ExternalProfileCheck<'_>,
+) -> TestResult {
+    use crate::client::native_test_support::Fixture;
+
+    let bob = Box::pin(Fixture::new("voice-external-contact-bob")).await?;
+    bob.client.observe_custody_manifest(check.agent_manifest, check.agent_anchor, check.at)?;
+    let bob_anchor = bob.client.own_account_anchor()?;
+    bob.client.account_db()?.establish_friend_link(
+        &format!("link-bob-{}", check.agent_anchor),
+        &bob_anchor,
+        check.agent_anchor,
+    )?;
+
+    let mallory = Box::pin(Fixture::new("voice-unauthorized-mallory")).await?;
+    let mallory_source = mallory.client.owned_device_identity()?;
+
+    bob.client.apply_signed_agent_profile_from(&mallory_source, check.profile_v2)?;
+    assert!(!bob.client.principal_voice_call_capable(check.agent_anchor, Some(check.agent_anchor)));
+    bob.client.apply_signed_agent_profile_from(check.laptop_source, check.profile_v2)?;
+    assert!(!bob.client.principal_voice_call_capable(check.agent_anchor, Some(check.agent_anchor)));
+
+    bob.client.apply_signed_agent_profile_from(check.agent_source, check.profile_v2)?;
+    assert!(bob.client.principal_voice_call_capable(check.agent_anchor, Some(check.agent_anchor)));
+    bob.client.apply_signed_agent_profile_from(check.agent_source, check.profile_v3)?;
+    assert!(!bob.client.principal_voice_call_capable(check.agent_anchor, Some(check.agent_anchor)));
+
+    let stale_replay =
+        bob.client.apply_signed_agent_profile_from(check.agent_source, check.profile_v2);
+    assert!(matches!(stale_replay, Err(SdkError::InboundRejected(_))));
+    assert!(!bob.client.principal_voice_call_capable(check.agent_anchor, Some(check.agent_anchor)));
+    Ok(())
+}

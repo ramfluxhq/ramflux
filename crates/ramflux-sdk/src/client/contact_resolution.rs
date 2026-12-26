@@ -376,8 +376,24 @@ impl RamfluxClient {
         principal: &str,
         commitment: Option<&str>,
     ) -> bool {
+        let resolved_commitment =
+            commitment.filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| {
+                (!principal.is_empty()).then(|| {
+                    self.account_db()
+                        .ok()
+                        .and_then(|db| db.client_record("identity", principal).ok().flatten())
+                        .and_then(|saved| {
+                            saved
+                                .get("contact_identity_commitment")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                })?
+            });
         if let Ok(store) = self.agent_record_store() {
-            for candidate in [commitment, Some(principal)].into_iter().flatten() {
+            for candidate in [resolved_commitment.as_deref(), Some(principal)].into_iter().flatten()
+            {
                 if crate::custody::valid_id(candidate).is_ok()
                     && let Ok(Some(record)) = store.load(candidate)
                 {
@@ -388,7 +404,7 @@ impl RamfluxClient {
         let Ok(db) = self.account_db() else {
             return false;
         };
-        for candidate in [commitment, Some(principal)].into_iter().flatten() {
+        for candidate in [resolved_commitment.as_deref(), Some(principal)].into_iter().flatten() {
             if let Ok(Some(bytes)) =
                 db.load_actor_state::<Vec<u8>>(&format!("identity/agent-profile/{candidate}"))
                 && let Ok(envelope) = ramflux_protocol::agent_profile::decode_agent_profile(&bytes)
@@ -424,7 +440,9 @@ impl RamfluxClient {
             && let Ok(existing) =
                 ramflux_protocol::agent_profile::decode_agent_profile(&existing_bytes)
             && existing.body.agent_custody_hash == envelope.body.agent_custody_hash
-            && envelope.body.profile_epoch < existing.body.profile_epoch
+            && (envelope.body.profile_epoch < existing.body.profile_epoch
+                || (envelope.body.profile_epoch == existing.body.profile_epoch
+                    && existing_bytes.as_slice() != profile_bytes))
         {
             return Err(SdkError::CustodySetupInvalid);
         }

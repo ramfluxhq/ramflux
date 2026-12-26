@@ -13,7 +13,10 @@ use ramflux_webrtc::{FRAME_BYTES, VoiceTransport, pcm_from_bytes, pcm_to_bytes};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
-use super::client::{FAST_PROBE_TIMEOUT, VoiceClientError, VoiceHostClient, VoiceHostFrame};
+use super::client::{
+    FAST_PROBE_TIMEOUT, VOICE_SESSION_OPEN_TIMEOUT, VoiceClientError, VoiceHostClient,
+    VoiceHostFrame,
+};
 use super::protocol::{
     ClientControl, HostEvent, Lane, LocalMixPolicy, SessionMode, SessionOpenRequest,
     VOICE_BASELINE_CONTEXT_TOKENS, VOICE_PCM_BYTES_PER_FRAME, VOICE_PCM_SAMPLES_PER_FRAME,
@@ -134,7 +137,10 @@ impl CallTranslationTap {
             voice_id: cfg.voice_id.clone(),
             peer_voice_cloning: cfg.peer_voice_cloning,
         };
-        client.open_session(open_req, Duration::from_secs(2)).await.map_err(map_connect_error)?;
+        client
+            .open_session(open_req, VOICE_SESSION_OPEN_TIMEOUT)
+            .await
+            .map_err(map_connect_error)?;
 
         let (writer, reader) = client.into_split();
         let (writer_tx, writer_rx) = mpsc::channel::<WriterCommand>(128);

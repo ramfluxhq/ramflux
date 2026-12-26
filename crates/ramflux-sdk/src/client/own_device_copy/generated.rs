@@ -240,7 +240,7 @@ impl RamfluxClient {
                     .map_err(|_| invalid("invalid own Control"))?;
                 let control =
                     g::Control::decode(body).map_err(|_| invalid("invalid own Control"))?;
-                if !matches!(control.operation, 6 | 13 | 17 | 18 | 19 | 20 | 22) {
+                if !matches!(control.operation, 6 | 13 | 17 | 18 | 19 | 20 | 21 | 22) {
                     return Err(invalid("own control operation mismatch"));
                 }
                 Self::encode_generated_inner(
