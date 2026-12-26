@@ -112,3 +112,31 @@ fn parse_action(text: &str) -> Result<Action, SdkError> {
         _ => Err(aura_host::refused("field_invalid", "action")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::decode_wire_body_for_validation;
+
+    #[test]
+    fn wire_decoder_rejects_arbitrary_paths_and_accepts_closed_fields_across_platforms() {
+        for forbidden_key in ["socket_path", "binary", "data_dir", "extra_unknown"] {
+            let mut body = json!({
+                "action": "status",
+                forbidden_key: "/tmp/evil.sock",
+            });
+            assert!(
+                decode_wire_body_for_validation(&mut body).is_err(),
+                "wire decoder must reject {forbidden_key}"
+            );
+        }
+        let mut valid = json!({
+            "action": "models",
+            "mode": "call_translation",
+            "near_lang": "zh",
+            "far_lang": "en",
+        });
+        assert!(decode_wire_body_for_validation(&mut valid).is_ok());
+    }
+}
