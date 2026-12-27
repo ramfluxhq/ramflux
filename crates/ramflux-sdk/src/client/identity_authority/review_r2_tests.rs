@@ -51,8 +51,8 @@ fn expired_proof_keeps_durable_device_authority_but_new_registration_still_requi
             .media_devices(now + 2);
     assert_eq!(
         devices.first().ok_or("device")?.layer,
-        0,
-        "an expired declaration cannot advertise availability"
+        ramflux_protocol::message::registry::COMPILED_LAYER,
+        "an endorsed declaration remains effective while its branch certificate lease is active"
     );
     assert!(
         !authority.revoked_ids().contains("one"),

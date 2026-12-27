@@ -723,10 +723,36 @@ mod tests {
     #[tokio::test]
     async fn callee_can_answer_video_call_when_caller_layer_declaration_is_stale() -> TestResult {
         let now = crate::custody::network_now()?;
-        let origin =
+        let mut origin =
             Fixture::with_device_at("video-caller-stale", "primary", now.saturating_sub(90_000))
                 .await?;
         let mut target = Fixture::new("video-callee-fresh").await?;
+        // Downgrade origin's endorsed declaration to the profile floor so unproved Layer-6 DM
+        // sends fail closed with PeerUpgradeRequired unless live call video proof is present.
+        {
+            let id = origin.client.account_db()?.local_account_id.clone();
+            let account = crate::custody::load_account(&origin.root.0, &id, now)?;
+            let (_, branch) =
+                account.credentials(origin.vault.as_ref(), &origin.config.device_id, now)?;
+            let primary = origin.vault.primary_for_public_key(
+                &account.record().body.master_certificate.body.self_signing_public_key,
+            )?;
+            let publication = account.candidate_message_layer_publication(
+                &origin.root.0,
+                &branch,
+                &primary,
+                ramflux_protocol::custody::MESSAGE_LAYER_FLOOR,
+                crate::custody::DeclarationValidity {
+                    issued_at: now.saturating_sub(3_600),
+                    expires_at: now.saturating_sub(10),
+                },
+            )?;
+            let mut native = (**origin.manifest.custody.as_ref().ok_or("native")?).clone();
+            native.publication = publication.clone();
+            native.devices[0].message_layer =
+                publication.record.body.devices[0].message_layer.clone();
+            origin.manifest = crate::prekey::SdkDeviceManifestResponse::from_native(native)?;
+        }
         target.accept_peer(&origin)?;
 
         let origin_endpoint = origin.client.call_local_endpoint()?;

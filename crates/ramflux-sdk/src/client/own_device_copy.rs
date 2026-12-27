@@ -301,7 +301,7 @@ impl RamfluxClient {
             return Ok(None);
         }
         let _ = Self::candidate_target_plan(|| {
-            Self::own_copy_selection_request(
+            self.own_copy_selection_request_for_client(
                 input.id,
                 &source,
                 &manifest,

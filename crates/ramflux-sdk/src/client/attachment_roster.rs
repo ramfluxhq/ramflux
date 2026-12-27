@@ -97,6 +97,11 @@ impl RamfluxClient {
             crate::attachment_send::home_unpinned("no home node is pinned for a recipient root")
         })?;
         for device in roster.media_devices(now) {
+            let observed = own
+                .then(|| self.observed_own_sibling_layer_window(&roster, &device.device_id, now))
+                .flatten()
+                .filter(|(_, valid_from, valid_until)| *valid_from <= now && now <= *valid_until)
+                .map_or(0, |(max_layer, _, _)| max_layer);
             out.push(MediaDevice {
                 account_anchor: device.account_anchor,
                 device_id: device.device_id,
@@ -104,7 +109,7 @@ impl RamfluxClient {
                 signing_public: device.signing_public,
                 home_node_id: home.clone(),
                 hpke_public: device.agreement_public,
-                layer: device.layer,
+                layer: device.layer.max(observed),
                 own,
             });
         }

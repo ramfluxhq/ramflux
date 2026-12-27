@@ -31,9 +31,43 @@ pub(crate) fn pending_key(device: &DeviceRef) -> String {
     )
 }
 
+/// Actor-state key for a branch-verified renewal observed directly from an active own-account
+/// sibling while the primary device may be offline (`layer-renewal/pending/*` remains primary-only).
+pub(crate) fn observed_key(device: &DeviceRef) -> String {
+    format!(
+        "layer-renewal/observed/{}/{}/{}",
+        device.account_anchor, device.device_id, device.device_epoch
+    )
+}
+
 impl super::RamfluxClient {
-    /// Authenticate and store one renewal request. Siblings that are not the current primary
-    /// ignore it without writes.
+    /// Select the fresher verified own authority between the cached directory head and the
+    /// unlock-time `BornAccount` snapshot so newly enrolled siblings or endorsements observed on
+    /// the wire are recognized before `adopt_own_authority` replaces `born_v3_account`.
+    fn freshest_own_authority(
+        &self,
+        own_anchor: &str,
+        born: &crate::custody::BornAccount,
+        now: u64,
+    ) -> Result<ramflux_crypto::custody::VerifiedRecord, SdkError> {
+        if born.authority_blocked() {
+            return Err(SdkError::CustodyForkFenced);
+        }
+        if born.branch_pending() {
+            return Err(refused("own layer renewal local branch pending"));
+        }
+        if let Some(directory) = self.current_custody_authority(own_anchor, now)?
+            && directory.envelope().body.device_set_epoch >= born.record().body.device_set_epoch
+        {
+            return Ok(directory);
+        }
+        Ok(born.verified().clone())
+    }
+
+    /// Authenticate and store one renewal request. The current primary stages `pending_key` for
+    /// the `layer-publish` courier; non-primary active siblings also verify the sender's hybrid
+    /// branch signature against the freshest verified roster certificate and record monotonic layer
+    /// upgrades under `observed_key` so online secondaries converge even while primary is offline.
     /// # Errors
     /// Refuses a request whose sender, epochs, roster endorsement, lease, sequence or
     /// signature does not match the current authority.
@@ -43,15 +77,21 @@ impl super::RamfluxClient {
         renewal: &g::OwnLayerRenewal,
     ) -> Result<(), SdkError> {
         let own_anchor = self.own_account_anchor()?;
+        if source.root_commitment() != own_anchor {
+            return Err(refused("own layer renewal sender mismatch"));
+        }
         let born = self.born_v3_account.as_deref().ok_or(SdkError::NetworkingPending)?;
-        let record = born.record();
+        let now = crate::custody::network_now()?;
+        let verified = self.freshest_own_authority(&own_anchor, born, now)?;
+        let record = verified.envelope();
         let primary = &record.body.master_certificate.body.primary_device_ref;
+        let is_primary = born.local_device_id()? == primary.device_id;
         let primary_named = renewal.primary.as_ref().is_some_and(|reference| {
             reference.account_anchor == own_anchor
                 && reference.device_id == primary.device_id
                 && reference.device_epoch == primary.device_epoch
         });
-        if !primary_named || born.local_device_id()? != primary.device_id {
+        if !primary_named {
             return Ok(());
         }
         let bytes = renewal.signed_declaration_json.as_slice();
@@ -63,17 +103,23 @@ impl super::RamfluxClient {
         let declaration = &signed.declaration;
         let db = self.account_db()?;
         let sender_epoch =
-            db.client_device_record(source)?.and_then(|record| record["device_epoch"].as_u64());
+            db.client_device_record(source)?.and_then(|entry| entry["device_epoch"].as_u64());
         if declaration.device.account_anchor != own_anchor
             || declaration.device.device_id != source.device_id()
             || Some(declaration.device.device_epoch) != sender_epoch
         {
             return Err(refused("own layer renewal sender mismatch"));
         }
-        let now = crate::custody::network_now()?;
         if now >= declaration.expires_at {
-            return Err(refused("own layer renewal declaration expired"));
+            return if is_primary {
+                Err(refused("own layer renewal declaration expired"))
+            } else {
+                Ok(())
+            };
         }
+        verified
+            .exact_capability_window(&declaration.device, "message", now)
+            .map_err(|_| refused("own layer renewal device not active"))?;
         let row = record
             .body
             .devices
@@ -90,25 +136,92 @@ impl super::RamfluxClient {
             .ok_or_else(|| refused("own layer renewal has no branch"))?;
         ramflux_crypto::custody::verify_enrollment_layer(certificate, &signed, now)
             .map_err(|_| refused("own layer renewal declaration rejected"))?;
-        // The high-water is the endorsed row or the retained pin, whichever is newer: a request
-        // at or below it is refused unless it is exactly the endorsed statement (idempotent).
-        let endorsed = row.message_layer.as_ref();
-        let retained = born.retained_layer_sequence(&declaration.device)?;
-        let current =
-            endorsed.map_or(0, |endorsed| endorsed.declaration.declaration_sequence).max(retained);
-        if declaration.declaration_sequence < current
-            || (declaration.declaration_sequence == current && endorsed != Some(&signed))
+        persist_verified_own_layer_renewal(
+            db,
+            born,
+            row.message_layer.as_ref(),
+            signed,
+            *blake3::hash(bytes).as_bytes(),
+            is_primary,
+        )
+    }
+
+    /// Look up any verified strictly-newer sibling renewal observed directly over own-device
+    /// Control for `device_id` on this account's current active branch certificate at `now`.
+    pub(crate) fn observed_own_sibling_layer_window(
+        &self,
+        roster: &crate::client::identity_authority::VerifiedLayerRoster,
+        device_id: &str,
+        now: u64,
+    ) -> Option<(u32, u64, u64)> {
+        if self.own_account_anchor().ok().as_deref() != Some(roster.account_anchor()) {
+            return None;
+        }
+        let auth = roster.authorize_message_device(device_id, now)?;
+        let cert = &auth.certificate.body;
+        let device_ref = DeviceRef {
+            account_anchor: cert.account_anchor.clone(),
+            device_id: cert.device_id.clone(),
+            device_epoch: cert.device_epoch,
+        };
+        let observed = self
+            .account_db()
+            .ok()?
+            .load_actor_state::<PendingLayerRenewal>(&observed_key(&device_ref))
+            .ok()??;
+        ramflux_crypto::custody::verify_enrollment_layer(auth.certificate, &observed.signed, now)
+            .ok()?;
+        let endorsed_seq = roster
+            .device(device_id)
+            .and_then(|d| d.message_layer.as_ref())
+            .map_or(0, |s| s.declaration.declaration_sequence);
+        let endorsed_layer = auth.endorsed_layer.map_or(0, |(layer, _, _)| layer);
+        if observed.declaration_sequence <= endorsed_seq
+            || observed.signed.declaration.max_layer < endorsed_layer
         {
-            return Err(refused("own layer renewal sequence is not newer"));
+            return None;
         }
-        if declaration.declaration_sequence == current {
-            return Ok(());
-        }
-        let digest = *blake3::hash(bytes).as_bytes();
-        let key = pending_key(&declaration.device);
-        let sequence = declaration.declaration_sequence;
-        db.write_transaction(|| {
-            if let Some(old) = db.load_actor_state::<PendingLayerRenewal>(&key)? {
+        let (lease_from, lease_until) = auth.lease_window?;
+        let valid_from = observed.signed.declaration.issued_at.max(lease_from);
+        let valid_until = lease_until;
+        (valid_from <= now && now <= valid_until).then_some((
+            observed.signed.declaration.max_layer,
+            valid_from,
+            valid_until,
+        ))
+    }
+}
+
+fn persist_verified_own_layer_renewal(
+    db: &ramflux_storage::AccountDb,
+    born: &crate::custody::BornAccount,
+    endorsed: Option<&SignedLayerDeclaration>,
+    signed: SignedLayerDeclaration,
+    digest: [u8; 32],
+    is_primary: bool,
+) -> Result<(), SdkError> {
+    let declaration = &signed.declaration;
+    let endorsed_max_layer = endorsed.map_or(0, |item| item.declaration.max_layer);
+    if !is_primary && declaration.max_layer < endorsed_max_layer {
+        return Err(refused("own layer renewal cannot downgrade endorsed max_layer"));
+    }
+    let retained = born.retained_layer_sequence(&declaration.device)?;
+    let current = endorsed.map_or(0, |item| item.declaration.declaration_sequence).max(retained);
+    if declaration.declaration_sequence < current
+        || (declaration.declaration_sequence == current && endorsed != Some(&signed))
+    {
+        return Err(refused("own layer renewal sequence is not newer"));
+    }
+    if declaration.declaration_sequence == current {
+        return Ok(());
+    }
+    let p_key = pending_key(&declaration.device);
+    let o_key = observed_key(&declaration.device);
+    let sequence = declaration.declaration_sequence;
+    let max_layer = declaration.max_layer;
+    db.write_transaction(|| {
+        if is_primary {
+            if let Some(old) = db.load_actor_state::<PendingLayerRenewal>(&p_key)? {
                 if sequence < old.declaration_sequence
                     || (sequence == old.declaration_sequence && old.digest != digest)
                 {
@@ -119,12 +232,43 @@ impl super::RamfluxClient {
                 }
             }
             db.persist_actor_state(
-                &key,
+                &p_key,
+                &PendingLayerRenewal {
+                    declaration_sequence: sequence,
+                    digest,
+                    signed: signed.clone(),
+                },
+            )?;
+        }
+        if max_layer >= endorsed_max_layer {
+            if let Some(old) = db.load_actor_state::<PendingLayerRenewal>(&o_key)? {
+                if sequence < old.declaration_sequence
+                    || (sequence == old.declaration_sequence && old.digest != digest)
+                {
+                    return Err(refused(
+                        "own layer renewal conflicts with an observed sibling renewal",
+                    ));
+                }
+                if max_layer < old.signed.declaration.max_layer {
+                    return if is_primary {
+                        Ok(())
+                    } else {
+                        Err(refused(
+                            "own layer renewal cannot downgrade observed sibling max_layer",
+                        ))
+                    };
+                }
+                if sequence == old.declaration_sequence {
+                    return Ok(());
+                }
+            }
+            db.persist_actor_state(
+                &o_key,
                 &PendingLayerRenewal { declaration_sequence: sequence, digest, signed },
             )?;
-            Ok(())
-        })
-    }
+        }
+        Ok(())
+    })
 }
 
 /// Own-copy identity domain of one renewal Control (the complete body is hashed).

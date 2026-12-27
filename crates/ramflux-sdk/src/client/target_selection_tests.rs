@@ -297,11 +297,49 @@ async fn own_and_dm_fresh_minimum() -> TestResult {
     let own = Fixture::new("p05-own-dm").await?;
     let peer = Fixture::new("p05-own-dm-peer").await?;
     let issued = wall_now()? + 1;
-    let own_m = own_roster(
-        &own,
-        &[("watch", issued, issued + 3_600), ("laptop", issued, issued + 10)],
-        issued,
-    )?;
+    let mut own_native =
+        native_of(&own_roster(&own, &[("watch", issued, issued + 3_600)], issued)?)?;
+    // Enroll `laptop` with a short branch certificate lease (`issued + 10`) so at `issued + 20`
+    // its branch lease has elapsed and selection partitions `watch` (fresh) vs `laptop` (floor).
+    {
+        let laptop_branch = enroll_sibling(&own, &mut own_native, "laptop", issued)?;
+        let primary = primary_key(&own)?;
+        let mut body = own_native.publication.record.body.clone();
+        body.previous_record_hash =
+            Some(ramflux_protocol::custody::object_hash(&own_native.publication.record)?);
+        let (range, revision) = ramflux_protocol::custody::decode_epoch(body.device_set_epoch)?;
+        body.device_set_epoch = ramflux_protocol::custody::encode_epoch(
+            range,
+            revision.checked_add(1).ok_or("revision")?,
+        )?;
+        body.issued_at = issued;
+        let laptop_row =
+            body.devices.iter_mut().find(|row| row.device_id == "laptop").ok_or("laptop")?;
+        let mut cert_body = laptop_row.branch_certificate.as_ref().ok_or("cert")?.body.clone();
+        cert_body.expires_at = issued + 10;
+        laptop_row.branch_certificate = Some(primary.certify_branch(cert_body)?);
+        let signed = sign_layer_declaration(
+            &laptop_branch,
+            DeviceRef {
+                account_anchor: body.account_anchor.clone(),
+                device_id: "laptop".into(),
+                device_epoch: laptop_row.device_epoch,
+            },
+            MESSAGE_LAYER_FLOOR,
+            2,
+            issued,
+            issued + 10,
+        )?;
+        laptop_row.message_layer = Some(signed.clone());
+        own_native
+            .devices
+            .iter_mut()
+            .find(|row| row.device_ref.device_id == "laptop")
+            .ok_or("proj")?
+            .message_layer = Some(signed);
+        own_native.publication.record = primary.sign_record(body)?;
+    }
+    let own_m = SdkDeviceManifestResponse::from_native(own_native)?;
     let peer_fresh = publish_primary(&peer, issued, issued + 3_600)?;
     persist_declared(&own, &peer_fresh)?;
     persist_declared(&peer, &peer_fresh)?;
@@ -356,55 +394,74 @@ async fn own_and_dm_fresh_minimum() -> TestResult {
 #[tokio::test]
 async fn offline_over_24h_still_receives_floor_in_dm_and_own_copy() -> TestResult {
     let owner = Fixture::with_device("p05-off-owner", "owner").await?;
-    let fresh = Fixture::with_device("p05-off-fresh", "fresh").await?;
-    let stale = Fixture::with_device("p05-off-stale", "stale").await?;
+    let peer = Fixture::with_device("p05-off-stale", "stale").await?;
     let issued = wall_now()? + 1;
-    let stale_exp = issued + MAX_LAYER_DECLARATION_VALIDITY_SECONDS;
-    let fresh_issued = issued + 120;
-    let fresh_exp = fresh_issued + MAX_LAYER_DECLARATION_VALIDITY_SECONDS;
-    let owner_m = publish_primary(&owner, fresh_issued, fresh_exp)?;
-    let fresh_m = publish_primary(&fresh, fresh_issued, fresh_exp)?;
-    let stale_m = publish_primary(&stale, issued, stale_exp)?;
-    persist_declared(&owner, &owner_m)?;
-    persist_declared(&owner, &fresh_m)?;
-    persist_declared(&owner, &stale_m)?;
-    persist_declared(&fresh, &fresh_m)?;
-    persist_declared(&stale, &stale_m)?;
-    let own_m = own_roster(
+    let owner_m = undeclared_secondary_roster(&owner, "watch", issued)?;
+    let mut owner_native = native_of(&owner_m)?;
+    let oppo_branch = enroll_sibling(&owner, &mut owner_native, "oppo", issued)?;
+    let id = owner.client.account_db()?.local_account_id.clone();
+    let account = load_account(&owner.root.0, &id, issued)?;
+    let (_, owner_branch) =
+        account.credentials(owner.vault.as_ref(), &owner.config.device_id, issued)?;
+    sign_layers_at(
         &owner,
-        &[("watch", fresh_issued, fresh_exp), ("stale", issued, stale_exp)],
-        fresh_issued,
+        &mut owner_native,
+        &[
+            (
+                owner.config.device_id.as_str(),
+                &owner_branch.signing,
+                issued,
+                issued + MAX_LAYER_DECLARATION_VALIDITY_SECONDS,
+            ),
+            ("oppo", &oppo_branch, issued, issued + MAX_LAYER_DECLARATION_VALIDITY_SECONDS),
+        ],
+        issued,
+        COMPILED_LAYER,
     )?;
-    let _clock = FixedClock::set(i64::try_from(stale_exp + 5)?);
-    let dm = plan_of(
+    project_layers(&mut owner_native);
+    let own_m = SdkDeviceManifestResponse::from_native(owner_native)?;
+    let peer_m = layer4_roster(&peer, None, issued)?;
+    persist_declared(&owner, &peer_m)?;
+    persist_declared(&peer, &peer_m)?;
+
+    // Day 4 (+353,755 s, primary offline >24 h while 30-day BranchCertificate has +25 days left):
+    // endorsed COMPILED_LAYER stays effective for `oppo` and `peer`, while undeclared `watch`
+    // stays isolated at PROFILE_FLOOR.
+    let day_4 = issued + 353_755;
+    let _clock = FixedClock::set(i64::try_from(day_4)?);
+    let dm_day_4 = plan_of(
         &owner
             .client
-            .dm_selection_request(&dm_message(&owner, &stale, "dm-off"), KindId::KindDelete)?,
+            .dm_selection_request(&dm_message(&owner, &peer, "dm-day4"), KindId::KindControl)?,
     )?;
-    let own = plan_of(&RamfluxClient::own_copy_selection_request(
-        "own-off",
+    assert_eq!(dm_day_4.fresh_cohort_layer, Some(COMPILED_LAYER));
+    owner.client.require_dm_layer(
+        &dm_message(&owner, &peer, "dm-day4"),
+        Some(dm_day_4),
+        COMPILED_LAYER,
+    )?;
+    let own_day_4 = plan_of(&RamfluxClient::own_copy_selection_request(
+        "own-day4",
         &owner.config.device_id,
         &own_m,
-        KindId::KindDelete,
+        KindId::KindControl,
     )?)?;
-    for (plan, stale_id, fresh_id) in
-        [(&dm, stale.config.device_id.as_str(), None), (&own, "stale", Some("watch"))]
-    {
-        let floor = representation(plan, stale_id)?;
-        assert_eq!(floor.selected_layer, PROFILE_FLOOR);
-        assert_typed(floor.encoding, KindId::KindDelete, PROFILE_FLOOR);
-        if let Some(fresh_id) = fresh_id {
-            let fresh_row = representation(plan, fresh_id)?;
-            assert_eq!(fresh_row.variant_counter, 1);
-            assert_eq!(floor.variant_counter, 2);
-            assert!(!fresh_row.targets.iter().any(|target| target.device_id == stale_id));
-            assert_eq!(plan.representations.len(), 2);
-        } else {
-            assert_eq!(plan.fresh_cohort_layer, None);
-            assert_eq!(plan.representations.len(), 1);
-            assert_eq!(floor.variant_counter, 1);
-        }
-    }
+    assert_eq!(representation(&own_day_4, "oppo")?.selected_layer, COMPILED_LAYER);
+    assert_eq!(representation(&own_day_4, "watch")?.selected_layer, PROFILE_FLOOR);
+
+    // Negative control: once the 30-day BranchCertificate expires (+31 days), `peer` and `oppo`
+    // drop out of the fresh cohort and fall back to PROFILE_FLOOR.
+    let day_31 = issued + 31 * MAX_LAYER_DECLARATION_VALIDITY_SECONDS;
+    FixedClock::advance_to(i64::try_from(day_31)?);
+    let dm_expired_branch = plan_of(
+        &owner
+            .client
+            .dm_selection_request(&dm_message(&owner, &peer, "dm-day31"), KindId::KindDelete)?,
+    )?;
+    assert_eq!(dm_expired_branch.fresh_cohort_layer, None);
+    let floor = representation(&dm_expired_branch, &peer.config.device_id)?;
+    assert_eq!(floor.selected_layer, PROFILE_FLOOR);
+    assert_typed(floor.encoding, KindId::KindDelete, PROFILE_FLOOR);
     Ok(())
 }
 
@@ -869,8 +926,9 @@ async fn undeclared_device_scopes() -> TestResult {
     Ok(())
 }
 
-/// ATTACH-SEND-01 r1 M2: a media target's layer counts only inside its own signed window, and
-/// its keys are the ones the verified branch certificate names.
+/// A media target's endorsed layer remains effective across its active 30-day branch certificate
+/// lease (even past 24 h while the primary phone is offline), and drops out once the branch
+/// certificate expires.
 #[tokio::test]
 async fn media_devices_count_a_declaration_only_inside_its_window() -> TestResult {
     crate::client::native_test_support::watchdog::within(async {
@@ -878,16 +936,33 @@ async fn media_devices_count_a_declaration_only_inside_its_window() -> TestResul
         let issued = wall_now()? + 1;
         let manifest = layer4_roster(&own, None, issued)?;
         let roster = VerifiedLayerRoster::verify(&manifest, issued + 1)?;
-        let layer_of = |now: u64| -> TestResult<u32> {
+        let layer_of = |now: u64| -> Option<u32> {
             roster
                 .media_devices(now)
                 .into_iter()
                 .find(|device| device.device_id == own.config.device_id)
                 .map(|device| device.layer)
-                .ok_or_else(|| "the device is not a message device".into())
         };
-        assert_eq!(layer_of(issued + 1)?, COMPILED_LAYER, "inside the window the layer counts");
-        assert_eq!(layer_of(issued + 3_700)?, 0, "an expired declaration is not layer 4");
+        assert_eq!(
+            layer_of(issued - 1),
+            Some(0),
+            "clock-skewed future declaration retains active device membership at layer 0"
+        );
+        assert_eq!(
+            layer_of(issued + 1),
+            Some(COMPILED_LAYER),
+            "inside the 24 h window the layer counts"
+        );
+        assert_eq!(
+            layer_of(issued + 4 * MAX_LAYER_DECLARATION_VALIDITY_SECONDS),
+            Some(COMPILED_LAYER),
+            "day 4 offline-primary: endorsed layer stays effective while 30-day branch cert is live"
+        );
+        assert_eq!(
+            layer_of(issued + 31 * MAX_LAYER_DECLARATION_VALIDITY_SECONDS),
+            None,
+            "expired 30-day branch certificate must not remain an authorized media device"
+        );
         let device = roster
             .media_devices(issued + 1)
             .into_iter()
@@ -907,4 +982,368 @@ async fn media_devices_count_a_declaration_only_inside_its_window() -> TestResul
     })
     .await
     .map_err(|_| "test: deadline exceeded")?
+}
+
+fn publish_custom_r18g_head(
+    primary: &mut crate::bus::state::LocalBusAccountState,
+    now: u64,
+    mutate: impl FnOnce(
+        &ramflux_crypto::custody::SelfSigningKey,
+        &mut ramflux_protocol::custody::DeviceSet,
+    ) -> TestResult,
+) -> TestResult<(ramflux_protocol::custody::CustodyAuthority, SdkDeviceManifestResponse)> {
+    let fixture = primary.client.native_bus_fixture.as_ref().ok_or("primary fixture")?;
+    let primary_key = fixture.vault.primary_for_public_key(
+        &fixture
+            .manifest
+            .custody
+            .as_ref()
+            .ok_or("native")?
+            .publication
+            .record
+            .body
+            .master_certificate
+            .body
+            .self_signing_public_key,
+    )?;
+    let mut native = (**fixture.manifest.custody.as_ref().ok_or("native")?).clone();
+    let mut body = native.publication.record.body.clone();
+    body.previous_record_hash =
+        Some(ramflux_protocol::custody::object_hash(&native.publication.record)?);
+    let (range, revision) = ramflux_protocol::custody::decode_epoch(body.device_set_epoch)?;
+    body.device_set_epoch =
+        ramflux_protocol::custody::encode_epoch(range, revision.checked_add(1).ok_or("rev")?)?;
+    body.issued_at = now;
+    mutate(&primary_key, &mut body)?;
+    native.publication.record = primary_key.sign_record(body)?;
+    native.devices.retain(|entry| {
+        native.publication.record.body.devices.iter().any(|row| {
+            row.device_id == entry.device_ref.device_id
+                && row.status == ramflux_protocol::DeviceSetStatus::Active
+        })
+    });
+    project_layers(&mut native);
+    let authority = ramflux_protocol::custody::CustodyAuthority {
+        publication: native.publication.clone(),
+        custodian_publication: native.custodian_publication.clone(),
+    };
+    let refreshed = SdkDeviceManifestResponse::from_native(native)?;
+    let root = fixture.root.0.to_path_buf();
+    let vault = fixture.vault.clone();
+    let acct_id = primary.client.account_db()?.local_account_id.clone();
+    let dev_id = primary.gateway_config.device_id.clone();
+    crate::custody::accept_publication(&root, &acct_id, &authority, now)?;
+    primary.client.initialize_born_v3_branch_for_fixture(&dev_id, vault.as_ref())?;
+    primary.client.persist_observed_identity_directory_now(&refreshed)?;
+    if let Some(f) = primary.client.native_bus_fixture.as_mut() {
+        f.manifest = refreshed.clone();
+    }
+    Ok((authority, refreshed))
+}
+
+fn make_own_layer_renewal(
+    branch: &ramflux_crypto::DeviceBranch,
+    anchor: &str,
+    device_id: &str,
+    max_layer: u32,
+    seq: u64,
+    at: u64,
+) -> TestResult<ramflux_protocol::message::OwnLayerRenewal> {
+    let signed = sign_layer_declaration(
+        branch,
+        DeviceRef {
+            account_anchor: anchor.to_owned(),
+            device_id: device_id.to_owned(),
+            device_epoch: 1,
+        },
+        max_layer,
+        seq,
+        at,
+        at + 3_600,
+    )?;
+    Ok(ramflux_protocol::message::OwnLayerRenewal {
+        primary: Some(ramflux_protocol::message::QualifiedDevice {
+            account_anchor: anchor.to_owned(),
+            device_id: "phone".into(),
+            device_epoch: 1,
+        }),
+        signed_declaration_json: ramflux_protocol::canonical_json_bytes(&signed)?,
+    })
+}
+
+#[test]
+fn bystander_secondary_accepts_newly_enrolled_sibling_renewal_via_directory_head_and_drops_on_revoke()
+-> TestResult {
+    use crate::client::native_test_support::people::{native_person, native_sibling};
+
+    let mut primary = native_person("r18g-h1-primary", "phone")?;
+    let desktop = native_sibling(&mut primary, "r18g-h1-desktop", "desktop")?;
+    let oppo = native_sibling(&mut primary, "r18g-h2-oppo", "oppo")?;
+    let now = wall_now()?;
+    let anchor = primary.principal_commitment.clone();
+    let (_, h2_manifest) = publish_custom_r18g_head(&mut primary, now, |_, body| {
+        body.devices.iter_mut().find(|row| row.device_id == "oppo").ok_or("oppo")?.message_layer =
+            None;
+        Ok(())
+    })?;
+    desktop.client.persist_observed_identity_directory_now(&h2_manifest)?;
+
+    let day_4 = now + 353_755;
+    let _clock = FixedClock::set(i64::try_from(day_4)?);
+    assert!(
+        !desktop.client.own_sibling_supports_layer(
+            &anchor,
+            "desktop",
+            "oppo",
+            KindId::KindControl,
+            COMPILED_LAYER
+        )?,
+        "undeclared newly paired sibling must start isolated at floor 3"
+    );
+
+    let oppo_branch = oppo.client.device_branch.as_ref().ok_or("oppo branch")?;
+    let renewal = make_own_layer_renewal(oppo_branch, &anchor, "oppo", COMPILED_LAYER, 2, day_4)?;
+    let oppo_source = desktop.client.device_identity_for_root(&anchor, "oppo")?;
+    desktop.client.receive_own_layer_renewal(&oppo_source, &renewal)?;
+
+    let oppo_ref =
+        DeviceRef { account_anchor: anchor.clone(), device_id: "oppo".into(), device_epoch: 1 };
+    assert!(
+        desktop
+            .client
+            .account_db()?
+            .load_actor_state::<serde_json::Value>(&crate::client::layer_renewal::pending_key(
+                &oppo_ref
+            ))?
+            .is_none(),
+        "non-primary sibling must never populate primary-only layer-renewal/pending/*"
+    );
+    assert!(
+        desktop.client.own_sibling_supports_layer(
+            &anchor,
+            "desktop",
+            "oppo",
+            KindId::KindControl,
+            COMPILED_LAYER
+        )?,
+        "bystander secondary with stale born_v3_account must accept newly paired sibling renewal via H2 directory"
+    );
+
+    let cur_record = h2_manifest.custody.as_ref().ok_or("native")?.publication.record.clone();
+    let (_, h3_revoked) = publish_custom_r18g_head(&mut primary, day_4, |key, body| {
+        let verified = ramflux_crypto::custody::verify_record(&cur_record, day_4, None, None)?;
+        *body = key.revoke_device(&verified, "oppo", day_4)?.body;
+        Ok(())
+    })?;
+    desktop.client.persist_observed_identity_directory_now(&h3_revoked)?;
+    assert!(
+        !desktop.client.own_sibling_supports_layer(
+            &anchor,
+            "desktop",
+            "oppo",
+            KindId::KindControl,
+            COMPILED_LAYER
+        )?,
+        "revoking sibling in H3 must immediately invalidate any previously observed sibling layer"
+    );
+    Ok(())
+}
+
+#[test]
+fn secondary_sibling_refuses_forged_foreign_downgraded_or_equivocated_own_layer_renewal()
+-> TestResult {
+    use crate::client::native_test_support::people::{native_person, native_sibling};
+
+    let mut primary = native_person("r18g-neg-primary", "phone")?;
+    let desktop = native_sibling(&mut primary, "r18g-neg-desktop", "desktop")?;
+    let oppo = native_sibling(&mut primary, "r18g-neg-oppo", "oppo")?;
+    let foreign = native_person("r18g-foreign", "oppo")?;
+    let now = wall_now()?;
+    let anchor = primary.principal_commitment.clone();
+    let (_, h2) = publish_custom_r18g_head(&mut primary, now, |_, body| {
+        body.devices.iter_mut().find(|row| row.device_id == "oppo").ok_or("oppo")?.message_layer =
+            None;
+        Ok(())
+    })?;
+    desktop.client.persist_observed_identity_directory_now(&h2)?;
+
+    let day_4 = now + 353_755;
+    let _clock = FixedClock::set(i64::try_from(day_4)?);
+    let oppo_source = desktop.client.device_identity_for_root(&anchor, "oppo")?;
+    let oppo_branch = oppo.client.device_branch.as_ref().ok_or("oppo branch")?.clone();
+
+    let mut forged = sign_layer_declaration(
+        &oppo_branch,
+        DeviceRef { account_anchor: anchor.clone(), device_id: "oppo".into(), device_epoch: 1 },
+        COMPILED_LAYER,
+        2,
+        day_4,
+        day_4 + 3_600,
+    )?;
+    forged.branch_signature = ramflux_protocol::encode_base64url(vec![
+        9_u8;
+        ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES
+    ]);
+    let mut forged_renewal =
+        make_own_layer_renewal(&oppo_branch, &anchor, "oppo", COMPILED_LAYER, 2, day_4)?;
+    forged_renewal.signed_declaration_json = ramflux_protocol::canonical_json_bytes(&forged)?;
+    assert!(
+        desktop.client.receive_own_layer_renewal(&oppo_source, &forged_renewal).is_err(),
+        "forged hybrid branch signature must fail closed"
+    );
+
+    let valid_renewal =
+        make_own_layer_renewal(&oppo_branch, &anchor, "oppo", COMPILED_LAYER, 2, day_4)?;
+    assert!(
+        desktop
+            .client
+            .receive_own_layer_renewal(&foreign.client.owned_device_identity()?, &valid_renewal)
+            .is_err(),
+        "foreign root_commitment must be rejected even with matching device_id"
+    );
+
+    desktop.client.receive_own_layer_renewal(&oppo_source, &valid_renewal)?;
+    let downgrade_seq3 =
+        make_own_layer_renewal(&oppo_branch, &anchor, "oppo", MESSAGE_LAYER_FLOOR, 3, day_4)?;
+    assert!(
+        desktop.client.receive_own_layer_renewal(&oppo_source, &downgrade_seq3).is_err(),
+        "consecutive offline sibling renewal must not downgrade observed max_layer"
+    );
+
+    let endorsed_layer_4 = MESSAGE_LAYER_FLOOR + 1;
+    let (_, h3_equiv) = publish_custom_r18g_head(&mut primary, day_4, |_, body| {
+        body.devices.iter_mut().find(|row| row.device_id == "oppo").ok_or("oppo")?.message_layer =
+            Some(sign_layer_declaration(
+                &oppo_branch,
+                DeviceRef {
+                    account_anchor: anchor.clone(),
+                    device_id: "oppo".into(),
+                    device_epoch: 1,
+                },
+                endorsed_layer_4,
+                2,
+                day_4,
+                day_4 + 3_600,
+            )?);
+        Ok(())
+    })?;
+    desktop.client.persist_observed_identity_directory_now(&h3_equiv)?;
+    assert!(
+        desktop.client.own_sibling_supports_layer(
+            &anchor,
+            "desktop",
+            "oppo",
+            KindId::KindMessage,
+            endorsed_layer_4
+        )?,
+        "authority-endorsed layer 4 must be supported"
+    );
+    assert!(
+        !desktop.client.own_sibling_supports_layer(
+            &anchor,
+            "desktop",
+            "oppo",
+            KindId::KindControl,
+            COMPILED_LAYER
+        )?,
+        "same-sequence equivocated observed layer 7 must never override authority-endorsed layer 4"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn headless_agent_layer_clamps_to_exact_custodian_register_lease_without_clock_skew_leak()
+-> TestResult {
+    let mut human = Fixture::new("r18g-custodian").await?;
+    let now = wall_now()?;
+    let human_id = human.client.account_db()?.local_account_id.clone();
+    crate::custody::tests::mark_live(&human.root.0, &human_id, now)?;
+    human.client.initialize_born_v3_branch("primary", human.vault.clone()).await?;
+    let created = crate::custody::tests::create_agent(
+        &human.root.0,
+        &human_id,
+        human.vault.as_ref(),
+        "r18g-bot",
+        now,
+    )?;
+
+    // Endorse COMPILED_LAYER on the HeadlessAi agent while its custodian's 30-day register cert is live.
+    let agent_loaded = crate::custody::load_account(&human.root.0, &created.account_id, now + 2)?;
+    let (_, agent_branch) =
+        agent_loaded.credentials(human.vault.as_ref(), &created.device_id, now + 2)?;
+    let agent_master = human.vault.primary_for_public_key(
+        &agent_loaded.record().body.master_certificate.body.self_signing_public_key,
+    )?;
+    let agent_pub = agent_loaded.candidate_message_layer_publication(
+        &human.root.0,
+        &agent_branch,
+        &agent_master,
+        COMPILED_LAYER,
+        DeclarationValidity { issued_at: now + 2, expires_at: now + 3_602 },
+    )?;
+    let human_loaded = crate::custody::load_account(&human.root.0, &human_id, now + 2)?;
+    let custodian_expires = human_loaded.record().body.devices[0]
+        .branch_certificate
+        .as_ref()
+        .ok_or("human cert")?
+        .body
+        .expires_at;
+    let custodian_verified =
+        ramflux_crypto::custody::verify_record(human_loaded.record(), now + 2, None, None)?;
+    let verified_agent = ramflux_crypto::custody::verify_record(
+        &agent_pub.record,
+        now + 2,
+        None,
+        Some(&custodian_verified),
+    )?;
+    let roster = VerifiedLayerRoster::from_verified(verified_agent);
+
+    // Day 4 (+353,755 s, past 1 h declaration window, inside custodian register lease): layer counts.
+    assert_eq!(
+        roster.media_devices(now + 353_755).first().map(|d| d.layer),
+        Some(COMPILED_LAYER),
+        "HeadlessAi endorsed layer must stay effective while both branch and custodian leases are active"
+    );
+    // 100 s AFTER custodian register lease expires (inside 300 s CLOCK_SKEW_SECONDS!):
+    // active device membership remains present for Floor-3 skew grace, while elevated layer drops to 0.
+    assert_eq!(
+        roster.media_devices(custodian_expires + 100).first().map(|d| d.layer),
+        Some(0),
+        "expired human custodian register lease must clamp elevated layer to 0 inside 300 s clock-skew padding"
+    );
+    // Past 300 s CLOCK_SKEW_SECONDS: active device membership also terminates.
+    assert!(
+        roster.media_devices(custodian_expires + 301).is_empty(),
+        "past 300 s clock-skew tolerance, expired custodian register lease must drop media device authorization"
+    );
+    Ok(())
+}
+
+#[test]
+fn receive_own_layer_renewal_fails_closed_when_retained_authority_is_corrupted_or_fenced()
+-> TestResult {
+    use crate::client::native_test_support::people::{native_person, native_sibling};
+    let mut primary = native_person("r18g-fenced-primary", "phone")?;
+    let desktop = native_sibling(&mut primary, "r18g-fenced-desktop", "desktop")?;
+    let oppo = native_sibling(&mut primary, "r18g-fenced-oppo", "oppo")?;
+    let now = wall_now()?;
+    let anchor = primary.principal_commitment.clone();
+    let (_, h2) = publish_custom_r18g_head(&mut primary, now, |_, _| Ok(()))?;
+    desktop.client.persist_observed_identity_directory_now(&h2)?;
+
+    let oppo_source = desktop.client.device_identity_for_root(&anchor, "oppo")?;
+    let oppo_branch = oppo.client.device_branch.as_ref().ok_or("oppo branch")?.clone();
+    let renewal = make_own_layer_renewal(&oppo_branch, &anchor, "oppo", COMPILED_LAYER, 2, now)?;
+
+    // Corrupt retained authority in SQLite: `freshest_own_authority` must propagate the error
+    // rather than silently falling back to the unlock-time `born.verified()` snapshot.
+    desktop
+        .client
+        .account_db()?
+        .persist_actor_state(&format!("identity/custody/{anchor}"), &serde_json::json!({}))?;
+    assert!(
+        desktop.client.receive_own_layer_renewal(&oppo_source, &renewal).is_err(),
+        "corrupted retained authority must fail closed instead of falling back to stale BornAccount"
+    );
+    Ok(())
 }

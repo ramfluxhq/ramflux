@@ -152,13 +152,13 @@ async fn one_dormant_device_never_invalidates_live_siblings_or_becomes_revoked()
         assert_eq!(devices.len(), 3, "all non-revoked branch leases must retain durable authority");
         for (id, layer) in [
             ("live", ramflux_protocol::message::registry::COMPILED_LAYER),
-            ("dormant", 0),
+            ("dormant", ramflux_protocol::message::registry::COMPILED_LAYER),
             ("future", 0),
         ] {
             assert_eq!(
                 devices.iter().find(|d| d.device_id == id).ok_or("device")?.layer,
                 layer,
-                "only a currently valid endorsed declaration may advertise a message layer"
+                "endorsed declarations stay effective across an active branch lease while future-dated declarations remain 0"
             );
         }
         peer.client.observe_custody_manifest(
