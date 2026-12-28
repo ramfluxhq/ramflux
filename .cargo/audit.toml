@@ -1,3 +1,9 @@
 # cargo-audit (RustSec advisories job) reads this file, not deny.toml.
 [advisories]
-ignore = []
+ignore = [
+    # Transitive via `keyring 3.6.3` optional `secret-service 4.0.0 -> zbus 4.4.0` entry in Cargo.lock.
+    # No workspace crate enables `async-secret-service`: Linux vault storage uses `sync-secret-service`
+    # (`dbus-secret-service 4.1.0` over `libdbus`, not `zbus`), so `zbus 4.4.0` is never compiled into
+    # any target binary. Drop once `keyring` removes its optional `zbus 4` dependency.
+    "RUSTSEC-2026-0724",
+]

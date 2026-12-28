@@ -14,21 +14,27 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
     ignore:
-      # Pinned until vendor/rtc-* and vendor/webrtc patches are retired upstream (>0.21.4).
+      # Major crate upgrades require explicit protocol/crypto/MSRV review rather than automated PRs.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Exact-pinned (`=x.y.z`) crates whose minor/patch bumps require coordinated vendor or platform patches.
       - dependency-name: "rtc"
-        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "dbus-secret-service"
+      - dependency-name: "keyring"
+      - dependency-name: "ml-dsa"
+      - dependency-name: "chacha20poly1305"
+      - dependency-name: "chacha20"
+      - dependency-name: "poly1305"
       # Pinned to 0.23.46 while vendor/quinn-proto uses rustls::quic::Connection::read_hs under -D deprecated.
       - dependency-name: "rustls"
         update-types: ["version-update:semver-patch"]
       # Pinned < 0.2.190 while nix 0.31 (via rtc-shared) requires SYSPROTO_CONTROL / UTUN_OPT_IFNAME on aarch64-apple-ios.
       - dependency-name: "libc"
         update-types: ["version-update:semver-patch"]
-      - dependency-name: "dbus-secret-service"
-        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
       - dependency-name: "socket2"
         update-types: ["version-update:semver-patch"]
       # Keep ICU4X 2.1.1 cohort unified across icu_locale_core / icu_decimal / icu_plurals / icu_datetime.
-      - dependency-name: "icu_locale_core"
+      - dependency-name: "icu*"
         update-types: ["version-update:semver-minor", "version-update:semver-patch"]
   - package-ecosystem: github-actions
     directory: /
@@ -38,7 +44,7 @@ updates:
       day: saturday
       time: "02:00"
       timezone: Asia/Dubai
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 2
     groups:
       actions:
         patterns: ["*"]

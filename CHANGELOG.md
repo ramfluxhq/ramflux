@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Document the uncompiled optional `keyring` `zbus 4.4` lock entry in `.cargo/audit.toml` for `RUSTSEC-2026-0724` and ignore major/exact-pinned crate updates in `.github/dependabot.yml`.
 - Account switching can list locked account identifiers without profile data; backup job lists omit app-locked accounts, and lock changes reach only attached connections.
 - App lock uses a suspend-aware monotonic background timeout, ignores duplicate lifecycle signals, cancels on foreground before expiry, and keeps enabled accounts locked after restart.
 
