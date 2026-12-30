@@ -165,8 +165,9 @@ fn items(
     request: &LocalBusFrame,
     state: &LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let client = &local_bus_account(state, request_account_id(request)?)?.client;
-    let pending = pending_items(client)?;
+    let account_id = request_account_id(request)?;
+    let client = &local_bus_account(state, account_id)?.client;
+    let pending = pending_items(client, account_id)?;
     let Some(reference) = request.body.get("reference").and_then(Value::as_str) else {
         let listed = pending.iter().map(item_value).collect::<Vec<_>>();
         return Ok(local_bus_ok(json!({"items": listed})));
@@ -215,9 +216,9 @@ fn mint(
     })))
 }
 
-fn pending_items(client: &RamfluxClient) -> Result<Vec<Item>, SdkError> {
+fn pending_items(client: &RamfluxClient, account_id: &str) -> Result<Vec<Item>, SdkError> {
     let mut items = Vec::new();
-    push_agent_approvals(client, &mut items)?;
+    push_agent_approvals(client, account_id, &mut items)?;
     if items.len() < MAX_ITEMS {
         push_directory(client, &mut items)?;
     }
@@ -230,6 +231,9 @@ fn pending_items(client: &RamfluxClient) -> Result<Vec<Item>, SdkError> {
 fn is_conversation_archived(db: &AccountDb, row: &Value) -> bool {
     for key in ["conversation_id", "conversationId", "group_id", "groupId"] {
         if let Some(id) = row.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if ramflux_protocol::message::dm_scope::is_notepad_id(id) {
+                return true;
+            }
             if db.peek_conversation_list_state(id).is_ok_and(|s| s.archived) {
                 return true;
             }
@@ -243,25 +247,27 @@ fn is_conversation_archived(db: &AccountDb, row: &Value) -> bool {
     false
 }
 
-fn push_agent_approvals(client: &RamfluxClient, items: &mut Vec<Item>) -> Result<(), SdkError> {
+fn push_agent_approvals(
+    client: &RamfluxClient,
+    account_id: &str,
+    items: &mut Vec<Item>,
+) -> Result<(), SdkError> {
     let now = crate::time::now_unix_timestamp();
+    let now_ms = super::agent_activity::current_epoch_millis();
     let db = client.account_db()?;
-    for key in db.actor_state_keys("agent-approval/")? {
+    for key in db.actor_state_key_page("agent-approval/", 256)? {
         if items.len() >= MAX_ITEMS {
             break;
         }
         let Some(row) = db.load_actor_state::<Value>(&key)? else {
             continue;
         };
-        if row.get("status").and_then(Value::as_str) != Some("pending") {
+        if !super::agent_approval::is_row_pending_human_decision(
+            client, account_id, &row, now, now_ms,
+        )? {
             continue;
         }
         if is_conversation_archived(db, &row) {
-            continue;
-        }
-        if let Some(expires_at) = row.get("expires_at").and_then(Value::as_str)
-            && crate::client::agent_activity::approval_expired(expires_at, now) == Some(true)
-        {
             continue;
         }
         let Some(reference) = row.get("approval_id").and_then(Value::as_str) else {

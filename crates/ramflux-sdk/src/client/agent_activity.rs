@@ -367,7 +367,7 @@ fn accept_approval(
         if incoming.get("bridge_binding") != Some(binding) {
             return Err(invalid("bridge card binding changed"));
         }
-        if existing.get("outcome").is_some() {
+        if existing.get("outcome").is_some_and(|v| !v.is_null()) {
             let mut stored = existing.clone();
             let mut candidate = incoming.clone();
             stored
@@ -380,11 +380,11 @@ fn accept_approval(
                 .remove("source_key");
             return Ok(stored == candidate);
         }
-        if incoming.get("outcome").is_some() {
+        if incoming.get("outcome").is_some_and(|v| !v.is_null()) {
             return Ok(true);
         }
-        if let Some(choice) = existing.get("decision") {
-            return Ok(incoming.get("decision") == Some(choice));
+        if let Some(choice) = existing.get("decision").and_then(Value::as_str) {
+            return Ok(incoming.get("decision").and_then(Value::as_str) == Some(choice));
         }
         return Ok(true);
     }
@@ -427,10 +427,11 @@ fn trim(db: &ramflux_storage::AccountDb, keep: &str) -> Result<(), SdkError> {
 }
 
 fn pending_key(db: &ramflux_storage::AccountDb, key: &str) -> bool {
-    db.load_actor_state::<Value>(key)
-        .ok()
-        .flatten()
-        .is_some_and(|row| row.get("status").and_then(Value::as_str) == Some("pending"))
+    db.load_actor_state::<Value>(key).ok().flatten().is_some_and(|row| {
+        row.get("status").and_then(Value::as_str) == Some("pending")
+            && row.get("decision").and_then(Value::as_str).is_none_or(str::is_empty)
+            && row.get("outcome").is_none_or(Value::is_null)
+    })
 }
 
 fn source_key(state_kind: &str, record: &Value) -> String {

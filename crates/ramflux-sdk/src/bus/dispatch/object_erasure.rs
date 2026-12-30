@@ -9,7 +9,7 @@
 use crate::SdkError;
 use ramflux_storage::{AccountDb, StorageError};
 
-pub(super) fn preview(db: &AccountDb, message_id: &str) -> Result<Vec<(String, u64)>, SdkError> {
+pub(crate) fn preview(db: &AccountDb, message_id: &str) -> Result<Vec<(String, u64)>, SdkError> {
     if message_id.is_empty() {
         return Ok(Vec::new());
     }
@@ -20,7 +20,7 @@ pub(super) fn preview(db: &AccountDb, message_id: &str) -> Result<Vec<(String, u
 ///
 /// # Errors
 /// Returns an error when the erasure fence cannot be read.
-pub(super) fn confirm_counts(
+pub(crate) fn confirm_counts(
     db: &AccountDb,
     preview: &[(String, u64)],
 ) -> Result<(usize, u64), SdkError> {

@@ -144,6 +144,70 @@ pub(crate) fn stage_coalesced(
     stage(client, input, owner_record)
 }
 
+/// Queues a `SelfSync` `RawInner` packet belonging to `family` (`"archive"`, `"hide"`,
+/// `"notepad_clear"`), replacing only unsealed broadcast `SelfSync` packets of the SAME family in
+/// `input.conversation` while leaving chat/mutation packets and other `SelfSync` families intact.
+/// When `clear_hlc` is `Some(cutoff)` (for `"notepad_clear"`), unsealed broadcast `RawInner`
+/// chat/mutation packets in `input.conversation` with `identity.hlc <= cutoff` are also retired.
+pub(crate) fn stage_coalesced_self_sync_family(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+    family: &str,
+    clear_hlc: Option<u64>,
+) -> Result<(), SdkError> {
+    let encoded = ramflux_protocol::encode_base64url(input.body);
+    let db = client.account_db()?;
+    let keys = db.actor_state_keys(PREFIX)?;
+    let mut current = false;
+    db.join_write(|| {
+        for key in &keys {
+            let Some(work) = db.load_actor_state::<Work>(key)? else { continue };
+            if work.held
+                || work.intent.conversation != input.conversation
+                || work.audience.is_some()
+                || sealed(&work)
+                || !matches!(
+                    work.intent.payload_kind,
+                    crate::client::own_device_copy::OwnPayloadKind::RawInner
+                )
+            {
+                continue;
+            }
+            if work.intent.body == encoded {
+                current = true;
+                continue;
+            }
+            if !should_evict_for_self_sync_family(&work.intent.body, family, clear_hlc) {
+                continue;
+            }
+            state(client, &work, "not_needed", false)?;
+            db.remove_actor_state(key)?;
+            db.remove_actor_state(&format!("own-device/status/{}", work.intent.copy_id))?;
+        }
+        Ok::<(), SdkError>(())
+    })?;
+    if current {
+        return Ok(());
+    }
+    stage(client, input, None)
+}
+
+fn should_evict_for_self_sync_family(encoded: &str, family: &str, clear_hlc: Option<u64>) -> bool {
+    use ramflux_protocol::message::{self as g, self_sync};
+    let Ok(bytes) = ramflux_protocol::decode_base64url(encoded) else {
+        return false;
+    };
+    let Ok((identity, content)) = RamfluxClient::decode_generated_inner(&bytes) else {
+        return false;
+    };
+    match content.value {
+        Some(g::content::Value::SelfSync(sync)) => {
+            self_sync::validate(&sync).is_ok_and(|op| op.family() == family)
+        }
+        _ => clear_hlc.is_some_and(|cutoff| identity.hlc <= cutoff),
+    }
+}
+
 /// Queues a `SelfSync` `ReadThrough` `RawInner` packet, replacing any older unsealed broadcast
 /// `ReadThrough` packet in the same conversation while leaving `Sent`, `Surface`, `Task`,
 /// `Control`, and non-`ReadThrough` `RawInner` packets untouched.

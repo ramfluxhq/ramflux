@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Session-level conversation controls: `conversation.archive` / `group.archive`,
-//! `conversation.hide` / `group.hide`, and `conversation.purge` / `group.purge`.
+//! `conversation.hide` / `group.hide`, `conversation.pin` / `group.pin`, and
+//! `conversation.purge` / `group.purge`.
 
 use crate::mls::group::GroupEngine;
 use crate::mls::group::store::Store as GroupStore;
@@ -109,6 +110,15 @@ fn resolve_target(
         });
     }
 
+    if ramflux_protocol::message::dm_scope::is_notepad_id(raw_cid) {
+        let own = client.own_account_anchor()?;
+        if ramflux_protocol::message::dm_scope::validate_notepad(raw_cid, &own) != Ok(true) {
+            return Err(bad_field("conversation_id"));
+        }
+        let _ = client.ensure_notepad_conversation_record()?;
+        return Ok(ResolvedTarget::Direct { caller_conversation_id: raw_cid.to_owned() });
+    }
+
     if !raw_cid.starts_with(ramflux_protocol::message::dm_scope::PREFIX)
         && let Ok(raw_group_id) = crate::mls::group::parse_id(raw_cid)
     {
@@ -139,6 +149,7 @@ fn list_state_response(db: &AccountDb, target: &ResolvedTarget) -> Result<Value,
     let mut out = json!({
         "conversation_id": target.caller_conversation_id(),
         "archived": state.archived,
+        "pinned": state.pin_order.is_some(),
         "pin_order": state.pin_order,
         "muted": muted,
         "mute_until": mute_until,
@@ -164,9 +175,38 @@ pub(crate) async fn dispatch(
             dispatch_archive(request, state, &account_id).await
         }
         "conversation.hide" | "group.hide" => dispatch_hide(request, state, &account_id),
+        "conversation.pin" | "group.pin" => dispatch_pin(request, state, &account_id),
         "conversation.purge" | "group.purge" => dispatch_purge(request, state, &account_id).await,
         other => Err(SdkError::LocalBus(format!("unsupported conversation control: {other}"))),
     }
+}
+
+fn dispatch_pin(
+    request: &LocalBusFrame,
+    state: &mut LocalBusDaemonState,
+    account_id: &str,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let id_field =
+        if request.method.starts_with("group.") { "group_id" } else { "conversation_id" };
+    check_allowed_fields(&request.body, &[id_field, "pinned", "pin_order"])?;
+    let pinned = req_bool(&request.body, "pinned")?;
+    let pin_order = match request.body.get("pin_order") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            Some(value.as_i64().filter(|v| *v >= 0).ok_or_else(|| bad_field("pin_order"))?)
+        }
+    };
+    let account = local_bus_account_mut(state, account_id)?;
+    let target = resolve_target(&account.client, &request.method, &request.body)?;
+    let db = account.client.account_db()?;
+    if pinned {
+        db.pin_conversation(target.storage_key(), pin_order.unwrap_or_else(now_unix_timestamp))?;
+    } else {
+        let _ = db.conversation_list_state(target.storage_key())?;
+        db.unpin_conversation(target.storage_key())?;
+    }
+    let response = list_state_response(db, &target)?;
+    Ok(local_bus_ok(response))
 }
 
 async fn dispatch_archive(
@@ -238,6 +278,13 @@ async fn dispatch_purge(
         let account = local_bus_account_mut(state, account_id)?;
         let target = resolve_target(&account.client, &request.method, &request.body)?;
         match &target {
+            ResolvedTarget::Direct { caller_conversation_id }
+                if ramflux_protocol::message::dm_scope::is_notepad_id(caller_conversation_id) =>
+            {
+                let (messages_erased, objects_erased, bytes_erased) =
+                    purge_notepad(account, caller_conversation_id)?;
+                (target, messages_erased, objects_erased, bytes_erased, None)
+            }
             ResolvedTarget::Direct { caller_conversation_id } => {
                 let (messages_erased, objects_erased, bytes_erased) =
                     purge_direct(account, caller_conversation_id, now)?;
@@ -280,7 +327,9 @@ async fn dispatch_purge(
         }
     }
 
-    if let ResolvedTarget::Direct { caller_conversation_id } = &target {
+    if let ResolvedTarget::Direct { caller_conversation_id } = &target
+        && !ramflux_protocol::message::dm_scope::is_notepad_id(caller_conversation_id)
+    {
         crate::prx_owner::erase_if_configured(
             state.config.prx_client().as_deref(),
             &local_bus_account(state, account_id)?.client,
@@ -290,6 +339,11 @@ async fn dispatch_purge(
         .await;
     }
 
+    let is_notepad = matches!(
+        &target,
+        ResolvedTarget::Direct { caller_conversation_id }
+            if ramflux_protocol::message::dm_scope::is_notepad_id(caller_conversation_id)
+    );
     let mut response = json!({
         "conversation_id": target.caller_conversation_id(),
         "messages_erased": messages_erased,
@@ -297,6 +351,11 @@ async fn dispatch_purge(
         "bytes_erased": bytes_erased,
         "cleared_at": now,
     });
+    if is_notepad && let Some(obj) = response.as_object_mut() {
+        obj.insert("cleared".to_owned(), json!(true));
+        obj.insert("purged".to_owned(), json!(true));
+        obj.insert("hidden".to_owned(), json!(false));
+    }
     if let Some(gid) = target.group_id_b64()
         && let Some(obj) = response.as_object_mut()
     {
@@ -326,4 +385,30 @@ fn purge_direct(
         let _ = account.client.recreate_self_sync_conversation(conversation_id);
         Ok((messages_erased, objects_erased, bytes_erased))
     })
+}
+
+fn purge_notepad(
+    account: &LocalBusAccountState,
+    conversation_id: &str,
+) -> Result<(usize, usize, u64), SdkError> {
+    let db = account.client.account_db()?;
+    let now_u64 = crate::attachment_send::unix_now()?;
+    let result = db.write_transaction(|| {
+        let existing_messages = db.direct_messages(conversation_id)?;
+        let mut previews = Vec::new();
+        for row in &existing_messages {
+            previews.extend(super::object_erasure::preview(db, &row.message_id)?);
+            crate::attachment_send::fence_deleted(db, &row.message_id, now_u64)?;
+            crate::client::voice_played::clear_dm_played(db, conversation_id, &row.message_id)?;
+        }
+        let (messages_erased, _) = db.purge_notepad_history_through_hlc(conversation_id, None)?;
+        let (objects_erased, bytes_erased) = super::object_erasure::confirm_counts(db, &previews)?;
+        account.client.scrub_notepad_pending_edits(conversation_id, None)?;
+        Ok::<_, SdkError>((messages_erased, objects_erased, bytes_erased))
+    })?;
+    account.client.commit_notepad_clear_sync(conversation_id);
+    if let Some(conn) = &account.connection {
+        conn.wake_couriers();
+    }
+    Ok(result)
 }

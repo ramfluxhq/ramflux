@@ -23,6 +23,14 @@ pub(crate) async fn dispatch_message_bus_request(
             Box::pin(super::conversation_mutation::dispatch(request, state)).await
         }
         "conversation.send" => Box::pin(super::conversation_send::send(request, state)).await,
+        "conversation.save_to_notepad" => {
+            Box::pin(super::notepad::save_to_notepad(request, state)).await
+        }
+        "conversation.notepad.get" => {
+            let account_id = request_account_id(request)?;
+            let account = local_bus_account(state, account_id)?;
+            Ok(local_bus_ok(account.client.conversation_notepad_get(&request.body)?))
+        }
         "conversation.send.pending" => super::conversation_send_pending::pending(request, state),
         "conversation.send.status" => super::conversation_send_status::status(request, state),
         "message.submit" => Box::pin(dispatch_message_submit_request(request, state)).await,
@@ -89,7 +97,10 @@ pub(crate) async fn dispatch_message_bus_request(
             let account = local_bus_account(state, account_id)?;
             dispatch_conversation_mute(request, account)
         }
-        "conversation.archive" | "conversation.hide" | "conversation.purge" => {
+        "conversation.archive"
+        | "conversation.hide"
+        | "conversation.pin"
+        | "conversation.purge" => {
             Box::pin(super::conversation_controls::dispatch(request, state)).await
         }
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
@@ -841,6 +852,7 @@ fn dispatch_conversation_disappearing_set(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: LocalBusConversationDisappearingSetRequest =
         serde_json::from_value(request.body.clone())?;
+    let _ = super::notepad::ensure_thread_if_own_notepad(&account.client, &body.conversation_id)?;
     let policy = account.client.set_disappearing_policy(
         &body.conversation_id,
         body.ttl_secs,
@@ -863,6 +875,7 @@ fn dispatch_conversation_disappearing_expire(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: LocalBusConversationDisappearingExpireRequest =
         serde_json::from_value(request.body.clone())?;
+    let _ = super::notepad::ensure_thread_if_own_notepad(&account.client, &body.conversation_id)?;
     let tombstones = account.client.expire_disappearing_messages(
         &body.conversation_id,
         body.now.unwrap_or_else(now_unix_timestamp),
@@ -886,6 +899,7 @@ fn dispatch_conversation_mute(
     account: &LocalBusAccountState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: LocalBusConversationMuteRequest = serde_json::from_value(request.body.clone())?;
+    let _ = super::notepad::ensure_thread_if_own_notepad(&account.client, &body.conversation_id)?;
     if body.unmute {
         account.client.unmute_conversation(&body.conversation_id)?;
     } else {

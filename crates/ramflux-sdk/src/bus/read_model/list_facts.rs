@@ -25,7 +25,7 @@ pub(super) fn attach_conversation(
 }
 
 fn peer_voice_call_capable(client: &RamfluxClient, row: &Value) -> bool {
-    if is_group(row) {
+    if is_group(row) || is_notepad(row) {
         return false;
     }
     let route_commitment = row
@@ -60,7 +60,7 @@ fn peer_voice_call_capable(client: &RamfluxClient, row: &Value) -> bool {
 }
 
 fn peer_flag(client: &RamfluxClient, row: &Value) -> Result<Option<bool>, SdkError> {
-    if is_group(row) {
+    if is_group(row) || is_notepad(row) {
         return Ok(None);
     }
     let Some(peer) = other_principal(row) else {
@@ -68,9 +68,12 @@ fn peer_flag(client: &RamfluxClient, row: &Value) -> Result<Option<bool>, SdkErr
     };
     Ok(client.verified_classification(&peer)?.as_flag())
 }
-/// Avatar kind. Closed values are `person`, `group` and `agent`.
-/// The stored `kind` field stays `direct` or `group`.
+/// Avatar kind. Closed values are `person`, `group`, `agent`, and `notepad`.
+/// The stored `kind` field stays `direct`, `group`, or `notepad`.
 fn peer_kind(client: &RamfluxClient, row: &Value) -> Result<String, SdkError> {
+    if is_notepad(row) {
+        return Ok("notepad".to_owned());
+    }
     if is_group(row) {
         return Ok("group".to_owned());
     }
@@ -78,6 +81,15 @@ fn peer_kind(client: &RamfluxClient, row: &Value) -> Result<String, SdkError> {
         return Ok("person".to_owned());
     };
     Ok(avatar_kind(client, &peer)?.to_owned())
+}
+
+fn is_notepad(row: &Value) -> bool {
+    row.get("kind").and_then(Value::as_str) == Some("notepad")
+        || row.get("is_notepad").and_then(Value::as_bool) == Some(true)
+        || row
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(ramflux_protocol::message::dm_scope::is_notepad_id)
 }
 
 fn is_group(row: &Value) -> bool {

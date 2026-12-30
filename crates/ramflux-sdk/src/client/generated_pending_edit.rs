@@ -20,6 +20,34 @@ fn key(target: &str, root: &str) -> String {
     format!("routed/pending-edit/{target}/{root}")
 }
 impl RamfluxClient {
+    pub(crate) fn scrub_notepad_pending_edits(
+        &self,
+        conversation: &str,
+        cutoff_hlc: Option<u64>,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        for k in db.actor_state_keys("routed/pending-edit/")? {
+            let Some(pending) = db.load_actor_state::<Pending>(&k)? else {
+                continue;
+            };
+            let should_scrub = match db.raw_inner_copy(&pending.copy_id)? {
+                Some(raw) => match Self::decode_generated_inner(&raw.bytes) {
+                    Ok((identity, _)) => {
+                        identity.conversation_id == conversation
+                            && cutoff_hlc.is_none_or(|cutoff| identity.hlc <= cutoff)
+                    }
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            if should_scrub {
+                db.finish_raw_inner_reparse(&pending.copy_id)?;
+                db.remove_actor_state(&k)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn park_generated_edit(
         &self,
         entry: &GatewayInboxEntry,

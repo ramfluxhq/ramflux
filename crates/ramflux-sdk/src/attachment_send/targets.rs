@@ -21,10 +21,12 @@ pub(crate) struct MediaDevice {
     pub own: bool,
 }
 
-/// Direct messages keep caption delivery for peers below layer 4.
+/// Direct messages keep caption delivery for peers below layer 4; personal Notepad targets
+/// active own-account devices (including the local device so single-device uploads succeed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaScope {
     Dm,
+    Notepad,
 }
 
 /// # Errors
@@ -41,6 +43,11 @@ pub(crate) fn choose_targets(
     match scope {
         MediaScope::Dm => {
             if !fresh.iter().any(|device| !device.own) {
+                return Err(Refusal::new(CODE_PEER_UPGRADE));
+            }
+        }
+        MediaScope::Notepad => {
+            if fresh.is_empty() {
                 return Err(Refusal::new(CODE_PEER_UPGRADE));
             }
         }

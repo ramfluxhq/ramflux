@@ -72,6 +72,24 @@ pub struct VoiceNoteView {
     pub waveform: Option<Vec<u8>>,
 }
 
+/// Source attribution surfaced on saved Notepad notes (`conversation.save_to_notepad`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SavedSourceView {
+    pub kind: &'static str,
+    pub conversation_id: String,
+    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_anchor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_principal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+}
+
 /// A device sequence rendered as a zero-padded 20-digit decimal string.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PaddedSequence(pub u64);
@@ -179,6 +197,12 @@ pub struct MessageView {
     pub voice_note: Option<VoiceNoteView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_played: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_from: Option<SavedSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SavedSourceView>,
 }
 
 /// Newest-first bounded page.
@@ -572,6 +596,9 @@ impl RamfluxClient {
             receipts: Vec::new(),
             voice_note: None,
             voice_played: None,
+            source_label: None,
+            saved_from: None,
+            source: None,
         };
         match update.state {
             Some(g::message_update::State::Tombstone(delete)) => {
@@ -593,28 +620,7 @@ impl RamfluxClient {
                 view.state = "content";
                 view.kind = content.value.as_ref().map_or("unspecified", kind_name);
                 if let Some(g::content::Value::Message(body)) = content.value.as_ref() {
-                    view.text = Some(body.text.clone());
-                    let (mentions, reply_author) = person_markers(self, body)?;
-                    view.mentions = mentions;
-                    view.reply_author = reply_author;
-                    if let Some(voice) =
-                        body.media.iter().find(|media| media.voice_note == Some(true))
-                    {
-                        let duration_ms = voice.duration_ms.unwrap_or(0);
-                        view.voice_note = Some(VoiceNoteView {
-                            object_id: voice.object_id.clone(),
-                            mime_type: voice.mime_type.clone(),
-                            size: voice.size,
-                            duration_ms,
-                            duration_text: g::media_metadata::format_voice_duration(duration_ms),
-                            waveform: voice.waveform.clone(),
-                        });
-                        view.voice_played = Some(crate::client::voice_played::is_dm_played(
-                            self.account_db()?,
-                            &view.conversation_id,
-                            &id,
-                        )?);
-                    }
+                    self.populate_message_body_view(&mut view, &id, body)?;
                 }
                 if let Some(direction) = crate::client::call::history::present(self, &mut content) {
                     view.text = Some(direction);
@@ -633,6 +639,41 @@ impl RamfluxClient {
             }
         }
         Ok(view)
+    }
+
+    fn populate_message_body_view(
+        &self,
+        view: &mut MessageView,
+        id: &str,
+        body: &g::Message,
+    ) -> Result<(), SdkError> {
+        view.text = Some(body.text.clone());
+        let (mentions, reply_author) = person_markers(self, body)?;
+        view.mentions = mentions;
+        view.reply_author = reply_author;
+        if let Some(forward) = body.forward.as_ref() {
+            let (label, saved) = saved_source_view(self, forward);
+            view.source_label = label;
+            view.saved_from.clone_from(&saved);
+            view.source = saved;
+        }
+        if let Some(voice) = body.media.iter().find(|media| media.voice_note == Some(true)) {
+            let duration_ms = voice.duration_ms.unwrap_or(0);
+            view.voice_note = Some(VoiceNoteView {
+                object_id: voice.object_id.clone(),
+                mime_type: voice.mime_type.clone(),
+                size: voice.size,
+                duration_ms,
+                duration_text: g::media_metadata::format_voice_duration(duration_ms),
+                waveform: voice.waveform.clone(),
+            });
+            view.voice_played = Some(crate::client::voice_played::is_dm_played(
+                self.account_db()?,
+                &view.conversation_id,
+                id,
+            )?);
+        }
+        Ok(())
     }
 }
 
@@ -664,6 +705,57 @@ fn marker(client: &RamfluxClient, anchor: &str) -> Result<PersonMarker, SdkError
         ai_flag: client.verified_classification_for_anchor(anchor)?.as_flag(),
         anchor: anchor.to_owned(),
     })
+}
+
+fn saved_source_view(
+    client: &RamfluxClient,
+    forward: &g::Forward,
+) -> (Option<String>, Option<SavedSourceView>) {
+    let label = forward.original_display_name.clone().filter(|s| !s.trim().is_empty());
+    let Some(orig) = forward.original.as_ref() else {
+        return (label, None);
+    };
+    let cid = orig.conversation_id.clone();
+    let (kind, group_id, message_id) = if let Some(gid) = cid.strip_prefix("mls:") {
+        let mid = match (orig.id.get(..16), orig.id.get(16..32)) {
+            (Some(raw_post), Some(tag))
+                if orig.id.len() == 32
+                    && tag == crate::bus::dispatch::notepad::MLS_POST_FORWARD_TAG =>
+            {
+                ramflux_protocol::encode_base64url(raw_post)
+            }
+            _ => ramflux_protocol::encode_base64url(&orig.id),
+        };
+        ("group", Some(gid.to_owned()), mid)
+    } else if g::dm_scope::is_notepad_id(&cid) {
+        ("notepad", None, ramflux_protocol::encode_base64url(&orig.id))
+    } else {
+        let is_agent = client
+            .verified_classification_for_anchor(&orig.author_anchor)
+            .ok()
+            .and_then(crate::VerifiedClassification::as_flag)
+            == Some(true);
+        (
+            if is_agent { "agent" } else { "direct" },
+            None,
+            ramflux_protocol::encode_base64url(&orig.id),
+        )
+    };
+    let author_anchor = (!orig.author_anchor.is_empty()).then(|| orig.author_anchor.clone());
+    let author_principal_id = author_anchor.as_deref().and_then(|anchor| {
+        crate::client::recipient_home::principal_for_commitment(client, anchor).ok().flatten()
+    });
+    let saved = SavedSourceView {
+        kind,
+        conversation_id: cid,
+        message_id,
+        author_anchor,
+        author_principal_id,
+        group_id,
+        label: label.clone(),
+        source_label: label.clone(),
+    };
+    (label, Some(saved))
 }
 
 fn reaction_views(client: &RamfluxClient, message_id: &str) -> Result<Vec<ReactionView>, SdkError> {

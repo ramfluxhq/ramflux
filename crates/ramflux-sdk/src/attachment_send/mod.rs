@@ -35,6 +35,7 @@ pub(crate) mod limits;
 pub(crate) mod listener;
 mod meta;
 mod metadata;
+pub(crate) mod notepad_copy;
 mod owner_wire;
 mod path_admit;
 mod plane;

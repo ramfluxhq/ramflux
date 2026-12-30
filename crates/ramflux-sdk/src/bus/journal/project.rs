@@ -21,61 +21,7 @@ pub(crate) fn project(
     }
     // Receipt effects already publish typed updates in their authenticated receive transaction.
     if let Some(conversation) = field(keys, "conversation_id") {
-        if let Some(message) = field(keys, "message_id") {
-            if entry.table_name == "direct_message_projection" {
-                let mut row = db.client_message_metadata(message)?.unwrap_or_else(
-                    || json!({"id":message,"conversation_id":conversation,"removed":true}),
-                );
-                enrich_message_origin(client, conversation, message, &mut row)?;
-                let route = client.routed_message_metadata(message)?;
-                let topic = if entry.change_kind == "insert" && route.is_some() {
-                    "message.received"
-                } else {
-                    "message.updated"
-                };
-                let conv_row = super::super::read_model::row(client, "conversation", conversation)?;
-                let suppressed = conv_row.get("archived").and_then(Value::as_bool) == Some(true)
-                    || conv_row.get("muted").and_then(Value::as_bool) == Some(true);
-                let mut body = json!({"message":row,"conversation":conv_row});
-                if topic == "message.received" && suppressed {
-                    body["notification_suppressed"] = Value::Bool(true);
-                }
-                events.push((topic.to_owned(), body, None));
-            } else if entry.table_name == "message_tombstone_projection" {
-                events.push((
-                    "message.updated".to_owned(),
-                    json!({"message_id":message,"conversation_id":conversation}),
-                    None,
-                ));
-            }
-        }
-        if entry.table_name.starts_with("conversation_")
-            || entry.table_name == "direct_message_projection"
-        {
-            if let Some(group_id) = conversation.strip_prefix("mls:") {
-                let state = db.peek_conversation_list_state(conversation)?;
-                let (muted, mute_until) = db.conversation_mute_fields(state.mute_until);
-                let body = json!({
-                    "kind": "list_state",
-                    "group_id": group_id,
-                    "conversation_id": conversation,
-                    "archived": state.archived,
-                    "hidden": state.hidden_at.is_some(),
-                    "hidden_at": state.hidden_at,
-                    "cleared_at": state.cleared_at,
-                    "muted": muted,
-                    "mute_until": mute_until,
-                });
-                events.push(("group.event".to_owned(), body.clone(), None));
-                events.push(("directory.changed".to_owned(), body, None));
-            } else {
-                let row = super::super::read_model::row(client, "conversation", conversation)?;
-                events.push(("conversation.changed".to_owned(), row.clone(), None));
-                if entry.table_name == "conversation_list_state" {
-                    events.push(("directory.changed".to_owned(), row, None));
-                }
-            }
-        }
+        project_conversation_entry(client, db, entry, conversation, &mut events)?;
     }
     project_object(client, entry, &mut events);
     project_contact(client, entry, &mut events)?;
@@ -111,6 +57,75 @@ pub(crate) fn project(
         ));
     }
     Ok(events)
+}
+
+fn project_conversation_entry(
+    client: &RamfluxClient,
+    db: &ramflux_storage::AccountDb,
+    entry: &AccountOutboxEntry,
+    conversation: &str,
+    events: &mut Vec<Projection>,
+) -> Result<(), SdkError> {
+    if let Some(message) = field(&entry.keys, "message_id") {
+        if entry.table_name == "direct_message_projection" {
+            let mut row = db.client_message_metadata(message)?.unwrap_or_else(
+                || json!({"id":message,"conversation_id":conversation,"removed":true}),
+            );
+            enrich_message_origin(client, conversation, message, &mut row)?;
+            let route = client.routed_message_metadata(message)?;
+            let topic = if entry.change_kind == "insert" && route.is_some() {
+                "message.received"
+            } else {
+                "message.updated"
+            };
+            let conv_row = super::super::read_model::row(client, "conversation", conversation)?;
+            let suppressed = conv_row.get("archived").and_then(Value::as_bool) == Some(true)
+                || conv_row.get("muted").and_then(Value::as_bool) == Some(true)
+                || conv_row.get("kind").and_then(Value::as_str) == Some("notepad")
+                || conv_row.get("is_notepad").and_then(Value::as_bool) == Some(true)
+                || row.get("is_own").and_then(Value::as_bool) == Some(true)
+                || row.get("direction").and_then(Value::as_str) == Some("outgoing");
+            let mut body = json!({"message":row,"conversation":conv_row});
+            if topic == "message.received" && suppressed {
+                body["notification_suppressed"] = Value::Bool(true);
+            }
+            events.push((topic.to_owned(), body, None));
+        } else if entry.table_name == "message_tombstone_projection" {
+            events.push((
+                "message.updated".to_owned(),
+                json!({"message_id":message,"conversation_id":conversation}),
+                None,
+            ));
+        }
+    }
+    if entry.table_name.starts_with("conversation_")
+        || entry.table_name == "direct_message_projection"
+    {
+        if let Some(group_id) = conversation.strip_prefix("mls:") {
+            let state = db.peek_conversation_list_state(conversation)?;
+            let (muted, mute_until) = db.conversation_mute_fields(state.mute_until);
+            let body = json!({
+                "kind": "list_state",
+                "group_id": group_id,
+                "conversation_id": conversation,
+                "archived": state.archived,
+                "hidden": state.hidden_at.is_some(),
+                "hidden_at": state.hidden_at,
+                "cleared_at": state.cleared_at,
+                "muted": muted,
+                "mute_until": mute_until,
+            });
+            events.push(("group.event".to_owned(), body.clone(), None));
+            events.push(("directory.changed".to_owned(), body, None));
+        } else {
+            let row = super::super::read_model::row(client, "conversation", conversation)?;
+            events.push(("conversation.changed".to_owned(), row.clone(), None));
+            if entry.table_name == "conversation_list_state" {
+                events.push(("directory.changed".to_owned(), row, None));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn enrich_message_origin(

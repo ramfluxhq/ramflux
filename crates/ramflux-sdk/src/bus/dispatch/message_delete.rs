@@ -56,7 +56,18 @@ pub(super) async fn dispatch(
         })));
     }
     if body.delete_scope == "local" {
+        let _ =
+            super::notepad::ensure_thread_if_own_notepad(&account.client, &body.conversation_id)?;
         return local(account, &body);
+    }
+    if g::dm_scope::is_notepad_id(&body.conversation_id) {
+        return super::notepad::delete_message_everyone(
+            account,
+            &body.conversation_id,
+            &body.message_id,
+            body.operation_id.as_deref(),
+        )
+        .await;
     }
     let draft = account.client.authored_delete_draft(
         &body.conversation_id,

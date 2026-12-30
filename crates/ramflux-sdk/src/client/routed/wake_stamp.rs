@@ -13,9 +13,21 @@ use ramflux_protocol::message::{Control, ControlOperation, Inner, KindId, SelfSy
 use super::{Kind, SealedRouted};
 
 pub(super) fn apply(mut sealed: SealedRouted, kind: &Kind, body: &[u8]) -> SealedRouted {
+    if is_notepad_inner(body) {
+        sealed.clear_wake = false;
+        sealed.suppress_wake = true;
+        return sealed;
+    }
     sealed.clear_wake = read_through_clear(body);
     sealed.suppress_wake = !sealed.clear_wake && !visible(kind, body);
     sealed
+}
+
+fn is_notepad_inner(body: &[u8]) -> bool {
+    Inner::decode(body)
+        .ok()
+        .and_then(|inner| inner.identity)
+        .is_some_and(|id| ramflux_protocol::message::dm_scope::is_notepad_id(&id.conversation_id))
 }
 
 fn read_through_clear(body: &[u8]) -> bool {

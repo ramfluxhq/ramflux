@@ -219,6 +219,9 @@ impl AccountDb {
         message_id: &str,
         marker_epoch: u64,
     ) -> Result<(), StorageError> {
+        if conversation_id.starts_with("notepad:") {
+            return Ok(());
+        }
         let marker_owner = owner.storage_key();
         let marker_epoch =
             i64::try_from(marker_epoch).map_err(|_err| StorageError::AuthorizationRejected)?;
@@ -326,12 +329,13 @@ impl AccountDb {
                 |row| row.get(0),
             )
             .optional()?;
-        let is_unread = manual_unread_message_id.is_some()
-            || has_unread_after_read(
-                &self.connection,
-                conversation_id,
-                read_through_message_id.as_deref(),
-            )?;
+        let is_unread = !conversation_id.starts_with("notepad:")
+            && (manual_unread_message_id.is_some()
+                || has_unread_after_read(
+                    &self.connection,
+                    conversation_id,
+                    read_through_message_id.as_deref(),
+                )?);
         Ok(ConversationProjection {
             conversation_id: conversation_id.to_owned(),
             message_count,

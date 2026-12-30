@@ -17,6 +17,7 @@ pub(super) fn handles(method: &str) -> bool {
     matches!(
         method,
         "conversation.directory"
+            | "conversation.notepad.get"
             | "identity.directory"
             | "object.directory"
             | "mcp.server.list"
@@ -35,6 +36,11 @@ pub(crate) fn read(client: &RamfluxClient, request: &LocalBusFrame) -> Result<Va
 }
 
 fn read_inner(client: &RamfluxClient, request: &LocalBusFrame) -> Result<Value, SdkError> {
+    if request.method == "conversation.notepad.get" {
+        let row = client.conversation_notepad_get(&request.body)?;
+        super::io::encode_local_bus_frame(&local_bus_response(request, row.clone()))?;
+        return Ok(row);
+    }
     let (directory, field) = match request.method.as_str() {
         "conversation.directory" => ("conversation", "conversations"),
         "identity.directory" => ("identity", "identities"),

@@ -458,7 +458,12 @@ fn ready(row: &Row) -> Result<(), Refusal> {
 
 fn recipient_ok(recipient: &Recipient, peer: Option<&str>, conversation: &str) -> bool {
     match recipient {
-        Recipient::Dm { peer: label } => Some(label.as_str()) == peer || label == conversation,
+        Recipient::Dm { peer: label } => {
+            Some(label.as_str()) == peer
+                || label == conversation
+                || (ramflux_protocol::message::dm_scope::is_notepad_id(conversation)
+                    && label == "notepad")
+        }
         Recipient::Group { .. } => false,
     }
 }
@@ -473,6 +478,7 @@ struct Scope {
 
 enum ScopeKind {
     Dm { peer_root: String },
+    Notepad,
 }
 
 impl Scope {
@@ -484,6 +490,19 @@ impl Scope {
     ) -> Result<Self, SdkError> {
         let own_root = account.client.own_account_anchor()?;
         let mut homes = BTreeMap::from([(own_root.clone(), pin.home.clone())]);
+        if thread.get("kind").and_then(Value::as_str) == Some("notepad")
+            || thread
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(ramflux_protocol::message::dm_scope::is_notepad_id)
+        {
+            return Ok(Self {
+                roots: vec![own_root],
+                homes,
+                peer_principal: principal.to_owned(),
+                kind: ScopeKind::Notepad,
+            });
+        }
         let (peer, root) = super::conversation_send::peer_root(account, thread, principal)?;
         match home_of(&account.client, &peer) {
             Ok(peer_home) => {
@@ -576,6 +595,9 @@ impl Scope {
                     )?;
                 }
                 account.client.plan_media_roster(&RosterScope::Dm { peer_root }, &self.homes, 0)
+            }
+            ScopeKind::Notepad => {
+                account.client.plan_media_roster(&RosterScope::Notepad, &self.homes, 0)
             }
         }
     }

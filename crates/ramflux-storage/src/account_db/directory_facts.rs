@@ -124,6 +124,7 @@ impl AccountDb {
                LEFT JOIN conversation_list_state ls
                  ON ls.conversation_id = ids.id
               WHERE ids.id NOT GLOB 'mls:*'
+                AND ids.id NOT GLOB 'notepad:*'
                 AND coalesce(ls.archived, 0) = 0
                 AND ls.hidden_at IS NULL
                 AND (ls.mute_until IS NULL OR ls.mute_until <= ?2)"

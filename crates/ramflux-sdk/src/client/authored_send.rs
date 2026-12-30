@@ -125,6 +125,16 @@ impl RamfluxClient {
         self.require_backup_outbound_ready()?;
         self.current_custody_authority(own.root_commitment(), crate::custody::network_now()?)?
             .ok_or(SdkError::NetworkingPending)?;
+        let is_notepad = g::dm_scope::is_notepad_id(&message.conversation_id);
+        if is_notepad {
+            if g::dm_scope::validate_notepad(&message.conversation_id, own.root_commitment())
+                != Ok(true)
+                || message.recipient_principal_commitment.as_deref() != Some(own.root_commitment())
+            {
+                return Err(refused("notepad requires the local account's canonical notepad id"));
+            }
+            return Ok((own, false));
+        }
         let own_only = message.recipient_principal_commitment.as_deref()
             == Some(own.root_commitment())
             && !matches!(content.value, Some(g::content::Value::Message(_)));

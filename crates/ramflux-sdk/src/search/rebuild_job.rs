@@ -145,6 +145,76 @@ impl LocalSearch {
     pub(crate) async fn run_rebuild_with<F, Fut>(
         &self,
         ticket: RebuildTicket,
+        batch: F,
+    ) -> Result<(), SdkError>
+    where
+        F: FnMut(Admission, bool) -> Fut,
+        Fut: Future<Output = Result<bool, SdkError>>,
+    {
+        self.run_rebuild_mode(ticket, true, batch).await
+    }
+
+    pub(crate) async fn run_rebuild_continuing<F, Fut>(
+        &self,
+        ticket: RebuildTicket,
+        batch: F,
+    ) -> Result<(), SdkError>
+    where
+        F: FnMut(Admission, bool) -> Fut,
+        Fut: Future<Output = Result<bool, SdkError>>,
+    {
+        self.run_rebuild_mode(ticket, false, batch).await
+    }
+
+    pub(crate) async fn run_catchup_slice_with<F, Fut>(
+        &self,
+        ticket: RebuildTicket,
+        max_batches: usize,
+        max_duration: Duration,
+        mut batch: F,
+    ) -> Option<RebuildTicket>
+    where
+        F: FnMut(Admission, bool) -> Fut,
+        Fut: Future<Output = Result<bool, SdkError>>,
+    {
+        let owner = ticket.owner;
+        let id = ticket.work.clone();
+        let started = std::time::Instant::now();
+        for _ in 0..max_batches {
+            if ticket.token.load(Ordering::Acquire) || started.elapsed() >= max_duration {
+                return Some(ticket);
+            }
+            let Ok(admission) = self.admit(owner, &id).await else {
+                ticket.finish(SearchRebuildState::Failed);
+                return None;
+            };
+            if !ticket.mark_running() {
+                return None;
+            }
+            match batch(admission, false).await {
+                Ok(true) => {
+                    let state = if self.quota_paused.load(Ordering::Acquire) {
+                        SearchRebuildState::QuotaLimited
+                    } else {
+                        SearchRebuildState::Complete
+                    };
+                    ticket.finish(state);
+                    return None;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    ticket.finish(SearchRebuildState::Failed);
+                    return None;
+                }
+            }
+        }
+        Some(ticket)
+    }
+
+    async fn run_rebuild_mode<F, Fut>(
+        &self,
+        ticket: RebuildTicket,
+        initial_reset: bool,
         mut batch: F,
     ) -> Result<(), SdkError>
     where
@@ -154,7 +224,7 @@ impl LocalSearch {
         let owner = ticket.owner;
         let id = ticket.work.clone();
         let run = async {
-            let mut reset = true;
+            let mut reset = initial_reset;
             while !ticket.token.load(Ordering::Acquire) {
                 let admission = self.admit(owner, &id).await?;
                 if !ticket.mark_running() {

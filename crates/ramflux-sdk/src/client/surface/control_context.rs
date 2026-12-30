@@ -12,6 +12,9 @@ impl RamfluxClient {
         context: &OwnContext,
     ) -> Result<(), SdkError> {
         use ramflux_protocol::message::dm_scope;
+        if dm_scope::is_notepad_id(&context.conversation_id) {
+            return Err(invalid("surface own-context is forbidden in personal notepad"));
+        }
         if !context.conversation_id.starts_with(dm_scope::PREFIX) {
             return Ok(());
         }

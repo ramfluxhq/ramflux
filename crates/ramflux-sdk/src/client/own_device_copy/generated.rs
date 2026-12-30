@@ -210,6 +210,10 @@ impl RamfluxClient {
         // A sibling copy re-seals the original Message on the own group. The retained
         // sender evidence belongs to the original DM seal and must not be replaced by it.
         sealed.authored_inner = None;
+        if ramflux_protocol::message::dm_scope::is_notepad_id(&draft.conversation) {
+            sealed.suppress_wake = true;
+            sealed.clear_wake = false;
+        }
         let envelope =
             crate::dm::gateway_generated_envelope_from_sealed(self, config, &mut message, sealed)?;
         Ok(Some((sibling.device_id, envelope)))

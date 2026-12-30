@@ -12,6 +12,9 @@ pub(super) async fn send(
     prepared: &Prepared,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let identity = &prepared.identity;
+    if ramflux_protocol::message::dm_scope::is_notepad_id(&identity.conversation_id) {
+        return super::notepad::deliver_mutation(account, prepared).await;
+    }
     let event = ramflux_protocol::encode_base64url(&identity.id);
     let routes = routes(account, prepared).await?;
     if routes.is_empty() {

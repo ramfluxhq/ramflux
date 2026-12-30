@@ -15,7 +15,10 @@ pub(crate) async fn dispatch(
     state: &mut LocalBusDaemonState,
     _connection: &mut LocalBusConnectionState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    if matches!(request.method.as_str(), "group.archive" | "group.hide" | "group.purge") {
+    if matches!(
+        request.method.as_str(),
+        "group.archive" | "group.hide" | "group.pin" | "group.purge"
+    ) {
         return Box::pin(super::conversation_controls::dispatch(request, state)).await;
     }
     let account_id = request_account_id(request)?.to_owned();

@@ -226,6 +226,12 @@ fn conversation(
         return Ok(Vec::new());
     }
     let mut text = zeroize::Zeroizing::new(String::new());
+    if (metadata.get("kind").and_then(Value::as_str) == Some("notepad")
+        || ramflux_protocol::message::dm_scope::is_notepad_id(key))
+        && !append(&mut text, "Notepad 记事本 記事本 メモ帳 메모장 Bloc de notas")
+    {
+        return Err(SearchError::Capacity.into());
+    }
     if let Some(title) = metadata.get("title").and_then(Value::as_str)
         && !append(&mut text, title)
     {

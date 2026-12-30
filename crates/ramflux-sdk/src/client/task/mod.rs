@@ -5,6 +5,7 @@
 pub(crate) mod approval;
 mod approval_decision;
 mod approval_directory;
+pub(crate) use approval_directory::BridgeNativePacketState;
 pub(crate) mod approval_retention;
 mod authority;
 pub(crate) mod carrier;

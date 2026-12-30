@@ -236,6 +236,13 @@ impl RamfluxClient {
             code: crate::error::GeneratedRefusalCode::Identity,
             reason: "event id transcript mismatch".into(),
         })?;
+        if kind != 12
+            && g::dm_scope::is_notepad_id(&routing.conversation_id)
+            && let Some(cutoff) = self.notepad_cleared_hlc(&routing.conversation_id)?
+            && identity.hlc <= cutoff
+        {
+            return Ok(true);
+        }
         if self.apply_generated_delete_fence(identity)? {
             return Ok(true);
         }
@@ -479,11 +486,12 @@ impl RamfluxClient {
                     self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
                 let scanned =
                     validation::scan_inner(bytes).map_err(|_| invalid("SelfSync body missing"))?;
-                self.apply_self_sync_exact(
+                self.apply_self_sync_exact_at_hlc(
                     &source,
                     &opened.routing.conversation_id,
                     &sync,
                     scanned.body,
+                    identity.as_ref().map(|id| id.hlc),
                 )?;
                 None
             }
@@ -543,6 +551,12 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         Self::attachment_message_content(&message.text, &message.media)?;
         self.ensure_generated_direct_conversation(frame.opened, frame.entry)?;
+        if g::dm_scope::is_notepad_id(&frame.opened.routing.conversation_id)
+            && let Some(cutoff) = self.notepad_cleared_hlc(&frame.opened.routing.conversation_id)?
+            && frame.identity.as_ref().is_some_and(|id| id.hlc <= cutoff)
+        {
+            return Ok(());
+        }
         self.append_plaintext_projection_once(
             &frame.opened.routing.conversation_id,
             &frame.opened.routing.message_id,
@@ -631,6 +645,16 @@ impl RamfluxClient {
         let entry = frame.entry;
         let bytes = frame.bytes;
         let metadata = frame.metadata;
+        if g::dm_scope::is_notepad_id(&opened.routing.conversation_id)
+            && matches!(
+                value,
+                g::content::Value::Call(_)
+                    | g::content::Value::Surface(_)
+                    | g::content::Value::Task(_)
+            )
+        {
+            return Err(invalid("personal notepad refuses Call, Surface, and Task payloads"));
+        }
         match value {
             g::content::Value::Call(call) => {
                 let native = crate::client::generated_call::native::to_native(call)?;
@@ -709,6 +733,9 @@ impl RamfluxClient {
         scanned: &validation::ScannedInner<'_>,
     ) -> Result<(), SdkError> {
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        if g::dm_scope::is_notepad_id(&opened.routing.conversation_id) {
+            return self.validate_generated_direct_scope(opened, entry);
+        }
         if source.root_commitment() != self.own_account_anchor()?
             && opened.routing.conversation_id.starts_with(g::dm_scope::PREFIX)
         {
@@ -1017,13 +1044,34 @@ impl RamfluxClient {
     ) -> Result<(), SdkError> {
         let own = self.own_account_anchor()?;
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        let conversation = &opened.routing.conversation_id;
+        if g::dm_scope::is_notepad_id(conversation) {
+            if source.root_commitment() != own
+                || self.mls_group_peer(&opened.group_id)? != own
+                || g::dm_scope::validate_notepad(conversation, &own) != Ok(true)
+            {
+                return Err(invalid("personal notepad scope mismatch"));
+            }
+            if let Some(old) = self.account_db()?.client_record("conversation", conversation)? {
+                let roots = old["participant_roots"]
+                    .as_array()
+                    .ok_or_else(|| invalid("notepad participant roots absent"))?;
+                if old["kind"] != "notepad"
+                    || !old["group_id"].is_null()
+                    || roots.len() != 1
+                    || roots.first().and_then(serde_json::Value::as_str) != Some(own.as_str())
+                {
+                    return Err(invalid("notepad conversation binding conflict"));
+                }
+            }
+            return Ok(());
+        }
         let peer_root = if source.root_commitment() == own {
             self.mls_group_peer(&opened.group_id)?
         } else {
             source.root_commitment().to_owned()
         };
         let peer = peer_root.as_str();
-        let conversation = &opened.routing.conversation_id;
         g::dm_scope::validate_direct(conversation, &own, peer)
             .map_err(|_| invalid("reserved DM root pair mismatch"))?;
         if let Some(old) = self.account_db()?.client_record("conversation", conversation)? {
@@ -1062,6 +1110,27 @@ impl RamfluxClient {
         let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
         let own = self.own_account_anchor()?;
         let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        let conversation = &opened.routing.conversation_id;
+        if g::dm_scope::is_notepad_id(conversation) {
+            return db.write_transaction(|| -> Result<(), SdkError> {
+                self.validate_generated_direct_scope(opened, entry)?;
+                if db.client_record("conversation", conversation)?.is_none() {
+                    db.persist_client_record(
+                        "conversation",
+                        conversation,
+                        &serde_json::json!({
+                            "id": conversation,
+                            "kind": "notepad",
+                            "title": serde_json::Value::Null,
+                            "group_id": serde_json::Value::Null,
+                            "participants": [local.principal_id],
+                            "participant_roots": [own],
+                        }),
+                    )?;
+                }
+                Ok(())
+            });
+        }
         let peer_root = if source.root_commitment() == own {
             self.mls_group_peer(&opened.group_id)?
         } else {
@@ -1075,7 +1144,6 @@ impl RamfluxClient {
         } else {
             entry.envelope.source_principal_id.clone()
         };
-        let conversation = &opened.routing.conversation_id;
         let canonical =
             g::dm_scope::derive(&own, peer).map_err(|_| invalid("invalid DM root pair"))?;
         g::dm_scope::validate_direct(conversation, &own, peer)

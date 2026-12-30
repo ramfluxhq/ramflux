@@ -148,6 +148,7 @@ fn check<'a>(
     let operation = send_operation(request)?;
     replay_identity_refusal(account.client.account_db()?, operation, &request.body)?;
     let message_id = send_reconcile::client_message_id(account_id, operation)?;
+    let _ = super::notepad::ensure_thread_if_own_notepad(&account.client, &intent.conversation_id)?;
     let Some(thread) =
         account.client.account_db()?.client_record("conversation", &intent.conversation_id)?
     else {
@@ -170,6 +171,9 @@ pub(in crate::bus) fn acceptable<'a>(
     account: &LocalBusAccountState,
 ) -> Result<Option<Acceptable<'a>>, SdkError> {
     let checked = check(request, account)?;
+    if checked.thread.get("kind").and_then(Value::as_str) == Some("notepad") {
+        return Ok(None);
+    }
     Ok(super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty())
         .then_some(Acceptable(checked)))
 }
@@ -230,6 +234,16 @@ pub(in crate::bus) async fn send_account(
     if let Some(response) = super::conversation_flight::in_flight(account, operation)? {
         return Ok(local_bus_ok(response));
     }
+    if thread.get("kind").and_then(Value::as_str) == Some("notepad") {
+        let sending = Sending {
+            operation,
+            message_id: &message_id,
+            thread: &thread,
+            principal: &principal,
+            account_id,
+        };
+        return send_notepad_account(account, &intent, &sending, &sender).await;
+    }
     let held = (
         request,
         intent.conversation_id.as_str(),
@@ -284,6 +298,31 @@ pub(in crate::bus) async fn send_account(
     clock.mark("finish_and_stage");
     clock.log("send_seal");
     Ok(result)
+}
+
+async fn send_notepad_account(
+    account: &mut LocalBusAccountState,
+    intent: &Intent,
+    sending: &Sending<'_>,
+    sender: &str,
+) -> Result<LocalBusDispatchResult, SdkError> {
+    let content = send_content(account, intent, sending).await?;
+    let prepares: Vec<String> =
+        intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
+    super::notepad::finish_notepad_send(
+        account,
+        super::notepad::NotepadSendInput {
+            conversation_id: &intent.conversation_id,
+            operation: sending.operation,
+            client_message_id: sending.message_id,
+            principal: sending.principal,
+            sender,
+            account_id: sending.account_id,
+            prepares: &prepares,
+            content: &content,
+        },
+    )
+    .await
 }
 
 /// Completes a sealed send and stores its outbox row in one transaction, then stages the row

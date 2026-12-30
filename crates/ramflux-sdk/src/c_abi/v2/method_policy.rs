@@ -190,7 +190,10 @@ policies! {
     "conversation.hide" => ("conversation", true, true, false, false),
     "conversation.list" => ("conversation", false, true, false, false),
     "conversation.mute" => ("conversation", true, true, false, false),
+    "conversation.notepad.get" => ("conversation", false, true, false, false),
+    "conversation.pin" => ("conversation", true, true, false, false),
     "conversation.purge" => ("conversation", true, true, false, false),
+    "conversation.save_to_notepad" => ("conversation", true, true, false, false),
     "daemon.status" => ("daemon", false, false, false, false),
     "daemon.stop" => ("daemon", true, false, false, false),
     "diag.residue" => ("diag", true, false, false, false),
@@ -262,6 +265,7 @@ policies! {
     "group.message.delete" => ("group", true, true, false, false),
     "group.message.edit" => ("group", true, true, false, false),
     "group.message.react" => ("group", true, true, false, false),
+    "group.pin" => ("group", true, true, false, false),
     "group.purge" => ("group", true, true, false, false),
     "group.refresh" => ("group", false, true, false, false),
     "group.requests.approve" => ("group", true, true, false, false),
@@ -367,17 +371,9 @@ policies! {
     "contact.avatar.get" => ("contact", false, true, false, false),
 }
 
-// Search and daemon shutdown stay unavailable. Username methods and the
-// profile alias are executable. The master phrase is not a bus field.
-pub(super) const DENIED_METHODS: &[&str] = &[
-    "daemon.stop",
-    "search.cancel",
-    "search.cursor.close",
-    "search.index.rebuild",
-    "search.index.rebuild.cancel",
-    "search.index.status",
-    "search.query",
-];
+// Daemon shutdown stays unavailable over C-ABI. Local search, username methods,
+// and the profile alias are executable. The master phrase is not a bus field.
+pub(super) const DENIED_METHODS: &[&str] = &["daemon.stop"];
 
 pub(super) fn requires_key_export(name: &str) -> bool {
     METHOD_POLICIES

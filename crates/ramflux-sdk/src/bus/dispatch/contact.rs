@@ -82,6 +82,10 @@ async fn dispatch_contact_recorded(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account_id = request_account_id(request)?;
+    if matches!(request.method.as_str(), "contact.block" | "contact.remove") {
+        let account = local_bus_account(state, account_id)?;
+        refuse_self_or_notepad_moderation(&request.method, &request.body, account)?;
+    }
     if let Some(response) = super::contact_requests::dispatch(request, state, account_id).await? {
         return Ok(response);
     }
@@ -181,6 +185,7 @@ async fn fence_avatar(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let vault = crate::bus::custody_setup::primary_provider(&state.config);
     let account = local_bus_account_mut(state, account_id)?;
+    refuse_self_or_notepad_moderation(&request.method, &request.body, account)?;
     let link = if remove {
         let body: LocalBusContactRemoveRequest = serde_json::from_value(request.body.clone())?;
         account.client.remove_friend_link(&body.link_id, &body.scope)?
@@ -324,6 +329,53 @@ struct ProvisionalSafety {
     contact_identity_commitment: String,
     replace_provisional_root: Option<String>,
 }
+fn refuse_self_or_notepad_moderation(
+    method: &str,
+    body: &serde_json::Value,
+    account: &LocalBusAccountState,
+) -> Result<(), SdkError> {
+    let invalid_self = || SdkError::LocalBusRefused {
+        code: "InvalidTarget".to_owned(),
+        message: format!("{method} cannot target personal notepad or own account"),
+        body: Box::new(serde_json::json!({})),
+    };
+    let own_principal = account.gateway_config.principal_id.as_str();
+    let own_anchor = account.principal_commitment.as_str();
+    let own_client_anchor = account.client.own_account_anchor().ok();
+    for field in [
+        "link_id",
+        "principal_id",
+        "peer_anchor",
+        "root_commitment",
+        "account_anchor",
+        "anchor",
+        "contact_id",
+        "contact_identity_commitment",
+        "conversation_id",
+        "target_id",
+        "request_id",
+    ] {
+        if let Some(value) = body.get(field).and_then(serde_json::Value::as_str) {
+            let trimmed = value.trim();
+            if ramflux_protocol::message::dm_scope::is_notepad_id(trimmed)
+                || (!own_principal.is_empty() && trimmed == own_principal)
+                || (!own_anchor.is_empty() && trimmed == own_anchor)
+                || own_client_anchor.as_deref().is_some_and(|a| !a.is_empty() && trimmed == a)
+            {
+                return Err(invalid_self());
+            }
+        }
+    }
+    if let Some(link_id) = body.get("link_id").and_then(serde_json::Value::as_str)
+        && let Ok(db) = account.client.account_db()
+        && let Ok(link) = db.friend_link(link_id)
+        && link.requester_id == link.target_id
+    {
+        return Err(invalid_self());
+    }
+    Ok(())
+}
+
 async fn provisional_safety(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,

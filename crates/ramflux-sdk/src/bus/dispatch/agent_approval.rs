@@ -39,7 +39,14 @@ fn verify_bridge_scope(
             "bridge decisions require an authenticated human account",
         ));
     }
-    let local = client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+    let local_principal = client
+        .device_branch
+        .as_ref()
+        .map(|b| b.principal_id.as_str())
+        .or_else(|| {
+            client.born_v3_account.as_ref().map(|born| born.record().body.principal_id.as_str())
+        })
+        .ok_or(SdkError::IdentityRootMissing)?;
     let db = client.account_db()?;
     let Some(thread) = db.client_record("conversation", &binding.conversation_id)? else {
         return Err(crate::client::task::invalid("bridge conversation missing"));
@@ -47,14 +54,11 @@ fn verify_bridge_scope(
     let Some(participants) = thread.get("participants").and_then(Value::as_array) else {
         return Err(crate::client::task::invalid("bridge conversation participants missing"));
     };
-    let peers: Vec<&str> = participants
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|id| *id != local.principal_id)
-        .collect();
+    let peers: Vec<&str> =
+        participants.iter().filter_map(Value::as_str).filter(|id| *id != local_principal).collect();
     if thread.get("kind").and_then(Value::as_str) != Some("direct")
         || peers.len() != 1
-        || !participants.iter().any(|p| p.as_str() == Some(local.principal_id.as_str()))
+        || !participants.iter().any(|p| p.as_str() == Some(local_principal))
     {
         return Err(crate::client::task::invalid("bridge conversation participant mismatch"));
     }
@@ -124,7 +128,9 @@ pub(super) fn prepare(
     {
         return Err(crate::client::task::invalid("bridge card scope changed"));
     }
-    if let Some(old) = existing.as_ref().filter(|row| row.get("outcome").is_some()) {
+    if let Some(old) =
+        existing.as_ref().filter(|row| row.get("outcome").is_some_and(|v| !v.is_null()))
+    {
         return Ok(old.clone());
     }
     if let Some(old) = &existing {
@@ -335,6 +341,380 @@ fn check_predecision_guard(
     Ok(saved_pre)
 }
 
+pub(super) fn verify_record_bridge_scope(
+    client: &RamfluxClient,
+    account: &str,
+    record: &Value,
+) -> Result<(), SdkError> {
+    if let Some(binding) = approval::binding(record)? {
+        verify_bridge_scope(client, account, &binding)?;
+    }
+    Ok(())
+}
+
+pub(super) fn row_has_human_or_terminal_decision(row: &Value) -> bool {
+    row.get("status").and_then(Value::as_str) != Some("pending")
+        || row.get("decision").and_then(Value::as_str).is_some_and(|d| !d.is_empty())
+        || row.get("outcome").is_some_and(|v| !v.is_null())
+        || row.get("cause").and_then(Value::as_str).is_some_and(|c| !c.is_empty())
+}
+
+pub(super) fn row_deadline_expired(
+    row: &Value,
+    unix_secs: i64,
+    epoch_millis: u64,
+) -> Result<bool, SdkError> {
+    let rfc_expired =
+        row.get("expires_at").and_then(Value::as_str).filter(|s| !s.is_empty()).is_some_and(|at| {
+            crate::client::agent_activity::approval_expired(at, unix_secs) == Some(true)
+        });
+    let ms_expired = row
+        .get("expires_at_ms")
+        .and_then(Value::as_u64)
+        .is_some_and(|deadline| epoch_millis >= deadline);
+    let binding_expired = approval::binding(row)?
+        .and_then(|b| b.deadline_ms)
+        .is_some_and(|deadline| epoch_millis >= deadline);
+    Ok(rfc_expired || ms_expired || binding_expired)
+}
+
+fn row_lacks_any_deadline(row: &Value, binding: &Binding) -> bool {
+    binding.deadline_ms.is_none()
+        && row.get("expires_at_ms").is_none_or(Value::is_null)
+        && row.get("expires_at").and_then(Value::as_str).is_none_or(str::is_empty)
+}
+
+pub(super) fn build_expired_closure(row: &Value) -> Value {
+    let mut closed = row.clone();
+    closed["status"] = json!("decided");
+    if closed.get("decision").and_then(Value::as_str).is_none_or(str::is_empty) {
+        closed["decision"] = json!("denied");
+    }
+    closed["cause"] = json!("expired");
+    if closed.get("bridge_binding").is_some() && closed.get("outcome").is_none_or(Value::is_null) {
+        closed["outcome"] = json!("expired");
+    }
+    closed["source"] = json!("device");
+    closed
+}
+
+/// Pure read-only reconciliation (zero database writes).
+pub(super) fn compute_reconciled_row(
+    client: &RamfluxClient,
+    account: &str,
+    row: &Value,
+    unix_secs: i64,
+    epoch_millis: u64,
+) -> Result<Option<Value>, SdkError> {
+    if row.get("status").and_then(Value::as_str) != Some("pending")
+        || row.get("outcome").is_some_and(|v| !v.is_null())
+    {
+        return Ok(None);
+    }
+    let binding = approval::binding(row)?;
+    if let Some(ref b) = binding
+        && verify_bridge_scope(client, account, b).is_err()
+    {
+        return Ok(None);
+    }
+    let local_decision = row.get("decision").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let Some(binding) = binding else {
+        if local_decision.is_none() && row_deadline_expired(row, unix_secs, epoch_millis)? {
+            return Ok(Some(build_expired_closure(row)));
+        }
+        return Ok(None);
+    };
+    let receipt = binding.receipt(client)?;
+    let receipt_choice = receipt.as_ref().map(|r| if r.approved { "approved" } else { "denied" });
+    let native_pkt_state = if local_decision.is_none() && receipt_choice.is_none() {
+        client.inspect_bridge_native_packet_state(&binding, unix_secs)?
+    } else {
+        None
+    };
+    let pkt_choice = match native_pkt_state {
+        Some(crate::client::task::BridgeNativePacketState::Decided { approved }) => {
+            Some(if approved { "approved" } else { "denied" })
+        }
+        _ => None,
+    };
+    let stored_choice = local_decision.or(receipt_choice).or(pkt_choice);
+    let native_pkt_expired =
+        matches!(native_pkt_state, Some(crate::client::task::BridgeNativePacketState::Expired));
+    if stored_choice.is_none()
+        && (row_deadline_expired(row, unix_secs, epoch_millis)? || native_pkt_expired)
+    {
+        return Ok(Some(build_expired_closure(row)));
+    }
+    compute_reconciled_bridge_task_state(client, row, &binding, stored_choice, unix_secs)
+}
+
+fn compute_reconciled_bridge_task_state(
+    client: &RamfluxClient,
+    row: &Value,
+    binding: &Binding,
+    stored_choice: Option<&str>,
+    unix_secs: i64,
+) -> Result<Option<Value>, SdkError> {
+    const ORPHAN_DEADLINELESS_GRACE_SECS: i64 = 3_600;
+    let had_local_owner_decision =
+        row.get("decision").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            && row.get("source").and_then(Value::as_str) == Some("owner");
+    let task = client.task_get(Some(&binding.conversation_id), &binding.task_id)?;
+    if !task.is_null() {
+        let task_state = task.get("state").and_then(Value::as_str);
+        let step_state = task
+            .get("steps")
+            .and_then(Value::as_array)
+            .and_then(|steps| {
+                steps.iter().find(|s| s.get("id").and_then(Value::as_str) == Some(&binding.step_id))
+            })
+            .and_then(|s| s.get("state").and_then(Value::as_str));
+        let is_terminal = !matches!(task_state, Some("proposed" | "running" | "needs_me"))
+            || matches!(step_state, Some("done" | "failed" | "cancelled"));
+        if is_terminal {
+            let final_decision = stored_choice.unwrap_or(
+                if task_state == Some("done") || step_state == Some("done") {
+                    "approved"
+                } else {
+                    "denied"
+                },
+            );
+            let final_outcome =
+                if stored_choice.is_none() && matches!(task_state, Some("cancelled" | "failed")) {
+                    "cancelled"
+                } else {
+                    final_decision
+                };
+            let mut closed = row.clone();
+            closed["status"] = json!("decided");
+            closed["decision"] = json!(final_decision);
+            closed["outcome"] = json!(final_outcome);
+            if final_outcome == "cancelled" {
+                closed["cause"] = json!("cancelled");
+            }
+            if !had_local_owner_decision {
+                closed["source"] = json!("device");
+            }
+            return Ok(Some(closed));
+        }
+        let resolved_choice = match stored_choice {
+            Some(c) => Some(c),
+            None => client
+                .inspect_bridge_task_resolve(binding)?
+                .map(|approved| if approved { "approved" } else { "denied" }),
+        };
+        if let Some(choice) = resolved_choice
+            && row.get("decision").and_then(Value::as_str).is_none_or(str::is_empty)
+        {
+            let mut updated = row.clone();
+            updated["decision"] = json!(choice);
+            updated["source"] = json!("device");
+            return Ok(Some(updated));
+        }
+        return Ok(None);
+    }
+    if let Some(choice) = stored_choice
+        && row.get("decision").and_then(Value::as_str).is_none_or(str::is_empty)
+    {
+        let mut updated = row.clone();
+        updated["decision"] = json!(choice);
+        updated["source"] = json!("device");
+        return Ok(Some(updated));
+    }
+    // Only legacy deadline-less rows (`deadline_ms == None` and no `expires_at*`) whose prompt
+    // message is over 1 hour old (or whose requester lookup permanently failed) are orphaned.
+    if stored_choice.is_none() && row_lacks_any_deadline(row, binding) {
+        let req_lookup = binding.requester_id(client);
+        let permanent_err =
+            matches!(req_lookup, Err(ref e) if !matches!(e, SdkError::InboundPending(_)));
+        let age_orphaned = matches!(req_lookup, Err(SdkError::InboundPending(_)))
+            && client.account_db()?.direct_message_by_id(&binding.message_id)?.is_some_and(|msg| {
+                msg.created_at > 0
+                    && unix_secs.saturating_sub(msg.created_at) > ORPHAN_DEADLINELESS_GRACE_SECS
+            });
+        if permanent_err || age_orphaned {
+            let mut closed = row.clone();
+            closed["status"] = json!("decided");
+            closed["decision"] = json!("denied");
+            closed["outcome"] = json!("cancelled");
+            closed["cause"] = json!("orphaned");
+            closed["source"] = json!("device");
+            return Ok(Some(closed));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn persist_reconciled_row(
+    state: &mut LocalBusDaemonState,
+    account: &str,
+    state_kind: &str,
+    reconciled: &Value,
+) -> Result<(), SdkError> {
+    if reconciled.get("status").and_then(Value::as_str) == Some("decided")
+        && let Some(binding) = approval::binding(reconciled)?
+    {
+        remove_preapproved_row(state, account, &preapproved_key(&binding.approval_id))?;
+    }
+    let _ = super::agent_activity::commit_one(state, account, state_kind, reconciled.clone())?;
+    Ok(())
+}
+
+pub(super) fn is_row_pending_human_decision(
+    client: &RamfluxClient,
+    account: &str,
+    row: &Value,
+    unix_secs: i64,
+    epoch_millis: u64,
+) -> Result<bool, SdkError> {
+    if row_has_human_or_terminal_decision(row)
+        || row_deadline_expired(row, unix_secs, epoch_millis)?
+    {
+        return Ok(false);
+    }
+    Ok(!compute_reconciled_row(client, account, row, unix_secs, epoch_millis)?
+        .is_some_and(|next| row_has_human_or_terminal_decision(&next)))
+}
+
+fn local_authenticated_device_id(client: &RamfluxClient) -> Option<&str> {
+    client
+        .device_branch
+        .as_ref()
+        .map(|d| d.device_id.as_str())
+        .or_else(|| client.born_v3_account.as_ref().and_then(|born| born.local_device_id().ok()))
+}
+
+fn local_device_bridge_choice(
+    client: &RamfluxClient,
+    account: &str,
+    binding: &Binding,
+) -> Result<Option<&'static str>, SdkError> {
+    if let Some(saved) = client
+        .account_db()?
+        .load_actor_state::<PreapprovedBridge>(&preapproved_key(&binding.approval_id))?
+        .filter(|saved| saved.decider_account_id == account && saved.binding == *binding)
+    {
+        return Ok(Some(if saved.approved { "approved" } else { "denied" }));
+    }
+    let local_dev = local_authenticated_device_id(client);
+    if let Some(receipt) =
+        binding.receipt(client)?.filter(|r| local_dev == Some(r.decider_device_id.as_str()))
+    {
+        return Ok(Some(if receipt.approved { "approved" } else { "denied" }));
+    }
+    Ok(None)
+}
+
+fn settle_reconciled_before_decide(
+    state: &mut LocalBusDaemonState,
+    account: &str,
+    binding: &Binding,
+    decision: &str,
+    record: &mut Value,
+) -> Result<Option<bool>, SdkError> {
+    let had_local_device_choice =
+        local_device_bridge_choice(&local_bus_account(state, account)?.client, account, binding)?;
+    let unix_secs = crate::time::now_unix_timestamp();
+    let epoch_millis = super::agent_activity::current_epoch_millis();
+    let Some(reconciled) = compute_reconciled_row(
+        &local_bus_account(state, account)?.client,
+        account,
+        record,
+        unix_secs,
+        epoch_millis,
+    )?
+    else {
+        if had_local_device_choice.is_none()
+            && let Some(stored) =
+                record.get("decision").and_then(Value::as_str).filter(|s| !s.is_empty())
+        {
+            let cause =
+                record.get("outcome").or_else(|| record.get("cause")).and_then(Value::as_str);
+            return Err(super::agent_activity::refused(
+                "approval_already_decided",
+                &binding.approval_id,
+                Some(stored),
+                cause,
+            ));
+        }
+        return Ok(None);
+    };
+    let state_kind = format!("agent-approval/{}", binding.approval_id);
+    persist_reconciled_row(state, account, &state_kind, &reconciled)?;
+    let stored = reconciled.get("decision").and_then(Value::as_str);
+    let cause =
+        reconciled.get("outcome").or_else(|| reconciled.get("cause")).and_then(Value::as_str);
+    if cause == Some("expired") {
+        return Err(super::agent_activity::refused(
+            "approval_expired",
+            &binding.approval_id,
+            stored,
+            Some("expired"),
+        ));
+    }
+    if had_local_device_choice == Some(decision) && !matches!(cause, Some("cancelled" | "orphaned"))
+    {
+        *record = reconciled;
+        return Ok(Some(true));
+    }
+    Err(super::agent_activity::refused(
+        "approval_already_decided",
+        &binding.approval_id,
+        stored,
+        cause,
+    ))
+}
+
+fn close_stale_native_error(
+    state: &mut LocalBusDaemonState,
+    account: &str,
+    binding: &Binding,
+    record: &Value,
+    error: SdkError,
+) -> Result<bool, SdkError> {
+    let state_kind = format!("agent-approval/{}", binding.approval_id);
+    match &error {
+        SdkError::LocalBusRefused { code, .. } if code == "approval_expired" => {
+            remove_preapproved_row(state, account, &preapproved_key(&binding.approval_id))?;
+            let closed = build_expired_closure(record);
+            let _ = super::agent_activity::commit_one(state, account, &state_kind, closed)?;
+            Err(super::agent_activity::refused(
+                "approval_expired",
+                &binding.approval_id,
+                record.get("decision").and_then(Value::as_str),
+                Some("expired"),
+            ))
+        }
+        SdkError::LocalBusRefused { code, .. } if code == "approval_not_found" => {
+            remove_preapproved_row(state, account, &preapproved_key(&binding.approval_id))?;
+            let mut closed = record.clone();
+            closed["status"] = json!("decided");
+            closed["decision"] = json!("denied");
+            closed["outcome"] = json!("cancelled");
+            closed["cause"] = json!("orphaned");
+            closed["source"] = json!("device");
+            let _ = super::agent_activity::commit_one(state, account, &state_kind, closed)?;
+            Err(super::agent_activity::refused(
+                "approval_already_decided",
+                &binding.approval_id,
+                Some("denied"),
+                Some("orphaned"),
+            ))
+        }
+        SdkError::LocalBusRefused { code, .. } if code == "approval_already_decided" => {
+            let mut closed = record.clone();
+            closed["status"] = json!("decided");
+            if closed.get("decision").and_then(Value::as_str).is_none_or(str::is_empty) {
+                closed["decision"] = json!("denied");
+            }
+            closed["source"] = json!("device");
+            let _ = super::agent_activity::commit_one(state, account, &state_kind, closed)?;
+            Err(error)
+        }
+        _ => Err(error),
+    }
+}
+
 pub(super) async fn decide_bound(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
@@ -345,13 +725,24 @@ pub(super) async fn decide_bound(
         return Ok(false);
     };
     let decision = super::agent_activity::parse_decision(&request.body)?;
-    let saved_pre = check_predecision_guard(
+    verify_bridge_scope(&local_bus_account(state, account)?.client, account, &binding)?;
+    if let Some(settled) =
+        settle_reconciled_before_decide(state, account, &binding, decision, record)?
+    {
+        return Ok(settled);
+    }
+    let saved_pre = match check_predecision_guard(
         &local_bus_account(state, account)?.client,
         account,
         &binding,
         record,
         decision,
-    )?;
+    ) {
+        Ok(saved) => saved,
+        Err(err) => {
+            return close_stale_native_error(state, account, &binding, record, err);
+        }
+    };
     let native = match binding.requester_id(&local_bus_account(state, account)?.client) {
         Ok(native) => native,
         Err(SdkError::InboundPending(reason)) => {
@@ -362,62 +753,132 @@ pub(super) async fn decide_bound(
             }
             return Err(SdkError::InboundPending(reason));
         }
-        Err(other) => return Err(other),
+        Err(other) => {
+            return close_stale_native_error(state, account, &binding, record, other);
+        }
     };
-    let preapproved = record.get("decision").and_then(Value::as_str) == Some("approved")
-        && saved_pre.is_some_and(|saved| {
-            saved.decider_account_id == account && saved.binding == binding && saved.approved
-        });
-    {
-        let client = &local_bus_account(state, account)?.client;
-        let receipt = binding.receipt(client)?;
-        let stored = receipt
-            .as_ref()
-            .map(|row| if row.approved { "approved" } else { "denied" })
-            .or_else(|| record.get("decision").and_then(Value::as_str));
-        client
-            .account_db()?
-            .write_transaction(|| {
-                if decision == "approved" && receipt.is_none() && !preapproved {
-                    super::notification_class::require_approved_proof(
-                        client,
-                        account,
-                        &binding.approval_id,
-                        &request.body,
-                    )?;
-                }
-                // The native entry signs and admits the task decision, preserving its first signer.
-                client.decide_task_approval(&native, decision == "approved")?;
-                Ok::<_, SdkError>(())
-            })
-            .map_err(|error| match error {
-                SdkError::TaskRefused {
-                    reason: crate::TaskRefusalCode::DecisionConsumed, ..
-                } => super::agent_activity::refused(
-                    "approval_already_decided",
-                    &binding.approval_id,
-                    stored,
-                    None,
-                ),
-                other => other,
-            })?;
+    if let Err(err) = sign_native_bridge_decision(
+        state,
+        NativeBridgeSign {
+            request,
+            account,
+            binding: &binding,
+            record,
+            decision,
+            saved_pre,
+            native: &native,
+        },
+    ) {
+        return close_stale_native_error(state, account, &binding, record, err);
     }
-    resolve_native(request, state, &binding, decision == "approved").await?;
-    let keep_predecision = {
+    if let Err(err) = resolve_native(request, state, &binding, decision == "approved").await {
+        match err {
+            SdkError::TaskRefused {
+                reason:
+                    crate::TaskRefusalCode::Terminal
+                    | crate::TaskRefusalCode::NotFound
+                    | crate::TaskRefusalCode::StaleRevision
+                    | crate::TaskRefusalCode::DecisionConsumed,
+                ..
+            } => {}
+            other => return Err(other),
+        }
+    }
+    finalize_bound_decision_record(state, account, &binding, decision, record)?;
+    Ok(true)
+}
+
+struct NativeBridgeSign<'a> {
+    request: &'a LocalBusFrame,
+    account: &'a str,
+    binding: &'a Binding,
+    record: &'a Value,
+    decision: &'a str,
+    saved_pre: Option<PreapprovedBridge>,
+    native: &'a str,
+}
+
+fn sign_native_bridge_decision(
+    state: &LocalBusDaemonState,
+    sign: NativeBridgeSign<'_>,
+) -> Result<(), SdkError> {
+    let preapproved = sign.record.get("decision").and_then(Value::as_str) == Some("approved")
+        && sign.saved_pre.is_some_and(|saved| {
+            saved.decider_account_id == sign.account
+                && saved.binding == *sign.binding
+                && saved.approved
+        });
+    let client = &local_bus_account(state, sign.account)?.client;
+    let receipt = sign.binding.receipt(client)?;
+    let local_dev = local_authenticated_device_id(client);
+    let local_approved_receipt = receipt
+        .as_ref()
+        .is_some_and(|r| r.approved && local_dev == Some(r.decider_device_id.as_str()));
+    let stored = receipt
+        .as_ref()
+        .map(|row| if row.approved { "approved" } else { "denied" })
+        .or_else(|| sign.record.get("decision").and_then(Value::as_str));
+    client
+        .account_db()?
+        .write_transaction(|| {
+            if sign.decision == "approved" && !local_approved_receipt && !preapproved {
+                super::notification_class::require_approved_proof(
+                    client,
+                    sign.account,
+                    &sign.binding.approval_id,
+                    &sign.request.body,
+                )?;
+            }
+            // The native entry signs and admits the task decision, preserving its first signer.
+            client.decide_task_approval(sign.native, sign.decision == "approved")?;
+            Ok::<_, SdkError>(())
+        })
+        .map_err(|error| match error {
+            SdkError::TaskRefused {
+                reason:
+                    crate::TaskRefusalCode::DecisionConsumed
+                    | crate::TaskRefusalCode::DecisionMismatch,
+                ..
+            } => super::agent_activity::refused(
+                "approval_already_decided",
+                &sign.binding.approval_id,
+                stored,
+                None,
+            ),
+            other => other,
+        })
+}
+
+fn finalize_bound_decision_record(
+    state: &LocalBusDaemonState,
+    account: &str,
+    binding: &Binding,
+    decision: &str,
+    record: &mut Value,
+) -> Result<(), SdkError> {
+    let (keep_predecision, task_terminal) = {
         let client = &local_bus_account(state, account)?.client;
         let task = client.task_get(Some(&binding.conversation_id), &binding.task_id)?;
-        task.is_null() || task.get("state").and_then(Value::as_str) == Some("proposed")
+        let keep = task.is_null() || task.get("state").and_then(Value::as_str) == Some("proposed");
+        let terminal = !task.is_null()
+            && !matches!(
+                task.get("state").and_then(Value::as_str),
+                Some("proposed" | "running" | "needs_me")
+            );
+        (keep, terminal)
     };
     if keep_predecision {
-        persist_predecision(state, account, &binding, decision == "approved")?;
+        persist_predecision(state, account, binding, decision == "approved")?;
     } else {
         remove_preapproved_row(state, account, &preapproved_key(&binding.approval_id))?;
     }
     record["decision"] = json!(decision);
     record["source"] = json!("owner");
-    // A human choice precedes the one terminal peer outcome.
-    record["status"] = json!("pending");
-    Ok(true)
+    record["status"] = json!(if task_terminal { "decided" } else { "pending" });
+    if task_terminal && record.get("outcome").is_none_or(Value::is_null) {
+        record["outcome"] = json!(decision);
+    }
+    Ok(())
 }
 
 fn persist_predecision(

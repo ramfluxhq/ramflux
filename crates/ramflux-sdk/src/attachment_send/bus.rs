@@ -452,6 +452,9 @@ fn recipient(body: &BeginBody) -> Result<Recipient, Refusal> {
         "dm" if !body.peer.is_empty() && body.group_id.is_none() => {
             Ok(Recipient::Dm { peer: body.peer.clone() })
         }
+        "notepad" if body.group_id.is_none() => Ok(Recipient::Dm {
+            peer: if body.peer.is_empty() { "notepad".to_owned() } else { body.peer.clone() },
+        }),
         "group" if body.peer.is_empty() => {
             let text = body.group_id.as_deref().ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
             let id =

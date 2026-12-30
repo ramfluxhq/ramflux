@@ -1441,7 +1441,34 @@
       "bridge_allowed": true,
       "capability": "conversation",
       "key_export": false,
+      "name": "conversation.notepad.get",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.pin",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
       "name": "conversation.purge",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.save_to_notepad",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -2089,6 +2116,15 @@
       "bridge_allowed": true,
       "capability": "group",
       "key_export": false,
+      "name": "group.pin",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
       "name": "group.purge",
       "secret_input": true,
       "secret_output": true,
@@ -2689,7 +2725,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.cancel",
@@ -2698,7 +2734,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.cursor.close",
@@ -2707,7 +2743,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.index.rebuild",
@@ -2716,7 +2752,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.index.rebuild.cancel",
@@ -2725,7 +2761,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.index.status",
@@ -2734,7 +2770,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.query",

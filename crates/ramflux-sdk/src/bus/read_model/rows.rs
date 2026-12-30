@@ -67,6 +67,13 @@ fn conversation(
     for field in ["kind", "title", "participants", "group_id", "direct_route", "open_send"] {
         value[field] = saved.get(field).cloned().unwrap_or(Value::Null);
     }
+    if ramflux_protocol::message::dm_scope::is_notepad_id(id) && value["kind"].is_null() {
+        value["kind"] = json!("notepad");
+    }
+    value["is_notepad"] = json!(
+        value.get("kind").and_then(Value::as_str) == Some("notepad")
+            || ramflux_protocol::message::dm_scope::is_notepad_id(id)
+    );
     value["self_principal_id"] = own.get("principal_id").cloned().unwrap_or(Value::Null);
     attach_direct_peer(client, db, &mut value)?;
     if let Some(placement) = client.conversation_placement(id)? {

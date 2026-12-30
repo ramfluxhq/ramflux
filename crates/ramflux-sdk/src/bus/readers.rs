@@ -455,6 +455,7 @@ pub(super) fn waits_for_startup_restore(method: &str) -> bool {
                 | "message.read"
                 | "conversation.list"
                 | "conversation.dm.id"
+                | "conversation.notepad.get"
                 | "surface.get"
                 | "surface.list"
                 | "task.get"
@@ -509,6 +510,7 @@ pub(super) fn read(
             Ok(serde_json::json!({"conversations": client.conversation_list_rows()?}))
         }
         "conversation.dm.id" => client.conversation_dm_id(&request.body),
+        "conversation.notepad.get" => client.conversation_notepad_get(&request.body),
         "message.read" => generated_page(client, &request.body),
         "attachment.limits" => crate::attachment_send::limits::limits(request),
         "attachment.transfer.list" => crate::attachment_send::transfer_list(client, request),

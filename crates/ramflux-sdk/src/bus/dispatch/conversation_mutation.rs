@@ -450,23 +450,29 @@ fn content(
 ) -> Result<g::Content, SdkError> {
     let own = client.owned_device_identity()?;
     let revision = edit_revision(stored)?;
-    let peer_root = client.verified_direct_participant_roots(&intent.conversation_id)?.and_then(
-        |(own_root, peer_root)| {
-            if target.author_anchor == own_root {
-                Some(peer_root)
-            } else if target.author_anchor == peer_root {
-                Some(own_root)
-            } else {
-                None
-            }
-        },
-    );
+    let is_notepad =
+        g::dm_scope::validate_notepad(&intent.conversation_id, own.root_commitment()) == Ok(true);
+    let peer_root = if is_notepad {
+        None
+    } else {
+        client.verified_direct_participant_roots(&intent.conversation_id)?.and_then(
+            |(own_root, peer_root)| {
+                if target.author_anchor == own_root {
+                    Some(peer_root)
+                } else if target.author_anchor == peer_root {
+                    Some(own_root)
+                } else {
+                    None
+                }
+            },
+        )
+    };
     let state = StoredTarget {
         author_root: target.author_anchor.clone(),
         peer_root,
         revision,
         tombstoned: false,
-        conversation: ConversationKind::Direct,
+        conversation: if is_notepad { ConversationKind::OwnCopy } else { ConversationKind::Direct },
     };
     let text =
         || g::Message { text: intent.text.clone().unwrap_or_default(), ..Default::default() };
@@ -479,11 +485,24 @@ fn content(
                 .checked_add(1)
                 .ok_or_else(|| refused(Code::InvalidArgument, "edit revision exhausted"))?;
             let digest = crate::client::message_mutations::previous_content_digest(target, stored)?;
+            let mut replacement = text();
+            if is_notepad
+                && let Ok((_, existing_inner)) = RamfluxClient::decode_generated_inner(stored)
+            {
+                let prior_forward = match existing_inner.value {
+                    Some(g::content::Value::Message(m)) => m.forward,
+                    Some(g::content::Value::Edit(e)) => e.replacement.and_then(|m| m.forward),
+                    _ => None,
+                };
+                if prior_forward.is_some() {
+                    replacement.forward = prior_forward;
+                }
+            }
             g::content::Value::Edit(g::Edit {
                 target: Some(target.clone()),
                 revision,
                 previous_content_digest: digest.to_vec(),
-                replacement: Some(text()),
+                replacement: Some(replacement),
             })
         }
         "conversation.reply" => {

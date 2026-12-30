@@ -528,6 +528,23 @@ impl RamfluxClient {
         route: &Routing,
         entry: &GatewayInboxEntry,
     ) -> Result<(), SdkError> {
+        if ramflux_protocol::message::dm_scope::is_notepad_id(&route.conversation_id) {
+            let own = self.own_account_anchor()?;
+            let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+            if source.root_commitment() != own {
+                return Err(invalid("foreign sender cannot address personal notepad"));
+            }
+            let packet = decode(&entry.envelope)?;
+            let header = crate::mls::channel::outer_header(&packet.ciphertext.ciphertext)?;
+            if self.mls_group_peer(&header.group_id)? != own {
+                return Err(invalid("personal notepad requires own-device self MLS group"));
+            }
+            if ramflux_protocol::message::dm_scope::validate_notepad(&route.conversation_id, &own)
+                != Ok(true)
+            {
+                return Err(invalid("forged or foreign personal notepad conversation id"));
+            }
+        }
         if route.kind == Kind::Direct && route.conversation_id.starts_with("dm:") {
             let source = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
             let peer = if source.root_commitment() == self.own_account_anchor()? {

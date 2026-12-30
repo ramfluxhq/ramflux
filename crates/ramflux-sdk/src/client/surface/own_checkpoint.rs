@@ -112,6 +112,11 @@ impl RamfluxClient {
         {
             return Err(invalid("surface group checkpoint is unavailable"));
         }
+        if ramflux_protocol::message::dm_scope::is_notepad_id(&owned.record.conversation_id)
+            || owned.conversation["kind"] == "notepad"
+        {
+            return Err(invalid("surface checkpoint is forbidden in personal notepad"));
+        }
         if owned.record.conversation_id.starts_with("dm:") {
             let roots = owned.conversation["participant_roots"]
                 .as_array()

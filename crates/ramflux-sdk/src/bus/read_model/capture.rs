@@ -28,6 +28,25 @@ pub(crate) fn initialize(account: &LocalBusAccountState) -> Result<(), SdkError>
     device["principal_commitment"] = json!(account.principal_commitment);
     device["device_id"] = json!(config.device_id);
     db.persist_client_record("device", &config.device_id, &device)?;
+    if let Ok(notepad_id) =
+        ramflux_protocol::message::dm_scope::derive_notepad(&account.principal_commitment)
+    {
+        if db.client_record("conversation", &notepad_id)?.is_none() {
+            db.persist_client_record(
+                "conversation",
+                &notepad_id,
+                &json!({
+                    "id": notepad_id,
+                    "kind": "notepad",
+                    "title": Value::Null,
+                    "group_id": Value::Null,
+                    "participants": [config.principal_id],
+                    "participant_roots": [account.principal_commitment],
+                }),
+            )?;
+        }
+        db.ensure_conversation_list_state(&notepad_id)?;
+    }
     Ok(())
 }
 

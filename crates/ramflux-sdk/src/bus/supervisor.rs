@@ -81,8 +81,8 @@ pub(super) struct Supervisor {
     stop_response: watch::Sender<bool>,
     connections_closing: watch::Sender<bool>,
     stop_owner: RefCell<Option<(u64, String)>>,
-    lifecycle_tasks: RefCell<tokio::task::JoinSet<()>>,
-    lifecycle_changed: tokio::sync::Notify,
+    pub(super) lifecycle_tasks: RefCell<tokio::task::JoinSet<()>>,
+    pub(super) lifecycle_changed: tokio::sync::Notify,
     lifecycle_registry: super::lifecycle_registry::Registry,
     shutdown_report: tokio::sync::OnceCell<shutdown::ShutdownReport>,
     shutdown_started: std::cell::Cell<bool>,
@@ -185,27 +185,6 @@ impl Supervisor {
     }
     pub(super) fn search_actors(&self) -> Vec<AccountActor> {
         self.accounts.borrow().values().cloned().collect()
-    }
-    pub(super) fn spawn_search_rebuild(
-        &self,
-        actor: AccountActor,
-        runtime: Arc<crate::search::LocalSearch>,
-        owner: u64,
-        ticket: crate::search::rebuild_job::RebuildTicket,
-    ) {
-        let job = ticket.work_id().to_owned();
-        let mut tasks = self.lifecycle_tasks.borrow_mut();
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn_local(async move {
-            let _ = runtime
-                .run_rebuild_with(ticket, move |admission, reset| {
-                    let actor = actor.clone();
-                    let job = job.clone();
-                    async move { actor.search_rebuild_batch(owner, job, admission, reset).await }
-                })
-                .await;
-        });
-        self.lifecycle_changed.notify_one();
     }
     /// Client capabilities of one named node. A node that is not in the store refuses with
     /// `NoNodeSelected`; a default node is never substituted.
