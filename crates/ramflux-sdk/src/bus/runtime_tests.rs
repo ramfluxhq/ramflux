@@ -642,7 +642,7 @@ async fn slow_gateway_does_not_block_other_account_send_or_socket_reads() -> Res
             let other_read = two
                 .request_frame(request("list", "bob", "conversation.list", serde_json::json!({})))
                 .await?;
-            assert_eq!(other_read["conversations"].as_array().map(Vec::len), Some(1));
+            assert_direct_and_notepad_listed(&other_read, &conversation);
             // A completed receive or network timeout must not turn serialization into a false pass.
             assert!(
                 !slow.is_finished(),
@@ -664,6 +664,15 @@ async fn slow_gateway_does_not_block_other_account_send_or_socket_reads() -> Res
     )
     .await
     .map_err(|_| failure("cross-account progress or cancellation deadlocked"))?
+}
+
+fn assert_direct_and_notepad_listed(value: &serde_json::Value, conversation: &str) {
+    let listed = value["conversations"].as_array();
+    assert_eq!(listed.map(Vec::len), Some(2));
+    assert!(listed.is_some_and(|rows| {
+        rows.iter().any(|row| row["id"].as_str() == Some(conversation))
+            && rows.iter().any(|row| row["is_notepad"].as_bool() == Some(true))
+    }));
 }
 
 fn failure(message: &str) -> SdkError {
