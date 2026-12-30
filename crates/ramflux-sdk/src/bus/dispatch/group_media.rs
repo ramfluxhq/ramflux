@@ -21,7 +21,17 @@ pub(super) async fn send(
     now: u64,
 ) -> Result<Value, SdkError> {
     let error = match Box::pin(drive(account, request, now)).await {
-        Ok(body) => return Ok(body),
+        Ok(body) => {
+            if let Some(gid) = request.body.get("group_id").and_then(Value::as_str)
+                && let Ok(parsed) = crate::mls::group::parse_id(gid)
+            {
+                let _ = account
+                    .client
+                    .account_db()?
+                    .unhide_conversation(&format!("mls:{}", crate::mls::group::b64_id(&parsed)))?;
+            }
+            return Ok(body);
+        }
         Err(error) => error,
     };
     let reason = match &error {

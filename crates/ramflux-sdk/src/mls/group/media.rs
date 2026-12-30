@@ -324,6 +324,10 @@ pub(crate) fn erase(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<
     store.remove(MEDIA, &key(group, post))
 }
 
+pub(crate) fn clear_wanted(store: &Store, group: &[u8; 32]) -> Result<(), SdkError> {
+    store.remove(WANTED, group)
+}
+
 pub(super) fn fence_post(store: &Store, group: &[u8; 32], post: &[u8; 16]) -> Result<(), SdkError> {
     store.write(FENCED, &key(group, post), &true)?;
     store.remove(GUARD, &key(group, post))

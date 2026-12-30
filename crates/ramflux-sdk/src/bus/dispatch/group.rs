@@ -15,6 +15,9 @@ pub(crate) async fn dispatch(
     state: &mut LocalBusDaemonState,
     _connection: &mut LocalBusConnectionState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    if matches!(request.method.as_str(), "group.archive" | "group.hide" | "group.purge") {
+        return Box::pin(super::conversation_controls::dispatch(request, state)).await;
+    }
     let account_id = request_account_id(request)?.to_owned();
     let now_ms = unix_millis_now().ok_or_else(|| invalid("clock"))?;
     let started = std::time::Instant::now();
@@ -41,7 +44,7 @@ pub(crate) async fn dispatch(
     Ok(local_bus_ok(body))
 }
 
-pub(in crate::bus) fn read_group(
+pub(crate) fn read_group(
     client: &RamfluxClient,
     request: &LocalBusFrame,
 ) -> Result<Value, SdkError> {

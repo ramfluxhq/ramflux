@@ -1369,6 +1369,15 @@
       "bridge_allowed": true,
       "capability": "conversation",
       "key_export": false,
+      "name": "conversation.archive",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
       "name": "conversation.directory",
       "secret_input": false,
       "secret_output": true,
@@ -1405,6 +1414,15 @@
       "bridge_allowed": true,
       "capability": "conversation",
       "key_export": false,
+      "name": "conversation.hide",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
       "name": "conversation.list",
       "secret_input": false,
       "secret_output": true,
@@ -1415,6 +1433,15 @@
       "capability": "conversation",
       "key_export": false,
       "name": "conversation.mute",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.purge",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -1819,6 +1846,15 @@
       "bridge_allowed": true,
       "capability": "group",
       "key_export": false,
+      "name": "group.archive",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
       "name": "group.bans.list",
       "secret_input": false,
       "secret_output": true,
@@ -1838,6 +1874,15 @@
       "capability": "group",
       "key_export": false,
       "name": "group.create",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
+      "name": "group.hide",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -2036,6 +2081,15 @@
       "capability": "group",
       "key_export": false,
       "name": "group.message.react",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
+      "name": "group.purge",
       "secret_input": true,
       "secret_output": true,
       "show_once": false

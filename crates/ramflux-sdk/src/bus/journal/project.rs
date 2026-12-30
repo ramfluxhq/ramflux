@@ -33,7 +33,14 @@ pub(crate) fn project(
                 } else {
                     "message.updated"
                 };
-                events.push((topic.to_owned(),json!({"message":row,"conversation":super::super::read_model::row(client,"conversation",conversation)?}),None));
+                let conv_row = super::super::read_model::row(client, "conversation", conversation)?;
+                let suppressed = conv_row.get("archived").and_then(Value::as_bool) == Some(true)
+                    || conv_row.get("muted").and_then(Value::as_bool) == Some(true);
+                let mut body = json!({"message":row,"conversation":conv_row});
+                if topic == "message.received" && suppressed {
+                    body["notification_suppressed"] = Value::Bool(true);
+                }
+                events.push((topic.to_owned(), body, None));
             } else if entry.table_name == "message_tombstone_projection" {
                 events.push((
                     "message.updated".to_owned(),
@@ -45,11 +52,29 @@ pub(crate) fn project(
         if entry.table_name.starts_with("conversation_")
             || entry.table_name == "direct_message_projection"
         {
-            events.push((
-                "conversation.changed".to_owned(),
-                super::super::read_model::row(client, "conversation", conversation)?,
-                None,
-            ));
+            if let Some(group_id) = conversation.strip_prefix("mls:") {
+                let state = db.peek_conversation_list_state(conversation)?;
+                let (muted, mute_until) = db.conversation_mute_fields(state.mute_until);
+                let body = json!({
+                    "kind": "list_state",
+                    "group_id": group_id,
+                    "conversation_id": conversation,
+                    "archived": state.archived,
+                    "hidden": state.hidden_at.is_some(),
+                    "hidden_at": state.hidden_at,
+                    "cleared_at": state.cleared_at,
+                    "muted": muted,
+                    "mute_until": mute_until,
+                });
+                events.push(("group.event".to_owned(), body.clone(), None));
+                events.push(("directory.changed".to_owned(), body, None));
+            } else {
+                let row = super::super::read_model::row(client, "conversation", conversation)?;
+                events.push(("conversation.changed".to_owned(), row.clone(), None));
+                if entry.table_name == "conversation_list_state" {
+                    events.push(("directory.changed".to_owned(), row, None));
+                }
+            }
         }
     }
     project_object(client, entry, &mut events);

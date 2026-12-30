@@ -16,6 +16,7 @@ const INVITE: &str = "rf/lg/invite";
 const OUTBOX: &str = "rf/lg/outbox";
 const HISTORY: &str = "rf/lg/history";
 const HISTORY_MAX_SEQ: &str = "rf/lg/history-max-seq";
+const PURGED_SEQ: &str = "rf/lg/purged-seq";
 const PENDING: &str = "rf/lg/pending";
 const JOIN_SK: &str = "rf/lg/join_sk";
 const TOKENS: &str = "rf/lg/tokens";
@@ -558,10 +559,23 @@ impl Store {
         group: &[u8; 32],
         rows: &[HistoryRow],
     ) -> Result<(), SdkError> {
-        let max_seq = rows.iter().filter_map(|item| item.log_seq).max().unwrap_or(0);
+        let max_seq = rows
+            .iter()
+            .filter_map(|item| item.log_seq)
+            .max()
+            .unwrap_or_else(|| self.purged_seq(group).unwrap_or(0));
         self.write(HISTORY_MAX_SEQ, group, &max_seq)?;
         self.write(HISTORY, group, &rows)?;
         crate::client::voice_played::promote_early_group_posts(self, group, rows)
+    }
+
+    pub(crate) fn purged_seq(&self, group: &[u8; 32]) -> Result<u64, SdkError> {
+        Ok(self.read(PURGED_SEQ, group)?.unwrap_or(0))
+    }
+
+    pub(crate) fn put_purged_seq(&self, group: &[u8; 32], seq: u64) -> Result<(), SdkError> {
+        let prev = self.purged_seq(group)?;
+        self.write(PURGED_SEQ, group, &seq.max(prev))
     }
 
     pub(crate) fn pending(&self) -> Result<Vec<PendingRow>, SdkError> {

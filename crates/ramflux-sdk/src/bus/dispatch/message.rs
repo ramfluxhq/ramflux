@@ -89,6 +89,9 @@ pub(crate) async fn dispatch_message_bus_request(
             let account = local_bus_account(state, account_id)?;
             dispatch_conversation_mute(request, account)
         }
+        "conversation.archive" | "conversation.hide" | "conversation.purge" => {
+            Box::pin(super::conversation_controls::dispatch(request, state)).await
+        }
         other => Err(SdkError::LocalBus(format!("unsupported local bus method: {other}"))),
     }
 }
@@ -156,7 +159,11 @@ pub(super) async fn submit_message(
         return submit_federated(account, body, &[], Some(&content), &federation).await;
     }
     let root = body.recipient_principal_commitment.clone();
+    let conversation_id = body.conversation_id.clone();
     let result = submit_content(account, body, &content).await;
+    if result.is_ok() && !conversation_id.is_empty() && conversation_id.len() <= 256 {
+        let _ = account.client.account_db()?.unhide_conversation(&conversation_id)?;
+    }
     if let (Err(error), Some(root)) = (&result, root.as_deref()) {
         account.client.forget_device_manifest_on_refusal(root, error);
     }

@@ -227,6 +227,22 @@ fn pending_items(client: &RamfluxClient) -> Result<Vec<Item>, SdkError> {
     Ok(items)
 }
 
+fn is_conversation_archived(db: &AccountDb, row: &Value) -> bool {
+    for key in ["conversation_id", "conversationId", "group_id", "groupId"] {
+        if let Some(id) = row.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if db.peek_conversation_list_state(id).is_ok_and(|s| s.archived) {
+                return true;
+            }
+            if !id.starts_with("mls:")
+                && db.peek_conversation_list_state(&format!("mls:{id}")).is_ok_and(|s| s.archived)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn push_agent_approvals(client: &RamfluxClient, items: &mut Vec<Item>) -> Result<(), SdkError> {
     let now = crate::time::now_unix_timestamp();
     let db = client.account_db()?;
@@ -238,6 +254,9 @@ fn push_agent_approvals(client: &RamfluxClient, items: &mut Vec<Item>) -> Result
             continue;
         };
         if row.get("status").and_then(Value::as_str) != Some("pending") {
+            continue;
+        }
+        if is_conversation_archived(db, &row) {
             continue;
         }
         if let Some(expires_at) = row.get("expires_at").and_then(Value::as_str)
@@ -262,9 +281,13 @@ fn push_agent_approvals(client: &RamfluxClient, items: &mut Vec<Item>) -> Result
 }
 
 fn push_directory(client: &RamfluxClient, items: &mut Vec<Item>) -> Result<(), SdkError> {
+    let db = client.account_db()?;
     for row in client.task_remote_approvals()? {
         if items.len() >= MAX_ITEMS {
             break;
+        }
+        if is_conversation_archived(db, &row) {
+            continue;
         }
         let Some(reference) = row.get("approval_id").and_then(Value::as_str) else {
             continue;
@@ -294,6 +317,9 @@ fn push_tasks(client: &RamfluxClient, items: &mut Vec<Item>) -> Result<(), SdkEr
                 return Ok(());
             }
             if !open_proposal(&row) {
+                continue;
+            }
+            if is_conversation_archived(db, &row) {
                 continue;
             }
             let Some(reference) = row.get("task_id").and_then(Value::as_str) else {

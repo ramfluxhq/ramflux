@@ -30,7 +30,7 @@ pub struct ConversationReadPosition {
 const CONVERSATION_IDS: &str = "
     SELECT conversation_id AS id FROM direct_message_projection
     UNION SELECT conversation_id FROM conversation_projection
-    UNION SELECT conversation_id FROM conversation_list_state
+    UNION SELECT conversation_id FROM conversation_list_state WHERE conversation_id NOT GLOB 'mls:*'
     UNION SELECT substr(state_kind,24) FROM runtime_actor_state
      WHERE state_kind GLOB 'directory/conversation/*'";
 
@@ -117,14 +117,19 @@ impl AccountDb {
     }
 
     fn unread_total(&self, reader_id: Option<&str>) -> Result<u64, StorageError> {
+        let now = self.now_unix();
         let mut statement = self.connection.prepare(&format!(
             "SELECT ids.id, coalesce(ls.cleared_at, ?1)
                FROM ({CONVERSATION_IDS}) AS ids
                LEFT JOIN conversation_list_state ls
-                 ON ls.conversation_id = ids.id"
+                 ON ls.conversation_id = ids.id
+              WHERE ids.id NOT GLOB 'mls:*'
+                AND coalesce(ls.archived, 0) = 0
+                AND ls.hidden_at IS NULL
+                AND (ls.mute_until IS NULL OR ls.mute_until <= ?2)"
         ))?;
         let conversations = statement
-            .query_map(params![i64::MIN], |row| {
+            .query_map(params![i64::MIN, now], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

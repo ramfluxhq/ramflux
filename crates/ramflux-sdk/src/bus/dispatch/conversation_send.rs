@@ -47,7 +47,14 @@ pub(super) async fn send(
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let account = local_bus_account_mut(state, request_account_id(request)?)?;
-    Box::pin(send_account(request, account)).await
+    let result = Box::pin(send_account(request, account)).await?;
+    if let Some(cid) = request.body.get("conversation_id").and_then(Value::as_str)
+        && !cid.is_empty()
+        && cid.len() <= 256
+    {
+        let _ = account.client.account_db()?.unhide_conversation(cid)?;
+    }
+    Ok(result)
 }
 
 /// The message content of a send. A send with prepared attachments admits them first; its

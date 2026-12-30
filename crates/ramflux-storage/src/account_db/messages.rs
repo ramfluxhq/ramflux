@@ -558,7 +558,7 @@ impl AccountDb {
         Ok(())
     }
 
-    fn table_present(&self, name: &str) -> Result<bool, StorageError> {
+    pub(super) fn table_present(&self, name: &str) -> Result<bool, StorageError> {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
             params![name],

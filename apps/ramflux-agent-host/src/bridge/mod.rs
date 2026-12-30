@@ -15,6 +15,7 @@ mod objects;
 mod outbox;
 mod peers;
 mod progress;
+mod reactions;
 mod surface;
 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
 mod tap;

@@ -169,6 +169,16 @@ struct Receipt {
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ReactionReceipt {
+    pub key: String,
+    pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    pub at_ms: u64,
+    pub result: Value,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Retired {
     pub conversation: String,
     at_ms: u64,
@@ -203,6 +213,8 @@ pub(super) struct State {
     pub lifecycle: VecDeque<Lifecycle>,
     pub next_lifecycle: u64,
     receipts: VecDeque<Receipt>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub(super) reaction_receipts: VecDeque<ReactionReceipt>,
     terminal_requests: VecDeque<Receipt>,
     progress: VecDeque<Value>,
     outbound: VecDeque<Outbound>,
@@ -223,6 +235,9 @@ pub(super) struct State {
     // In-memory streaming text deltas for active Aura voice call TTS playback.
     #[serde(skip)]
     pub(super) speech_deltas: VecDeque<crate::SpeechDelta>,
+    // In-flight `reply.react` idempotency reservations (`key -> request_hash`).
+    #[serde(skip)]
+    pub(super) in_flight_reactions: BTreeMap<String, String>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -247,6 +262,7 @@ impl State {
             lifecycle: VecDeque::new(),
             next_lifecycle: 0,
             receipts: VecDeque::new(),
+            reaction_receipts: VecDeque::new(),
             terminal_requests: VecDeque::new(),
             progress: VecDeque::new(),
             outbound: VecDeque::new(),
@@ -259,6 +275,7 @@ impl State {
             recovery_armed: false,
             pre_recovery_turns: BTreeSet::new(),
             speech_deltas: VecDeque::new(),
+            in_flight_reactions: BTreeMap::new(),
         }
     }
     pub(super) fn restore(value: &Value, account: &str) -> Result<Self> {
@@ -335,6 +352,13 @@ impl State {
         self.receipts.retain(|receipt| {
             self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
         });
+        self.reaction_receipts.retain(|receipt| match receipt.turn.as_deref() {
+            Some(turn) => self.turns.contains_key(turn) || self.retired.contains_key(turn),
+            None => now.saturating_sub(receipt.at_ms) < RETENTION_MS,
+        });
+        while self.reaction_receipts.len() > 256 {
+            self.reaction_receipts.pop_front();
+        }
         self.terminal_requests.retain(|receipt| {
             self.turns.contains_key(&receipt.turn) || self.retired.contains_key(&receipt.turn)
         });
@@ -484,6 +508,8 @@ impl State {
     }
     pub(super) fn check_file_key(&self, id: &str, key: &str, hash: &str) -> Result<()> {
         if self.receipts.iter().any(|receipt| receipt.key == key)
+            || self.reaction_receipts.iter().any(|receipt| receipt.key == key)
+            || self.in_flight_reactions.contains_key(key)
             || self.files.iter().any(|(known, files)| {
                 files.reply_hash(key).is_some_and(|old| known != id || old != hash)
             })
@@ -492,9 +518,16 @@ impl State {
         }
         Ok(())
     }
+    pub(super) fn has_non_reaction_key_conflict(&self, key: &str) -> bool {
+        self.receipts.iter().any(|receipt| receipt.key == key)
+            || self.files.values().any(|files| files.reply_hash(key).is_some())
+    }
     pub(super) fn duplicate(&self, params: &Value) -> Result<bool> {
         let key = wire::field(params, "idempotency_key")?;
-        if self.files.values().any(|files| files.reply_hash(key).is_some()) {
+        if self.files.values().any(|files| files.reply_hash(key).is_some())
+            || self.reaction_receipts.iter().any(|receipt| receipt.key == key)
+            || self.in_flight_reactions.contains_key(key)
+        {
             return Err(Error::EngineRejected);
         }
         let hash = wire::digest(params)?;
@@ -1180,5 +1213,40 @@ impl Journal {
     pub(super) fn take_speech_deltas(&self) -> Result<Vec<crate::SpeechDelta>> {
         let mut guard = self.state.lock().map_err(|_| Error::Storage)?;
         Ok(guard.speech_deltas.drain(..).collect())
+    }
+    pub(super) fn record_reaction(
+        &self,
+        turn_key: Option<&str>,
+        receipt: Option<ReactionReceipt>,
+    ) -> Result<()> {
+        self.update(|state| {
+            if let Some(turn_key) = turn_key {
+                state.pre_recovery_turns.remove(turn_key);
+                if let Some(turn) = state.turns.get_mut(turn_key)
+                    && !turn.is_terminal()
+                {
+                    turn.phase = TurnPhase::Running;
+                }
+            }
+            if let Some(receipt) = receipt {
+                state.in_flight_reactions.remove(&receipt.key);
+                if !state.reaction_receipts.iter().any(|old| old.key == receipt.key) {
+                    while state.reaction_receipts.len() >= 256 {
+                        state.reaction_receipts.pop_front();
+                    }
+                    state.reaction_receipts.push_back(receipt);
+                }
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn release_reaction_in_flight(&self, key: Option<&str>) {
+        let Some(key) = key else {
+            return;
+        };
+        let _ = self.update(|state| {
+            state.in_flight_reactions.remove(key);
+            Ok(())
+        });
     }
 }

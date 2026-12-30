@@ -104,6 +104,149 @@ impl AccountDb {
         Ok(())
     }
 
+    /// Reads `conversation_list_state` without inserting a default row, suitable for read-only
+    /// reader connections and notification filters.
+    ///
+    /// # Errors
+    /// Returns an error when the SQL query fails.
+    pub fn peek_conversation_list_state(
+        &self,
+        conversation_id: &str,
+    ) -> Result<ConversationListState, StorageError> {
+        self.read_conversation_list_state(conversation_id)
+    }
+
+    /// Clears `hidden_at` only when the conversation is currently hidden, leaving `archived`
+    /// and all other list flags untouched and avoiding redundant outbox writes when already visible.
+    ///
+    /// # Errors
+    /// Returns an error when storage fails.
+    pub fn unhide_conversation(&self, conversation_id: &str) -> Result<bool, StorageError> {
+        let changed = self.connection.execute(
+            "UPDATE conversation_list_state
+                SET hidden_at = NULL, updated_at = ?2
+              WHERE conversation_id = ?1 AND hidden_at IS NOT NULL",
+            params![conversation_id, self.now_unix()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Advances `cleared_at` and removes the conversation from both main and archived lists
+    /// (`hidden = true, archived = false`) after a whole-conversation history purge.
+    ///
+    /// # Errors
+    /// Returns an error when storage fails.
+    pub fn purge_conversation_list_state(
+        &self,
+        conversation_id: &str,
+        cleared_at: i64,
+    ) -> Result<(), StorageError> {
+        self.ensure_conversation_list_state(conversation_id)?;
+        self.connection.execute(
+            "UPDATE conversation_list_state
+                SET cleared_at = ?2, hidden_at = ?2, archived = 0, updated_at = ?2
+              WHERE conversation_id = ?1",
+            params![conversation_id, cleared_at],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically scrubs and removes every local message, media reference, search document,
+    /// read/unread cursor, and conversation-bound surface/task view for a 1:1 conversation
+    /// while preserving contact trust and cryptographic pair/ratchet state.
+    ///
+    /// # Errors
+    /// Returns an error when transactional erasure fails.
+    pub fn purge_direct_conversation_history(
+        &self,
+        conversation_id: &str,
+        cleared_at: i64,
+    ) -> Result<usize, StorageError> {
+        self.join_write(|| {
+            let rows = {
+                let mut stmt = self.connection.prepare(
+                    "SELECT message_id, deleted
+                       FROM direct_message_projection
+                      WHERE conversation_id = ?1",
+                )?;
+                stmt.query_map(params![conversation_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let live_erased = rows.iter().filter(|(_, deleted)| !*deleted).count();
+            for (message_id, _) in &rows {
+                let _ = self.scrub_message_for_deletion(conversation_id, message_id, None)?;
+                for prefix in [
+                    "routed/generated-identity/",
+                    "routed/generated-order/",
+                    "routed/generated-display-hlc/",
+                    "routed/unsupported/",
+                    "routed/edit-revision/",
+                    "routed/report-opening-retired/",
+                ] {
+                    self.remove_actor_state(&format!("{prefix}{message_id}"))?;
+                }
+                if self.table_present("local_search_doc")? {
+                    self.connection.execute(
+                        "DELETE FROM local_search_doc WHERE message_id = ?1",
+                        params![message_id],
+                    )?;
+                }
+                if self.table_present("message_footprint")? {
+                    self.connection.execute(
+                        "DELETE FROM message_footprint WHERE message_id = ?1",
+                        params![message_id],
+                    )?;
+                }
+            }
+            self.connection.execute(
+                "DELETE FROM runtime_message_content WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            self.connection.execute(
+                "DELETE FROM message_tombstone_projection WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            self.connection.execute(
+                "DELETE FROM direct_message_projection WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            self.connection.execute(
+                "DELETE FROM conversation_read_state WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            self.connection.execute(
+                "DELETE FROM conversation_delivery_state WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            self.connection.execute(
+                "DELETE FROM conversation_unread_marker WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            let matching_actor_keys = {
+                let mut stmt = self.connection.prepare(
+                    "SELECT state_kind
+                       FROM runtime_actor_state
+                      WHERE (state_kind GLOB 'directory/surface/*'
+                          OR state_kind GLOB 'directory/surface_error/*'
+                          OR state_kind GLOB 'surface/state/*'
+                          OR state_kind GLOB 'task/view/*')
+                        AND json_valid(CAST(state_json AS TEXT))
+                        AND (json_extract(CAST(state_json AS TEXT), '$.conversation_id') = ?1
+                          OR json_extract(CAST(state_json AS TEXT), '$.conversationId') = ?1)",
+                )?;
+                stmt.query_map(params![conversation_id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for key in matching_actor_keys {
+                self.remove_actor_state(&key)?;
+            }
+            self.purge_conversation_list_state(conversation_id, cleared_at)?;
+            Ok(live_erased)
+        })
+    }
+
     /// # Errors
     /// Returns an error when validation, serialization, storage, or state checks fail.
     pub fn clear_conversation_at(
@@ -153,6 +296,7 @@ impl AccountDb {
                     SELECT conversation_id FROM direct_message_projection
                     UNION
                     SELECT conversation_id FROM conversation_list_state
+                     WHERE conversation_id NOT GLOB 'mls:*'
                ) AS ids
                LEFT JOIN conversation_list_state ls
                       ON ls.conversation_id = ids.conversation_id",

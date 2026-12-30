@@ -291,10 +291,21 @@ pub(crate) fn load_event(
     client: &RamfluxClient,
     key: &str,
 ) -> Result<Option<serde_json::Value>, SdkError> {
-    Ok(client
-        .account_db()?
-        .load_actor_state::<JournaledEvent>(key)?
-        .map(|stored| crate::bus::stamp_group_event(&stored.event, stored.at_ms)))
+    Ok(client.account_db()?.load_actor_state::<JournaledEvent>(key)?.map(|stored| {
+        let mut value = crate::bus::stamp_group_event(&stored.event, stored.at_ms);
+        let archived = client
+            .account_db()
+            .ok()
+            .and_then(|db| {
+                db.peek_conversation_list_state(&format!("mls:{}", stored.event.group_id)).ok()
+            })
+            .is_some_and(|state| state.archived);
+        if archived && let Some(obj) = value.as_object_mut() {
+            obj.insert("archived".to_owned(), serde_json::Value::Bool(true));
+            obj.insert("notification_suppressed".to_owned(), serde_json::Value::Bool(true));
+        }
+        value
+    }))
 }
 
 pub(crate) fn journal_events(
@@ -335,6 +346,9 @@ pub(super) fn persist_event(
     let key = format!("mls-group-event/{}/{}", event.group_id, identity);
     if client.account_db()?.load_actor_state::<JournaledEvent>(&key)?.is_some() {
         return Ok(());
+    }
+    if event.kind == "post" {
+        let _ = client.account_db()?.unhide_conversation(&format!("mls:{}", event.group_id))?;
     }
     client
         .account_db()?
@@ -417,7 +431,8 @@ impl GroupEngine<'_> {
         let mut due = Vec::new();
         for id in store.index_ids()? {
             let Some(group) = store.group(&id)? else { continue };
-            if group.removed {
+            let archived = super::routes::is_group_archived(self.client, &id);
+            if group.removed || archived {
                 let parts = Parts {
                     mls: self.runtime.mls(),
                     store: &store,

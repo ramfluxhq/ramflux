@@ -557,6 +557,7 @@ impl RamfluxClient {
             frame.bytes,
             frame.identity.as_ref(),
         )?;
+        let _ = self.account_db()?.unhide_conversation(&frame.opened.routing.conversation_id)?;
         Ok(())
     }
 
@@ -936,6 +937,7 @@ impl RamfluxClient {
             created_at: entry.envelope.created_at,
         })?;
         self.mark_projection_owned_by_own_author(&opened.routing.message_id, &source)?;
+        let _ = db.unhide_conversation(&opened.routing.conversation_id)?;
         self.stage_delivery_receipt(
             &opened.routing.conversation_id,
             &opened.routing.message_id,

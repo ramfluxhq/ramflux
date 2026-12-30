@@ -106,6 +106,8 @@ pub(crate) mod voice_played;
 #[cfg(test)]
 mod activation_guard_tests;
 #[cfg(test)]
+mod conv_msg_controls_tests;
+#[cfg(test)]
 mod idle_pq_cache_tests;
 #[cfg(test)]
 mod voice_note_tests;

@@ -155,6 +155,7 @@ pub(super) fn start(
         &resolved.root_commitment,
     )
     .map_err(|_| w::DirectoryCode::OwnershipMismatch)?;
+    let _ = account.client.account_db()?.unhide_conversation(&conversation)?;
     enqueue(
         account,
         Intent {
@@ -197,6 +198,7 @@ pub(super) fn reply(
     {
         return Err(crate::ContactReason::RequestClosed.into());
     }
+    let _ = account.client.account_db()?.unhide_conversation(&conversation_id)?;
     enqueue(
         account,
         Intent {

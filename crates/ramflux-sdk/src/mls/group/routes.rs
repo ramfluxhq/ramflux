@@ -67,6 +67,15 @@ pub(crate) fn post_tags(
     Ok(tags)
 }
 
+pub(crate) fn is_group_archived(client: &crate::RamfluxClient, group_id: &[u8; 32]) -> bool {
+    let key = format!("mls:{}", b64(group_id));
+    client
+        .account_db()
+        .ok()
+        .and_then(|db| db.peek_conversation_list_state(&key).ok())
+        .is_some_and(|state| state.archived)
+}
+
 pub(crate) async fn set_push(
     parts: &Parts<'_>,
     client: &crate::RamfluxClient,
@@ -78,7 +87,7 @@ pub(crate) async fn set_push(
     let group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
     parts.store.put_push_mode(group_id, mode)?;
-    if mode == MODE_NONE {
+    if mode == MODE_NONE || is_group_archived(client, group_id) {
         delete_route(parts, &group).await?;
         return Ok(());
     }
@@ -92,6 +101,44 @@ pub(crate) async fn set_push(
         register_route(parts, client, config, &group, mode, day, now_ms).await?;
     }
     Ok(())
+}
+
+/// Best-effort host push route synchronization on group archive (`MODE_NONE` route deletion)
+/// and unarchive (restoring the user's saved push mode when active and push-configured).
+pub(crate) async fn sync_archive_route(
+    parts: &Parts<'_>,
+    client: &crate::RamfluxClient,
+    config: &GatewaySessionConfig,
+    group_id: &[u8; 32],
+    archived: bool,
+    now_ms: u64,
+) {
+    let Ok(Some(group)) = parts.store.group(group_id) else {
+        return;
+    };
+    let deadline = std::time::Duration::from_millis(1500);
+    if archived {
+        let _ = tokio::time::timeout(deadline, delete_route(parts, &group)).await;
+        return;
+    }
+    if !group.member || group.removed || group.dissolved_seq.is_some() {
+        return;
+    }
+    let Ok(mode) = parts.store.push_mode(group_id) else {
+        return;
+    };
+    if mode == MODE_NONE || parts.store.route_of(group_id).ok().flatten().is_some() {
+        return;
+    }
+    if raw_registration(client).is_err() {
+        return;
+    }
+    let day = now_ms / DAY_MS;
+    let _ = tokio::time::timeout(
+        deadline,
+        register_route(parts, client, config, &group, mode, day, now_ms),
+    )
+    .await;
 }
 
 pub(crate) async fn delete_route(parts: &Parts<'_>, group: &GroupRow) -> Result<(), SdkError> {

@@ -62,7 +62,6 @@ pub(super) async fn dispatch(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let erase = everyone_conversation(request);
     let account = local_bus_account_mut(state, request_account_id(request)?)?;
     if request.method == "conversation.delete"
         && let Some(id) = request.body["conversation_id"].as_str()
@@ -78,36 +77,9 @@ pub(super) async fn dispatch(
         prepare(&account.client, request)?;
         super::contact_requests::grant_change(account, &row.peer_root, None, id).await?;
     }
-    let result = Box::pin(execute(request, account))
+    Box::pin(execute(request, account))
         .await
-        .map_err(|error| SdkError::from(AdapterError::from_sdk(&error)))?;
-    if let Some(conversation_id) = erase {
-        // The local delete is already committed. A PRX miss does not undo it.
-        // This session id is the conversation id, not the host's server-assigned id.
-        crate::prx_owner::erase_if_configured(
-            state.config.prx_client().as_deref(),
-            &local_bus_account(state, request_account_id(request)?)?.client,
-            &state.config.data_root,
-            &conversation_id,
-        )
-        .await;
-    }
-    Ok(result)
-}
-
-fn everyone_conversation(request: &LocalBusFrame) -> Option<String> {
-    if request.method != "conversation.delete" {
-        return None;
-    }
-    if request.body.get("scope").and_then(serde_json::Value::as_str) == Some("local") {
-        return None;
-    }
-    request
-        .body
-        .get("conversation_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.is_empty() && id.len() <= 256)
-        .map(str::to_owned)
+        .map_err(|error| SdkError::from(AdapterError::from_sdk(&error)))
 }
 
 pub(crate) async fn execute(
@@ -182,6 +154,10 @@ pub(crate) async fn execute(
     let mut response = Box::pin(super::conversation_delivery::send(account, &prepared))
         .await
         .map_err(|error| SdkError::from(AdapterError::from_sdk(&error)))?;
+    if request.method == "conversation.reply" {
+        let _ =
+            account.client.account_db()?.unhide_conversation(&prepared.identity.conversation_id)?;
+    }
     response.response_body["event_id"] = serde_json::json!(event);
     response.response_body["target_message_id"] = request.body["message_id"].clone();
     if response.response_body["delivery_state"] == "submitted" {
@@ -474,8 +450,20 @@ fn content(
 ) -> Result<g::Content, SdkError> {
     let own = client.owned_device_identity()?;
     let revision = edit_revision(stored)?;
+    let peer_root = client.verified_direct_participant_roots(&intent.conversation_id)?.and_then(
+        |(own_root, peer_root)| {
+            if target.author_anchor == own_root {
+                Some(peer_root)
+            } else if target.author_anchor == peer_root {
+                Some(own_root)
+            } else {
+                None
+            }
+        },
+    );
     let state = StoredTarget {
         author_root: target.author_anchor.clone(),
+        peer_root,
         revision,
         tombstoned: false,
         conversation: ConversationKind::Direct,

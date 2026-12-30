@@ -58,6 +58,11 @@ fn dm_digest_b64(conversation_id: &str, message_id: &str) -> String {
     ramflux_protocol::encode_base64url(hasher.finalize().as_bytes())
 }
 
+#[cfg(test)]
+pub(crate) fn dm_played_key(conversation_id: &str, message_id: &str) -> String {
+    format!("{DM_PLAYED_PREFIX}{}", dm_digest_b64(conversation_id, message_id))
+}
+
 fn dm_deferred_key(conversation_id: &str, message_id: &str) -> String {
     format!("{DEFERRED_PREFIX}dm/{}", dm_digest_b64(conversation_id, message_id))
 }

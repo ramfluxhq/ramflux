@@ -2127,3 +2127,507 @@ async fn transient_rfd_bus_errors_preserve_pending_bridge_approval_while_peer_di
     peer.await??;
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn bridge_hello_advertises_reaction_v1_and_routes_dm_and_group_reactions_with_negatives()
+-> TestResult {
+    let (dir, store) = store()?;
+    let bridge_sock = dir.path().join("bridge.sock");
+    let rfd_sock = dir.path().join("rfd.sock");
+    let listener = UnixListener::bind(&bridge_sock)?;
+    std::fs::set_permissions(&bridge_sock, std::fs::Permissions::from_mode(0o600))?;
+    let rfd_listener = UnixListener::bind(&rfd_sock)?;
+    std::fs::set_permissions(&rfd_sock, std::fs::Permissions::from_mode(0o600))?;
+
+    let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let recorded_reacts: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_for_rfd = Arc::clone(&recorded_reacts);
+
+    let bus_ok = |req: &ramflux_sdk::LocalBusFrame, body: Value| -> ramflux_sdk::LocalBusFrame {
+        let mut out = req.clone();
+        out.kind = ramflux_sdk::LocalBusFrameKind::Response;
+        out.ok = Some(true);
+        out.body = body;
+        out.error = None;
+        out
+    };
+    let bus_err = |req: &ramflux_sdk::LocalBusFrame,
+                   code: &str,
+                   message: &str|
+     -> ramflux_sdk::LocalBusFrame {
+        let mut out = req.clone();
+        out.kind = ramflux_sdk::LocalBusFrameKind::Error;
+        out.ok = Some(false);
+        out.body = Value::Null;
+        out.error = Some(ramflux_sdk::LocalBusErrorBody {
+            details: None,
+            reason_code: None,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms: None,
+            cause: None,
+        });
+        out
+    };
+
+    let rfd_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = rfd_listener.accept().await {
+            let recorded = Arc::clone(&recorded_for_rfd);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                let (mut read_half, mut write_half) = stream.into_split();
+                let mut len_bytes = [0_u8; 4];
+                while read_half.read_exact(&mut len_bytes).await.is_ok() {
+                    let len = u32::from_be_bytes(len_bytes) as usize;
+                    let mut buf = vec![0_u8; len];
+                    if read_half.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let Ok(req) = serde_json::from_slice::<ramflux_sdk::LocalBusFrame>(&buf) else {
+                        break;
+                    };
+                    let resp = match req.method.as_str() {
+                        "account.status" => bus_ok(
+                            &req,
+                            json!({
+                                "state": "unlocked",
+                                "principal_id": "agent-principal",
+                                "client_mode": "headless_ai",
+                                "local_device_authorized": true
+                            }),
+                        ),
+                        "device.list" => bus_ok(
+                            &req,
+                            json!({
+                                "principal_id": "agent-principal",
+                                "local_device_id": "agent-device",
+                                "devices": [{"device_id": "agent-device"}]
+                            }),
+                        ),
+                        "identity.directory" => bus_ok(
+                            &req,
+                            json!({
+                                "identities": [{
+                                    "principal_id": "agent-principal",
+                                    "contact_identity_commitment": "agent-anchor",
+                                    "is_self": true,
+                                    "kind": "headless_ai"
+                                }],
+                                "next_cursor": null
+                            }),
+                        ),
+                        "conversation.directory" => bus_ok(
+                            &req,
+                            json!({
+                                "conversations": [{
+                                    "id": "dm:agent-human",
+                                    "kind": "direct",
+                                    "group_id": null,
+                                    "participants": ["agent-principal", "human-principal"]
+                                }],
+                                "next_cursor": null
+                            }),
+                        ),
+                        "group.list" => bus_ok(
+                            &req,
+                            json!({
+                                "groups": [{
+                                    "group_id": group_id,
+                                    "name": "Dev Group",
+                                    "state": "active",
+                                    "members": 3
+                                }],
+                                "cursor": null
+                            }),
+                        ),
+                        "conversation.react" => {
+                            if req.body["message_id"] == "tombstoned-msg" {
+                                bus_err(&req, "target_deleted", "target was deleted")
+                            } else {
+                                if let Ok(mut guard) = recorded.lock() {
+                                    guard.push((req.method.clone(), req.body.clone()));
+                                }
+                                bus_ok(&req, json!({"delivery_state": "submitted"}))
+                            }
+                        }
+                        "group.message.react" => {
+                            if let Ok(mut guard) = recorded.lock() {
+                                guard.push((req.method.clone(), req.body.clone()));
+                            }
+                            bus_ok(&req, json!({"state": "sent", "log_seq": 55}))
+                        }
+                        _ => bus_ok(&req, json!({})),
+                    };
+                    if let Ok(encoded) = ramflux_protocol::canonical_json_bytes(&resp)
+                        && let Ok(out_len) = u32::try_from(encoded.len())
+                    {
+                        let _ = write_half.write_all(&out_len.to_be_bytes()).await;
+                        let _ = write_half.write_all(&encoded).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let config = BridgeConfig {
+        sync: None,
+        socket: bridge_sock,
+        workspace_dir: dir.path().join("prx-workspace"),
+        authorization: BridgeAuthorization::Full,
+    };
+
+    let peer_task = tokio::spawn(async move {
+        let (stream, _) = tokio::time::timeout(TEST_DEADLINE, listener.accept()).await??;
+        let (read_half, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        // 1. Verify `bridge.hello` advertises `"bridge_reaction_v1"`!
+        let hello_frame = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(hello_frame.method.as_deref(), Some("bridge.hello"));
+        let caps = hello_frame
+            .params
+            .as_ref()
+            .and_then(|p| p.get("capabilities"))
+            .and_then(Value::as_array)
+            .ok_or(Error::State)?;
+        assert!(
+            caps.iter().any(|c| c.as_str() == Some("bridge_reaction_v1")),
+            "bridge.hello MUST advertise bridge_reaction_v1, got {caps:?}"
+        );
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": hello_frame.id,
+                "result": {
+                    "ok": true,
+                    "prx_version": "fixture",
+                    "effective_autonomy": "full",
+                    "capabilities": super::conn::REQUIRED_PEER_CAPABILITIES
+                        .into_iter()
+                        .chain(super::conn::OPTIONAL_PEER_CAPABILITIES)
+                        .collect::<Vec<_>>()
+                }
+            }),
+        )
+        .await?;
+        let ping = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(ping.method.as_deref(), Some("bridge.ping"));
+        send(&mut writer, json!({"jsonrpc": "2.0", "id": ping.id, "result": {"ok": true}})).await?;
+
+        // 2. Receive DM `inbound.message` and complete a standalone reaction turn (no reply.text)!
+        let dm_in = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(dm_in.method.as_deref(), Some("inbound.message"));
+        assert_eq!(
+            dm_in.params.as_ref().and_then(|p| p.get("message_id")),
+            Some(&json!("dm-msg-42"))
+        );
+        let dm_turn_id = dm_in
+            .params
+            .as_ref()
+            .and_then(|p| p.get("turn_id"))
+            .and_then(Value::as_str)
+            .ok_or(Error::State)?
+            .to_owned();
+        send(&mut writer, json!({"jsonrpc": "2.0", "id": dm_in.id, "result": {"ok": true}}))
+            .await?;
+
+        // Omit `message_id` and `token` -> defaults to triggering `dm-msg-42` and `"👍"`.
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-react-1",
+                "method": "reply.react",
+                "params": {
+                    "conversation_id": "dm:agent-human",
+                    "turn_id": dm_turn_id,
+                    "idempotency_key": "idem-dm-1"
+                }
+            }),
+        )
+        .await?;
+        let r1 = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(
+            r1.result,
+            Some(json!({
+                "ok": true,
+                "message_id": "dm-msg-42",
+                "token": "👍",
+                "removed": false
+            }))
+        );
+
+        // Idempotent replay with same `idem-dm-1` returns exact cached result without 2nd rfd call.
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-react-1b",
+                "method": "reply.react",
+                "params": {
+                    "conversation_id": "dm:agent-human",
+                    "turn_id": dm_turn_id,
+                    "idempotency_key": "idem-dm-1"
+                }
+            }),
+        )
+        .await?;
+        let r1b = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(r1b.result, r1.result);
+
+        // Negative control: reusing `idem-dm-1` with different token MUST fail `-32602`!
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-react-conflict",
+                "method": "reply.react",
+                "params": {
+                    "conversation_id": "dm:agent-human",
+                    "turn_id": dm_turn_id,
+                    "token": "🔥",
+                    "idempotency_key": "idem-dm-1"
+                }
+            }),
+        )
+        .await?;
+        let r_conflict = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(r_conflict.error.map(|e| e.code), Some(-32602));
+
+        // Finish standalone reaction turn cleanly (`turn.status` `done` with zero `reply.text`).
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-done-1",
+                "method": "turn.status",
+                "params": {
+                    "conversation_id": "dm:agent-human",
+                    "turn_id": dm_turn_id,
+                    "state": "done"
+                }
+            }),
+        )
+        .await?;
+        let done_ack = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(done_ack.result, Some(json!({})));
+
+        // 3. MLS Group reaction + unreact via `reply.reaction` alias + `mls:<group_id>` + synthetic edit turn!
+        let grp_in = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(grp_in.method.as_deref(), Some("inbound.message"));
+        let grp_turn_id = grp_in
+            .params
+            .as_ref()
+            .and_then(|p| p.get("turn_id"))
+            .and_then(Value::as_str)
+            .ok_or(Error::State)?
+            .to_owned();
+        send(&mut writer, json!({"jsonrpc": "2.0", "id": grp_in.id, "result": {"ok": true}}))
+            .await?;
+
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-grp-react",
+                "method": "reply.reaction",
+                "params": {
+                    "conversation_id": format!("mls:{group_id}"),
+                    "turn_id": grp_turn_id,
+                    "token": "👍",
+                    "idempotency_key": "idem-grp-add"
+                }
+            }),
+        )
+        .await?;
+        let r_grp_add = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(
+            r_grp_add.result,
+            Some(json!({
+                "ok": true,
+                "message_id": "canon_post_22_chars___",
+                "token": "👍",
+                "removed": false
+            }))
+        );
+
+        // Unreact (`remove: true`)
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-grp-unreact",
+                "method": "reply.react",
+                "params": {
+                    "conversation_id": format!("mls:{group_id}"),
+                    "turn_id": grp_turn_id,
+                    "token": "👍",
+                    "remove": true,
+                    "idempotency_key": "idem-grp-rm"
+                }
+            }),
+        )
+        .await?;
+        let r_grp_rm = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(
+            r_grp_rm.result,
+            Some(json!({
+                "ok": true,
+                "message_id": "canon_post_22_chars___",
+                "token": "👍",
+                "removed": true
+            }))
+        );
+
+        // 4. Negative controls: invalid multi-char token, non-member conversation, tombstoned target!
+        for (req_id, bad_params) in [
+            (
+                "prx-bad-token",
+                json!({
+                    "conversation_id": "dm:agent-human",
+                    "message_id": "dm-msg-42",
+                    "token": "not-an-emoji-12345"
+                }),
+            ),
+            (
+                "prx-bad-conv",
+                json!({
+                    "conversation_id": "dm:foreign-nonmember",
+                    "message_id": "dm-msg-42",
+                    "token": "👍"
+                }),
+            ),
+            (
+                "prx-tombstoned",
+                json!({
+                    "conversation_id": "dm:agent-human",
+                    "message_id": "tombstoned-msg",
+                    "token": "👍"
+                }),
+            ),
+        ] {
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "reply.react",
+                    "params": bad_params
+                }),
+            )
+            .await?;
+            let bad_resp = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+            assert_eq!(
+                bad_resp.error.map(|e| e.code),
+                Some(-32602),
+                "{req_id} must fail-closed with -32602"
+            );
+        }
+
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let mut engine = BridgeEngine::new(&config, "agent")?;
+    engine.attach_checkpoint(Arc::clone(&store), &rfd_sock)?;
+    engine.configure_authorization(&policy())?;
+
+    // Submit DM turn
+    engine.set_sender(json!({
+        "principal_id": "human-root",
+        "device_id": "human-device",
+        "kind": "human",
+        "trust": "verified",
+        "is_self": false,
+        "timestamp_ms": 1000
+    }))?;
+    engine
+        .submit(
+            EngineInput {
+                conversation: ConversationInput {
+                    conversation_id: "dm:agent-human",
+                    message_id: "dm-msg-42",
+                    text: "like my message please",
+                },
+                sender_display_name: "Human",
+                chat_kind: "direct",
+                mentioned: true,
+            },
+            1000,
+        )
+        .await?;
+
+    // Submit Group edited-post turn (`message_id` is synthetic edit id, `group_post` is canonical `post_id`)
+    engine.set_sender(json!({
+        "principal_id": "human-root",
+        "device_id": "human-device",
+        "kind": "human",
+        "trust": "verified",
+        "is_self": false,
+        "timestamp_ms": 2000
+    }))?;
+    engine.set_inbound_facts(
+        json!({
+            "conversation_id": group_id,
+            "kind": "group",
+            "title": "Dev Group",
+            "member_count": 3,
+            "mentioned": true
+        }),
+        None,
+        Some(54),
+        Some("canon_post_22_chars___".into()),
+    )?;
+    engine
+        .submit(
+            EngineInput {
+                conversation: ConversationInput {
+                    conversation_id: group_id,
+                    message_id: "edit-synth-rev2",
+                    text: "@agent react to edited group post",
+                },
+                sender_display_name: "Human",
+                chat_kind: "group",
+                mentioned: true,
+            },
+            2000,
+        )
+        .await?;
+
+    peer_task.await?.map_err(|e| -> Box<dyn std::error::Error> { e })?;
+
+    // Standalone DM reaction turn must emit empty Intents on `done` and retire cleanly!
+    let drained = engine.poll(3000).await?;
+    assert!(
+        drained.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::Intents { conversation_id, message_id, intents }
+                if conversation_id == "dm:agent-human" && message_id == "dm-msg-42" && intents.is_empty()
+        )),
+        "standalone reaction turn must emit zero-text terminal completion, len={}",
+        drained.len()
+    );
+
+    let calls = recorded_reacts.lock().map_err(|_| "lock")?.clone();
+    assert_eq!(
+        calls.len(),
+        3,
+        "expected exactly 1 DM react (idempotent replay deduplicated!) + 2 group reacts, got {calls:?}"
+    );
+    assert_eq!(calls[0].0, "conversation.react");
+    assert_eq!(calls[0].1["message_id"], "dm-msg-42");
+    assert_eq!(calls[0].1["token"], "👍");
+    assert_eq!(calls[0].1["remove"], false);
+    assert_eq!(calls[1].0, "group.message.react");
+    assert_eq!(calls[1].1["group_id"], group_id);
+    assert_eq!(calls[1].1["post_id"], "canon_post_22_chars___");
+    assert_eq!(calls[1].1["remove"], false);
+    assert_eq!(calls[2].0, "group.message.react");
+    assert_eq!(calls[2].1["remove"], true);
+
+    engine.shutdown().await;
+    rfd_task.abort();
+    Ok(())
+}

@@ -128,9 +128,12 @@ methods! {
         "contact.requests.policy.set",
         "contact.unblock",
         "contact.verify",
+        "conversation.archive",
         "conversation.disappearing.expire",
         "conversation.disappearing.set",
+        "conversation.hide",
         "conversation.mute",
+        "conversation.purge",
         "device.pair.begin",
         "device.pair.join",
         "device.pair.join_qr.accept",
@@ -330,7 +333,10 @@ methods! {
         "group.avatar.get",
     ];
     LocalMutation(Always) => Actor: [
+        "group.archive",
+        "group.hide",
         "group.mark_read",
+        "group.purge",
         "group.voice_played",
     ];
     NeedsNetwork(Always) => Actor: [

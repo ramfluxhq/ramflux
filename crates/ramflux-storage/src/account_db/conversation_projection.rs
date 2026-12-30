@@ -290,7 +290,7 @@ impl AccountDb {
         let last_message_created_at = crate::conversation_helpers::latest_any_projection(
             &self.connection,
             conversation_id,
-            i64::MIN,
+            cleared_at,
         )?
         .map(|(_, created_at)| created_at);
         // NULLIF turns a cleared '' cursor into SQL NULL. That is absence.

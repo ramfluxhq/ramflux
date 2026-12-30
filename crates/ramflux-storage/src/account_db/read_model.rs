@@ -27,7 +27,7 @@ impl AccountDb {
                 "SELECT substr(state_kind,18) AS id FROM runtime_actor_state WHERE state_kind GLOB 'directory/device/*'"
             }
             "conversation" => {
-                "SELECT conversation_id AS id FROM direct_message_projection UNION SELECT conversation_id FROM conversation_projection UNION SELECT conversation_id FROM conversation_list_state UNION SELECT substr(state_kind,24) FROM runtime_actor_state WHERE state_kind GLOB 'directory/conversation/*'"
+                "SELECT conversation_id AS id FROM direct_message_projection UNION SELECT conversation_id FROM conversation_projection UNION SELECT conversation_id FROM conversation_list_state WHERE conversation_id NOT GLOB 'mls:*' UNION SELECT substr(state_kind,24) FROM runtime_actor_state WHERE state_kind GLOB 'directory/conversation/*'"
             }
             "identity" => {
                 "SELECT substr(state_kind,20) AS id FROM runtime_actor_state WHERE state_kind GLOB 'directory/identity/*'"
@@ -122,20 +122,21 @@ impl AccountDb {
         let projection = self.conversation_projection(id, reader)?;
         let reader = reader.map(ramflux_crypto::RootQualifiedDeviceRef::storage_key);
         let addressable = crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
+        let cleared_at = state.cleared_at.unwrap_or(i64::MIN);
         let activity: Option<i64> = self.connection.query_row(
             &format!(
                 "SELECT max(m.created_at)
                    FROM direct_message_projection m
-                  WHERE m.conversation_id=?1 AND m.deleted=0 AND {addressable}"
+                  WHERE m.conversation_id=?1 AND m.deleted=0 AND m.created_at>?2 AND {addressable}"
             ),
-            params![id],
+            params![id, cleared_at],
             |row| row.get(0),
         )?;
         let (unread, _) = crate::conversation_helpers::unread_messages_after_read(
             &self.connection,
             id,
             reader,
-            state.cleared_at.unwrap_or(i64::MIN),
+            cleared_at,
         )?;
         let (muted, mute_until) = self.conversation_mute_fields(state.mute_until);
         let disappearing = self.disappearing_policy(id)?.map(|policy| {

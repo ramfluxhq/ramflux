@@ -88,6 +88,25 @@ fn body_hash(body: &[u8]) -> Result<[u8; 32], SdkError> {
     self_sync::body_hash(body).map_err(|_| refused("body too large"))
 }
 
+fn apply_list_state_self_sync_projection(
+    db: &ramflux_storage::AccountDb,
+    conversation: &str,
+    operation: Operation,
+) -> Result<(), SdkError> {
+    match operation {
+        Operation::ArchiveSet => db.set_conversation_archived(conversation, true)?,
+        Operation::ArchiveClear => db.set_conversation_archived(conversation, false)?,
+        Operation::HideSet => {
+            db.hide_conversation_at(conversation, crate::time::now_unix_timestamp())?;
+        }
+        Operation::HideClear => {
+            let _ = db.unhide_conversation(conversation)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl RamfluxClient {
     pub(crate) fn persist_self_sync_delivery(
         &self,
@@ -304,6 +323,7 @@ impl RamfluxClient {
                 pending_read: pending,
             },
         )?;
+        apply_list_state_self_sync_projection(db, conversation, operation)?;
         Ok(true)
     }
 
@@ -858,10 +878,61 @@ mod tests;
 mod publication;
 
 impl RamfluxClient {
-    /// Live read marks are monotonic references, not replaceable private registers.
-    /// All other operations still require the unavailable floor/erase bootstrap.
+    /// Best-effort own-device sync of content-free list-state transitions (`archived`, `hidden`).
+    /// Never blocks or fails a local offline list-state mutation when single-device or gated.
+    pub(crate) fn commit_list_state_sync(&self, conversation: &str, operation: Operation) {
+        if self.device_branch.is_none()
+            || !matches!(
+                operation,
+                Operation::ArchiveSet
+                    | Operation::ArchiveClear
+                    | Operation::HideSet
+                    | Operation::HideClear
+            )
+        {
+            return;
+        }
+        let scope = g::SelfSync { operation: operation as u32, revision: 1, ..Default::default() };
+        let Ok(Some(db)) = self.account_db().map(Some) else {
+            return;
+        };
+        if let Ok(Some(existing)) = self.self_sync_state(conversation, &scope)
+            && existing.value.operation == operation as u32
+        {
+            return;
+        }
+        let staged = db.write_transaction(|| {
+            let value = self.change_self_sync(conversation, scope)?;
+            let inner = self.self_sync_publication_inner(conversation, &value)?;
+            let (identity, _) = Self::decode_generated_inner(&inner)?;
+            Ok::<_, SdkError>((inner, ramflux_protocol::encode_base64url(&identity.id)))
+        });
+        if let Ok((inner, id)) = staged {
+            let _ = crate::bus::own_device_copy::stage_coalesced(
+                self,
+                crate::client::own_device_copy::OwnMessageInput {
+                    payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                    id: &id,
+                    created_at: crate::time::now_unix_timestamp(),
+                    conversation,
+                    body: &inner,
+                },
+                None,
+            );
+        }
+    }
+
+    /// Live read marks and content-free archive/hide flags carry no message bodies or message
+    /// references. Replaceable content registers (`Draft`/`Pin`/`Mute`) still require bootstrap.
     pub(crate) fn require_self_sync_live_read(value: &g::SelfSync) -> Result<(), SdkError> {
-        if self_sync::validate(value) == Ok(Operation::ReadThrough) {
+        if matches!(
+            self_sync::validate(value),
+            Ok(Operation::ReadThrough
+                | Operation::ArchiveSet
+                | Operation::ArchiveClear
+                | Operation::HideSet
+                | Operation::HideClear)
+        ) {
             return Ok(());
         }
         Self::require_self_sync_floor_bootstrap()

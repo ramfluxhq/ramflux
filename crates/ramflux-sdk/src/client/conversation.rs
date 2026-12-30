@@ -243,6 +243,14 @@ impl RamfluxClient {
         Ok(self.account_db()?.hide_conversation_at(conversation_id, hidden_at)?)
     }
 
+    /// Clears `hidden_at` on `conversation_id` without altering `archived` or underlying history.
+    ///
+    /// # Errors
+    /// Returns an error when storage fails.
+    pub fn unhide_conversation(&self, conversation_id: &str) -> Result<bool, SdkError> {
+        Ok(self.account_db()?.unhide_conversation(conversation_id)?)
+    }
+
     /// # Errors
     /// Returns an error when validation, serialization, storage, or state checks fail.
     pub fn clear_conversation_at(
@@ -385,9 +393,15 @@ impl RamfluxClient {
     /// # Errors
     /// Returns storage or custody errors. A missing root is a null peer, not an error.
     pub fn conversation_list_rows(&self) -> Result<Vec<serde_json::Value>, SdkError> {
+        let db = self.account_db()?;
         let mut rows = Vec::new();
         for summary in self.conversation_list()? {
+            let list_state = db.peek_conversation_list_state(&summary.conversation_id)?;
             let mut row = serde_json::to_value(&summary)?;
+            row["archived"] = serde_json::json!(summary.is_archived);
+            row["hidden"] = serde_json::json!(list_state.hidden_at.is_some());
+            row["hidden_at"] = serde_json::json!(list_state.hidden_at);
+            row["cleared_at"] = serde_json::json!(list_state.cleared_at);
             if let Some(peer) = self.direct_list_peer(&summary.conversation_id)? {
                 let voice_capable = peer
                     .get("anchor")

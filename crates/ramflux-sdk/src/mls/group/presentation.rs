@@ -81,6 +81,10 @@ impl Store {
         Ok(self.read(SERVICES, group)?.unwrap_or_default())
     }
 
+    pub(crate) fn clear_services(&self, group: &[u8; 32]) -> Result<(), SdkError> {
+        self.remove(SERVICES, group)
+    }
+
     pub(super) fn publications(&self, group: &[u8; 32]) -> Result<Vec<Publication>, SdkError> {
         Ok(self.read(PUBLICATIONS, group)?.unwrap_or_default())
     }

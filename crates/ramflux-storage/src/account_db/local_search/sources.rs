@@ -46,7 +46,7 @@ impl AccountDb {
             if kind==SearchKind::Conversation {
                 let mut ids=std::collections::BTreeSet::<String>::new();
                 for table in ["conversation_projection","conversation_list_state"] {
-                    let mut statement=db.prepare(&format!("SELECT CASE WHEN length(CAST(conversation_id AS BLOB))<=256 THEN conversation_id END FROM {table} WHERE conversation_id>?1 ORDER BY conversation_id LIMIT 128"))?;
+                    let mut statement=db.prepare(&format!("SELECT CASE WHEN length(CAST(conversation_id AS BLOB))<=256 THEN conversation_id END FROM {table} WHERE conversation_id>?1 AND conversation_id NOT GLOB 'mls:*' ORDER BY conversation_id LIMIT 128"))?;
                     for id in statement.query_map([&after],|r|r.get::<_,String>(0))? {ids.insert(id?);}
                 }
                 let mut statement=db.prepare("SELECT CASE WHEN length(CAST(state_kind AS BLOB))<=279 THEN substr(state_kind,24) END FROM runtime_actor_state WHERE state_kind>?1 AND state_kind<'directory/conversation0' ORDER BY state_kind LIMIT 128")?;

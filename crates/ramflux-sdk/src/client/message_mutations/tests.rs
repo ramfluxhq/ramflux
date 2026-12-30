@@ -22,7 +22,13 @@ fn named() -> MessageRef {
 }
 
 fn stored(conversation: ConversationKind, tombstoned: bool) -> StoredTarget {
-    StoredTarget { author_root: "root-a".into(), revision: 2, tombstoned, conversation }
+    StoredTarget {
+        author_root: "root-a".into(),
+        peer_root: (conversation == ConversationKind::Direct).then(|| "root-b".into()),
+        revision: 2,
+        tombstoned,
+        conversation,
+    }
 }
 
 fn encode_edit_delete() -> TestResult {
@@ -89,9 +95,10 @@ fn edit_reaction_delete_authorization() -> TestResult {
         other => panic!("test: stale revision must be edit_conflict, got {other:?}"),
     }
     authorize_delete("root-a", &dm, DeleteScope::Everyone)?;
+    authorize_delete("root-b", &dm, DeleteScope::Everyone)?;
     assert!(
-        authorize_delete("root-b", &dm, DeleteScope::Everyone).is_err(),
-        "recipient EVERYONE delete of a peer DM must fail"
+        authorize_delete("root-c", &dm, DeleteScope::Everyone).is_err(),
+        "third-party non-participant EVERYONE delete of a DM must fail"
     );
     authorize_delete("root-b", &dm, DeleteScope::Local)?;
     let own = stored(ConversationKind::OwnCopy, false);
