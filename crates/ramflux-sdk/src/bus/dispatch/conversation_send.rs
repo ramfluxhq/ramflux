@@ -212,7 +212,9 @@ pub(in crate::bus) async fn send_account(
     let checked = check(request, account)?;
     let account_id = request_account_id(request)?;
     clock.mark("checks");
-    if super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty()) {
+    if checked.thread.get("kind").and_then(Value::as_str) != Some("notepad")
+        && super::conversation_flight::accepts(account, !checked.intent.prepares.is_empty())
+    {
         let send = Acceptable(checked);
         let (response, row) = accept_writes(account, request, &send, Sweep::Now)?;
         account.send_flight.queued.extend(row);

@@ -1371,6 +1371,7 @@ mod contact_state;
 mod status_snapshot;
 
 mod native_actor;
+mod notepad_bornv3;
 
 #[path = "runtime_tests/native_busy.rs"]
 mod native_busy;

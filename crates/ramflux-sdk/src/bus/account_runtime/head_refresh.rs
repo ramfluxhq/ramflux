@@ -47,10 +47,16 @@ fn send_roots(
             let Some(id) = body.get("conversation_id").and_then(serde_json::Value::as_str) else {
                 return Ok(BTreeSet::new());
             };
+            if ramflux_protocol::message::dm_scope::is_notepad_id(id) {
+                return Ok(BTreeSet::new());
+            }
             let Some(thread) = account.client.account_db()?.client_record("conversation", id)?
             else {
                 return Ok(BTreeSet::new());
             };
+            if thread.get("kind").and_then(serde_json::Value::as_str) == Some("notepad") {
+                return Ok(BTreeSet::new());
+            }
             let principal = account
                 .client
                 .device_branch
