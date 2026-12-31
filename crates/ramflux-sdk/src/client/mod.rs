@@ -102,6 +102,7 @@ pub mod typed_read_model;
 pub mod typing;
 mod unsupported_view;
 pub(crate) mod voice_played;
+pub(crate) mod voice_transcript;
 
 #[cfg(test)]
 mod activation_guard_tests;

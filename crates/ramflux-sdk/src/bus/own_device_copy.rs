@@ -189,7 +189,18 @@ pub(crate) fn stage_coalesced_self_sync_family(
     if current {
         return Ok(());
     }
-    stage(client, input, None)
+    if family == "notepad_clear" {
+        stage_priority_self_sync(client, input)
+    } else {
+        stage(client, input, None)
+    }
+}
+
+fn stage_priority_self_sync(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+) -> Result<(), SdkError> {
+    stage_inner_with_priority(client, input, None, false, None, true)
 }
 
 fn should_evict_for_self_sync_family(encoded: &str, family: &str, clear_hlc: Option<u64>) -> bool {
@@ -466,6 +477,17 @@ fn stage_inner(
     held: bool,
     audience: Option<ramflux_protocol::message::QualifiedDevice>,
 ) -> Result<(), SdkError> {
+    stage_inner_with_priority(client, input, owner_record, held, audience, false)
+}
+
+fn stage_inner_with_priority(
+    client: &RamfluxClient,
+    input: OwnMessageInput<'_>,
+    owner_record: Option<(&str, &str)>,
+    held: bool,
+    audience: Option<ramflux_protocol::message::QualifiedDevice>,
+    priority_headroom: bool,
+) -> Result<(), SdkError> {
     client.require_backup_outbound_ready()?;
     let id = copy_id(client, input.id)?;
     let key = format!("{PREFIX}{id}");
@@ -499,12 +521,13 @@ fn stage_inner(
         generated: None,
     };
     let targeted_control = is_targeted_control(&work);
-    let incoming_is_agent_sync = is_reconcilable_agent_sync_control(&work);
+    let allow_headroom = targeted_control || priority_headroom;
+    let incoming_is_agent_sync = is_reconcilable_agent_sync_control(&work) || priority_headroom;
     let row_cap =
-        if targeted_control { u64::from(MAX_TOTAL_PENDING) } else { u64::from(MAX_PENDING) };
+        if allow_headroom { u64::from(MAX_TOTAL_PENDING) } else { u64::from(MAX_PENDING) };
     db.join_write(|| {
         let (mut rows, mut bytes) = db.own_copy_actor_usage(PREFIX)?;
-        if targeted_control
+        if allow_headroom
             && rows >= row_cap
             && evict_one_for_targeted_control(client, db, incoming_is_agent_sync)?
         {

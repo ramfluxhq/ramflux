@@ -62,7 +62,7 @@ impl RamfluxClient {
 
     /// An authenticated packet proves a reachable sibling, never a completed
     /// snapshot round. The current profile has no floor-bearing round carrier.
-    pub(super) fn note_self_sync_sibling_reachable(
+    pub(crate) fn note_self_sync_sibling_reachable(
         &self,
         source: &RootQualifiedDeviceRef,
     ) -> Result<(), SdkError> {

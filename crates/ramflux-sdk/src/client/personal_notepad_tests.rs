@@ -1263,6 +1263,7 @@ fn save_to_notepad_copies_from_human_dm_agent_dm_and_mls_group_with_surviving_at
             store.put_group(&GroupRow {
                 group_id: group_raw,
                 name: "Core Design Group".into(),
+                description: String::new(),
                 host_node_id: "node.group.test".into(),
                 approval: false,
                 created_at_ms: 1_700_000_000_000,
@@ -1728,6 +1729,149 @@ fn runtime_search_backup_restore_and_self_call_contact_moderation_refusals_hold(
                 }
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn notepad_clear_secondary_device_under_restore_barrier_and_lower_revision_converges_on_primary()
+-> TestResult {
+    run_async(async {
+        let mut desktop = Fixture::with_device("notepad-clear-owner", "desktop-h5").await?;
+        let mobile = desktop.enroll_sibling("notepad-clear-owner", "oppo-cph2701").await?;
+        let notepad_id = desktop.client.own_notepad_conversation_id()?;
+        let _ = desktop.client.ensure_notepad_conversation_record()?;
+        let _ = mobile.client.ensure_notepad_conversation_record()?;
+
+        // 1. Primary (h5) previously cleared Notepad 5 times (`revision == 5`, `cleared_hlc == T_old`),
+        //    and then wrote a fresh note at `T_mid > T_old`.
+        for _ in 0..5 {
+            desktop.client.commit_notepad_clear_sync(&notepad_id)?;
+        }
+        let old_clear_hlc = desktop
+            .client
+            .notepad_cleared_hlc(&notepad_id)?
+            .ok_or("desktop initial cleared_hlc missing")?;
+        let mid_sec = i64::try_from((old_clear_hlc >> 16) / 1_000).unwrap_or(1_800_000_000) + 5;
+        let (mid_note_id, _, _) = seed_dm_message_at(
+            &desktop.client,
+            &desktop.client,
+            &notepad_id,
+            50,
+            mid_sec,
+            "note_written_between_old_h5_clear_and_oppo_clear",
+        )?;
+        let _ = seed_dm_message_at(
+            &mobile.client,
+            &desktop.client,
+            &notepad_id,
+            50,
+            mid_sec,
+            "note_written_between_old_h5_clear_and_oppo_clear",
+        )?;
+        assert_eq!(
+            desktop.client.generated_message_view_page(&notepad_id, None, 20)?.messages.len(),
+            1
+        );
+
+        // 2. Put Secondary (OPPO) under `mark_self_sync_restore_refresh` + `note_self_sync_sibling_reachable`
+        //    (so ordinary `change_self_sync` would permanently refuse with `InboundPending`), AND execute
+        //    `conversation.purge` on Secondary!
+        let desk_ref = desktop.client.owned_device_identity()?;
+        let mob_ref = mobile.client.owned_device_identity()?;
+        mobile
+            .client
+            .account_db()?
+            .write_transaction(|| mobile.client.mark_self_sync_restore_refresh())?;
+        mobile.client.note_self_sync_sibling_reachable(&desk_ref)?;
+
+        let mob_acc_id = mobile.client.account_db()?.local_account_id.clone();
+        let (_dir, mut mob_daemon, mob_conn) =
+            daemon_with_accounts(&mob_acc_id, vec![(mob_acc_id.clone(), mobile.into_bus())])?;
+
+        let (oppo_clear_state, staged_keys) = {
+            let purge_out = crate::bus::dispatch::dispatch_message_bus_request(
+                &bus_req(
+                    &mob_acc_id,
+                    "conversation.purge",
+                    json!({ "conversation_id": notepad_id }),
+                    None,
+                ),
+                &mut mob_daemon,
+                &mob_conn,
+            )
+            .await?
+            .response_body;
+            assert_eq!(purge_out["cleared"], true);
+            let mob_client = &mob_daemon.accounts.get(&mob_acc_id).ok_or("mob")?.client;
+            let st = mob_client
+                .self_sync_state(
+                    &notepad_id,
+                    &g::SelfSync {
+                        operation: Operation::NotepadClear as u32,
+                        revision: 1,
+                        ..Default::default()
+                    },
+                )?
+                .ok_or("secondary OPPO must commit NotepadClear SelfSync state despite restore barrier")?;
+            let keys = mob_client.account_db()?.actor_state_keys("own-device/send/")?;
+            (st, keys)
+        };
+        assert_eq!(
+            oppo_clear_state.value.revision, 1,
+            "secondary starts at revision 1 < desktop 5"
+        );
+        assert!(
+            !staged_keys.is_empty(),
+            "secondary OPPO conversation.purge MUST stage own-device/send/ packet for sibling h5"
+        );
+
+        // 3. Negative control: an out-of-order stale `NotepadClear` with `inbound_hlc <= old_clear_hlc`
+        //    must NOT erase `mid_note_id` on Primary (`h5`)!
+        desktop.client.account_db()?.write_transaction(|| {
+            desktop.client.apply_self_sync_exact_at_hlc(
+                &mob_ref,
+                &notepad_id,
+                &oppo_clear_state.value,
+                &oppo_clear_state.exact_body,
+                Some(old_clear_hlc),
+            )
+        })?;
+        assert_eq!(
+            desktop.client.generated_message_view_page(&notepad_id, None, 20)?.messages.len(),
+            1,
+            "stale inbound_hlc <= old_clear_hlc must NOT erase post-old-clear note"
+        );
+
+        // 4. Positive control: Secondary's newer `inbound_hlc` (`> mid_sec`) arrives on Primary (`h5`)
+        //    even though `oppo_clear_state.value.revision (1) < desktop.revision (5)` -> Primary MUST
+        //    advance `cleared_hlc`, erase `mid_note_id`, and emit `conversation.updated` (`cleared: true`)!
+        let newer_clear_hlc = (u64::try_from(mid_sec + 1).unwrap_or(1_800_000_010) * 1_000) << 16;
+        desktop.client.account_db()?.write_transaction(|| {
+            desktop.client.apply_self_sync_exact_at_hlc(
+                &mob_ref,
+                &notepad_id,
+                &oppo_clear_state.value,
+                &oppo_clear_state.exact_body,
+                Some(newer_clear_hlc),
+            )
+        })?;
+        assert_eq!(
+            desktop.client.generated_message_view_page(&notepad_id, None, 20)?.messages.len(),
+            0,
+            "Primary h5 must wipe mid_note_id when secondary OPPO clears with newer HLC despite revision 1 < 5"
+        );
+        assert_eq!(desktop.client.notepad_cleared_hlc(&notepad_id)?, Some(newer_clear_hlc));
+        let journal = desktop.client.account_db()?.journal_after(0, 128)?;
+        assert!(
+            journal.iter().any(|ev| {
+                ev.topic == "conversation.updated"
+                    && ev.body["conversation_id"].as_str() == Some(notepad_id.as_str())
+                    && ev.body["cleared"].as_bool() == Some(true)
+            }),
+            "inbound NotepadClear must emit conversation.updated (cleared=true) journal event"
+        );
+        let _ = mid_note_id;
         Ok(())
     })
 }

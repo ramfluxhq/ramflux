@@ -11,8 +11,37 @@ use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
 use crate::mls::group::store::Store as GroupStore;
 use crate::prelude::*;
 use ramflux_protocol::message as g;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroize;
+
+const DEFERRED_NOTEPAD_MEDIA_PREFIX: &str = "own-device/deferred-notepad-media/";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeferredNotepadMedia {
+    account_id: String,
+    conversation_id: String,
+    message_id: String,
+    operation: String,
+    created_at: i64,
+    prepares: Vec<String>,
+    #[serde(default)]
+    uploaded: bool,
+}
+
+pub(crate) fn has_deferred_notepad_media(account: &LocalBusAccountState) -> bool {
+    account.client.account_db().is_ok_and(|db| {
+        db.actor_state_keys(DEFERRED_NOTEPAD_MEDIA_PREFIX).is_ok_and(|keys| !keys.is_empty())
+    })
+}
+
+pub(crate) fn clear_deferred_notepad_media(
+    db: &ramflux_storage::AccountDb,
+    message_id: &str,
+) -> Result<(), SdkError> {
+    db.remove_actor_state(&format!("{DEFERRED_NOTEPAD_MEDIA_PREFIX}{message_id}"))?;
+    Ok(())
+}
 
 pub(super) struct NotepadSendInput<'a> {
     pub conversation_id: &'a str,
@@ -23,6 +52,7 @@ pub(super) struct NotepadSendInput<'a> {
     pub account_id: &'a str,
     pub prepares: &'a [String],
     pub content: &'a g::Content,
+    pub offline_deferred_media: bool,
 }
 
 struct SaveToNotepadIntent {
@@ -125,11 +155,94 @@ pub(super) fn ensure_thread_if_own_notepad(
     Ok(true)
 }
 
+fn is_live_attachment_online(account: &LocalBusAccountState) -> bool {
+    account.client.attachment_plane.is_some()
+        || account.connection.as_ref().is_some_and(|conn| {
+            conn.snapshot().state == crate::bus::connection_manager::NetworkingState::Live
+        })
+}
+
+fn is_transient_offline_attachment_error(account: &LocalBusAccountState, error: &SdkError) -> bool {
+    if matches!(
+        error,
+        SdkError::LocalBusRefused { code, .. }
+            if code == crate::bus::account_runtime::attachment_sends::PARKED
+    ) {
+        return false;
+    }
+    match error {
+        SdkError::NetworkingPending | SdkError::InboundPending(_) | SdkError::Transport(_) => true,
+        SdkError::LocalBusRefused { code, .. }
+            if code == crate::attachment_send::CODE_AUTHORITY_UNAVAILABLE
+                && !is_live_attachment_online(account) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(super) async fn prepare_notepad_content_online_or_offline(
+    account: &mut LocalBusAccountState,
+    prepare_send: super::attachment_prepare::PrepareSend<'_>,
+    media: &[g::MediaRef],
+) -> Result<(g::Content, bool), SdkError> {
+    if prepare_send.prepares.is_empty() {
+        return Ok((
+            RamfluxClient::attachment_message_content(prepare_send.caption, media)?,
+            false,
+        ));
+    }
+    let account_id = prepare_send.account_id.to_owned();
+    let conversation_id = prepare_send.conversation_id.to_owned();
+    let caption = prepare_send.caption.to_owned();
+    let message_id = prepare_send.message_id.to_owned();
+    let operation = prepare_send.operation.to_owned();
+    let prepares_vec = prepare_send.prepares.to_vec();
+
+    if is_live_attachment_online(account) {
+        super::conversation_send::record_phase(
+            &account.client,
+            &operation,
+            send_journal::SendPhase::Preparing,
+        )?;
+        match super::attachment_prepare::publish_prepares(account, prepare_send).await {
+            Ok(content) => return Ok((content, false)),
+            Err(error) if is_transient_offline_attachment_error(account, &error) => {
+                tracing::debug!(
+                    %error,
+                    "personal notepad attachment upload unavailable; committing sealed local note for deferred sync"
+                );
+            }
+            Err(error) => {
+                if account.attachment_send.upload.is_some() {
+                    super::conversation_send::record_phase(
+                        &account.client,
+                        &operation,
+                        send_journal::SendPhase::Uploading,
+                    )?;
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    let content = notepad_copy::seal_notepad_prepares_offline(
+        account,
+        &account_id,
+        &conversation_id,
+        &caption,
+        &message_id,
+        &prepares_vec,
+    )?;
+    Ok((content, true))
+}
+
 pub(super) async fn finish_notepad_send(
     account: &mut LocalBusAccountState,
     input: NotepadSendInput<'_>,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    if !input.prepares.is_empty() {
+    if !input.prepares.is_empty() && !input.offline_deferred_media {
         crate::attachment_send::bus::ensure_headless_authority(account).await?;
         let pin = crate::attachment_send::authority(&account.client)?;
         account.client.attachment_binding =
@@ -145,10 +258,13 @@ pub(super) async fn finish_notepad_send(
     account.client.attachment_binding = None;
     account.client.conversation_send = None;
     let body = result?;
-    wake_own_sync(account);
+    if !input.offline_deferred_media {
+        wake_own_sync(account);
+    }
     Ok(local_bus_ok(body))
 }
 
+#[allow(clippy::too_many_lines)]
 fn project_and_stage_notepad_message(
     account: &mut LocalBusAccountState,
     input: &NotepadSendInput<'_>,
@@ -186,27 +302,60 @@ fn project_and_stage_notepad_message(
         let _ = account.client.account_db()?.unhide_conversation(input.conversation_id)?;
         super::conversation_send::complete_intent(&account.client, input.operation)?;
         if !input.prepares.is_empty() {
-            super::attachment_prepare::note_admitted(
-                &account.client,
-                input.account_id,
-                input.prepares,
-                &actual_event_id,
-            )?;
+            if input.offline_deferred_media {
+                crate::attachment_send::remember_sent(
+                    &account.client,
+                    &actual_event_id,
+                    input.prepares,
+                )?;
+                for (idx, prepare) in input.prepares.iter().enumerate() {
+                    if let Some(g::content::Value::Message(msg_body)) = input.content.value.as_ref()
+                        && let Some(media_ref) = msg_body.media.get(idx)
+                    {
+                        account.client.account_db()?.persist_client_record(
+                            "attachment-object",
+                            &media_ref.object_id,
+                            &json!({ "message_id": actual_event_id, "prepare_id": prepare }),
+                        )?;
+                    }
+                }
+                account.client.account_db()?.persist_actor_state(
+                    &format!("{DEFERRED_NOTEPAD_MEDIA_PREFIX}{actual_event_id}"),
+                    &DeferredNotepadMedia {
+                        account_id: input.account_id.to_owned(),
+                        conversation_id: input.conversation_id.to_owned(),
+                        message_id: actual_event_id.clone(),
+                        operation: input.operation.to_owned(),
+                        created_at: prepared.created_at,
+                        prepares: input.prepares.to_vec(),
+                        uploaded: false,
+                    },
+                )?;
+            } else {
+                super::attachment_prepare::note_admitted(
+                    &account.client,
+                    input.account_id,
+                    input.prepares,
+                    &actual_event_id,
+                )?;
+            }
         }
         Ok::<_, SdkError>(())
     })?;
 
-    let _ = crate::bus::own_device_copy::stage(
-        &account.client,
-        OwnMessageInput {
-            payload_kind: OwnPayloadKind::RawInner,
-            id: &actual_event_id,
-            created_at: prepared.created_at,
-            conversation: input.conversation_id,
-            body: &prepared.exact,
-        },
-        Some(("message", &actual_event_id)),
-    );
+    if !input.offline_deferred_media {
+        let _ = crate::bus::own_device_copy::stage(
+            &account.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::RawInner,
+                id: &actual_event_id,
+                created_at: prepared.created_at,
+                conversation: input.conversation_id,
+                body: &prepared.exact,
+            },
+            Some(("message", &actual_event_id)),
+        );
+    }
 
     let mut body = json!({
         "message_id": actual_event_id,
@@ -217,10 +366,193 @@ fn project_and_stage_notepad_message(
         "submitted_recipients": 0,
     });
     if !input.prepares.is_empty() {
-        body["progress"] = json!(["accepted", "reserved", "sealed", "uploaded", "granted", "sent"]);
+        body["progress"] = if input.offline_deferred_media {
+            json!(["accepted", "reserved", "sealed", "sent"])
+        } else {
+            json!(["accepted", "reserved", "sealed", "uploaded", "granted", "sent"])
+        };
     }
     send_reconcile::complete(&account.client, input.operation, &body)?;
     Ok(body)
+}
+
+/// Uploads and wraps any locally sealed offline Notepad attachments once a live gateway/relay
+/// plane becomes available, then stages `OwnPayloadKind::RawInner` for sibling `SelfSync`.
+pub(crate) async fn flush_deferred_notepad_media(
+    account: &mut LocalBusAccountState,
+) -> Result<usize, SdkError> {
+    flush_deferred_notepad_media_bounded(account, usize::MAX).await
+}
+
+/// Bounded variant used by background `Courier` / `OwnCopy` ticks so deferred Notepad attachment
+/// retries make steady progress without starving waiting foreground commands.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn flush_deferred_notepad_media_bounded(
+    account: &mut LocalBusAccountState,
+    max_items: usize,
+) -> Result<usize, SdkError> {
+    if max_items == 0 || !is_live_attachment_online(account) {
+        return Ok(0);
+    }
+    let keys = account.client.account_db()?.actor_state_keys(DEFERRED_NOTEPAD_MEDIA_PREFIX)?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let prev_parking = account.attachment_send.parking;
+    account.attachment_send.parking = false;
+    let mut flushed = 0_usize;
+    for key in keys.into_iter().take(max_items) {
+        let Some(mut record) =
+            account.client.account_db()?.load_actor_state::<DeferredNotepadMedia>(&key)?
+        else {
+            let _ = account.client.account_db()?.remove_actor_state(&key);
+            continue;
+        };
+        if account.client.account_db()?.message_is_deleted(&record.message_id)?
+            || account.client.direct_message_by_id(&record.message_id)?.is_none()
+        {
+            let _ = account.client.account_db()?.remove_actor_state(&key);
+            continue;
+        }
+        let Some(existing_exact) =
+            account.client.account_db()?.message_content(&record.message_id)?
+        else {
+            let _ = account.client.account_db()?.remove_actor_state(&key);
+            continue;
+        };
+
+        let stage_exact = if record.uploaded {
+            existing_exact
+        } else {
+            let (_, pre_content) = RamfluxClient::decode_generated_inner(&existing_exact)?;
+            let Some(thread) = account
+                .client
+                .account_db()?
+                .client_record("conversation", &record.conversation_id)?
+            else {
+                continue;
+            };
+            let principal = account.client.direct_local_principal()?;
+            let caption = match pre_content.value.as_ref() {
+                Some(g::content::Value::Message(m)) => m.text.clone(),
+                Some(g::content::Value::Edit(e)) => {
+                    e.replacement.as_ref().map_or_else(String::new, |m| m.text.clone())
+                }
+                _ => String::new(),
+            };
+            let published = super::attachment_prepare::publish_prepares(
+                account,
+                super::attachment_prepare::PrepareSend {
+                    prepares: &record.prepares,
+                    caption: &caption,
+                    message_id: &record.message_id,
+                    operation: &record.operation,
+                    thread: &thread,
+                    principal: &principal,
+                    account_id: &record.account_id,
+                    conversation_id: &record.conversation_id,
+                },
+            )
+            .await;
+            let Ok(published_content) = published else {
+                break;
+            };
+            let Some(g::content::Value::Message(published_msg)) = published_content.value else {
+                continue;
+            };
+
+            // Re-check liveness and reload fresh content inside the write transaction so concurrent
+            // deletes are never resurrected and concurrent text edits are preserved.
+            let committed_exact = account.client.account_db()?.write_transaction(|| {
+                let db = account.client.account_db()?;
+                if db.message_is_deleted(&record.message_id)?
+                    || account.client.direct_message_by_id(&record.message_id)?.is_none()
+                {
+                    db.remove_actor_state(&key)?;
+                    return Ok::<_, SdkError>(None);
+                }
+                let Some(fresh_exact) = db.message_content(&record.message_id)? else {
+                    db.remove_actor_state(&key)?;
+                    return Ok(None);
+                };
+                let (fresh_id, mut fresh_content) =
+                    RamfluxClient::decode_generated_inner(&fresh_exact)?;
+                match fresh_content.value.as_mut() {
+                    Some(g::content::Value::Message(m)) => {
+                        m.media = published_msg.media;
+                    }
+                    Some(g::content::Value::Edit(e)) => {
+                        if let Some(rep) = e.replacement.as_mut() {
+                            rep.media = published_msg.media;
+                        }
+                    }
+                    _ => {
+                        db.remove_actor_state(&key)?;
+                        return Ok(None);
+                    }
+                }
+                let updated_exact =
+                    RamfluxClient::encode_generated_inner(fresh_id, &fresh_content)?;
+                db.replace_surface_message_content(
+                    &record.conversation_id,
+                    &record.message_id,
+                    &updated_exact,
+                )?;
+                super::attachment_prepare::note_admitted(
+                    &account.client,
+                    &record.account_id,
+                    &record.prepares,
+                    &record.message_id,
+                )?;
+                record.uploaded = true;
+                db.persist_message_actor_state(&record.message_id, &key, &record)?;
+                Ok(Some(updated_exact))
+            })?;
+            let Some(updated_exact) = committed_exact else {
+                continue;
+            };
+            updated_exact
+        };
+
+        let stage_res = crate::bus::own_device_copy::stage(
+            &account.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::RawInner,
+                id: &record.message_id,
+                created_at: record.created_at,
+                conversation: &record.conversation_id,
+                body: &stage_exact,
+            },
+            Some(("message", &record.message_id)),
+        );
+        match stage_res {
+            Ok(()) => {
+                let _ = account.client.account_db()?.remove_actor_state(&key);
+                flushed = flushed.saturating_add(1);
+            }
+            Err(err)
+                if crate::bus::own_device_copy::is_capacity_exceeded(&err)
+                    || matches!(
+                        err,
+                        SdkError::FreshHeadRequired { .. }
+                            | SdkError::InboundPending(_)
+                            | SdkError::NetworkingPending
+                    ) =>
+            {
+                // Keep `record.uploaded = true` so the next Courier/OwnCopy pass retries staging
+                // without re-uploading media segments.
+                break;
+            }
+            Err(_) => {
+                let _ = account.client.account_db()?.remove_actor_state(&key);
+            }
+        }
+    }
+    account.attachment_send.parking = prev_parking;
+    if flushed > 0 {
+        wake_own_sync(account);
+    }
+    Ok(flushed)
 }
 
 pub(super) async fn deliver_mutation(
@@ -564,7 +896,7 @@ pub(super) async fn save_to_notepad(
         intent.note_prefix.as_deref(),
         !resolved.prepares.is_empty(),
     )?;
-    let (content, media_count) = build_saved_notepad_content(
+    let (content, media_count, offline_deferred_media) = build_saved_notepad_content(
         account,
         super::attachment_prepare::PrepareSend {
             prepares: &resolved.prepares,
@@ -592,6 +924,7 @@ pub(super) async fn save_to_notepad(
             account_id: &account_id,
             prepares: &resolved.prepares,
             content: &content,
+            offline_deferred_media,
         },
     )
     .await?;
@@ -612,17 +945,9 @@ async fn build_saved_notepad_content(
     prepare_send: super::attachment_prepare::PrepareSend<'_>,
     resolved: &ResolvedSaveSource,
     effective_source_label: Option<String>,
-) -> Result<(g::Content, usize), SdkError> {
-    let mut content = if prepare_send.prepares.is_empty() {
-        RamfluxClient::attachment_message_content(prepare_send.caption, &[])?
-    } else {
-        super::conversation_send::record_phase(
-            &account.client,
-            prepare_send.operation,
-            send_journal::SendPhase::Preparing,
-        )?;
-        super::attachment_prepare::publish_prepares(account, prepare_send).await?
-    };
+) -> Result<(g::Content, usize, bool), SdkError> {
+    let (mut content, offline_deferred_media) =
+        prepare_notepad_content_online_or_offline(account, prepare_send, &[]).await?;
     if let Some(g::content::Value::Message(ref mut msg)) = content.value {
         msg.forward = Some(g::Forward {
             original: Some(g::MessageRef {
@@ -638,7 +963,7 @@ async fn build_saved_notepad_content(
         Some(g::content::Value::Message(m)) => m.media.len(),
         _ => 0,
     };
-    Ok((content, media_count))
+    Ok((content, media_count, offline_deferred_media))
 }
 
 fn attach_saved_source_fields(

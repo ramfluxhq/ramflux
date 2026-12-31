@@ -336,6 +336,13 @@ fn reject_private(private: PrivateCommand) {
         PrivateCommand::AuthorizeBackup { reply, .. } => {
             let _ = reply.send(Err(error));
         }
+        PrivateCommand::VoiceTranscribePrepare { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        PrivateCommand::VoiceTranscribeProgress { .. } => {}
+        PrivateCommand::VoiceTranscribeCommit { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
         PrivateCommand::Agent(command) => reject_agent(*command, error),
         PrivateCommand::ProjectActivity { reply, .. } => {
             let _ = reply.send(Err(error));

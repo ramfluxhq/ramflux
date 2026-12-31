@@ -336,23 +336,40 @@ pub(crate) fn journal_events(
     Ok(())
 }
 
+fn strip_voice_transcript_from_post(post: &mut Option<serde_json::Value>) {
+    let Some(obj) = post.as_mut().and_then(serde_json::Value::as_object_mut) else {
+        return;
+    };
+    obj.remove("voice_transcript");
+    if let Some(attachments) = obj.get_mut("attachments").and_then(serde_json::Value::as_array_mut)
+    {
+        for item in attachments {
+            if let Some(att_obj) = item.as_object_mut() {
+                att_obj.remove("voice_transcript");
+            }
+        }
+    }
+}
+
 pub(super) fn persist_event(
     client: &RamfluxClient,
     event: &events::GroupEvent,
     publication: Option<String>,
 ) -> Result<(), SdkError> {
-    let encoded = serde_json::to_vec(event)?;
+    let mut sanitized = event.clone();
+    strip_voice_transcript_from_post(&mut sanitized.post);
+    let encoded = serde_json::to_vec(&sanitized)?;
     let identity = publication.unwrap_or_else(|| blake3::hash(&encoded).to_hex().to_string());
-    let key = format!("mls-group-event/{}/{}", event.group_id, identity);
+    let key = format!("mls-group-event/{}/{}", sanitized.group_id, identity);
     if client.account_db()?.load_actor_state::<JournaledEvent>(&key)?.is_some() {
         return Ok(());
     }
-    if event.kind == "post" {
-        let _ = client.account_db()?.unhide_conversation(&format!("mls:{}", event.group_id))?;
+    if sanitized.kind == "post" {
+        let _ = client.account_db()?.unhide_conversation(&format!("mls:{}", sanitized.group_id))?;
     }
     client
         .account_db()?
-        .persist_actor_state(&key, &JournaledEvent { event: event.clone(), at_ms: now_ms()? })?;
+        .persist_actor_state(&key, &JournaledEvent { event: sanitized, at_ms: now_ms()? })?;
     Ok(())
 }
 
@@ -684,6 +701,7 @@ mod tests {
         GroupRow {
             group_id,
             name: "Cooperative Poll Group".to_owned(),
+            description: String::new(),
             host_node_id: "127.0.0.1:9".to_owned(),
             approval: true,
             created_at_ms: 1_700_000_000_000,

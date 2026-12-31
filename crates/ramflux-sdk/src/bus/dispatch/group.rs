@@ -329,8 +329,18 @@ async fn create(engine: &GroupEngine<'_>, body: &Value, now_ms: u64) -> Result<V
         return Err(SdkError::Mls { code: "tier_unavailable", detail: "1000".to_owned() });
     }
     let name = req_str(body, "name")?;
+    let description = match body.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => {
+            return Err(SdkError::Mls {
+                code: "bad_request",
+                detail: "invalid group description".to_owned(),
+            });
+        }
+    };
     let approval = body.get("approval").and_then(Value::as_bool).unwrap_or(false);
-    engine.create_json(name, approval, now_ms).await
+    engine.create_json(name, description, approval, now_ms).await
 }
 
 async fn invite_create(

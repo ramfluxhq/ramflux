@@ -1475,6 +1475,15 @@
     },
     {
       "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.transcribe_voice",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
       "capability": "daemon",
       "key_export": false,
       "name": "daemon.status",
@@ -2992,6 +3001,24 @@
       "name": "username.contact.add",
       "secret_input": true,
       "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "voice",
+      "key_export": false,
+      "name": "voice.asr_models.clear",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "voice",
+      "key_export": false,
+      "name": "voice.asr_models.status",
+      "secret_input": false,
+      "secret_output": false,
       "show_once": false
     },
     {

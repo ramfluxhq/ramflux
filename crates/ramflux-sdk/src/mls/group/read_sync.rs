@@ -192,6 +192,7 @@ pub(crate) fn seed_test_group_for_mark_read(
     let row = GroupRow {
         group_id,
         name: "Burst-Group".to_owned(),
+        description: String::new(),
         host_node_id: "node.test".to_owned(),
         approval: false,
         created_at_ms: 1_700_000_000_000,
@@ -268,6 +269,7 @@ mod tests {
         let row = GroupRow {
             group_id,
             name: "QA-Group-R4".to_owned(),
+            description: String::new(),
             host_node_id: "node.test".to_owned(),
             approval: false,
             created_at_ms: 1_700_000_000_000,

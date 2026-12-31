@@ -177,6 +177,7 @@ impl AccountRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn apply_private(
         &mut self,
         backup: super::super::actor::PrivateCommand,
@@ -246,6 +247,40 @@ impl AccountRuntime {
                 let result = self.authorize_backup(generation);
                 let _ = reply.send(result);
             }
+            super::super::actor::PrivateCommand::VoiceTranscribePrepare { body, reply } => {
+                if !reply.is_closed() {
+                    let data_root = self.state.config.data_root.clone();
+                    let id = self.id.clone();
+                    let result = match self.state.accounts.get_mut(&self.id) {
+                        Some(account) => {
+                            crate::client::voice_transcript::prepare_transcribe_voice(
+                                account, &id, &data_root, &body,
+                            )
+                            .await
+                        }
+                        None => Err(SdkError::AccountNotOpen(id)),
+                    };
+                    let _ = reply.send(result);
+                }
+            }
+            super::super::actor::PrivateCommand::VoiceTranscribeProgress { progress } => {
+                if let Some(account) = self.state.accounts.get(&self.id) {
+                    let _ = crate::client::voice_transcript::record_transcribe_progress(
+                        account, &progress,
+                    );
+                }
+            }
+            super::super::actor::PrivateCommand::VoiceTranscribeCommit { commit, reply } => {
+                if !reply.is_closed() {
+                    let result = match self.state.accounts.get(&self.id) {
+                        Some(account) => crate::client::voice_transcript::commit_transcribe_voice(
+                            account, *commit,
+                        ),
+                        None => Err(SdkError::AccountNotOpen(self.id.clone())),
+                    };
+                    let _ = reply.send(result);
+                }
+            }
             super::super::actor::PrivateCommand::ProjectActivity { activity, reply } => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.store_owner_activity(*activity));
@@ -304,6 +339,9 @@ impl AccountRuntime {
             Some(super::super::actor::PrivateCommand::CardSweep) => "private_card_sweep",
             Some(super::super::actor::PrivateCommand::GroupMediaPageHint { .. }) => {
                 "private_group_media_hint"
+            }
+            Some(super::super::actor::PrivateCommand::VoiceTranscribeProgress { .. }) => {
+                "private_voice_transcribe_progress"
             }
             Some(super::super::actor::PrivateCommand::Media { .. }) => "private_media",
             Some(_) => "private_command",

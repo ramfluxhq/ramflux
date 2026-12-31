@@ -351,3 +351,189 @@ fn decode_group_thumb(value: Option<&serde_json::Value>) -> Option<g::Thumbnail>
     let data = ramflux_protocol::decode_base64url(data_b64).ok()?;
     Some(g::Thumbnail { mime_type, width, height, encoded_image: data })
 }
+
+struct OfflineSealAckJournal;
+
+impl super::upload::AckJournal for OfflineSealAckJournal {
+    fn load(&self, _key: &str) -> Result<Option<Vec<u8>>, Refusal> {
+        Ok(None)
+    }
+
+    fn save(&self, _key: &str, _acks: &[u8]) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn emit(&self, _source: &str, _body: &serde_json::Value) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+/// Seals finished local Notepad prepare rows onto local encrypted segments (`Phase::Reserved`)
+/// without requiring a live relay or gateway connection, returning canonical self-addressed
+/// `MediaRef` entries that open immediately via `Source::Owned` (`stream_owned`) while offline
+/// and resume relay upload (`Phase::Reserved -> Committed -> Granted -> Admitted`) on reconnect.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn seal_notepad_prepares_offline(
+    account: &LocalBusAccountState,
+    account_id: &str,
+    notepad_id: &str,
+    caption: &str,
+    message_id: &str,
+    prepares: &[String],
+) -> Result<g::Content, SdkError> {
+    use ramflux_protocol::large_attachment::{
+        MediaKeySlot, MediaManifest, MediaRef, QualifiedDevice, QualifiedOwner, SEGMENT_BYTES,
+        SegmentLayout,
+    };
+    use ramflux_protocol::message::outer::{MAX_INNER_BYTES, MAX_UNPADDED_PLAINTEXT_BYTES};
+
+    const NETWORK_CHUNK: u32 = 524_288;
+
+    if prepares.is_empty() || prepares.len() > super::meta::MAX_ATTACHMENTS {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+    }
+    let branch = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+    let own_anchor = account.client.own_account_anchor()?;
+    let (relay_source, home_node_id) = if let Ok(pin) = bus::authority(&account.client) {
+        (pin.source, pin.home)
+    } else {
+        let db = account.client.account_db()?;
+        let node_id = db
+            .load_actor_state::<String>("account/node-id")?
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local-notepad".to_owned());
+        (node_id.clone(), node_id)
+    };
+    let owner = QualifiedOwner {
+        account_anchor: own_anchor.clone(),
+        device_id: branch.device_id.clone(),
+        device_epoch: branch.device_epoch,
+        signing_public_key: branch.signing_key.verifying_key().to_bytes(),
+        home_node_id,
+    };
+    let store = bus::open_store(&account.client, account_id)?;
+    let now = bus::unix_now()?;
+    let mut media_list = Vec::with_capacity(prepares.len());
+
+    for (idx, prepare_id) in prepares.iter().enumerate() {
+        if prepares.iter().take(idx).any(|earlier| earlier == prepare_id) {
+            return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+        }
+        let mut row = store.load(prepare_id)?;
+        let recipient_ok = matches!(
+            &row.recipient,
+            Recipient::Dm { peer } if peer == notepad_id || peer == "notepad"
+        );
+        if !recipient_ok
+            || matches!(row.phase, Phase::Accepting | Phase::Fenced | Phase::Cleaning)
+            || row.plaintext_length.is_none()
+            || row.plaintext_digest.is_none()
+        {
+            return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+        }
+        if matches!(row.phase, Phase::Accepted | Phase::Reserved) {
+            store.verify_snapshot(&mut row)?;
+            if row.phase == Phase::Accepted {
+                row = store.draw(prepare_id, now)?;
+            }
+            if row.segment_digests.is_empty() || row.manifest_hash.is_none() {
+                let sealed = super::seal_job::seal_persisted(
+                    &store,
+                    &row,
+                    &owner,
+                    &branch.signing_key,
+                    &OfflineSealAckJournal,
+                )?;
+                row.upload_acks = vec![0; sealed.digests.len()];
+                row.segment_digests = sealed.digests;
+                row.manifest_hash = Some(sealed.hash);
+                // Stay in Phase::Reserved so online publish_prepares runs OwnerReserve -> Bind -> Upload.
+                row.phase = Phase::Reserved;
+                store.save_row(&row)?;
+            }
+        }
+        let (file_key, object_id) = store.open_secret(&row)?;
+        super::preflight::manifest_capability(file_key.as_slice())?;
+        let length = row.plaintext_length.ok_or(Refusal::new(CODE_SEAL_FAILED))?;
+        let digest_bytes = row.plaintext_digest.ok_or(Refusal::new(CODE_SEAL_FAILED))?;
+        let manifest_hash = row.manifest_hash.ok_or(Refusal::new(CODE_SEAL_FAILED))?;
+        let layout = SegmentLayout { plaintext_length: length, network_chunk_bytes: NETWORK_CHUNK };
+        let (_, cipher_len) = layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+        let grant_id = ramflux_crypto::blake3_256(
+            "ramflux.notepad.offline-local-slot.v1",
+            &ramflux_protocol::canonical_json_bytes(&(
+                &own_anchor,
+                &branch.device_id,
+                branch.device_epoch,
+                &prepare_id,
+            ))
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?,
+        );
+        let local_slot = MediaKeySlot {
+            recipient: QualifiedDevice {
+                account_anchor: own_anchor.clone(),
+                device_id: branch.device_id.clone(),
+                device_epoch: branch.device_epoch,
+            },
+            encrypted_key: Vec::new(),
+            format: 2,
+            grant_id: grant_id.to_vec(),
+            read_capability: b"notepad-local-pending-v1".to_vec(),
+        };
+        let slots = vec![local_slot];
+        let large = MediaManifest {
+            manifest_id: manifest_hash,
+            plaintext_digest: digest_bytes,
+            plaintext_length: length,
+            ciphertext_length: cipher_len,
+            encrypted_segment_bytes: SEGMENT_BYTES,
+            network_chunk_bytes: NETWORK_CHUNK,
+            segment_digests: row.segment_digests.clone(),
+            key_slots: slots.clone(),
+            relay_origin: relay_source.clone(),
+            read_capability: file_key.to_vec(),
+            expires_at: row.hard_deadline,
+            retention_class: "relay_retained.v1".into(),
+        };
+        let manifest_digest =
+            large.hash().map_err(|_| Refusal::new(super::codes::CODE_MANIFEST_TOO_LARGE))?;
+        let canonical_ref = MediaRef {
+            mime_type: row.mime.clone(),
+            file_name: Some(row.file_name.clone()),
+            width: row.metadata.width,
+            height: row.metadata.height,
+            duration_ms: row.metadata.duration_ms,
+            animated: row.metadata.animated,
+            voice_note: row.metadata.voice_note,
+            waveform: row.metadata.waveform.clone(),
+            inline_thumbnail: row.thumbnail.as_ref().map(super::thumbnail::to_canonical),
+            object_id: ramflux_protocol::encode_base64url(object_id),
+            manifest_digest,
+            size: length,
+            key_slots: slots,
+            large_manifest: large,
+        };
+        canonical_ref
+            .canonical_bytes()
+            .map_err(|_| Refusal::new(super::codes::CODE_MANIFEST_TOO_LARGE))?;
+        media_list.push(super::preflight::to_prost(&canonical_ref));
+    }
+
+    let inner =
+        g::Message { text: caption.to_owned(), media: media_list.clone(), ..Default::default() }
+            .encode_to_vec();
+    if inner.len() > MAX_INNER_BYTES
+        || inner.len().saturating_add(36) > MAX_UNPADDED_PLAINTEXT_BYTES
+    {
+        return Err(Refusal::new(super::codes::CODE_MANIFEST_TOO_LARGE).into());
+    }
+    let db = account.client.account_db()?;
+    for (reference, prepare) in media_list.iter().zip(prepares) {
+        db.persist_client_record(
+            "attachment-object",
+            &reference.object_id,
+            &serde_json::json!({ "message_id": message_id, "prepare_id": prepare }),
+        )?;
+    }
+    crate::RamfluxClient::attachment_message_content(caption, &media_list)
+}

@@ -57,16 +57,21 @@ pub(crate) async fn set_named(
     parts: &Parts<'_>,
     group_id: &[u8; 32],
     name: Option<&str>,
+    description: Option<&str>,
     approval: Option<bool>,
     now_ms: u64,
 ) -> Result<u64, SdkError> {
     let mut group = commit::load_group(parts.store, group_id)?;
     super::ownership::require_active(&group)?;
     require_admin(&group)?;
-    if name.is_none() && approval.is_none() {
+    if name.is_none() && description.is_none() && approval.is_none() {
         return Err(fail("bad_request", "settings"));
     }
-    let body = super::settings::document(parts.store, &group, name, approval, None)?;
+    let body = super::settings::document(
+        parts.store,
+        &group,
+        super::settings::SettingsMutation { name, description, approval, avatar: None },
+    )?;
     let seq = admin_state(parts, &mut group, &body, now_ms).await?;
     group.log_seq = group.log_seq.max(seq);
     parts.store.put_group_merged(parts.mls, &group)?;

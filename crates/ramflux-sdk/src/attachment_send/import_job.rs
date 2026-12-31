@@ -345,6 +345,96 @@ fn finish_checks(written: u64, plain: [u8; 32], manifest: &MediaManifest) -> Res
     Ok(())
 }
 
+pub(crate) struct CachedStreamTarget<'a> {
+    pub account_dir: &'a Path,
+    pub db: &'a ramflux_storage::AccountDb,
+    pub message_id: &'a str,
+    pub index: u64,
+}
+
+/// Attempts to stream verified plaintext from an existing local `attachment-imports/<import_id>/`
+/// directory (either a ready `body.bin` or digest-verified encrypted `seg-*.bin` files) without
+/// making any network relay request.
+pub(crate) fn try_stream_cached(
+    target: &CachedStreamTarget<'_>,
+    opened: &Opened,
+    sink: &mut dyn Write,
+    meter: &budget::Meter,
+) -> Result<bool, Refusal> {
+    let (count, _) = opened.layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    if opened.manifest.segment_digests.len() != count as usize {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    }
+    let keys = target
+        .db
+        .actor_state_keys(super::import_journal::RECORD_PREFIX)
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    for key in keys {
+        let Ok(Some(stored)) = target.db.load_actor_state::<super::upload::AckRecord>(&key) else {
+            continue;
+        };
+        let Ok(record) = super::import_journal::decode(&stored.acks) else {
+            continue;
+        };
+        if record.message_id != target.message_id
+            || record.index != target.index
+            || record.plaintext_length != opened.manifest.plaintext_length
+        {
+            continue;
+        }
+        let dir = target.account_dir.join("attachment-imports").join(&record.import_id);
+        let ready_body = dir.join("body.bin");
+        if ready_body.is_file()
+            && let Ok(raw_bytes) = std::fs::read(&ready_body)
+        {
+            let bytes = zeroize::Zeroizing::new(raw_bytes);
+            if u64::try_from(bytes.len()).ok() == Some(opened.manifest.plaintext_length)
+                && *blake3::hash(&bytes).as_bytes() == opened.manifest.plaintext_digest
+            {
+                sink.write_all(&bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+                return Ok(true);
+            }
+        }
+        let mut all_present = true;
+        let mut ciphers = Vec::with_capacity(count as usize);
+        for seg_idx in 0..count {
+            let Some(&expected) = opened.manifest.segment_digests.get(seg_idx as usize) else {
+                all_present = false;
+                break;
+            };
+            if let Some(cipher) = super::import_cache::read(&dir, seg_idx, expected) {
+                ciphers.push((seg_idx, cipher));
+            } else {
+                all_present = false;
+                break;
+            }
+        }
+        if !all_present {
+            continue;
+        }
+        let mut plain_digest = blake3::Hasher::new();
+        let mut written = 0_u64;
+        for (seg_idx, cipher) in ciphers {
+            let _held = budget::memory_metered(2 * u64::from(SEGMENT_BYTES), meter)?;
+            let plain = open_segment(
+                &opened.key,
+                &opened.object_id,
+                opened.layout,
+                u64::from(seg_idx),
+                &cipher,
+            )
+            .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+            let bytes = plain.as_staging_bytes();
+            plain_digest.update(bytes);
+            sink.write_all(bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+            written = written.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        }
+        finish_checks(written, *plain_digest.finalize().as_bytes(), &opened.manifest)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Fetches one encrypted segment in network chunks. `gate` runs before every relay read, so a
 /// paused download issues no further GET; it may block or refuse.
 pub(super) fn fetch_segment(

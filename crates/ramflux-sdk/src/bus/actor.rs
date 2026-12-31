@@ -105,6 +105,19 @@ pub(super) enum PrivateCommand {
         generation: i64,
         reply: oneshot::Sender<Result<(), SdkError>>,
     },
+    VoiceTranscribePrepare {
+        body: serde_json::Value,
+        reply: oneshot::Sender<
+            Result<crate::client::voice_transcript::TranscribePrepareOutcome, SdkError>,
+        >,
+    },
+    VoiceTranscribeProgress {
+        progress: Box<crate::client::voice_transcript::TranscribeProgressInput>,
+    },
+    VoiceTranscribeCommit {
+        commit: Box<crate::client::voice_transcript::TranscribeCommitInput>,
+        reply: oneshot::Sender<Result<serde_json::Value, SdkError>>,
+    },
     /// Close this actor's descriptors. The unlocked account and its key stay in memory.
     #[cfg(feature = "c-abi")]
     ReleaseFiles {
@@ -581,6 +594,34 @@ impl AccountActor {
     /// Ask the actor to drop the card sessions of connections that closed.
     pub(super) fn sweep_card_sessions(&self) -> Result<(), SdkError> {
         self.send_private(PrivateCommand::CardSweep)
+    }
+
+    pub(super) async fn voice_transcribe_prepare(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<crate::client::voice_transcript::TranscribePrepareOutcome, SdkError> {
+        self.send_private_admitted("conversation.transcribe_voice.prepare", |reply| {
+            PrivateCommand::VoiceTranscribePrepare { body, reply }
+        })
+        .await
+    }
+
+    pub(super) fn voice_transcribe_progress(
+        &self,
+        progress: crate::client::voice_transcript::TranscribeProgressInput,
+    ) {
+        let _ = self
+            .send_private(PrivateCommand::VoiceTranscribeProgress { progress: Box::new(progress) });
+    }
+
+    pub(super) async fn voice_transcribe_commit(
+        &self,
+        commit: crate::client::voice_transcript::TranscribeCommitInput,
+    ) -> Result<serde_json::Value, SdkError> {
+        self.send_private_admitted("conversation.transcribe_voice.commit", |reply| {
+            PrivateCommand::VoiceTranscribeCommit { commit: Box::new(commit), reply }
+        })
+        .await
     }
 
     async fn send_private_admitted<T>(

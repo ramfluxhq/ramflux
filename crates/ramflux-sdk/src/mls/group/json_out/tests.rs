@@ -45,6 +45,7 @@ fn seeded_group_row(group_id: [u8; 32], log_seq: u64, read_log_seq: u64) -> Grou
     GroupRow {
         group_id,
         name: "Confirmed Read Group".to_owned(),
+        description: String::new(),
         host_node_id: "node.test".to_owned(),
         approval: false,
         created_at_ms: 1_700_000_000_000,
@@ -355,5 +356,333 @@ fn pre_snapshot_sibling_posts_use_account_anchor_fallback_and_exclude_from_unrea
         "negative control: mutated payload under same operation_id must fail OperationReconciliationRequired"
     );
     drop(fixture);
+    Ok(())
+}
+
+fn solid_64x64_png(rgb: [u8; 3]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, 64, 64);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header()?;
+        let mut pixels = Vec::with_capacity(64 * 64 * 3);
+        for _ in 0..(64 * 64) {
+            pixels.extend_from_slice(&rgb);
+        }
+        writer.write_image_data(&pixels)?;
+    }
+    Ok(out)
+}
+
+fn signed_settings_log_view(
+    group: &GroupRow,
+    owner_seed: &[u8; 32],
+    host_head_seed: &[u8; 32],
+    seq: u64,
+    prev_head: [u8; 32],
+    doc_bytes: &[u8],
+) -> Result<ramflux_crypto::large_group::LogView, SdkError> {
+    use ramflux_crypto::large_group::{
+        EnvAuth, EnvHeader, EnvKind, Envelope, Lifecycle, LogView, TAG_SLOTS, host_head_sign,
+        next_head, sign_envelope,
+    };
+    let mut header = EnvHeader {
+        group_id: group.group_id,
+        authority_hash: group.authority_hash,
+        ban_set_hash: group.ban_set_hash,
+        revoke_ban_ids: Vec::new(),
+        lifecycle: Lifecycle::None,
+        kind: EnvKind::State,
+        epoch: group.epoch,
+        post_id: super::super::settings::document_id(doc_bytes)?,
+        bucket: None,
+        tags: [[0_u8; 16]; TAG_SLOTS],
+        del_hash: None,
+        blob_ref: None,
+        welcome_ref: None,
+        added_p: Vec::new(),
+        added_nonces: Vec::new(),
+        removed: Vec::new(),
+        join_pk_new: None,
+        auth: EnvAuth::AdminSig([0_u8; 64]),
+    };
+    let payload = doc_bytes.to_vec();
+    let admin_sig = sign_envelope(owner_seed, &header, &payload);
+    header.auth = EnvAuth::AdminSig(admin_sig);
+    let mut view = LogView {
+        seq,
+        appended_at_ms: 1_780_000_000_000 + seq * 1_000,
+        previous_head: prev_head,
+        head: [0_u8; 32],
+        host_sig: [0_u8; 64],
+        envelope: Envelope { header, payload },
+        ban_receipt: Vec::new(),
+    };
+    let eh = view.entry_hash();
+    view.head = next_head(&prev_head, seq, &eh);
+    view.host_sig = host_head_sign(host_head_seed, &group.group_id, seq, &view.head);
+    Ok(view)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn group_e2ee_description_and_versioned_avatar_replacement_positive_and_negative_controls()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ed25519_dalek::SigningKey;
+    use ramflux_crypto::large_group::{AuthorityState, Genesis, TIER_1000};
+
+    // 1. Description validator boundary & negative controls (0..=512 Unicode chars, \n allowed,
+    //    \r\n normalized, control chars rejected).
+    assert_eq!(
+        super::super::settings::clean_description("  第一行：RamFlux MLS\r\n第二行：群描述  ")?,
+        "第一行：RamFlux MLS\n第二行：群描述"
+    );
+    assert_eq!(super::super::settings::clean_description("   \n  ")?, "");
+    let exact_512 = "群".repeat(512);
+    assert_eq!(super::super::settings::clean_description(&exact_512)?.chars().count(), 512);
+    let over_513 = "群".repeat(513);
+    assert!(matches!(
+        super::super::settings::clean_description(&over_513),
+        Err(SdkError::Mls { code: "bad_request", .. })
+    ));
+    for bad in ["hello\0world", "bad\x07bell", "\x0bleading_vtab", "lone\rcr"] {
+        assert!(
+            matches!(
+                super::super::settings::clean_description(bad),
+                Err(SdkError::Mls { code: "bad_request", .. })
+            ),
+            "control character in {bad:?} must fail closed"
+        );
+    }
+
+    // 2. Cryptographic end-to-end settings seed (seq=1), description update, clear, and
+    //    versioned avatar replacement cache-busting!
+    let fixture = crate::client::native_test_support::Fixture::with_device(
+        "group-desc-and-avatar-replace",
+        "local",
+    )
+    .await?;
+    let client = &fixture.client;
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    let engine = GroupEngine::new(client, runtime);
+    let store = engine.store_handle()?;
+    let root = join::data_root(client)?;
+    let parts = Parts { mls: runtime.mls(), store: &store, root: root.clone() };
+
+    let owner_seed = [0x31_u8; 32];
+    let owner_p = SigningKey::from_bytes(&owner_seed).verifying_key().to_bytes();
+    let host_head_seed = [0x42_u8; 32];
+    let host_head_pk = SigningKey::from_bytes(&host_head_seed).verifying_key().to_bytes();
+    let genesis = Genesis {
+        host_node_id: "node.test".into(),
+        host_head_pk,
+        owner_p_pub: owner_p,
+        token_root_pk: [8_u8; 32],
+        approval: false,
+        join_pk_0: vec![5_u8; 32],
+        tier: TIER_1000,
+        created_at: 1_780_000_000_000,
+        nonce: [9_u8; 32],
+    };
+    let group_id = genesis.group_id();
+    let auth_hash = AuthorityState::new(group_id, owner_p).hash;
+
+    let mut group = seeded_group_row(group_id, 4, 4);
+    group.name = "Core Spec Group".into();
+    group.description = "Initial multiline\ndescription 🎉".into();
+    group.owner_seed = owner_seed;
+    group.owner_p = owner_p;
+    group.authority_hash = auth_hash;
+    group.genesis = genesis.encode();
+    super::super::ban_policy::initialize(&store, &group_id)?;
+    store.put_group(&group)?;
+    store.put_roster(
+        &group_id,
+        &[RosterEntry {
+            p: owner_p,
+            anchor: client.own_account_anchor()?,
+            self_name: Some("Owner".into()),
+            role: host::ROLE_OWNER,
+            ai_flag: 0,
+            mention_key: group.mention_key,
+            devices: vec!["local".into()],
+            leaf: Some(0),
+        }],
+    )?;
+
+    // (a) Seed document at seq=1 keeps 4-key `kind=="roster"` wire shape for 0.2.9 compatibility,
+    //     passes `admission::decode`, and initial multiline description lands via `kind=="settings"`.
+    let seed_roster = super::super::roster::state(&super::super::roster::Admission {
+        kind: ramflux_crypto::large_group::JoinKind::Invite.code(),
+        join_pk_id: [0x11_u8; 32],
+        raw: vec![0x22_u8; 16],
+    })?;
+    let seed_doc = super::super::settings::seed_document(&group, &seed_roster)?;
+    let seed_val: Value = serde_json::from_slice(&seed_doc)?;
+    assert!(
+        seed_val.get("description").is_none(),
+        "seq=1 roster seed must omit description so 0.2.9 clients pass 4-key admission::decode"
+    );
+    assert_eq!(super::super::admission::decode(&seed_val)?.len(), 1);
+    let mut forward_seed = seed_val.clone();
+    forward_seed
+        .as_object_mut()
+        .ok_or("seed object")?
+        .insert("description".into(), json!("Forward-compatible seed"));
+    assert_eq!(super::super::admission::decode(&forward_seed)?.len(), 1);
+    let mut bogus_seed = seed_val;
+    bogus_seed.as_object_mut().ok_or("seed object")?.insert("unexpected_key".into(), json!(true));
+    assert!(matches!(
+        super::super::admission::decode(&bogus_seed),
+        Err(SdkError::Mls { code: "policy_rejected", .. })
+    ));
+
+    let entry_1 =
+        signed_settings_log_view(&group, &owner_seed, &host_head_seed, 1, [0_u8; 32], &seed_doc)?;
+    let mut joiner_group = group.clone();
+    joiner_group.description.clear();
+    super::super::settings::receive(&parts, &mut joiner_group, &seed_doc, &entry_1)?;
+    let doc_init = super::super::settings::document(
+        &store,
+        &joiner_group,
+        super::super::settings::SettingsMutation {
+            name: None,
+            description: Some(&group.description),
+            approval: None,
+            avatar: None,
+        },
+    )?;
+    let entry_init = signed_settings_log_view(
+        &joiner_group,
+        &owner_seed,
+        &host_head_seed,
+        2,
+        entry_1.head,
+        &doc_init,
+    )?;
+    super::super::settings::receive(&parts, &mut joiner_group, &doc_init, &entry_init)?;
+    store.put_group(&joiner_group)?;
+    assert_eq!(joiner_group.description, "Initial multiline\ndescription 🎉");
+    let info_1 = engine.info_json(&group_id, 1_780_000_010_000)?;
+    assert_eq!(info_1["description"].as_str(), Some("Initial multiline\ndescription 🎉"));
+    let list_1 = engine.list_json(None, None, 1_780_000_010_000)?;
+    assert_eq!(
+        list_1["groups"][0]["description"].as_str(),
+        Some("Initial multiline\ndescription 🎉")
+    );
+
+    // (b) Admin updates description (seq=3) and sets initial avatar_1 -> verify versioned cache path.
+    let png_1 = crate::bus::sanitize_avatar(&solid_64x64_png([20, 120, 220])?)?.png;
+    let avatar_id_1 = b64(blake3::hash(&png_1).as_bytes());
+    let doc_2 = super::super::settings::document(
+        &store,
+        &joiner_group,
+        super::super::settings::SettingsMutation {
+            name: None,
+            description: Some("Updated line 1\nUpdated line 2"),
+            approval: None,
+            avatar: Some(json!({
+                "png": b64(&png_1),
+                "avatar_id": avatar_id_1,
+                "updated_at": 1_780_000_002_000_u64,
+            })),
+        },
+    )?;
+    let entry_2 = signed_settings_log_view(
+        &joiner_group,
+        &owner_seed,
+        &host_head_seed,
+        3,
+        entry_init.head,
+        &doc_2,
+    )?;
+    super::super::settings::receive(&parts, &mut joiner_group, &doc_2, &entry_2)?;
+    store.put_group(&joiner_group)?;
+    assert_eq!(
+        engine.info_json(&group_id, 1_780_000_010_000)?["description"].as_str(),
+        Some("Updated line 1\nUpdated line 2")
+    );
+    let av_get_1 = engine.avatar_get_json(&group_id)?;
+    let path_1 = std::path::PathBuf::from(av_get_1["path"].as_str().ok_or("missing path_1")?);
+    assert!(
+        path_1.to_string_lossy().contains(&avatar_id_1),
+        "avatar cache path must be versioned by avatar_id_1: {}",
+        path_1.display()
+    );
+    assert_eq!(std::fs::read(&path_1)?, png_1);
+
+    // (c) Replace existing avatar with distinct avatar_2 AND clear description to "" (seq=4) ->
+    //     path_2 != path_1, path_2 holds png_2 bytes, AND stale path_1 is pruned from disk!
+    let png_2 = crate::bus::sanitize_avatar(&solid_64x64_png([230, 80, 40])?)?.png;
+    let avatar_id_2 = b64(blake3::hash(&png_2).as_bytes());
+    assert_ne!(avatar_id_1, avatar_id_2);
+    let doc_3 = super::super::settings::document(
+        &store,
+        &joiner_group,
+        super::super::settings::SettingsMutation {
+            name: None,
+            description: Some("   "),
+            approval: None,
+            avatar: Some(json!({
+                "png": b64(&png_2),
+                "avatar_id": avatar_id_2,
+                "updated_at": 1_780_000_003_000_u64,
+            })),
+        },
+    )?;
+    let entry_3 = signed_settings_log_view(
+        &joiner_group,
+        &owner_seed,
+        &host_head_seed,
+        4,
+        entry_2.head,
+        &doc_3,
+    )?;
+    super::super::settings::receive(&parts, &mut joiner_group, &doc_3, &entry_3)?;
+    store.put_group(&joiner_group)?;
+    assert_eq!(engine.info_json(&group_id, 1_780_000_010_000)?["description"].as_str(), Some(""));
+    let av_get_2 = engine.avatar_get_json(&group_id)?;
+    let path_2 = std::path::PathBuf::from(av_get_2["path"].as_str().ok_or("missing path_2")?);
+    assert_ne!(path_1, path_2, "replacing group avatar must produce a distinct cache file path");
+    assert!(path_2.to_string_lossy().contains(&avatar_id_2));
+    assert_eq!(std::fs::read(&path_2)?, png_2);
+    assert!(!path_1.exists(), "previous versioned avatar file must be pruned upon replacement");
+
+    // 3. Negative controls on `settings_json` & `avatar_change_json`:
+    // (a) One-field-per-call XOR violation fails closed before network.
+    assert!(matches!(
+        engine
+            .settings_json(
+                &group_id,
+                &json!({ "name": "New Name", "description": "Both" }),
+                &fixture.config,
+                1_780_000_010_000,
+            )
+            .await,
+        Err(SdkError::Mls { code: "bad_request", .. })
+    ));
+    // (b) Non-admin member attempting `group.settings.set { description }` or `group.avatar.set`
+    //     fails closed with `not_admin`!
+    joiner_group.admin = false;
+    joiner_group.owner_seed = [0x77_u8; 32];
+    store.put_group(&joiner_group)?;
+    assert!(matches!(
+        engine
+            .settings_json(
+                &group_id,
+                &json!({ "description": "Unauthorized edit" }),
+                &fixture.config,
+                1_780_000_010_000,
+            )
+            .await,
+        Err(SdkError::Mls { code: "not_admin", .. })
+    ));
+    assert!(matches!(
+        engine.avatar_change_json(&group_id, Some("prep-unauth"), 1_780_000_010_000).await,
+        Err(SdkError::Mls { code: "not_admin", .. })
+    ));
+
     Ok(())
 }

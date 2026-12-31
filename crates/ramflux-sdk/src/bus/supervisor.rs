@@ -574,6 +574,7 @@ impl Supervisor {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_lines)]
     async fn route(
         &self,
         request: LocalBusFrame,
@@ -627,6 +628,13 @@ impl Supervisor {
             "diag.export" => return self.diag_export(&request),
             "diag.snapshot" => {
                 return Ok(reply(crate::diag::export::snapshot(&self.config.data_root)));
+            }
+            "voice.asr_models.status" | "voice.asr_models.clear" => {
+                return Ok(reply(crate::client::voice_transcript::dispatch_asr_models_request(
+                    &request.method,
+                    &request.body,
+                    &self.config.data_root,
+                )?));
             }
             "daemon.status" => {
                 return Ok(reply(
@@ -688,6 +696,39 @@ impl Supervisor {
             })?),
         };
         Ok(reply(crate::diag::export::export(&self.config.data_root, since_ms)))
+    }
+
+    async fn execute_voice_transcribe(
+        &self,
+        actor: &AccountActor,
+        body: serde_json::Value,
+    ) -> Result<ActorResponse, SdkError> {
+        use crate::client::voice_transcript::{
+            TranscribeCommitInput, TranscribePrepareOutcome, TranscribeProgressInput,
+        };
+        use crate::voice_asr::engine::run_or_join_transcribe_job;
+
+        let outcome = super::command_admission::RETAIN_COMPLETION
+            .scope((), actor.voice_transcribe_prepare(body))
+            .await?;
+        let prepared = match outcome {
+            TranscribePrepareOutcome::Cached(cached) => return Ok(reply(cached)),
+            TranscribePrepareOutcome::NeedInference(prepared) => prepared,
+        };
+        let scope = prepared.scope;
+        let progress_scope = scope.clone();
+        let progress_actor = actor.clone();
+        let result = run_or_join_transcribe_job(prepared.job, move |phase| {
+            progress_actor.voice_transcribe_progress(TranscribeProgressInput {
+                scope: progress_scope.clone(),
+                phase,
+            });
+        })
+        .await;
+        let body = super::command_admission::RETAIN_COMPLETION
+            .scope((), actor.voice_transcribe_commit(TranscribeCommitInput { scope, result }))
+            .await?;
+        Ok(reply(body))
     }
 
     fn video_request(&self, request: &LocalBusFrame) -> Result<ActorResponse, SdkError> {
@@ -816,23 +857,28 @@ impl Supervisor {
         };
         let method = request.method.clone();
         let prior_lock_effects = self.prepare_locking_account(&id, &method, &actor).await?;
-        let mut request = command(request, connection);
-        request.attended = self.attended.borrow().values().any(|account| account == &id);
-        request.nodes = Some(self.nodes.borrow().clone());
-        let requested = if super::publication_wait::carries_prepares(&request.request)
-            || matches!(
-                request.request.method.as_str(),
-                "device.transfer.begin"
-                    | "device.transfer.status"
-                    | "device.pair.join"
-                    | "device.pair.join_qr.accept"
-                    | "device.transfer.join"
-            ) {
-            // Source preparation and attended recipient input belong to the initiating
-            // connection/account lifecycle, beyond the ordinary command deadline.
-            super::command_admission::RETAIN_COMPLETION.scope((), actor.request(request)).await
+        let requested = if method == "conversation.transcribe_voice" {
+            self.execute_voice_transcribe(&actor, request.body.clone()).await
         } else {
-            actor.request(request).await
+            let mut request = command(request, connection);
+            request.attended = self.attended.borrow().values().any(|account| account == &id);
+            request.nodes = Some(self.nodes.borrow().clone());
+            if super::publication_wait::carries_prepares(&request.request)
+                || matches!(
+                    request.request.method.as_str(),
+                    "device.transfer.begin"
+                        | "device.transfer.status"
+                        | "device.pair.join"
+                        | "device.pair.join_qr.accept"
+                        | "device.transfer.join"
+                )
+            {
+                // Source preparation and attended recipient input belong to the initiating
+                // connection/account lifecycle, beyond the ordinary command deadline.
+                super::command_admission::RETAIN_COMPLETION.scope((), actor.request(request)).await
+            } else {
+                actor.request(request).await
+            }
         };
         let requested = if prior_lock_effects {
             requested.map_err(|error| match error {

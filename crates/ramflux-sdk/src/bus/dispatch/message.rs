@@ -10,6 +10,7 @@ struct ResolvedMessageRecipient {
     principal_commitment: String,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn dispatch_message_bus_request(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
@@ -25,6 +26,16 @@ pub(crate) async fn dispatch_message_bus_request(
         "conversation.send" => Box::pin(super::conversation_send::send(request, state)).await,
         "conversation.save_to_notepad" => {
             Box::pin(super::notepad::save_to_notepad(request, state)).await
+        }
+        "conversation.transcribe_voice" => {
+            let account_id = request_account_id(request)?.to_owned();
+            let response = crate::client::voice_transcript::execute_direct_on_daemon_state(
+                state,
+                &account_id,
+                &request.body,
+            )
+            .await?;
+            Ok(local_bus_ok(response))
         }
         "conversation.notepad.get" => {
             let account_id = request_account_id(request)?;

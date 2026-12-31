@@ -514,6 +514,7 @@ mod tests {
             group_id: [1_u8; 32],
             host_node_id: "https://vd2.example.org".into(),
             name: "QA-Group-01".into(),
+            description: String::new(),
             approval: true,
             admin,
             member: true,

@@ -729,6 +729,7 @@ fn mls_group_voice_note_history_last_post_preview_and_multidevice_played_sync() 
             let row = GroupRow {
                 group_id,
                 name: "Voice Note Group".to_owned(),
+                description: String::new(),
                 host_node_id: "node.voice.test".to_owned(),
                 approval: false,
                 created_at_ms: 1_760_000_000_000,

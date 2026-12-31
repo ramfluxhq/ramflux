@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/bytes-*", "vendor/quinn*", "vendor/rtc-*", "vendor/webrtc"]
+exclude = ["vendor/bytes-*", "vendor/quinn*", "vendor/rtc-*", "vendor/tinyasr", "vendor/webrtc"]
 # Regeneration is explicit; ordinary workspace builds keep the product-only graph.
 default-members = [
     "crates/ramflux-core",

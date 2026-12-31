@@ -6,6 +6,7 @@
 //! Every view is rebuilt from the durable account store. No RAM-only delivery page is consulted,
 //! so a restart or a long unread backlog cannot hide a committed message from a reader.
 use crate::bindings::{AdapterError, GeneratedErrorCode};
+pub use crate::client::voice_transcript::VoiceTranscriptView;
 use crate::{RamfluxClient, SdkError};
 use ramflux_protocol::message as g;
 use serde::Serialize;
@@ -197,6 +198,8 @@ pub struct MessageView {
     pub voice_note: Option<VoiceNoteView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_played: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_transcript: Option<VoiceTranscriptView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -596,6 +599,7 @@ impl RamfluxClient {
             receipts: Vec::new(),
             voice_note: None,
             voice_played: None,
+            voice_transcript: None,
             source_label: None,
             saved_from: None,
             source: None,
@@ -672,6 +676,16 @@ impl RamfluxClient {
                 &view.conversation_id,
                 id,
             )?);
+        }
+        if body.media.iter().any(|media| {
+            media.voice_note == Some(true)
+                || crate::voice_asr::audio::is_supported_audio_mime(&media.mime_type)
+        }) {
+            view.voice_transcript = crate::client::voice_transcript::load_dm_transcript_view(
+                self.account_db()?,
+                &view.conversation_id,
+                id,
+            )?;
         }
         Ok(())
     }

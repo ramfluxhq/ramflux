@@ -288,6 +288,13 @@ async fn dispatch_local_bus_remainder(
         }
         method if method.starts_with("agent.") => dispatch_agent_methods(request, state).await,
         "notification.items" => crate::bus::dispatch::notification_class::dispatch(request, state),
+        "voice.asr_models.status" | "voice.asr_models.clear" => {
+            Ok(local_bus_ok(crate::client::voice_transcript::dispatch_asr_models_request(
+                method,
+                &request.body,
+                &state.config.data_root,
+            )?))
+        }
         method if method.starts_with("group.") => {
             Box::pin(super::dispatch::group::dispatch(request, state, connection)).await
         }

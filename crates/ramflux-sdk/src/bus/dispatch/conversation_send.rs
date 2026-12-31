@@ -308,9 +308,30 @@ async fn send_notepad_account(
     sending: &Sending<'_>,
     sender: &str,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let content = send_content(account, intent, sending).await?;
     let prepares: Vec<String> =
         intent.prepares.iter().map(|item| item.prepare_id.clone()).collect();
+    if !prepares.is_empty() {
+        let _ = take_paused(&account.client, sending.operation)?;
+        if user_pause_blocks(&account.client, sending.account_id, &prepares)? {
+            return Err(super::super::account_runtime::attachment_sends::shutdown_draining());
+        }
+    }
+    let (content, offline_deferred_media) =
+        super::notepad::prepare_notepad_content_online_or_offline(
+            account,
+            super::attachment_prepare::PrepareSend {
+                prepares: &prepares,
+                caption: &intent.text,
+                message_id: sending.message_id,
+                operation: sending.operation,
+                thread: sending.thread,
+                principal: sending.principal,
+                account_id: sending.account_id,
+                conversation_id: &intent.conversation_id,
+            },
+            &intent.media,
+        )
+        .await?;
     super::notepad::finish_notepad_send(
         account,
         super::notepad::NotepadSendInput {
@@ -322,6 +343,7 @@ async fn send_notepad_account(
             account_id: sending.account_id,
             prepares: &prepares,
             content: &content,
+            offline_deferred_media,
         },
     )
     .await

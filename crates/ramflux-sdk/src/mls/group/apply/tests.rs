@@ -11,6 +11,7 @@ fn seeded_group(group_id: [u8; 32], joined_at_ms: u64) -> GroupRow {
     GroupRow {
         group_id,
         name: "Roll Warning Group".to_owned(),
+        description: String::new(),
         host_node_id: "node.test".to_owned(),
         approval: false,
         created_at_ms: joined_at_ms,

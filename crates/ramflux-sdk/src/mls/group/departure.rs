@@ -128,7 +128,13 @@ pub(super) fn receive(
         pending.put_retired(&id, &[])?;
         pending.clear_membership_outbox(&id)?;
         super::ban::clear_projection_undo(&pending, &id)?;
+        for row in pending.history(&id)? {
+            if let Ok(post_bytes) = super::host::b64_fixed::<16>(&row.post_id) {
+                super::media::erase(&pending, &id, &post_bytes)?;
+            }
+        }
         super::media::fence_unpublished(&pending, &id)?;
+        crate::client::voice_played::clear_deferred_group(client, &id)?;
         pending.put_group_progress(&group)?;
         let mut slot = None;
         let runtime = client.mls_runtime(&mut slot)?;

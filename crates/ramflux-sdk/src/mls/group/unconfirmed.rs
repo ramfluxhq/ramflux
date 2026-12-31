@@ -91,6 +91,7 @@ mod tests {
         GroupRow {
             group_id,
             name: "Unconfirmed Decay Test".to_owned(),
+            description: String::new(),
             host_node_id: "node.test".to_owned(),
             approval: false,
             created_at_ms: 1_700_000_000_000,

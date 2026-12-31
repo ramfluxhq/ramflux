@@ -513,6 +513,7 @@ impl AccountRuntime {
         .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn apply_connection_work_inner(&mut self, work: AccountWork) -> Result<bool, SdkError> {
         // A directory or post-unlock MLS attempt awaits queued commands between steps. That
         // yield cannot hold the account borrow the other arms use.
@@ -559,6 +560,15 @@ impl AccountRuntime {
             AccountWork::Courier(work) => {
                 if work.generation == handle.generation() {
                     work.apply(account);
+                    if self.command_waiting.load(std::sync::atomic::Ordering::Acquire) == 0
+                        && super::super::dispatch::notepad::has_deferred_notepad_media(account)
+                    {
+                        let _ =
+                            super::super::dispatch::notepad::flush_deferred_notepad_media_bounded(
+                                account, 1,
+                            )
+                            .await;
+                    }
                 }
             }
             AccountWork::Contacts(work) => {
@@ -567,6 +577,15 @@ impl AccountRuntime {
             AccountWork::OwnCopy(work) => {
                 if work.generation() == handle.generation() {
                     super::super::own_device_copy::apply_background(account, *work);
+                    if self.command_waiting.load(std::sync::atomic::Ordering::Acquire) == 0
+                        && super::super::dispatch::notepad::has_deferred_notepad_media(account)
+                    {
+                        let _ =
+                            super::super::dispatch::notepad::flush_deferred_notepad_media_bounded(
+                                account, 1,
+                            )
+                            .await;
+                    }
                 }
             }
             AccountWork::Receipts(work) => {
@@ -1357,6 +1376,11 @@ impl AccountRuntime {
         account.finish_restored_resume_checkpoint(true)?;
         account.client.complete_backup_activation()?;
         account.persist_push_route_seq();
+        if let Err(error) =
+            super::super::dispatch::notepad::flush_deferred_notepad_media(account).await
+        {
+            tracing::debug!(%error, "deferred notepad attachment upload will retry on next live pass");
+        }
         self.start_courier();
         self.send_flights.wake_retries();
         self.start_send_flight();

@@ -379,6 +379,7 @@ fn purge_direct(
             crate::attachment_send::fence_deleted(db, &row.message_id, now_u64)?;
             crate::client::voice_played::clear_dm_played(db, conversation_id, &row.message_id)?;
         }
+        crate::client::voice_transcript::clear_conversation_transcripts(db, conversation_id)?;
         let messages_erased = db.purge_direct_conversation_history(conversation_id, now)?;
         let (objects_erased, bytes_erased) = super::object_erasure::confirm_counts(db, &previews)?;
         let _ = account.client.erase_self_sync_conversation(conversation_id);
@@ -401,12 +402,13 @@ fn purge_notepad(
             crate::attachment_send::fence_deleted(db, &row.message_id, now_u64)?;
             crate::client::voice_played::clear_dm_played(db, conversation_id, &row.message_id)?;
         }
+        crate::client::voice_transcript::clear_conversation_transcripts(db, conversation_id)?;
         let (messages_erased, _) = db.purge_notepad_history_through_hlc(conversation_id, None)?;
         let (objects_erased, bytes_erased) = super::object_erasure::confirm_counts(db, &previews)?;
         account.client.scrub_notepad_pending_edits(conversation_id, None)?;
         Ok::<_, SdkError>((messages_erased, objects_erased, bytes_erased))
     })?;
-    account.client.commit_notepad_clear_sync(conversation_id);
+    account.client.commit_notepad_clear_sync(conversation_id)?;
     if let Some(conn) = &account.connection {
         conn.wake_couriers();
     }

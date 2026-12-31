@@ -199,13 +199,14 @@ impl<'a> GroupEngine<'a> {
     pub(crate) async fn create(
         &self,
         name: &str,
+        description: &str,
         approval: bool,
         now_ms: u64,
     ) -> Result<CreateResult, SdkError> {
         let store = self.store_handle()?;
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
-        commit::create(self.client, &parts, name, approval, now_ms).await
+        commit::create(self.client, &parts, name, description, approval, now_ms).await
     }
 
     pub(crate) async fn invite_put(
@@ -373,6 +374,11 @@ impl<'a> GroupEngine<'a> {
         }) || store.pending()?.iter().any(|row| &row.group_id == group_id);
         if inaccessible {
             crate::attachment_send::fence_group(group_id);
+            for row in store.history(group_id)? {
+                if let Ok(post_bytes) = host::b64_fixed::<16>(&row.post_id) {
+                    media::erase(&store, group_id, &post_bytes)?;
+                }
+            }
             media::fence_unpublished(&store, group_id)?;
             settings::erase(
                 &Parts {

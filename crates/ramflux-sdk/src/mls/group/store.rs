@@ -37,6 +37,8 @@ const UPSERT: &str = "INSERT INTO mls_kv(label,key,value) VALUES(?1,?2,?3) \
 pub(crate) struct GroupRow {
     pub group_id: [u8; 32],
     pub name: String,
+    #[serde(default)]
+    pub description: String,
     pub host_node_id: String,
     pub approval: bool,
     pub created_at_ms: u64,

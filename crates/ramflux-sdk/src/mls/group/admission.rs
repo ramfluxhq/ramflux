@@ -120,13 +120,13 @@ fn evidence_key(group: &[u8; 32], id: &[u8; 16]) -> Vec<u8> {
     key
 }
 
-fn decode(value: &Value) -> Result<Vec<Entry>, SdkError> {
+pub(super) fn decode(value: &Value) -> Result<Vec<Entry>, SdkError> {
     if !value.as_object().is_some_and(|object| {
         object.contains_key("kind")
             && object.contains_key("entries")
-            && object
-                .keys()
-                .all(|key| ["kind", "entries", "name", "approval"].contains(&key.as_str()))
+            && object.keys().all(|key| {
+                ["kind", "entries", "name", "description", "approval"].contains(&key.as_str())
+            })
     }) {
         return Err(host::fail("policy_rejected", "unknown or missing admission field"));
     }

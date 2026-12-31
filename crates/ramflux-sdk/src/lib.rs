@@ -65,6 +65,7 @@ pub mod attachment_renewal;
 pub mod attachment_retirement;
 mod attachment_send;
 pub mod aura_host;
+pub(crate) mod voice_asr;
 pub use attachment_send::PlaintextDigester;
 mod agent_record;
 pub mod custody;

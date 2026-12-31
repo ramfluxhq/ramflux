@@ -155,6 +155,7 @@ pub(crate) async fn create(
     client: &crate::RamfluxClient,
     parts: &Parts<'_>,
     name: &str,
+    description: &str,
     approval: bool,
     now_ms: u64,
 ) -> Result<super::CreateResult, SdkError> {
@@ -217,6 +218,7 @@ pub(crate) async fn create(
     let row = GroupRow {
         group_id,
         name: name.to_owned(),
+        description: description.to_owned(),
         host_node_id: record.node_id,
         approval,
         created_at_ms: now_ms,

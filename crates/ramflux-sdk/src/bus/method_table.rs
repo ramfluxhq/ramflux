@@ -136,6 +136,7 @@ methods! {
         "conversation.pin",
         "conversation.purge",
         "conversation.save_to_notepad",
+        "conversation.transcribe_voice",
         "device.pair.begin",
         "device.pair.join",
         "device.pair.join_qr.accept",
@@ -222,6 +223,7 @@ methods! {
         "node.set_default",
         "node.set_enabled",
         "subscription.open",
+        "voice.asr_models.clear",
     ];
     LocalRead(Always) => Reader: [
         "a2i.list",
@@ -270,6 +272,7 @@ methods! {
         "daemon.status",
         "device.pair.join_qr.status",
         "node.list",
+        "voice.asr_models.status",
     ];
     NeedsNetwork(Always) => Actor: [
         "conversation.start", "contact.requests.reply", "account.reach.get", "username.status", "username.resolve", "username.contact.add",
@@ -383,6 +386,21 @@ pub(super) fn requires_network(
     spool_has_relay: Option<bool>,
 ) -> bool {
     if super::generated_typing::is_request(method, params) {
+        return false;
+    }
+    if matches!(
+        method,
+        "conversation.send"
+            | "conversation.edit"
+            | "conversation.react"
+            | "conversation.reply"
+            | "conversation.delete"
+            | "message.delete"
+    ) && params
+        .get("conversation_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(ramflux_protocol::message::dm_scope::is_notepad_id)
+    {
         return false;
     }
     let Some(entry) = classify(method) else {

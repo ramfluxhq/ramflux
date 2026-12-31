@@ -61,19 +61,35 @@ impl GroupEngine<'_> {
     pub(crate) async fn create_json(
         &self,
         name: &str,
+        description: Option<&str>,
         approval: bool,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
         if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
             return Err(fail("bad_request", "invalid group name"));
         }
-        let created = self.create(name, approval, now_ms).await?;
+        let clean_description = super::settings::clean_description(description.unwrap_or(""))?;
+        let created = self.create(name, &clean_description, approval, now_ms).await?;
         seed_owner(self, &created.group_id, now_ms).await?;
         self.push_events(self.apply(&created.group_id, now_ms).await?);
+        if !clean_description.is_empty() {
+            open_parts!(self, store, parts);
+            admin::set_named(
+                &parts,
+                &created.group_id,
+                None,
+                Some(&clean_description),
+                None,
+                now_ms,
+            )
+            .await?;
+            self.push_events(self.apply(&created.group_id, now_ms).await?);
+        }
         let invite =
             self.invite_put(&created.group_id, 100, 7 * 24 * 60 * 60 * 1000, now_ms).await?;
         Ok(json!({
             "group_id": b64(&created.group_id),
+            "description": clean_description,
             "invite": invite_value(&invite, false),
         }))
     }
@@ -795,9 +811,13 @@ impl GroupEngine<'_> {
                 return Err(error);
             }
             let (new_posts, _) = unread_counts(self, &parts, &group)?;
-            groups.push(json!({ "group_id": b64(&id), "last_log_seq": group.log_seq,
+            groups.push(json!({
+                "group_id": b64(&id),
+                "description": group.description,
+                "last_log_seq": group.log_seq,
                 "new_posts": new_posts,
-                "readiness": readiness_value(&store, &group, &roster, known_owner(&owner))? }));
+                "readiness": readiness_value(&store, &group, &roster, known_owner(&owner))?,
+            }));
         }
         Ok(json!({ "groups": groups }))
     }
@@ -928,13 +948,47 @@ impl GroupEngine<'_> {
         config: &GatewaySessionConfig,
         now_ms: u64,
     ) -> Result<Value, SdkError> {
-        let name = body.get("name").and_then(Value::as_str).filter(|text| !text.is_empty());
-        let approval = body.get("approval").and_then(Value::as_bool);
-        let push = body.get("push").and_then(Value::as_str);
-        if name.is_none() && approval.is_none() && push.is_none() {
+        let name = match body.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                if text.trim().is_empty() || text.len() > 256 || text.chars().any(char::is_control)
+                {
+                    return Err(fail("bad_request", "invalid group name"));
+                }
+                Some(text.as_str())
+            }
+            Some(_) => return Err(fail("bad_request", "invalid group name")),
+        };
+        let description = match body.get("description") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(super::settings::clean_description(text)?),
+            Some(_) => return Err(fail("bad_request", "invalid group description")),
+        };
+        let approval = match body.get("approval") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => return Err(fail("bad_request", "settings approval")),
+        };
+        let push = match body.get("push") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(mode)) => Some(mode.as_str()),
+            Some(_) => return Err(fail("bad_request", "settings push")),
+        };
+        let provided = usize::from(name.is_some())
+            + usize::from(description.is_some())
+            + usize::from(approval.is_some())
+            + usize::from(push.is_some());
+        if provided != 1 {
             return Err(fail("bad_request", "settings"));
         }
-        let observed = super::settings::sequence(&self.store_handle()?, group_id)?;
+        let pre_store = self.store_handle()?;
+        if name.is_some() || description.is_some() || approval.is_some() {
+            let pre_group = super::commit::load_group(&pre_store, group_id)?;
+            super::ownership::require_active(&pre_group)?;
+            admin::require_admin(&pre_group)?;
+        }
+        let observed = super::settings::sequence(&pre_store, group_id)?;
+        drop(pre_store);
         self.require_current(group_id, now_ms).await?;
         open_parts!(self, store, parts);
         if let Some(mode) = push {
@@ -947,17 +1001,14 @@ impl GroupEngine<'_> {
                 now_ms,
             )
             .await?;
+            return Ok(json!({ "state": "applied" }));
         }
-        if name.is_some() || approval.is_some() {
-            if push.is_some() {
-                self.require_current(group_id, now_ms).await?;
-            }
-            super::settings::ensure_sequence(&store, group_id, observed)?;
-            let seq = admin::set_named(&parts, group_id, name, approval, now_ms).await?;
-            self.push_events(self.apply(group_id, now_ms).await?);
-            return Ok(json!({ "state": "applied", "log_seq": seq }));
-        }
-        Ok(json!({ "state": "applied" }))
+        super::settings::ensure_sequence(&store, group_id, observed)?;
+        let seq =
+            admin::set_named(&parts, group_id, name, description.as_deref(), approval, now_ms)
+                .await?;
+        self.push_events(self.apply(group_id, now_ms).await?);
+        Ok(json!({ "state": "applied", "log_seq": seq }))
     }
 
     pub(crate) async fn catch_up_json(
@@ -1180,6 +1231,7 @@ fn minimal_row(
     Ok(json!({
         "group_id": b64(&group.group_id),
         "name": group.name,
+        "description": group.description,
         "state": if group.dissolved_seq.is_some() { "dissolved" } else { "active" },
         "archived": archived,
         "hidden": hidden,
@@ -1256,6 +1308,7 @@ fn info_value(
         "hidden": hidden,
         "dissolved_at_log_seq": group.dissolved_seq,
         "name": group.name,
+        "description": group.description,
         "avatar": if group.member && !group.removed { super::settings::avatar_view(parts.store, &group.group_id)? } else { Value::Null },
         "tier": 1000,
         "members": roster.len(),
@@ -1558,13 +1611,26 @@ fn history_value(
     let mine_anchor = own_anchor(roster, mine);
     let is_me = own_post(row, mine_anchor);
     let author = author_value(engine, roster, &row.author_p, is_me, mine);
-    let voice_played = row
-        .attachments
-        .iter()
-        .any(|item| item.voice_note == Some(true))
+    let has_voice_note = row.attachments.iter().any(|item| item.voice_note == Some(true));
+    let has_transcribable_audio = has_voice_note
+        || row
+            .attachments
+            .iter()
+            .any(|item| crate::voice_asr::audio::is_supported_audio_mime(&item.mime));
+    let voice_played = has_voice_note
         .then(|| crate::client::voice_played::is_group_post_played(store, group_id, &row.post_id))
         .transpose()?;
-    Ok(json!({
+    let voice_transcript = if has_transcribable_audio {
+        crate::client::voice_transcript::load_group_post_transcript_view(
+            store,
+            group_id,
+            &row.post_id,
+        )?
+        .map(|vt| vt.to_json_value())
+    } else {
+        None
+    };
+    let mut out = json!({
         "log_seq": row.log_seq,
         "appended_at": row.appended_at,
         "kind": row.kind,
@@ -1576,14 +1642,24 @@ fn history_value(
         "attachments": row
             .attachments
             .iter()
-            .map(|item| crate::client::voice_played::group_attachment_value(item, voice_played))
+            .map(|item| {
+                crate::client::voice_played::group_attachment_value(
+                    item,
+                    voice_played,
+                    voice_transcript.as_ref(),
+                )
+            })
             .collect::<Vec<_>>(),
         "state": history_state(&row.state),
         "send": row.send.as_ref().map(send_value),
         "revision": row.revision,
         "edited_at": row.edited_at,
         "reactions": super::mutation::reaction_summary(row, mine_anchor),
-    }))
+    });
+    if let (Some(obj), Some(vt)) = (out.as_object_mut(), voice_transcript) {
+        obj.insert("voice_transcript".to_owned(), vt);
+    }
+    Ok(out)
 }
 
 /// A queued row exposes only the documented queue reasons, whatever raw reason was stored.

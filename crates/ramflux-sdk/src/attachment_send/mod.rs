@@ -61,6 +61,7 @@ mod targets;
 mod thumbnail;
 pub(crate) mod transfer;
 pub(crate) mod upload;
+pub(crate) mod voice_read;
 
 pub(crate) use bus::{
     AuthorityPin, authority, dispatch, open_store, phase_name, plane_for, transfer_body,

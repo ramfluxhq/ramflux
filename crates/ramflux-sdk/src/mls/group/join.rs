@@ -854,6 +854,7 @@ fn placeholder_group(row: &PendingRow, now_ms: u64) -> GroupRow {
     GroupRow {
         group_id: row.group_id,
         name: String::new(),
+        description: String::new(),
         host_node_id: row.host_node_id.clone(),
         approval: true,
         created_at_ms: now_ms,

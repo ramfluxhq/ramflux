@@ -255,6 +255,8 @@ pub(crate) fn clear_dm_played(
     db.remove_actor_state(&format!("{DM_PLAYED_PREFIX}{digest}"))?;
     db.remove_actor_state(&format!("{DEFERRED_PREFIX}dm/{digest}"))?;
     let _ = drain_early_dm(db, &digest)?;
+    crate::client::voice_transcript::clear_dm_transcript(db, conversation_id, message_id)?;
+    crate::bus::dispatch::notepad::clear_deferred_notepad_media(db, message_id)?;
     Ok(())
 }
 
@@ -265,6 +267,7 @@ pub(crate) fn clear_group_post_played(
 ) -> Result<(), SdkError> {
     store.remove(MLS_VOICE_PLAYED_LABEL, &group_post_key(group_id, post_id))?;
     let _ = drain_early_group_post(store, group_id, post_id)?;
+    crate::client::voice_transcript::clear_group_post_transcript(store, group_id, post_id)?;
     Ok(())
 }
 
@@ -810,7 +813,11 @@ fn receive_group(
     })
 }
 
-pub(crate) fn group_attachment_value(item: &GroupFileRef, voice_played: Option<bool>) -> Value {
+pub(crate) fn group_attachment_value(
+    item: &GroupFileRef,
+    voice_played: Option<bool>,
+    voice_transcript: Option<&Value>,
+) -> Value {
     let mut out = json!({
         "attachment_id": item.attachment_id,
         "name": item.name,
@@ -842,6 +849,12 @@ pub(crate) fn group_attachment_value(item: &GroupFileRef, voice_played: Option<b
             if let Some(played) = voice_played {
                 obj.insert("voice_played".to_owned(), json!(played));
             }
+        }
+        if (item.voice_note == Some(true)
+            || crate::voice_asr::audio::is_supported_audio_mime(&item.mime))
+            && let Some(transcript) = voice_transcript
+        {
+            obj.insert("voice_transcript".to_owned(), transcript.clone());
         }
         if let Some(wf) = &item.waveform {
             obj.insert("waveform".to_owned(), json!(wf));

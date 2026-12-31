@@ -267,6 +267,7 @@ fn seed_mls_group_with_posts(
     let group = GroupRow {
         group_id,
         name: "Controls Test Group".into(),
+        description: String::new(),
         host_node_id: "node.controls.test".into(),
         approval: false,
         created_at_ms: 1_700_000_000_000,

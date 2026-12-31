@@ -365,6 +365,7 @@ impl RamfluxClient {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn apply_generated_edit_authorized(
         &self,
         authorization: EditContext<'_>,
@@ -446,8 +447,37 @@ impl RamfluxClient {
                 let original_identity = g::original_header::decode_identity(&item.exact_original_identity)?;
                 if stored_identity != original_identity { return Err(g::original_header::EvidenceError::EditTargetMismatch.into()); }
             }
+            let media_changed = match (stored.as_deref(), edit.replacement.as_ref()) {
+                (Some(prev_bytes), Some(replacement)) => {
+                    match Self::decode_generated_inner(prev_bytes) {
+                        Ok((_, prev_content)) => {
+                            let prev_objs: Vec<&str> = match prev_content.value.as_ref() {
+                                Some(g::content::Value::Message(m)) => {
+                                    m.media.iter().map(|r| r.object_id.as_str()).collect()
+                                }
+                                Some(g::content::Value::Edit(e)) => e
+                                    .replacement
+                                    .as_ref()
+                                    .map_or_else(Vec::new, |m| {
+                                        m.media.iter().map(|r| r.object_id.as_str()).collect()
+                                    }),
+                                _ => Vec::new(),
+                            };
+                            let next_objs: Vec<&str> =
+                                replacement.media.iter().map(|r| r.object_id.as_str()).collect();
+                            prev_objs != next_objs
+                        }
+                        Err(_) => replacement.media.is_empty(),
+                    }
+                }
+                (_, Some(replacement)) => replacement.media.is_empty(),
+                _ => false,
+            };
             if edit.replacement.as_ref().is_some_and(|replacement| replacement.media.is_empty()) {
                 db.retire_message_attachment_references(&target_id)?;
+            }
+            if media_changed {
+                crate::client::voice_played::clear_dm_played(db, conversation, &target_id)?;
             }
             let authored_proof = if imported.is_none() && authorization.author_submit { self.authored_edit_evidence(&identity.id)? } else { None };
             self.retire_generated_edit_payloads(conversation, &target_id)?;

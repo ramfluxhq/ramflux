@@ -171,6 +171,11 @@ async fn complete(
     pending.put_retired(group_id, &[])?;
     pending.clear_membership_outbox(group_id)?;
     super::ban::clear_projection_undo(&pending, group_id)?;
+    for row in pending.history(group_id)? {
+        if let Ok(post_bytes) = super::host::b64_fixed::<16>(&row.post_id) {
+            super::media::erase(&pending, group_id, &post_bytes)?;
+        }
+    }
     super::media::fence_unpublished(&pending, &group.group_id)?;
     super::settings::erase(
         &Parts { mls: parts.mls, store: &pending, root: parts.root.clone() },
