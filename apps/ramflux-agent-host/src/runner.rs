@@ -1261,28 +1261,32 @@ mod poll_backoff_tests {
     }
 
     impl AgentBus for ScriptedPollBus {
-        async fn request(
+        fn request(
             &mut self,
             method: &str,
             _body: serde_json::Value,
             _operation: Option<&str>,
-        ) -> Result<serde_json::Value> {
+        ) -> impl std::future::Future<Output = Result<serde_json::Value>> {
             self.request_calls.push(method.to_owned());
-            Ok(json!({
+            std::future::ready(Ok(json!({
                 "account_id": "agent-backoff-test",
                 "device_id": "dev-1",
                 "conversations": [],
                 "head_seq": 1,
-            }))
+            })))
         }
 
-        async fn poll_inbox_receive(&mut self) -> Result<PollInboxOutcome> {
+        fn poll_inbox_receive(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<PollInboxOutcome>> {
             self.poll_calls += 1;
-            self.poll_outcomes.pop_front().unwrap_or(Ok(PollInboxOutcome::Ready))
+            std::future::ready(
+                self.poll_outcomes.pop_front().unwrap_or(Ok(PollInboxOutcome::Ready)),
+            )
         }
 
-        async fn next_event(&mut self) -> Result<LocalBusFrame> {
-            std::future::pending().await
+        fn next_event(&mut self) -> impl std::future::Future<Output = Result<LocalBusFrame>> {
+            std::future::pending()
         }
     }
 

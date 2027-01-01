@@ -278,7 +278,8 @@ fn wal_segment_pin_defers_unlinking_pinned_segment_and_broken_chain_header_fails
         ..CursorAckState::default()
     })?;
 
-    let segs = router_wal_segment_ids(&shard_dir)?;
+    let mut segs = router_wal_segment_ids(&shard_dir)?;
+    segs.sort_unstable();
     assert!(segs.len() >= 6);
     let pinned_seg = segs[2];
 
@@ -314,7 +315,8 @@ fn wal_segment_pin_defers_unlinking_pinned_segment_and_broken_chain_header_fails
         Some(&extra_entry),
     )?;
     let (incarnation_before_tamper, _) = store.inbox_status("pinned-target")?;
-    let non_empty_segs = router_wal_segment_ids(&shard_dir)?;
+    let mut non_empty_segs = router_wal_segment_ids(&shard_dir)?;
+    non_empty_segs.sort_unstable();
     let surviving_head = *non_empty_segs.last().expect("head segment");
     drop(store);
     let head_path = router_wal_segment_path(&shard_dir, surviving_head);
@@ -332,7 +334,8 @@ fn wal_segment_pin_defers_unlinking_pinned_segment_and_broken_chain_header_fails
 
     // NEGATIVE CONTROL 4b: Corrupting the v2 header directory_id bytes on a non-empty surviving
     // segment MUST fail closed on reopen (`WalSegmentRequiresQuarantine`)!
-    let current_segs = router_wal_segment_ids(&shard_dir)?;
+    let mut current_segs = router_wal_segment_ids(&shard_dir)?;
+    current_segs.sort_unstable();
     let non_empty_seg = current_segs
         .into_iter()
         .find(|&id| {
