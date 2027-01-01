@@ -337,6 +337,13 @@ fn launch(
     } else {
         None
     };
+    let cached_probe = if matches!(&source, Source::Cached { .. })
+        && super::offline_cache::has_live_plane(account)
+    {
+        bus::plane_for(account).ok().map(import_job::CachedRevocationProbe::new)
+    } else {
+        None
+    };
     let scheduler_large = length >= scheduler::LARGE_BYTES;
     let root = bus::account_dir(&account.client)?;
     let (scope, metadata_budget) = match group {
@@ -357,6 +364,7 @@ fn launch(
             root: &root,
             source: &source,
             plane: plane.as_ref(),
+            cached_probe: cached_probe.as_ref(),
             prior: resumed.as_ref(),
             scope,
         },
@@ -384,6 +392,7 @@ fn launch(
         job: Arc::clone(&job),
         source,
         plane,
+        cached_probe,
         ledger: Ledger {
             journal,
             record: RefCell::new(record.clone()),
@@ -736,6 +745,7 @@ struct Task {
     job: Arc<Job>,
     source: Source,
     plane: Option<Arc<dyn Plane>>,
+    cached_probe: Option<Arc<import_job::CachedRevocationProbe>>,
     ledger: Ledger,
     done: tokio::sync::oneshot::Sender<()>,
     dispatch: tracing::Dispatch,
@@ -743,12 +753,12 @@ struct Task {
 
 impl Task {
     fn run(self) {
-        let Self { job, source, plane, ledger, done, dispatch } = self;
+        let Self { job, source, plane, cached_probe, ledger, done, dispatch } = self;
         let import_id = ledger.record.borrow().import_id.clone();
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::debug!(import_id, "attachment import worker started");
         });
-        let result = stream(&job, &source, plane.as_deref(), &ledger);
+        let result = stream(&job, &source, plane.as_deref(), cached_probe.as_deref(), &ledger);
         match result.and_then(|()| ledger.settle(ImportPhase::Ready, None)) {
             Ok(()) => job.ready.store(true, Ordering::Release),
             Err(_)
@@ -758,7 +768,9 @@ impl Task {
             }
             Err(refusal) => {
                 let code = refusal.code;
-                if !job.cancelled.load(Ordering::Acquire) && code != CODE_CANCELLED {
+                if code == CODE_ATTACHMENT_DELETED
+                    || (!job.cancelled.load(Ordering::Acquire) && code != CODE_CANCELLED)
+                {
                     let _ = ledger.settle(ImportPhase::Failed, Some(code));
                 }
                 tracing::dispatcher::with_default(&dispatch, || {
@@ -770,6 +782,7 @@ impl Task {
                     &job.range,
                     import_job::RangeKey::Cached { cache_dir, .. } if cache_dir == &job.dir
                 ) && code != INTEGRITY_FAILED
+                    && code != CODE_ATTACHMENT_DELETED
                     && !job.cancelled.load(Ordering::Acquire);
                 if preserve_same_dir_cache {
                     let _ = fs::remove_file(&job.path);
@@ -782,7 +795,7 @@ impl Task {
             }
         }
         // Completion is a descriptor-close barrier, including the recovered source's DB reader.
-        drop((source, plane, ledger, job));
+        drop((source, plane, cached_probe, ledger, job));
         let _ = done.send(());
     }
 }
@@ -800,6 +813,7 @@ struct OpenHandle<'a> {
     root: &'a Path,
     source: &'a Source,
     plane: Option<&'a Arc<dyn Plane>>,
+    cached_probe: Option<&'a Arc<import_job::CachedRevocationProbe>>,
     prior: Option<&'a ImportRecord>,
     scope: Option<GroupScope>,
 }
@@ -816,7 +830,7 @@ fn open_handle(
         Some(prior) if prior.verified.len() == slots => prior.verified.clone(),
         _ => vec![false; slots],
     };
-    let range = range_key(parts.source, parts.plane)?;
+    let range = range_key(parts.source, parts.plane, parts.cached_probe)?;
     count_ok(parts.account)?;
     budget::reserve_disk(parts.root, reserve)?;
     let job = Arc::new(Job {
@@ -864,6 +878,7 @@ fn open_handle(
 fn range_key(
     source: &Source,
     plane: Option<&Arc<dyn Plane>>,
+    cached_probe: Option<&Arc<import_job::CachedRevocationProbe>>,
 ) -> Result<import_job::RangeKey, SdkError> {
     match source {
         Source::Remote { opened, .. } => {
@@ -878,6 +893,7 @@ fn range_key(
         Source::Cached { opened, cache_dir, .. } => Ok(import_job::RangeKey::Cached {
             opened: Arc::clone(opened),
             cache_dir: cache_dir.clone(),
+            probe: cached_probe.cloned(),
         }),
         Source::Owned { store, row, .. } => Ok(import_job::RangeKey::Owned {
             store: store.clone(),
@@ -891,6 +907,7 @@ fn stream(
     job: &Job,
     source: &Source,
     plane: Option<&dyn Plane>,
+    cached_probe: Option<&import_job::CachedRevocationProbe>,
     ledger: &Ledger,
 ) -> Result<(), Refusal> {
     fs::create_dir_all(&job.dir).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
@@ -934,6 +951,9 @@ fn stream(
             )?;
         }
         Source::Cached { opened, cache_dir, .. } => {
+            if let Some(probe) = cached_probe {
+                probe.check(opened, Some(cache_dir), &fenced)?;
+            }
             import_job::stream_from_cached_dir(cache_dir, opened, &mut sink, &fenced, &job.meter)?;
         }
         Source::Owned { store, row, .. } => {

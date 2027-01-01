@@ -333,7 +333,7 @@ fn completed_import_retains_ciphertext_cache_for_offline_playback_and_tinyasr_wi
 
         let relay_dir = tempfile::tempdir()?;
         let (sender_key, sender_owner) = owner_pair();
-        let listener = Listener::open_at(relay_dir.path(), sender_owner.clone(), now)?;
+        let listener = Arc::new(Listener::open_at(relay_dir.path(), sender_owner.clone(), now)?);
         listener.set_reader(reader);
         let sender_store = Store::open(relay_dir.path(), "sender", [9; 32]).map_err(SdkError::from)?;
         let row_cached = accept_at(&sender_store, "voice-cached", VOICE_PAYLOAD, now)?;
@@ -392,7 +392,7 @@ fn completed_import_retains_ciphertext_cache_for_offline_playback_and_tinyasr_wi
             seed_remote_voice_dm(&fixture.client, dm_cid, 2, uncached_media.clone())?;
 
         let mut bus_account = fixture.into_bus();
-        bus_account.client.attachment_plane = Some(Arc::new(listener));
+        bus_account.client.attachment_plane = Some(listener);
 
         let root = tempfile::tempdir()?;
         let mut state = LocalBusDaemonState {
@@ -742,7 +742,7 @@ fn online_transcribe_capture_persists_encrypted_segments_for_subsequent_offline_
 
         let relay_dir = tempfile::tempdir()?;
         let (sender_key, sender_owner) = owner_pair();
-        let listener = Listener::open_at(relay_dir.path(), sender_owner.clone(), now)?;
+        let listener = Arc::new(Listener::open_at(relay_dir.path(), sender_owner.clone(), now)?);
         listener.set_reader(reader);
         let sender_store =
             Store::open(relay_dir.path(), "sender", [8; 32]).map_err(SdkError::from)?;
@@ -784,7 +784,7 @@ fn online_transcribe_capture_persists_encrypted_segments_for_subsequent_offline_
         let mid = seed_remote_voice_dm(&fixture.client, dm_cid, 1, media.clone())?;
 
         let mut bus_account = fixture.into_bus();
-        bus_account.client.attachment_plane = Some(Arc::new(listener));
+        bus_account.client.attachment_plane = Some(listener);
 
         // Phase 1 + Phase 2 + Phase 3 of online `conversation.transcribe_voice` captures ciphertext segments.
         let src = prepare_direct_voice_source(&bus_account, &account_id, &mid, 0, &media, None)?;
@@ -838,4 +838,478 @@ fn online_transcribe_capture_persists_encrypted_segments_for_subsequent_offline_
         assert_eq!(replayed, VOICE_BYTES);
         Ok::<_, Box<dyn std::error::Error>>(())
     })
+}
+
+#[test]
+fn online_relay_revocation_invalidates_cached_import_and_offline_replay_while_wan_outage_serves_cache()
+-> TestResult {
+    const PAYLOAD: &[u8] = b"OggS\x00\x02REVOCABLE_REMOTE_VOICE_ATTACHMENT";
+
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let fixture = Box::pin(Fixture::new("online-revoke-vs-outage")).await?;
+        let account_id = fixture.client.account_db()?.local_account_id.clone();
+        let own_anchor = fixture.client.own_account_anchor()?;
+        let target_dev = recipient_media_device(&fixture.client)?;
+        let reader = reader_owner(&fixture.client)?;
+        let now = super::bus::unix_now()?;
+
+        let relay_dir = tempfile::tempdir()?;
+        let (sender_key, sender_owner) = owner_pair();
+        let listener = Arc::new(Listener::open_at(relay_dir.path(), sender_owner.clone(), now)?);
+        listener.set_reader(reader);
+        let sender_store =
+            Store::open(relay_dir.path(), "sender", [9; 32]).map_err(SdkError::from)?;
+        let row = accept_at(&sender_store, "revocable-send", PAYLOAD, now)?;
+        let mut media = publish_voice_at(
+            &sender_store,
+            &listener,
+            (&sender_key, &sender_owner),
+            std::slice::from_ref(&target_dev),
+            &row,
+            now,
+        )?;
+        media.mime_type = "audio/ogg".into();
+        media.duration_ms = Some(1_500);
+        media.voice_note = Some(true);
+
+        let authority_pk = SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes();
+        let mid = seed_remote_voice_dm(&fixture.client, "dm:revoke-cache", 1, media.clone())?;
+
+        fixture.client.account_db()?.persist_client_record(
+            "conversation",
+            "dm:revoke-cache",
+            &json!({
+                "kind": "direct",
+                "participants": [&account_id, "peer-sender"],
+                "participant_roots": [&own_anchor, "peer-sender-anchor"],
+            }),
+        )?;
+        fixture.client.account_db()?.persist_client_record(
+            CONFIG_DIRECTORY,
+            CONFIG_ID,
+            &json!({
+                "enabled": true,
+                "source": "node-a",
+                "authority_generation": 4,
+                "authority_public_key": hex_encode(&authority_pk),
+                "home_node_id": "node-a",
+            }),
+        )?;
+
+        let mut bus_account = fixture.into_bus();
+        let plane: Arc<dyn super::Plane> = Arc::clone(&listener) as Arc<dyn super::Plane>;
+        bus_account.client.attachment_plane = Some(Arc::clone(&plane));
+        let account_dir = super::bus::account_dir(&bus_account.client)?;
+
+        let root = tempfile::tempdir()?;
+        let mut state = LocalBusDaemonState {
+            account_index: None,
+            nodes: crate::node::NodeStore::load(root.path(), &[])?,
+            config: LocalBusConfig::new(root.path().join("bus.sock"), root.path()),
+            accounts: BTreeMap::from([(account_id.clone(), bus_account)]),
+            active_account_id: Some(account_id.clone()),
+            attended_accounts: BTreeSet::new(),
+            subscribers: BTreeMap::new(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut conn = LocalBusConnectionState::new(1, tx);
+
+        // 1. Initial online download populates the local encrypted segment cache (`reads == 1`).
+        let (_id1, first_bytes) =
+            run_import_begin_read_finish(&mut state, &mut conn, &account_id, "op-first", &mid)
+                .await?;
+        assert_eq!(first_bytes, PAYLOAD);
+        assert_eq!(listener.reads(), 1);
+        assert_eq!(find_cached_segment_files(&account_dir).len(), 1);
+
+        // 2. POSITIVE CONTROL: When WAN/relay goes unreachable while `attachment_plane` is present,
+        //    the bounded `Head` probe falls back cleanly to local `Source::Cached` (`0` extra GETs!).
+        listener.set_unreachable(true);
+        let (_id2, outage_bytes) =
+            run_import_begin_read_finish(&mut state, &mut conn, &account_id, "op-outage", &mid)
+                .await?;
+        assert_eq!(outage_bytes, PAYLOAD);
+        assert_eq!(listener.reads(), 1);
+
+        // 3. NEGATIVE CONTROL: Relay comes back online and sender revokes the attachment on the relay
+        //    (`object_erased: true`). Subsequent recipient import MUST fail closed with
+        //    `attachment_deleted`, physically wipe `seg-*.bin` from disk, and durably tombstone the
+        //    message so going offline or passing `local_audio_path` afterward CANNOT resurrect it!
+        listener.set_unreachable(false);
+        {
+            use ed25519_dalek::Signer as _;
+            use ramflux_protocol::large_attachment::{
+                AttachmentRegistrationReceipt, AttachmentRetirement,
+            };
+            let (grant, _) = AttachmentRegistrationReceipt::decode_capability(
+                &media.key_slots[0].read_capability,
+                "node-a",
+                4,
+                &authority_pk,
+                now,
+            )
+            .map_err(|e| format!("decode capability: {e:?}"))?;
+            let g = grant.grant();
+            let req = AttachmentRetirement {
+                reference_id: g.reference_id,
+                grant_id: g.grant_id,
+                grant_hash: g.hash().map_err(|e| format!("grant hash: {e:?}"))?,
+                grant_epoch: g.epoch,
+                source_authority: "node-a".into(),
+                authority_generation: 4,
+                operation_id: [0x99; 32],
+                issued_at: now,
+            };
+            let sig = sender_key
+                .sign(&req.signing_bytes().map_err(|e| format!("signing bytes: {e:?}"))?)
+                .to_bytes();
+            let canonical = req.canonical_bytes().map_err(|e| format!("canonical bytes: {e:?}"))?;
+            let reply_bytes = plane
+                .retire(&super::RetireCall { retirement: &canonical, signature: &sig })
+                .map_err(SdkError::from)?;
+            let reply_json: serde_json::Value = serde_json::from_slice(&reply_bytes)?;
+            assert_eq!(reply_json["state"], "retired");
+            assert_eq!(reply_json["object_erased"], true);
+        }
+
+        let revoked_err =
+            run_import_begin_read_finish(&mut state, &mut conn, &account_id, "op-revoked", &mid)
+                .await
+                .expect_err("online import after sender relay revoke must fail closed");
+        assert!(
+            matches!(revoked_err, SdkError::LocalBusRefused { ref code, .. } if code == CODE_ATTACHMENT_DELETED),
+            "expected attachment_deleted after relay revocation, got {revoked_err:?}"
+        );
+        assert!(
+            find_cached_segment_files(&account_dir).is_empty(),
+            "relay revocation must physically unlink cached seg-*.bin files from disk"
+        );
+
+        // Even after disconnecting completely (`attachment_plane = None`) and providing a
+        // byte-valid `local_audio_path`, both offline import and offline TinyASR remain blocked!
+        let local_copy_dir = tempfile::tempdir()?;
+        let local_copy = local_copy_dir.path().join("pre-revoked.ogg");
+        fs::write(&local_copy, PAYLOAD)?;
+        {
+            let acc = state.accounts.get_mut(&account_id).ok_or("missing account")?;
+            acc.client.attachment_plane = None;
+            let Err(asr_err) = prepare_direct_voice_source(
+                acc,
+                &account_id,
+                &mid,
+                0,
+                &media,
+                Some(&local_copy),
+            ) else {
+                return Err("tombstoned relay revocation must block offline local_audio_path".into());
+            };
+            assert!(
+                matches!(asr_err, SdkError::LocalBusRefused { ref code, .. } if code == CODE_ATTACHMENT_DELETED),
+                "expected attachment_deleted on offline local_audio_path after revocation, got {asr_err:?}"
+            );
+        }
+        let offline_after_revoke = run_import_begin_read_finish(
+            &mut state,
+            &mut conn,
+            &account_id,
+            "op-offline-after-revoke",
+            &mid,
+        )
+        .await
+        .expect_err("offline import after observed relay revocation must stay refused");
+        assert!(
+            matches!(offline_after_revoke, SdkError::LocalBusRefused { ref code, .. } if code == CODE_ATTACHMENT_DELETED),
+            "expected attachment_deleted offline after tombstone, got {offline_after_revoke:?}"
+        );
+
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+}
+
+/// Simulates production `GatewayPlane`, which invokes `tokio::runtime::Handle::block_on` on an
+/// independent account runtime handle inside `Plane::read` and `Plane::probe_head`.
+struct BlockingHandlePlane {
+    inner: Arc<Listener>,
+    account_rt_handle: tokio::runtime::Handle,
+}
+
+impl super::Plane for BlockingHandlePlane {
+    fn upload_status(
+        &self,
+        query: &super::UploadQuery,
+    ) -> Result<ramflux_protocol::attachment_wire::AttachmentUploadStatus, super::Refusal> {
+        self.account_rt_handle.block_on(async { self.inner.upload_status(query) })
+    }
+
+    fn owner(&self, call: &super::OwnerCall<'_>) -> Result<Vec<u8>, super::Refusal> {
+        self.account_rt_handle.block_on(async { self.inner.owner(call) })
+    }
+
+    fn register(&self, call: &super::RegisterCall<'_>) -> Result<Vec<u8>, super::Refusal> {
+        self.account_rt_handle.block_on(async { self.inner.register(call) })
+    }
+
+    fn read(&self, call: &super::ReadCall<'_>) -> Result<Vec<u8>, super::Refusal> {
+        assert_eq!(
+            std::thread::current().name(),
+            Some("rf-tinyasr-worker"),
+            "VoiceAudioSource::Remote::materialize must run on isolated rf-tinyasr-worker OS thread"
+        );
+        self.account_rt_handle.block_on(async {
+            tokio::task::yield_now().await;
+            self.inner.read(call)
+        })
+    }
+
+    fn probe_head(&self, call: &super::ReadCall<'_>) -> Result<Vec<u8>, super::Refusal> {
+        assert_eq!(
+            std::thread::current().name(),
+            Some("rf-tinyasr-worker"),
+            "VoiceAudioSource::CachedWithProbe::materialize must run on isolated rf-tinyasr-worker OS thread"
+        );
+        self.account_rt_handle.block_on(async {
+            tokio::task::yield_now().await;
+            self.inner.probe_head(call)
+        })
+    }
+
+    fn authority(&self) -> Result<Vec<u8>, super::Refusal> {
+        self.account_rt_handle.block_on(async { self.inner.authority() })
+    }
+
+    fn reader_authority(&self, capability: &[u8]) -> Result<Vec<u8>, super::Refusal> {
+        self.account_rt_handle.block_on(async { self.inner.reader_authority(capability) })
+    }
+
+    fn retire(&self, call: &super::RetireCall<'_>) -> Result<Vec<u8>, super::Refusal> {
+        self.account_rt_handle.block_on(async { self.inner.retire(call) })
+    }
+}
+
+#[test]
+fn tinyasr_worker_with_handle_block_on_plane_never_triggers_nested_tokio_runtime_panic()
+-> TestResult {
+    // Minimal 0.3s 16 kHz mono WAV so TinyASR reaches audio decode / model resolution after
+    // `VoiceAudioSource::{Remote, CachedWithProbe}::materialize` runs `Handle::block_on`!
+    let mut wav = Vec::with_capacity(9644);
+    let pcm_bytes: u32 = 9600;
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + pcm_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&16_000_u32.to_le_bytes());
+    wav.extend_from_slice(&32_000_u32.to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&pcm_bytes.to_le_bytes());
+    wav.resize(44 + pcm_bytes as usize, 0);
+
+    // Separate background multi-thread account runtime (whose Handle is used by `BlockingHandlePlane::block_on`),
+    // paired with a `current_thread` Supervisor Tokio runtime awaiting `run_or_join_transcribe_job`.
+    let account_rt =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+    let account_rt_handle = account_rt.handle().clone();
+
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let fixture = Box::pin(Fixture::new("nested-runtime-guard")).await?;
+        let account_id = fixture.client.account_db()?.local_account_id.clone();
+        let own_anchor = fixture.client.own_account_anchor()?;
+        let target_dev = recipient_media_device(&fixture.client)?;
+        let reader = reader_owner(&fixture.client)?;
+        let now = super::bus::unix_now()?;
+
+        let relay_dir = tempfile::tempdir()?;
+        let (sender_key, sender_owner) = owner_pair();
+        let listener = Arc::new(Listener::open_at(relay_dir.path(), sender_owner.clone(), now)?);
+        listener.set_reader(reader);
+        let sender_store =
+            Store::open(relay_dir.path(), "sender", [10; 32]).map_err(SdkError::from)?;
+        let row = accept_at(&sender_store, "wav-nested-rt", &wav, now)?;
+        let mut media = publish_voice_at(
+            &sender_store,
+            &listener,
+            (&sender_key, &sender_owner),
+            std::slice::from_ref(&target_dev),
+            &row,
+            now,
+        )?;
+        media.mime_type = "audio/ogg".into();
+        media.duration_ms = Some(300);
+        media.voice_note = Some(true);
+
+        let authority_pk = SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes();
+        fixture.client.account_db()?.persist_client_record(
+            "conversation",
+            "dm:nested-rt",
+            &json!({
+                "kind": "direct",
+                "participants": [&account_id, "peer-wav"],
+                "participant_roots": [&own_anchor, "peer-wav-anchor"],
+            }),
+        )?;
+        fixture.client.account_db()?.persist_client_record(
+            CONFIG_DIRECTORY,
+            CONFIG_ID,
+            &json!({
+                "enabled": true,
+                "source": "node-a",
+                "authority_generation": 4,
+                "authority_public_key": hex_encode(&authority_pk),
+                "home_node_id": "node-a",
+            }),
+        )?;
+        let mid = seed_remote_voice_dm(&fixture.client, "dm:nested-rt", 1, media.clone())?;
+
+        let blocking_plane: Arc<dyn super::Plane> =
+            Arc::new(BlockingHandlePlane { inner: Arc::clone(&listener), account_rt_handle });
+        let mut bus_account = fixture.into_bus();
+        bus_account.client.attachment_plane = Some(Arc::clone(&blocking_plane));
+
+        // 1. Test `VoiceAudioSource::Remote` inside `run_or_join_transcribe_job` (would previously
+        //    panic with `Cannot start a runtime from within a runtime` inside `spawn_blocking`!).
+        let remote_src =
+            prepare_direct_voice_source(&bus_account, &account_id, &mid, 0, &media, None)?;
+        let captured_handle =
+            remote_src.captured_cache_handle().ok_or("expected Remote source first")?;
+        let data_root = tempfile::tempdir()?;
+        let _remote_res = crate::voice_asr::engine::run_or_join_transcribe_job(
+            crate::voice_asr::engine::EngineJobInput {
+                data_root: data_root.path().to_path_buf(),
+                dedup_key: (bus_account.client.account_db()?.path.clone(), "dm:nested-1".into()),
+                audio_source: remote_src,
+                mime_type: "audio/wav".into(),
+                hint_duration_ms: Some(300),
+                language_hint: "en".into(),
+                ui_locale: None,
+                model_base_url: Some("http://127.0.0.1:1/unreachable-models".into()),
+            },
+            |_| {},
+        )
+        .await;
+        let captured =
+            captured_handle.lock().map_err(|_| "poisoned")?.take().ok_or(
+                "Remote materialize on rf-tinyasr-worker must complete without runtime panic",
+            )?;
+        offline_cache::persist_verified_voice_segments(
+            bus_account.client.account_db()?,
+            &captured.message_id,
+            captured.index,
+            captured.plaintext_length,
+            &captured.segments,
+            &super::live_import_ids(),
+        )?;
+
+        // 2. Seed a prior cached transcript, revoke the attachment on the relay, and run
+        //    `VoiceAudioSource::CachedWithProbe` inside `run_or_join_transcribe_job` +
+        //    `commit_transcribe_voice` (`force: true` equivalent): zero nested-runtime panic,
+        //    `AttachmentFetchFailed("attachment_deleted")` returned, and stale transcript wiped!
+        let scope = crate::client::voice_transcript::TranscriptScope::Direct {
+            conversation_id: "dm:nested-rt".into(),
+            message_id: mid.clone(),
+        };
+        bus_account.client.account_db()?.persist_actor_state(
+            &crate::client::voice_transcript::dm_transcript_key("dm:nested-rt", &mid),
+            &crate::client::voice_transcript::StoredVoiceTranscript {
+                status: "ready".into(),
+                text: "stale transcript before revoke".into(),
+                language: Some("en".into()),
+                model_pack: Some("en-ru-uk".into()),
+                duration_ms: 300,
+                transcribed_at_ms: 1_780_000_000_000,
+            },
+        )?;
+        assert!(
+            crate::client::voice_transcript::load_dm_transcript_record(
+                bus_account.client.account_db()?,
+                "dm:nested-rt",
+                &mid,
+            )?
+            .is_some(),
+            "positive pre-check: seeded StoredVoiceTranscript must decode before revoke"
+        );
+        {
+            use ed25519_dalek::Signer as _;
+            use ramflux_protocol::large_attachment::{
+                AttachmentRegistrationReceipt, AttachmentRetirement,
+            };
+            let (grant, _) = AttachmentRegistrationReceipt::decode_capability(
+                &media.key_slots[0].read_capability,
+                "node-a",
+                4,
+                &authority_pk,
+                now,
+            )
+            .map_err(|e| format!("decode capability: {e:?}"))?;
+            let g = grant.grant();
+            let req = AttachmentRetirement {
+                reference_id: g.reference_id,
+                grant_id: g.grant_id,
+                grant_hash: g.hash().map_err(|e| format!("grant hash: {e:?}"))?,
+                grant_epoch: g.epoch,
+                source_authority: "node-a".into(),
+                authority_generation: 4,
+                operation_id: [0x77; 32],
+                issued_at: now,
+            };
+            let sig = sender_key
+                .sign(&req.signing_bytes().map_err(|e| format!("signing bytes: {e:?}"))?)
+                .to_bytes();
+            let canonical = req.canonical_bytes().map_err(|e| format!("canonical bytes: {e:?}"))?;
+            let _ = super::Plane::retire(
+                &*listener,
+                &super::RetireCall { retirement: &canonical, signature: &sig },
+            )
+            .map_err(SdkError::from)?;
+        }
+
+        let cached_src =
+            prepare_direct_voice_source(&bus_account, &account_id, &mid, 0, &media, None)?;
+        assert!(cached_src.captured_cache_handle().is_none(), "expected CachedWithProbe");
+        let probed_res = crate::voice_asr::engine::run_or_join_transcribe_job(
+            crate::voice_asr::engine::EngineJobInput {
+                data_root: data_root.path().to_path_buf(),
+                dedup_key: (bus_account.client.account_db()?.path.clone(), "dm:nested-2".into()),
+                audio_source: cached_src,
+                mime_type: "audio/wav".into(),
+                hint_duration_ms: Some(300),
+                language_hint: "en".into(),
+                ui_locale: None,
+                model_base_url: None,
+            },
+            |_| {},
+        )
+        .await;
+        assert!(
+            matches!(
+                &probed_res,
+                Err(crate::voice_asr::VoiceAsrError::AttachmentFetchFailed(code))
+                    if *code == CODE_ATTACHMENT_DELETED
+            ),
+            "expected AttachmentFetchFailed(attachment_deleted), got {probed_res:?}"
+        );
+        let _ = crate::client::voice_transcript::commit_transcribe_voice(
+            &bus_account,
+            crate::client::voice_transcript::TranscribeCommitInput {
+                scope,
+                result: probed_res,
+                captured_cache: None,
+            },
+        );
+        assert!(
+            crate::client::voice_transcript::load_dm_transcript_record(
+                bus_account.client.account_db()?,
+                "dm:nested-rt",
+                &mid,
+            )?
+            .is_none(),
+            "revoked force re-transcription must scrub stale StoredVoiceTranscript"
+        );
+
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    drop(account_rt);
+    Ok(())
 }

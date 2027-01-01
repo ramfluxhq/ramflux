@@ -214,6 +214,9 @@ impl Plane for Listener {
     }
 
     fn read(&self, call: &ReadCall<'_>) -> Result<Vec<u8>, Refusal> {
+        if self.unreachable.load(Ordering::Relaxed) {
+            return Err(Refusal::new(CODE_AUTHORITY_UNAVAILABLE));
+        }
         let key = self.authority.verifying_key().to_bytes();
         let (grant, _) = AttachmentRegistrationReceipt::decode_capability(
             call.capability,
@@ -231,12 +234,30 @@ impl Plane for Listener {
             issued_at: self.now(),
             expires_at: self.now().saturating_add(30),
         };
-        if self
-            .registry
-            .admit_reader_after_authentication(&reader, &grant, 1, &proof, self.now())
-            .is_err()
-        {
-            return Err(Refusal::new(CODE_NOT_GRANTEE));
+        match self.registry.admit_reader_after_authentication(
+            &reader,
+            &grant,
+            call.operation.right(),
+            &proof,
+            self.now(),
+        ) {
+            Ok(_) => {}
+            Err(ramflux_node_core::AttachmentReplayError::Ledger(
+                ramflux_node_core::AttachmentLedgerError::State,
+            )) if matches!(
+                call.operation,
+                ramflux_protocol::attachment_wire::AttachmentReadOperation::Head
+            ) =>
+            {
+                return Err(Refusal::new(super::codes::CODE_ATTACHMENT_DELETED));
+            }
+            Err(_) => return Err(Refusal::new(CODE_NOT_GRANTEE)),
+        }
+        if matches!(
+            call.operation,
+            ramflux_protocol::attachment_wire::AttachmentReadOperation::Head
+        ) {
+            return Ok(b"{}".to_vec());
         }
         let stored = self
             .manifests

@@ -160,12 +160,16 @@ where
         .await
         .map_err(|_| VoiceAsrError::WorkerCancelled)?;
 
-    let outcome = tokio::task::spawn_blocking(move || {
-        let _held = permit;
-        execute_blocking_pipeline(input, &on_phase)
-    })
-    .await
-    .map_err(|_| VoiceAsrError::WorkerCancelled)?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("rf-tinyasr-worker".to_owned())
+        .spawn(move || {
+            let _held = permit;
+            let result = execute_blocking_pipeline(input, &on_phase);
+            let _ = done_tx.send(result);
+        })
+        .map_err(|_| VoiceAsrError::WorkerCancelled)?;
+    let outcome = done_rx.await.map_err(|_| VoiceAsrError::WorkerCancelled)?;
 
     let _ = tx.send(Some(outcome.clone()));
     outcome

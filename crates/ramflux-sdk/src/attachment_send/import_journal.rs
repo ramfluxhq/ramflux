@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::codes::{
-    CODE_CANCELLED, CODE_DISK_FULL, CODE_DUPLICATE, CODE_EXPIRED, CODE_LAYOUT_INVALID,
-    CODE_NOT_GRANTEE, CODE_SEAL_FAILED, Refusal,
+    CODE_ATTACHMENT_DELETED, CODE_CANCELLED, CODE_DISK_FULL, CODE_DUPLICATE, CODE_EXPIRED,
+    CODE_LAYOUT_INVALID, CODE_NOT_GRANTEE, CODE_SEAL_FAILED, Refusal,
 };
 use super::upload::AckRecord;
 use crate::SdkError;
@@ -198,10 +198,16 @@ pub(crate) fn admissible(record: &ImportRecord, now: u64) -> Result<(), Refusal>
 
 /// Maps a stored failure back to its stable code; an unknown or absent one is `seal_failed`.
 pub(crate) fn failure_code(stored: Option<&str>) -> &'static str {
-    [CODE_SEAL_FAILED, CODE_LAYOUT_INVALID, CODE_NOT_GRANTEE, CODE_DISK_FULL]
-        .into_iter()
-        .find(|code| Some(*code) == stored)
-        .unwrap_or(CODE_SEAL_FAILED)
+    [
+        CODE_SEAL_FAILED,
+        CODE_LAYOUT_INVALID,
+        CODE_NOT_GRANTEE,
+        CODE_DISK_FULL,
+        CODE_ATTACHMENT_DELETED,
+    ]
+    .into_iter()
+    .find(|code| Some(*code) == stored)
+    .unwrap_or(CODE_SEAL_FAILED)
 }
 
 /// Publishes one pause or resume snapshot and advances the record revision.
@@ -320,6 +326,16 @@ pub(crate) fn settle_guarded(
     bytes: &[u8],
     event: Option<&(String, Value)>,
 ) -> Result<(), Refusal> {
+    let mut incoming = decode(bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    let relay_revoked = incoming.phase == ImportPhase::Failed
+        && incoming.failure.as_deref() == Some(CODE_ATTACHMENT_DELETED);
+    if relay_revoked {
+        let _ = super::retire::fence_deleted(
+            db,
+            &incoming.message_id,
+            crate::time::now_unix_timestamp().cast_unsigned(),
+        );
+    }
     let stored = db
         .load_actor_state::<AckRecord>(key)
         .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?
@@ -330,7 +346,6 @@ pub(crate) fn settle_guarded(
     }
     // The actor assigns the revision. A pause snapshot may have moved it since the worker copied
     // the record, and the event key uses that revision.
-    let mut incoming = decode(bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     incoming.revision = current.revision.saturating_add(1);
     let source = event_source(&incoming);
     let encoded = encode(&incoming).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;

@@ -24,8 +24,9 @@ use super::codes::{
 };
 use super::group_bundle::array;
 use super::import_job::{
-    CachedStreamTarget, Importer, Opened, SourcePin, canonical, open_entry,
-    open_entry_for_local_cache, stream_owned, stream_remote_collecting_segments, try_stream_cached,
+    CachedRevocationProbe, CachedStreamTarget, Importer, Opened, SourcePin, canonical,
+    find_verified_cached_dir, open_entry, open_entry_for_local_cache, stream_owned,
+    stream_remote_collecting_segments, try_stream_cached,
 };
 use super::{Plane, bus, group_import, group_journal, handles, offline_cache, recovery, retire};
 
@@ -46,6 +47,12 @@ const MAX_VOICE_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
 /// outside `AccountActor` under the 2-worker `TinyASR` semaphore.
 pub(crate) enum VoiceAudioSource {
     Ready(Zeroizing<Vec<u8>>),
+    CachedWithProbe {
+        bytes: Zeroizing<Vec<u8>>,
+        opened: Box<Opened>,
+        probe: Arc<CachedRevocationProbe>,
+        cache_dir: Option<std::path::PathBuf>,
+    },
     Remote {
         opened: Box<Opened>,
         plane: Arc<dyn Plane>,
@@ -61,7 +68,7 @@ impl VoiceAudioSource {
     /// are downloaded, so Phase 3 `commit_transcribe_voice` can persist them to disk.
     pub fn captured_cache_handle(&self) -> Option<Arc<Mutex<Option<CapturedVoiceCache>>>> {
         match self {
-            Self::Ready(_) => None,
+            Self::Ready(_) | Self::CachedWithProbe { .. } => None,
             Self::Remote { captured_cache, .. } => Some(Arc::clone(captured_cache)),
         }
     }
@@ -70,6 +77,12 @@ impl VoiceAudioSource {
     pub fn materialize(self) -> Result<Zeroizing<Vec<u8>>, VoiceAsrError> {
         match self {
             Self::Ready(bytes) => Ok(bytes),
+            Self::CachedWithProbe { bytes, opened, probe, cache_dir } => {
+                probe
+                    .check(&opened, cache_dir.as_deref(), &|| false)
+                    .map_err(|r| map_remote_refusal_to_asr(&r))?;
+                Ok(bytes)
+            }
             Self::Remote { opened, plane, cap, message_id, index, captured_cache } => {
                 let mut buf = Zeroizing::new(Vec::with_capacity(cap.min(16 * 1024 * 1024)));
                 let local_meter = Meter::default();
@@ -160,21 +173,18 @@ pub(crate) fn prepare_direct_voice_source(
     };
     let account_dir = bus::account_dir(&account.client)?;
     if let Ok(local_opened) = open_entry_for_local_cache(media, &importer) {
+        let target = CachedStreamTarget { account_dir: &account_dir, db, message_id, index };
         let mut cached_out = Zeroizing::new(Vec::new());
-        if try_stream_cached(
-            &CachedStreamTarget { account_dir: &account_dir, db, message_id, index },
-            &local_opened,
-            &mut *cached_out,
-            &meter,
-        )? {
-            return Ok(VoiceAudioSource::Ready(cached_out));
+        if try_stream_cached(&target, &local_opened, &mut *cached_out, &meter)? {
+            let cache_dir = find_verified_cached_dir(&target, &local_opened).ok().flatten();
+            return Ok(wrap_cached_voice_source(account, cached_out, local_opened, cache_dir));
         }
         if let Some(verified) = offline_cache::try_read_verified_local_audio_path(
             local_audio_path,
             &local_opened,
             &meter,
         ) {
-            return Ok(VoiceAudioSource::Ready(verified));
+            return Ok(wrap_cached_voice_source(account, verified, local_opened, None));
         }
     }
 
@@ -301,28 +311,23 @@ fn try_prepare_hydrated_group_voice(
         if length > MAX_VOICE_ATTACHMENT_BYTES {
             return Err(VoiceAsrError::AudioTooLong.into_sdk_error());
         }
+        let target = CachedStreamTarget {
+            account_dir: &account_dir,
+            db: account.client.account_db()?,
+            message_id: &group_msg_id,
+            index,
+        };
         let mut out = Zeroizing::new(Vec::new());
-        if try_stream_cached(
-            &CachedStreamTarget {
-                account_dir: &account_dir,
-                db: account.client.account_db()?,
-                message_id: &group_msg_id,
-                index,
-            },
-            &local_opened,
-            &mut *out,
-            meter,
-        )
-        .unwrap_or(false)
-        {
-            return Ok(Some(VoiceAudioSource::Ready(out)));
+        if try_stream_cached(&target, &local_opened, &mut *out, meter).unwrap_or(false) {
+            let cache_dir = find_verified_cached_dir(&target, &local_opened).ok().flatten();
+            return Ok(Some(wrap_cached_voice_source(account, out, local_opened, cache_dir)));
         }
         if let Some(verified) = offline_cache::try_read_verified_local_audio_path(
             local_audio_path,
             &local_opened,
             meter,
         ) {
-            return Ok(Some(VoiceAudioSource::Ready(verified)));
+            return Ok(Some(wrap_cached_voice_source(account, verified, local_opened, None)));
         }
     }
     let Ok(pin) = bus::authority(&account.client) else {
@@ -387,6 +392,25 @@ fn try_prepare_hydrated_group_voice(
         }));
     }
     Ok(None)
+}
+
+fn wrap_cached_voice_source(
+    account: &LocalBusAccountState,
+    bytes: Zeroizing<Vec<u8>>,
+    opened: Opened,
+    cache_dir: Option<std::path::PathBuf>,
+) -> VoiceAudioSource {
+    if has_live_plane(account)
+        && let Ok(plane) = bus::plane_for(account)
+    {
+        return VoiceAudioSource::CachedWithProbe {
+            bytes,
+            opened: Box::new(opened),
+            probe: CachedRevocationProbe::new(plane),
+            cache_dir,
+        };
+    }
+    VoiceAudioSource::Ready(bytes)
 }
 
 fn has_live_plane(account: &LocalBusAccountState) -> bool {

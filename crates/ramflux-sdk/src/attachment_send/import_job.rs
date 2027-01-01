@@ -22,8 +22,8 @@ use ramflux_protocol::large_attachment::{
 
 use super::budget;
 use super::codes::{
-    CODE_CANCELLED, CODE_DISK_FULL, CODE_LAYOUT_INVALID, CODE_NOT_GRANTEE, CODE_NOT_READY,
-    CODE_SEAL_FAILED, CODE_STREAM_OFFSET, Refusal,
+    CODE_ATTACHMENT_DELETED, CODE_CANCELLED, CODE_DISK_FULL, CODE_LAYOUT_INVALID, CODE_NOT_GRANTEE,
+    CODE_NOT_READY, CODE_SEAL_FAILED, CODE_STREAM_OFFSET, Refusal,
 };
 use super::meta::Row;
 use super::plane::{Plane, ReadCall};
@@ -745,10 +745,72 @@ fn reference_id(object_id: [u8; 32], grant_id: [u8; 32]) -> Result<[u8; 32], Ref
         .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))
 }
 
+/// One-shot zero-byte `AttachmentReadOperation::Head` revocation check shared across
+/// `Task::run` and ranged `attachment.import.read` handles when an account has a live plane.
+///
+/// - Explicit relay revocation (`CODE_ATTACHMENT_DELETED`) immediately unlinks any local
+///   `cache_dir` and fails closed with `attachment_deleted`.
+/// - Offline / WAN outage (`CODE_AUTHORITY_UNAVAILABLE`) or naturally aged-out historical
+///   capability TTL (`CODE_EXPIRED` / `CODE_NOT_GRANTEE`) falls back cleanly to the verified
+///   local ciphertext segment cache.
+pub(crate) struct CachedRevocationProbe {
+    plane: Arc<dyn Plane>,
+    outcome: Mutex<Option<Result<(), &'static str>>>,
+}
+
+impl CachedRevocationProbe {
+    #[must_use]
+    pub(crate) fn new(plane: Arc<dyn Plane>) -> Arc<Self> {
+        Arc::new(Self { plane, outcome: Mutex::new(None) })
+    }
+
+    pub(crate) fn check(
+        &self,
+        opened: &Opened,
+        cache_dir: Option<&Path>,
+        fenced: &dyn Fn() -> bool,
+    ) -> Result<(), Refusal> {
+        let mut guard = self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(done) = *guard {
+            return done.map_err(Refusal::new);
+        }
+        if fenced() {
+            return Err(Refusal::new(CODE_CANCELLED));
+        }
+        let call = ReadCall {
+            operation: ramflux_protocol::attachment_wire::AttachmentReadOperation::Head,
+            reader: opened.reader.as_ref().map(|key| super::plane::OpaqueReader {
+                key,
+                expires_at: opened.manifest.expires_at,
+            }),
+            capability: &opened.capability,
+            object_id: &opened.object_id,
+            manifest_hash: &opened.relay_hash,
+            index: 0,
+            offset: 0,
+            length: 0,
+        };
+        super::plane::read_bounded(&call)?;
+        match self.plane.probe_head(&call) {
+            Err(refusal) if refusal.code == CODE_ATTACHMENT_DELETED => {
+                if let Some(dir) = cache_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                *guard = Some(Err(CODE_ATTACHMENT_DELETED));
+                Err(Refusal::new(CODE_ATTACHMENT_DELETED))
+            }
+            Ok(_) | Err(_) => {
+                *guard = Some(Ok(()));
+                Ok(())
+            }
+        }
+    }
+}
+
 /// What a range read can open. The whole-file path has no segment key.
 pub(crate) enum RangeKey {
     Remote { opened: Arc<Opened>, plane: Arc<dyn Plane> },
-    Cached { opened: Arc<Opened>, cache_dir: PathBuf },
+    Cached { opened: Arc<Opened>, cache_dir: PathBuf, probe: Option<Arc<CachedRevocationProbe>> },
     Owned { store: Store, row: Arc<Row> },
     Whole,
 }
@@ -803,8 +865,8 @@ pub(crate) fn read_range(key: &RangeKey, request: &RangeRequest<'_>) -> Result<V
             RangeKey::Remote { opened, plane } => {
                 remote_segment(plane.as_ref(), opened, index, request)?
             }
-            RangeKey::Cached { opened, cache_dir } => {
-                cached_segment(cache_dir, opened, index, request)?
+            RangeKey::Cached { opened, cache_dir, probe } => {
+                cached_segment(cache_dir, opened, probe.as_deref(), index, request)?
             }
             RangeKey::Owned { store, row } => owned_segment(store, row, index, request)?,
             RangeKey::Whole => return Err(Refusal::new(CODE_NOT_READY)),
@@ -983,9 +1045,13 @@ fn owned_segment(
 fn cached_segment(
     cache_dir: &Path,
     opened: &Opened,
+    probe: Option<&CachedRevocationProbe>,
     index: u32,
     request: &RangeRequest<'_>,
 ) -> Result<AuthenticatedSegment, Refusal> {
+    if let Some(probe) = probe {
+        probe.check(opened, Some(cache_dir), &|| (request.gate)().is_err())?;
+    }
     let _held = budget::memory_metered(2 * u64::from(SEGMENT_BYTES), request.meter)?;
     let slot = usize::try_from(index).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
     let expected =

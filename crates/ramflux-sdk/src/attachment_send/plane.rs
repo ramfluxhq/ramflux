@@ -131,6 +131,16 @@ pub(crate) trait Plane: Send + Sync {
     /// Returns `not_grantee` before any read when the session is not the grantee.
     fn read(&self, call: &ReadCall<'_>) -> Result<Vec<u8>, Refusal>;
 
+    /// Zero-byte `AttachmentReadOperation::Head` revocation probe against the source relay
+    /// under a bounded short deadline so blackholed WAN links never stall cached playback.
+    ///
+    /// # Errors
+    /// Returns `attachment_deleted` when the grant/object was retired on the relay, or
+    /// `authority_unavailable` when offline or timed out.
+    fn probe_head(&self, call: &ReadCall<'_>) -> Result<Vec<u8>, Refusal> {
+        self.read(call)
+    }
+
     /// # Errors
     /// Returns a stable refusal. The bytes are the JSON `AttachmentAuthorityReply`.
     fn authority(&self) -> Result<Vec<u8>, Refusal> {
