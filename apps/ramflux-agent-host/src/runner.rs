@@ -12,6 +12,74 @@ use std::collections::VecDeque;
 
 const DEFERRED_EVENT_CAP: usize = 32;
 pub(crate) const STALE_CATCHUP_TURN_MS: u64 = 180_000;
+const POLL_BACKOFF_MIN_BASE_MS: u64 = 500;
+const POLL_BACKOFF_CAP_MS: u64 = 30_000;
+
+/// Exponential backoff with deterministic bounded jitter (+/-20%) for transient `message.receive`
+/// refusals (`NetworkingPending`, `account_command_backpressure`, `Busy`, `Unavailable`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PollBackoff {
+    failures: u32,
+    not_before_ms: u64,
+    last_reason: Option<&'static str>,
+}
+
+impl PollBackoff {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn not_before_ms(&self) -> u64 {
+        self.not_before_ms
+    }
+
+    #[must_use]
+    pub(crate) const fn is_active_at(&self, now_ms: u64) -> bool {
+        self.failures > 0 && now_ms < self.not_before_ms
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.failures = 0;
+        self.not_before_ms = 0;
+        self.last_reason = None;
+    }
+
+    pub(crate) fn record_transient(
+        &mut self,
+        poll_interval_ms: u64,
+        now_ms: u64,
+        account_id: &str,
+        reason: &'static str,
+    ) -> u64 {
+        self.failures = self.failures.saturating_add(1);
+        self.last_reason = Some(reason);
+        let base_ms = poll_interval_ms.max(POLL_BACKOFF_MIN_BASE_MS);
+        let shift = self.failures.saturating_sub(1).min(6);
+        let raw_ms = base_ms.saturating_mul(1_u64 << shift).min(POLL_BACKOFF_CAP_MS);
+        let permille = deterministic_jitter_permille(account_id, self.failures, now_ms);
+        let jittered_ms = (raw_ms.saturating_mul(permille) / 1_000)
+            .clamp(POLL_BACKOFF_MIN_BASE_MS / 2, POLL_BACKOFF_CAP_MS);
+        self.not_before_ms = now_ms.saturating_add(jittered_ms);
+        jittered_ms
+    }
+}
+
+fn deterministic_jitter_permille(account_id: &str, failures: u32, now_ms: u64) -> u64 {
+    let mut z = 0x9e37_79b9_7f4a_7c15_u64 ^ now_ms ^ (u64::from(failures) << 32);
+    for &byte in account_id.as_bytes() {
+        z ^= u64::from(byte);
+        z = z.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    // Maps uniformly onto [800, 1200] permille (+/- 20% jitter).
+    800 + (z % 401)
+}
 
 pub struct AgentHost<E> {
     pub(crate) config: Config,
@@ -40,6 +108,8 @@ pub struct AgentHost<E> {
     pub(crate) aura_socket: Option<std::path::PathBuf>,
     /// Active real-time full-duplex Aura voice call bridge state.
     pub(crate) voice: crate::voice_call::VoiceCallManager,
+    /// Transient `NetworkingPending` / `account_command_backpressure` poll backoff state.
+    pub(crate) poll_backoff: PollBackoff,
 }
 struct IntentDelivery<'a> {
     conversation_id: &'a str,
@@ -110,6 +180,7 @@ impl<E: EngineProvider> AgentHost<E> {
             resolved_awaiting_signature_ms: std::collections::BTreeMap::new(),
             aura_socket: None,
             voice: crate::voice_call::VoiceCallManager::default(),
+            poll_backoff: PollBackoff::default(),
         })
     }
 
@@ -213,6 +284,7 @@ impl<E: EngineProvider> AgentHost<E> {
             "surface.changed",
             "task.changed",
             "account.locked",
+            "account.networking.changed",
             "agent.approval",
             "agent.turn.stop",
             "call.changed"
@@ -233,6 +305,7 @@ impl<E: EngineProvider> AgentHost<E> {
         let head_seq = ack["head_seq"].as_u64().ok_or(Error::State)?;
         self.catchup_head_seq = Some(head_seq);
         self.session_started_ms = None;
+        self.poll_backoff.reset();
         if self.state.cursor.is_none() {
             self.state.cursor = Some(head_seq);
         }
@@ -295,6 +368,26 @@ impl<E: EngineProvider> AgentHost<E> {
         seq: u64,
         now_ms: u64,
     ) -> Result<()> {
+        if event.method == "account.networking.changed" {
+            let live = event
+                .body
+                .get("state")
+                .or_else(|| event.body.get("networking"))
+                .and_then(serde_json::Value::as_str)
+                == Some("live");
+            if live {
+                self.poll_backoff.reset();
+            }
+        } else if matches!(
+            event.method.as_str(),
+            "message.received"
+                | "group.event"
+                | "surface.changed"
+                | "task.changed"
+                | "agent.approval"
+        ) {
+            self.poll_backoff.reset();
+        }
         if self.state.pending.is_some() {
             self.recover_pending(bus).await?;
             if self.state.cursor.is_some_and(|cursor| seq <= cursor) {
@@ -1041,7 +1134,11 @@ impl<E: EngineProvider> AgentHost<E> {
                         event = &mut event => break event,
                         _ = tick.tick() => {
                             let now_ms = crate::bus::now_ms();
-                            self.flush_held_owner(bus).await?;
+                            if self.poll_backoff.is_active_at(now_ms) {
+                                self.flush_held_posts().await?;
+                            } else {
+                                self.flush_held_owner(bus).await?;
+                            }
                             if self.engine.job_poll_ready() {
                                 self.poll(bus, now_ms).await?;
                             } else {
@@ -1137,5 +1234,171 @@ async fn owner_event<O: AgentBus>(owner: &mut Option<O>) -> Option<Result<LocalB
     } else {
         std::future::pending::<()>().await;
         None
+    }
+}
+
+#[cfg(test)]
+mod poll_backoff_tests {
+    use super::*;
+    use crate::bus::PollInboxOutcome;
+    use crate::{Config, RuleEngine};
+    use std::collections::VecDeque;
+
+    struct ScriptedPollBus {
+        poll_outcomes: VecDeque<Result<PollInboxOutcome>>,
+        poll_calls: usize,
+        request_calls: Vec<String>,
+    }
+
+    impl ScriptedPollBus {
+        fn new(outcomes: impl IntoIterator<Item = Result<PollInboxOutcome>>) -> Self {
+            Self {
+                poll_outcomes: outcomes.into_iter().collect(),
+                poll_calls: 0,
+                request_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl AgentBus for ScriptedPollBus {
+        async fn request(
+            &mut self,
+            method: &str,
+            _body: serde_json::Value,
+            _operation: Option<&str>,
+        ) -> Result<serde_json::Value> {
+            self.request_calls.push(method.to_owned());
+            Ok(json!({
+                "account_id": "agent-backoff-test",
+                "device_id": "dev-1",
+                "conversations": [],
+                "head_seq": 1,
+            }))
+        }
+
+        async fn poll_inbox_receive(&mut self) -> Result<PollInboxOutcome> {
+            self.poll_calls += 1;
+            self.poll_outcomes.pop_front().unwrap_or(Ok(PollInboxOutcome::Ready))
+        }
+
+        async fn next_event(&mut self) -> Result<LocalBusFrame> {
+            std::future::pending().await
+        }
+    }
+
+    fn test_host(dir: &std::path::Path) -> Result<AgentHost<RuleEngine>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| Error::Storage)?;
+        }
+        let config = Config {
+            socket: dir.join("rfd.sock"),
+            account_id: "agent-backoff-test".into(),
+            state_file: dir.join("agent-state.json"),
+            poll_interval_ms: 500,
+            max_pending_turns: 4,
+            engine: None,
+            rules: vec![crate::Rule {
+                pattern: "ping".into(),
+                reply: "pong".into(),
+                surface: None,
+            }],
+        };
+        let engine = RuleEngine::new(&config)?;
+        AgentHost::new(config, engine)
+    }
+
+    #[test]
+    fn poll_backoff_scales_exponentially_with_bounded_jitter_and_caps_at_thirty_seconds() {
+        let mut backoff = PollBackoff::default();
+        let expected_raw = [500_u64, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+        let mut now_ms = 1_780_000_000_000_u64;
+        for (idx, raw) in expected_raw.into_iter().enumerate() {
+            let delay = backoff.record_transient(200, now_ms, "agent-1", "NetworkingPending");
+            let low = (raw * 800 / 1_000).max(POLL_BACKOFF_MIN_BASE_MS / 2);
+            let high = (raw * 1_200 / 1_000).min(POLL_BACKOFF_CAP_MS);
+            assert!(
+                (low..=high).contains(&delay),
+                "step {}: delay {delay}ms outside jittered window [{low}..={high}]ms",
+                idx + 1
+            );
+            assert_eq!(backoff.failures(), u32::try_from(idx + 1).unwrap_or(0));
+            assert!(backoff.is_active_at(now_ms + delay - 1));
+            assert!(!backoff.is_active_at(now_ms + delay));
+            now_ms += delay + 10;
+        }
+
+        // Deterministic jitter spreads across distinct accounts at the same timestamp.
+        let mut a = PollBackoff::default();
+        let mut b = PollBackoff::default();
+        let da = a.record_transient(1_000, 1_780_000_050_000, "agent-alpha", "NetworkingPending");
+        let db = b.record_transient(1_000, 1_780_000_050_000, "agent-bravo", "NetworkingPending");
+        assert_ne!(da, db, "jitter must desynchronize concurrent agent hosts on reconnect");
+    }
+
+    #[tokio::test]
+    async fn offline_and_backpressure_polls_skip_redundant_bus_rpcs_reset_on_live_and_propagate_fatal()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut host = test_host(dir.path())?;
+        let mut bus = ScriptedPollBus::new([
+            Ok(PollInboxOutcome::Backoff("NetworkingPending")),
+            Ok(PollInboxOutcome::Backoff("account_command_backpressure")),
+            Ok(PollInboxOutcome::Ready),
+            Ok(PollInboxOutcome::Backoff("NetworkingPending")),
+            Err(Error::IdentityLost),
+        ]);
+
+        let t0 = 1_780_000_000_000_u64;
+        host.poll(&mut bus, t0).await?;
+        assert_eq!(bus.poll_calls, 1);
+        assert_eq!(host.poll_backoff.failures(), 1);
+        let wake_1 = host.poll_backoff.not_before_ms();
+        assert!(wake_1 > t0);
+
+        // Polling inside the active backoff window must issue ZERO bus RPCs!
+        host.poll(&mut bus, wake_1 - 1).await?;
+        assert_eq!(bus.poll_calls, 1, "active backoff window must suppress poll_inbox_receive");
+        assert!(bus.request_calls.is_empty(), "backed-off tick must not queue follow-up bus RPCs");
+
+        // Next due tick hits account_command_backpressure -> failures advances to 2.
+        host.poll(&mut bus, wake_1).await?;
+        assert_eq!(bus.poll_calls, 2);
+        assert_eq!(host.poll_backoff.failures(), 2);
+        let wake_2 = host.poll_backoff.not_before_ms();
+
+        // A ready poll clears backoff immediately.
+        host.poll(&mut bus, wake_2).await?;
+        assert_eq!(bus.poll_calls, 3);
+        assert_eq!(host.poll_backoff.failures(), 0);
+
+        // Re-enter backoff, then verify `account.networking.changed` -> `"live"` resets immediately!
+        host.poll(&mut bus, wake_2 + 100).await?;
+        assert_eq!(host.poll_backoff.failures(), 1);
+        let mut net_live = LocalBusFrame::request(
+            "ev-net",
+            Some("agent-backoff-test".into()),
+            "v1",
+            "account.networking.changed",
+            json!({ "state": "live" }),
+        );
+        net_live.kind = LocalBusFrameKind::Event;
+        net_live.seq = Some(2);
+        host.apply(&mut bus, net_live, wake_2 + 150).await?;
+        assert_eq!(
+            host.poll_backoff.failures(),
+            0,
+            "live networking event must immediately clear poll_backoff"
+        );
+
+        // NEGATIVE CONTROL: Fatal IdentityLost (`AccountLocked`) is never masked by backoff!
+        let err = host
+            .poll(&mut bus, wake_2 + 151)
+            .await
+            .expect_err("IdentityLost must halt host immediately");
+        assert!(matches!(err, Error::IdentityLost));
+        Ok(())
     }
 }

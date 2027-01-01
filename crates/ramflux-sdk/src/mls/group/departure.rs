@@ -134,6 +134,9 @@ pub(super) fn receive(
             }
         }
         super::media::fence_unpublished(&pending, &id)?;
+        crate::attachment_send::fence_group(&id);
+        crate::attachment_send::offline_cache::purge_cached_imports_for_group_db(db, &id);
+        let _ = crate::attachment_send::group_journal::fence_group(client, &id);
         crate::client::voice_played::clear_deferred_group(client, &id)?;
         pending.put_group_progress(&group)?;
         let mut slot = None;

@@ -372,6 +372,8 @@ pub struct LocalBusMessageReceiveRequest {
     pub auto_fetch_attachments: bool,
     #[serde(default)]
     pub relay_service_key_base64: Option<String>,
+    #[serde(default)]
+    pub non_blocking: bool,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]

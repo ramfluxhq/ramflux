@@ -36,6 +36,9 @@ pub(crate) mod listener;
 mod meta;
 mod metadata;
 pub(crate) mod notepad_copy;
+pub(crate) mod offline_cache;
+#[cfg(test)]
+mod offline_cache_tests;
 mod owner_wire;
 mod path_admit;
 mod plane;
@@ -46,7 +49,7 @@ mod r2_import_tests;
 #[cfg(test)]
 mod r2_store_tests;
 pub(crate) mod recovery;
-mod retire;
+pub(crate) mod retire;
 #[cfg(test)]
 mod retire_tests;
 mod scheduler;
@@ -96,6 +99,7 @@ pub(crate) use handles::{read_import, remember_sent};
 pub(crate) fn fence_group_post(group: &[u8; 32], post: &[u8; 16]) {
     handles::fence_message(&group_import::message_id(group, post));
 }
+pub(crate) use handles::live_import_ids;
 pub(crate) use hooks::Binding;
 #[cfg(test)]
 pub(crate) use meta::Intent;

@@ -73,6 +73,17 @@ impl AccountRuntime {
             admission.set_readiness_pending(!live);
         }
         if !live {
+            let non_blocking_poll = command.request.method == "message.receive"
+                && (command.request.sdk_api == "agent"
+                    || command
+                        .request
+                        .body
+                        .get("non_blocking")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false));
+            if non_blocking_poll {
+                return Err(connection.pending());
+            }
             tracing::debug!(
                 admitted_elapsed_ms = admission.admitted_at.elapsed().as_millis(),
                 readiness_remaining_ms =
@@ -151,5 +162,135 @@ impl AccountRuntime {
             return Ok(None);
         }
         account.connection.clone().map(Some).ok_or(SdkError::NetworkingPending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use crate::LocalBusConfig;
+    use crate::bus::connection_manager::{SessionConnector, SessionFuture};
+    use crate::bus::protocol::LocalBusFrame;
+    use crate::bus::state::LocalBusConnectionState;
+    use crate::bus::supervisor::Supervisor;
+    use crate::gateway::{GatewaySessionConfig, GatewaySessionEngine};
+
+    struct PendingOfflineConnector;
+    impl SessionConnector for PendingOfflineConnector {
+        fn connect(
+            &self,
+            _config: GatewaySessionConfig,
+            _deadline: tokio::time::Instant,
+        ) -> SessionFuture<'_, GatewaySessionEngine> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn non_blocking_and_agent_message_receive_fail_fast_offline_without_parking_account_actor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempfile::tempdir()?;
+            let mut config = LocalBusConfig::new(dir.path().join("rfd.sock"), dir.path());
+            config.test_suppress_receive_timers = true;
+            config.test_session_connector = Some(Arc::new(PendingOfflineConnector));
+
+            let account_id = "offline-poll-fast-fail".to_owned();
+            let init_dir = dir.path().to_path_buf();
+            let supervisor = Supervisor::from_initializers(
+                &config,
+                vec![(
+                    account_id.clone(),
+                    Box::new(move |_index| {
+                        let mut acc = crate::bus::runtime_tests::account(
+                            &init_dir,
+                            "offline-poll-fast-fail",
+                            None,
+                            Arc::new(AtomicBool::new(false)),
+                        )?;
+                        acc.engine = None;
+                        crate::bus::runtime_tests::graft_explicit_native_root(
+                            &mut acc.client,
+                            "offline-poll-fast-fail",
+                        )?;
+                        Ok(acc)
+                    }),
+                )],
+                Some(account_id.clone()),
+            )?;
+
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let conn_state = LocalBusConnectionState::new(1, tx);
+
+            // 1. `sdk_api == "agent"` (used by `ramflux-agent-host`) fast-refuses
+            //    `NetworkingPending` in < 200 ms instead of parking in `command_park::WAITING`.
+            let t_agent = Instant::now();
+            let agent_frame = LocalBusFrame::request(
+                "req-agent-poll",
+                Some(account_id.clone()),
+                "agent",
+                "message.receive",
+                json!({ "limit": 32, "auto_fetch_attachments": false }),
+            );
+            let agent_res = supervisor.request(agent_frame, &conn_state).await;
+            let agent_err = agent_res.err().ok_or("expected NetworkingPending refusal")?;
+            assert_eq!(
+                crate::bus::io::local_bus_error_code(&agent_err),
+                "NetworkingPending",
+                "sdk_api=agent message.receive must fast-refuse NetworkingPending: {agent_err}"
+            );
+            assert!(
+                t_agent.elapsed() < Duration::from_millis(500),
+                "sdk_api=agent message.receive must not park offline (took {:?})",
+                t_agent.elapsed()
+            );
+
+            // 2. `non_blocking: true` also fast-refuses `NetworkingPending` without parking!
+            let t_nb = Instant::now();
+            let nb_frame = LocalBusFrame::request(
+                "req-nb-poll",
+                Some(account_id.clone()),
+                "v1",
+                "message.receive",
+                json!({ "limit": 32, "non_blocking": true }),
+            );
+            let nb_res = supervisor.request(nb_frame, &conn_state).await;
+            let nb_err = nb_res.err().ok_or("expected NetworkingPending refusal")?;
+            assert_eq!(
+                crate::bus::io::local_bus_error_code(&nb_err),
+                "NetworkingPending",
+                "non_blocking=true message.receive must fast-refuse NetworkingPending: {nb_err}"
+            );
+            assert!(t_nb.elapsed() < Duration::from_millis(500));
+
+            // 3. Negative control: ordinary foreground `sdk_api == "v1"` without `non_blocking`
+            //    preserves the reconnect wait window until its deadline expires.
+            let now_ms = crate::push_keyset::unix_millis_now().unwrap_or(1_780_000_000_000);
+            let mut fg_frame = LocalBusFrame::request(
+                "req-fg-poll",
+                Some(account_id),
+                "v1",
+                "message.receive",
+                json!({ "limit": 32 }),
+            );
+            fg_frame.deadline_ms = Some(now_ms.saturating_add(160));
+            let t_fg = Instant::now();
+            let fg_res = supervisor.request(fg_frame, &conn_state).await;
+            assert!(fg_res.is_err());
+            assert!(
+                t_fg.elapsed() >= Duration::from_millis(80),
+                "ordinary foreground message.receive must still wait for reconnect readiness (took {:?})",
+                t_fg.elapsed()
+            );
+
+            Ok(())
+        })
     }
 }

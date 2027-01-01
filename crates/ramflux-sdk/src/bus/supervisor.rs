@@ -716,6 +716,7 @@ impl Supervisor {
             TranscribePrepareOutcome::NeedInference(prepared) => prepared,
         };
         let scope = prepared.scope;
+        let captured_cache = prepared.captured_cache;
         let progress_scope = scope.clone();
         let progress_actor = actor.clone();
         let result = run_or_join_transcribe_job(prepared.job, move |phase| {
@@ -726,7 +727,14 @@ impl Supervisor {
         })
         .await;
         let body = super::command_admission::RETAIN_COMPLETION
-            .scope((), actor.voice_transcribe_commit(TranscribeCommitInput { scope, result }))
+            .scope(
+                (),
+                actor.voice_transcribe_commit(TranscribeCommitInput {
+                    scope,
+                    result,
+                    captured_cache,
+                }),
+            )
             .await?;
         Ok(reply(body))
     }

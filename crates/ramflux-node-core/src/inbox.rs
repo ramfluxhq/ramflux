@@ -19,6 +19,13 @@ mod settlement_tests;
 pub(crate) use pending_row::PendingInboxRow;
 
 pub const ROUTER_ACK_WINDOW: usize = 1024;
+/// Default maximum pending unacknowledged deliveries retained per offline mailbox before
+/// oldest deliveries overflow into bounded dead-letter metadata.
+pub const ROUTER_MAX_PENDING_PER_TARGET: usize = 2048;
+/// Default maximum pending unacknowledged payload bytes retained per offline mailbox (`32 MiB`).
+pub const ROUTER_MAX_PENDING_BYTES_PER_TARGET: u64 = 32 * 1024 * 1024;
+const ROUTER_MAX_PENDING_PER_TARGET_ENV: &str = "RAMFLUX_ROUTER_MAX_PENDING_PER_TARGET";
+const ROUTER_MAX_PENDING_BYTES_PER_TARGET_ENV: &str = "RAMFLUX_ROUTER_MAX_PENDING_BYTES_PER_TARGET";
 /// NACKs accepted for one delivery before it leaves the redelivery window.
 pub const ROUTER_NACK_RETRY_LIMIT: u32 = 3;
 /// Metadata-only dead-letter records retained per mailbox.
@@ -208,6 +215,8 @@ pub struct OpaqueDeviceInbox {
     /// ACK, NACK retirement, expiry, abort cleanup and target removal release it.
     #[serde(with = "pending_rows")]
     pub(crate) pending: BTreeMap<String, BTreeMap<crate::inbox_page::SequenceKey, PendingInboxRow>>,
+    #[serde(skip)]
+    pending_bytes: BTreeMap<String, u64>,
     cursors: BTreeMap<String, CursorAckState>,
     /// At most `ROUTER_DEAD_LETTER_LIMIT` per target; rebuilt on restore, released
     /// on metadata eviction, expiry, snapshot filtering, or target removal.
@@ -294,6 +303,17 @@ impl OpaqueDeviceInbox {
                     entry.inbox_seq <= *limit
                         && !aborted.iter().any(|(a, b)| (*a..=*b).contains(&entry.inbox_seq))
                 });
+                let bytes: u64 = entries
+                    .values()
+                    .map(PendingInboxRow::estimated_bytes)
+                    .fold(0_u64, u64::saturating_add);
+                if bytes > 0 {
+                    self.pending_bytes.insert(target.clone(), bytes);
+                } else {
+                    self.pending_bytes.remove(target);
+                }
+            } else {
+                self.pending_bytes.remove(target);
             }
             if let Some(deadlines) = self.retain_until.get_mut(target) {
                 deadlines.retain(|seq, _| *seq <= *limit);
@@ -332,10 +352,17 @@ impl OpaqueDeviceInbox {
             envelope,
         };
         *next_seq = next_seq.saturating_add(1);
-        self.pending
+        let row = PendingInboxRow::from_entry(entry.clone());
+        let row_bytes = row.estimated_bytes();
+        if let Some(previous) = self
+            .pending
             .entry(target_delivery_id.clone())
             .or_default()
-            .insert(entry.inbox_seq.into(), PendingInboxRow::from_entry(entry.clone()));
+            .insert(entry.inbox_seq.into(), row)
+        {
+            self.sub_pending_bytes(&target_delivery_id, previous.estimated_bytes());
+        }
+        self.add_pending_bytes(&target_delivery_id, row_bytes);
         self.cursors
             .entry(target_delivery_id.clone())
             .or_insert(CursorAckState { target_delivery_id, ..CursorAckState::default() })
@@ -350,9 +377,43 @@ impl OpaqueDeviceInbox {
         seq: u64,
         wal: crate::router_wal::WalBackedInboxEntry,
     ) {
+        let mut delta = None;
         if let Some(row) = self.pending.get_mut(target).and_then(|rows| rows.get_mut(&seq)) {
+            let before = row.estimated_bytes();
             row.demote_to_wal(wal);
+            let after = row.estimated_bytes();
+            delta = Some((before, after));
         }
+        if let Some((before, after)) = delta {
+            self.sub_pending_bytes(target, before);
+            self.add_pending_bytes(target, after);
+        }
+    }
+
+    fn add_pending_bytes(&mut self, target: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let entry = self.pending_bytes.entry(target.to_owned()).or_default();
+        *entry = entry.saturating_add(bytes);
+    }
+
+    fn sub_pending_bytes(&mut self, target: &str, bytes: u64) {
+        if let Some(entry) = self.pending_bytes.get_mut(target) {
+            *entry = entry.saturating_sub(bytes);
+            if *entry == 0 {
+                self.pending_bytes.remove(target);
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn target_pending_bytes(&self, target: &str) -> u64 {
+        self.pending_bytes.get(target).copied().unwrap_or_else(|| {
+            self.pending.get(target).map_or(0, |rows| {
+                rows.values().map(PendingInboxRow::estimated_bytes).fold(0_u64, u64::saturating_add)
+            })
+        })
     }
 
     /// Server retention deadline of a pending delivery.
@@ -417,8 +478,12 @@ impl OpaqueDeviceInbox {
     pub(crate) fn retire_pending(&mut self, target: &str, seq: u64) -> Option<PendingInboxRow> {
         let entries = self.pending.get_mut(target)?;
         let row = entries.remove(&seq)?;
+        let row_bytes = row.estimated_bytes();
         if entries.is_empty() {
             self.pending.remove(target);
+            self.pending_bytes.remove(target);
+        } else {
+            self.sub_pending_bytes(target, row_bytes);
         }
         let deadline = self.retain_until_row(&row);
         if let Some(deadlines) = self.retain_until.get_mut(target) {
@@ -858,7 +923,64 @@ impl OpaqueDeviceInbox {
             self.rebuild_dead_letter_index(&target);
             self.checkpoint_due.insert(target);
         }
+        self.enforce_pending_bounds(&mut removed);
         removed
+    }
+
+    fn enforce_pending_bounds(&mut self, removed: &mut Vec<(String, String)>) {
+        let max_rows = crate::environment::parsed::<usize>(ROUTER_MAX_PENDING_PER_TARGET_ENV)
+            .filter(|limit| *limit > 0)
+            .unwrap_or(ROUTER_MAX_PENDING_PER_TARGET);
+        let max_bytes = crate::environment::parsed::<u64>(ROUTER_MAX_PENDING_BYTES_PER_TARGET_ENV)
+            .filter(|limit| *limit > 0)
+            .unwrap_or(ROUTER_MAX_PENDING_BYTES_PER_TARGET);
+        self.enforce_pending_bounds_with_limits(max_rows, max_bytes, removed);
+    }
+
+    pub(crate) fn enforce_pending_bounds_with_limits(
+        &mut self,
+        max_rows: usize,
+        max_bytes: u64,
+        removed: &mut Vec<(String, String)>,
+    ) {
+        let over_limit_targets: Vec<String> = self
+            .pending
+            .iter()
+            .filter_map(|(target, entries)| {
+                let bytes = self.target_pending_bytes(target);
+                (entries.len() > max_rows || bytes > max_bytes).then(|| target.clone())
+            })
+            .collect();
+        for target in over_limit_targets {
+            let guard = self.publication.as_ref().and_then(|core| {
+                self.incarnation_id(&target).and_then(|id| core.first_in_flight(&target, id))
+            });
+            let boundary = self.settlement_boundary(&target);
+            let mut evicted_any = false;
+            loop {
+                let count = self.pending.get(&target).map_or(0, BTreeMap::len);
+                let bytes = self.target_pending_bytes(&target);
+                if count <= max_rows && bytes <= max_bytes {
+                    break;
+                }
+                let head = self.pending.get(&target).and_then(|entries| {
+                    entries.first_key_value().map(|(&seq, row)| (seq.0, row.envelope_id.clone()))
+                });
+                let Some((head_seq, head_envelope_id)) = head else {
+                    break;
+                };
+                if head_seq > boundary || guard.is_some_and(|in_flight| head_seq >= in_flight) {
+                    break;
+                }
+                self.dead_letter(&target, head_seq, DeadLetterReason::AckWindowOverflow);
+                removed.push((target.clone(), head_envelope_id));
+                evicted_any = true;
+            }
+            if evicted_any {
+                self.advance_settled(&target);
+                self.checkpoint_due.insert(target);
+            }
+        }
     }
 
     /// Like [`Self::expire`], returning the removed deliveries for offline/test callers.
@@ -888,6 +1010,8 @@ impl OpaqueDeviceInbox {
             self.rebuild_dead_letter_index(&target);
             self.checkpoint_due.insert(target);
         }
+        let mut overflow_removed = Vec::new();
+        self.enforce_pending_bounds(&mut overflow_removed);
         removed
     }
 
@@ -1028,7 +1152,9 @@ impl OpaqueDeviceInbox {
         let deadline = retain_until;
         let entries = self.pending.entry(target.clone()).or_default();
         if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(seq.into()) {
+            let row_bytes = row.estimated_bytes();
             slot.insert(row);
+            self.add_pending_bytes(&target, row_bytes);
             self.set_deadline(&target, seq, deadline);
         }
     }
@@ -1127,6 +1253,7 @@ impl OpaqueDeviceInbox {
         self.aborted_ranges.remove(target_delivery_id);
         let pending_count =
             self.pending.remove(target_delivery_id).map_or(0, |entries| entries.len());
+        self.pending_bytes.remove(target_delivery_id);
         if self.retain_until.remove(target_delivery_id).is_some() {
             self.expiry = InboxExpiryIndex::default();
         }
@@ -1140,6 +1267,7 @@ impl OpaqueDeviceInbox {
     pub(crate) fn clear_pending_for_self_revoked_target(&mut self, target_delivery_id: &str) {
         self.dead_letter_index.remove(target_delivery_id);
         self.pending.remove(target_delivery_id);
+        self.pending_bytes.remove(target_delivery_id);
     }
 
     pub(crate) fn target_for_envelope(&self, envelope_id: &str) -> Option<String> {

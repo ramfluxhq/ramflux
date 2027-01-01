@@ -8,7 +8,7 @@
 //! A missing entry shows the message and refuses the body before any relay read.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use prost::Message as _;
@@ -62,6 +62,18 @@ pub(crate) struct Opened {
 impl Opened {
     pub(super) fn recovery_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
         zeroize::Zeroizing::new(*self.key)
+    }
+
+    #[must_use]
+    pub(crate) fn plaintext_length(&self) -> u64 {
+        self.manifest.plaintext_length
+    }
+
+    /// Verifies candidate plaintext bytes against this opened descriptor's authenticated
+    /// `plaintext_length` and `plaintext_digest` (BLAKE3-256).
+    pub(crate) fn verify_plaintext_bytes(&self, bytes: &[u8]) -> Result<(), Refusal> {
+        let written = u64::try_from(bytes.len()).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+        finish_checks(written, *blake3::hash(bytes).as_bytes(), &self.manifest)
     }
 
     pub(super) fn group(bound: super::group_bundle::BoundFile) -> Result<Self, Refusal> {
@@ -189,6 +201,74 @@ pub(crate) fn open_entry(
     }
     // MLS has already authenticated and decrypted this common key. Relay grants
     // above still authorize this exact local device before any object read.
+    let key: [u8; 32] = manifest
+        .read_capability
+        .as_slice()
+        .try_into()
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    let _ = importer.secret;
+    Ok(Opened {
+        key: zeroize::Zeroizing::new(key),
+        object_id,
+        relay_hash: manifest.manifest_id,
+        layout: manifest.layout(),
+        capability: slot.read_capability.clone(),
+        manifest,
+        reader: None,
+    })
+}
+
+/// Verifies this device's authorized `MediaKeySlot` and structural `SignedGrant` binding against
+/// an E2EE-authenticated `MediaRef` for reading already-downloaded local ciphertext segments
+/// offline (without failing on expired relay download `expires_at` or requiring a live `SourcePin`).
+pub(crate) fn open_entry_for_local_cache(
+    media: &ramflux_protocol::message::MediaRef,
+    importer: &Importer<'_>,
+) -> Result<Opened, Refusal> {
+    let reference = canonical(media)?;
+    let slot = select(&reference, importer)?;
+    let manifest = reference.large_manifest.clone();
+    let object_id: [u8; 32] = ramflux_protocol::decode_base64url(&reference.object_id)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+    let grant = AttachmentRegistrationReceipt::signed_grant(&slot.read_capability)
+        .map_err(|_| Refusal::new(CODE_NOT_GRANTEE))?;
+    let g = grant.grant();
+    let grant_id: [u8; 32] =
+        slot.grant_id.as_slice().try_into().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    let expected_reference = reference_id(object_id, grant_id)?;
+    let device = DeviceTarget {
+        account_anchor: importer.account_anchor.to_owned(),
+        device_id: importer.device_id.to_owned(),
+        device_epoch: importer.device_epoch,
+    };
+    let device_audience = g.device_grantee().map_err(|_| Refusal::new(CODE_NOT_GRANTEE))?;
+    let grantee = DeviceTarget {
+        account_anchor: device_audience.account_anchor.clone(),
+        device_id: device_audience.device_id.clone(),
+        device_epoch: device_audience.device_epoch,
+    };
+    let recipient = DeviceTarget {
+        account_anchor: slot.recipient.account_anchor.clone(),
+        device_id: slot.recipient.device_id.clone(),
+        device_epoch: slot.recipient.device_epoch,
+    };
+    if g.grant_id != grant_id
+        || g.object_id != object_id
+        || g.manifest_hash != manifest.manifest_id
+        || g.reference_id != expected_reference
+        || g.rights != READER_RIGHTS
+        || grantee != device
+        || recipient != device
+    {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    }
+    if manifest.network_chunk_bytes != NETWORK_CHUNK
+        || manifest.encrypted_segment_bytes != SEGMENT_BYTES
+    {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    }
     let key: [u8; 32] = manifest
         .read_capability
         .as_slice()
@@ -435,6 +515,138 @@ pub(crate) fn try_stream_cached(
     Ok(false)
 }
 
+/// Locates an existing local `attachment-imports/<import_id>/` directory whose encrypted
+/// `seg-*.bin` files all pass per-segment BLAKE3 ciphertext digest verification against `opened`.
+pub(crate) fn find_verified_cached_dir(
+    target: &CachedStreamTarget<'_>,
+    opened: &Opened,
+) -> Result<Option<PathBuf>, Refusal> {
+    let (count, _) = opened.layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    if opened.manifest.segment_digests.len() != count as usize {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    }
+    let keys = target
+        .db
+        .actor_state_keys(super::import_journal::RECORD_PREFIX)
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    for key in keys {
+        let Ok(Some(stored)) = target.db.load_actor_state::<super::upload::AckRecord>(&key) else {
+            continue;
+        };
+        let Ok(record) = super::import_journal::decode(&stored.acks) else {
+            continue;
+        };
+        if record.message_id != target.message_id
+            || record.index != target.index
+            || record.plaintext_length != opened.manifest.plaintext_length
+        {
+            continue;
+        }
+        let dir = target.account_dir.join("attachment-imports").join(&record.import_id);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut all_present = true;
+        for seg_idx in 0..count {
+            let Some(&expected) = opened.manifest.segment_digests.get(seg_idx as usize) else {
+                all_present = false;
+                break;
+            };
+            if super::import_cache::read(&dir, seg_idx, expected).is_none() {
+                all_present = false;
+                break;
+            }
+        }
+        if all_present {
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
+}
+
+/// Streams and authenticates all segments from a verified local `cache_dir` without network I/O.
+pub(crate) fn stream_from_cached_dir(
+    cache_dir: &Path,
+    opened: &Opened,
+    sink: &mut dyn Write,
+    fenced: &dyn Fn() -> bool,
+    meter: &budget::Meter,
+) -> Result<(), Refusal> {
+    let (count, _) = opened.layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    if opened.manifest.segment_digests.len() != count as usize {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    }
+    let mut plain_digest = blake3::Hasher::new();
+    let mut written = 0_u64;
+    for index in 0..count {
+        if fenced() {
+            return Err(Refusal::new(CODE_CANCELLED));
+        }
+        let _held = budget::memory_metered(2 * u64::from(SEGMENT_BYTES), meter)?;
+        let expected = *opened
+            .manifest
+            .segment_digests
+            .get(index as usize)
+            .ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+        let cipher = super::import_cache::read(cache_dir, index, expected)
+            .ok_or(Refusal::new(INTEGRITY_FAILED))?;
+        let plain =
+            open_segment(&opened.key, &opened.object_id, opened.layout, u64::from(index), &cipher)
+                .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let bytes = plain.as_staging_bytes();
+        plain_digest.update(bytes);
+        sink.write_all(bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        written = written.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    }
+    finish_checks(written, *plain_digest.finalize().as_bytes(), &opened.manifest)
+}
+
+/// Streams a remote attachment while capturing verified encrypted `(segment_index, ciphertext)`
+/// chunks so Phase 3 voice-transcription commit can populate the local encrypted segment cache.
+pub(crate) fn stream_remote_collecting_segments(
+    plane: &dyn Plane,
+    opened: &Opened,
+    sink: &mut dyn Write,
+    fenced: &dyn Fn() -> bool,
+    meter: &budget::Meter,
+) -> Result<Vec<(u32, Vec<u8>)>, Refusal> {
+    let (count, _) = opened.layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    if opened.manifest.segment_digests.len() != count as usize {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID));
+    }
+    let mut plain_digest = blake3::Hasher::new();
+    let mut written = 0_u64;
+    let mut collected = Vec::with_capacity(count as usize);
+    let gate = || {
+        if fenced() { Err(Refusal::new(CODE_CANCELLED)) } else { Ok(()) }
+    };
+    for index in 0..count {
+        if fenced() {
+            return Err(Refusal::new(CODE_CANCELLED));
+        }
+        let _held = budget::memory_metered(2 * u64::from(SEGMENT_BYTES), meter)?;
+        let expected = *opened
+            .manifest
+            .segment_digests
+            .get(index as usize)
+            .ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+        let fresh = fetch_segment(plane, opened, index, &gate)?;
+        if segment_digest(&fresh).map_err(|_| Refusal::new(CODE_SEAL_FAILED))? != expected {
+            return Err(Refusal::new(CODE_SEAL_FAILED));
+        }
+        let plain =
+            open_segment(&opened.key, &opened.object_id, opened.layout, u64::from(index), &fresh)
+                .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        let bytes = plain.as_staging_bytes();
+        plain_digest.update(bytes);
+        sink.write_all(bytes).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+        written = written.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        collected.push((index, fresh));
+    }
+    finish_checks(written, *plain_digest.finalize().as_bytes(), &opened.manifest)?;
+    Ok(collected)
+}
+
 /// Fetches one encrypted segment in network chunks. `gate` runs before every relay read, so a
 /// paused download issues no further GET; it may block or refuse.
 pub(super) fn fetch_segment(
@@ -536,6 +748,7 @@ fn reference_id(object_id: [u8; 32], grant_id: [u8; 32]) -> Result<[u8; 32], Ref
 /// What a range read can open. The whole-file path has no segment key.
 pub(crate) enum RangeKey {
     Remote { opened: Arc<Opened>, plane: Arc<dyn Plane> },
+    Cached { opened: Arc<Opened>, cache_dir: PathBuf },
     Owned { store: Store, row: Arc<Row> },
     Whole,
 }
@@ -589,6 +802,9 @@ pub(crate) fn read_range(key: &RangeKey, request: &RangeRequest<'_>) -> Result<V
         let plain = match key {
             RangeKey::Remote { opened, plane } => {
                 remote_segment(plane.as_ref(), opened, index, request)?
+            }
+            RangeKey::Cached { opened, cache_dir } => {
+                cached_segment(cache_dir, opened, index, request)?
             }
             RangeKey::Owned { store, row } => owned_segment(store, row, index, request)?,
             RangeKey::Whole => return Err(Refusal::new(CODE_NOT_READY)),
@@ -760,6 +976,30 @@ fn owned_segment(
     };
     let (key, object_id) = store.open_secret(row)?;
     let plain = open_authenticated(&key, &object_id, layout, index, &cipher, expected)?;
+    mark_published(request.bits, slot)?;
+    Ok(plain)
+}
+
+fn cached_segment(
+    cache_dir: &Path,
+    opened: &Opened,
+    index: u32,
+    request: &RangeRequest<'_>,
+) -> Result<AuthenticatedSegment, Refusal> {
+    let _held = budget::memory_metered(2 * u64::from(SEGMENT_BYTES), request.meter)?;
+    let slot = usize::try_from(index).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    let expected =
+        *opened.manifest.segment_digests.get(slot).ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
+    let cipher = super::import_cache::read(cache_dir, index, expected)
+        .ok_or(Refusal::new(INTEGRITY_FAILED))?;
+    let plain = open_authenticated(
+        &opened.key,
+        &opened.object_id,
+        opened.layout,
+        index,
+        &cipher,
+        &expected,
+    )?;
     mark_published(request.bits, slot)?;
     Ok(plain)
 }

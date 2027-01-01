@@ -168,6 +168,8 @@ fn uncertain_write_fail_stop() -> TestResult {
             let (reply, _response) = mpsc::sync_channel(1);
             sender.send(RouterWalAppendRequest {
                 payload: payload(2),
+                sender_assigned: true,
+                compacted_from: None,
                 reply: RouterWalAppendReply::Sync(reply),
             })?;
             let (fsync_sender, fsync_receiver) = mpsc::sync_channel(1);
@@ -211,7 +213,7 @@ fn uncertain_write_fail_stop() -> TestResult {
                 u64::MAX,
                 wal.association.clone(),
             )?;
-            let batch = [payload(2), payload(3), payload(4)];
+            let batch = [(payload(2), true), (payload(3), true), (payload(4), true)];
             let result = if mode == 2 {
                 writer.append_batch_no_sync(&batch).map(|_| ())
             } else {
@@ -632,7 +634,12 @@ fn enqueue(
     let (reply, response) = mpsc::sync_channel(1);
     wal.writer.submit(
         shard,
-        RouterWalAppendRequest { payload, reply: RouterWalAppendReply::Sync(reply) },
+        RouterWalAppendRequest {
+            payload,
+            sender_assigned: true,
+            compacted_from: None,
+            reply: RouterWalAppendReply::Sync(reply),
+        },
     )?;
     let (done, normalized) = mpsc::sync_channel(1);
     thread::spawn(move || {

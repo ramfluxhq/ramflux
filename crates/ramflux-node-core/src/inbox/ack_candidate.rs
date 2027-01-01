@@ -17,6 +17,7 @@ impl OpaqueDeviceInbox {
             aborted_ranges: target_map(&self.aborted_ranges, target),
             incarnations: target_map(&self.incarnations, target),
             pending: target_map(&self.pending, target),
+            pending_bytes: target_map(&self.pending_bytes, target),
             cursors: target_map(&self.cursors, target),
             dead_letter_index: target_map(&self.dead_letter_index, target),
             retain_until: target_map(&self.retain_until, target),

@@ -15,7 +15,7 @@
 //!   leave scrub stored transcripts in the same database transaction, and Phase 3 commit re-checks
 //!   liveness so an in-flight transcription of a deleted voice note never writes stale residue.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ramflux_protocol::message as g;
@@ -168,6 +168,11 @@ pub(crate) enum TranscribePrepareOutcome {
 pub(crate) struct PreparedVoiceTranscribe {
     pub scope: TranscriptScope,
     pub job: EngineJobInput,
+    pub captured_cache: Option<
+        std::sync::Arc<
+            std::sync::Mutex<Option<crate::attachment_send::voice_read::CapturedVoiceCache>>,
+        >,
+    >,
 }
 
 /// Metadata progress payload delivered back to `AccountActor` during Phase 2.
@@ -180,6 +185,11 @@ pub(crate) struct TranscribeProgressInput {
 pub(crate) struct TranscribeCommitInput {
     pub scope: TranscriptScope,
     pub result: Result<EngineTranscript, VoiceAsrError>,
+    pub captured_cache: Option<
+        std::sync::Arc<
+            std::sync::Mutex<Option<crate::attachment_send::voice_read::CapturedVoiceCache>>,
+        >,
+    >,
 }
 
 fn refused(code: GeneratedErrorCode, message: &'static str) -> SdkError {
@@ -295,6 +305,7 @@ struct ParsedTranscribeArgs {
     language_hint: String,
     ui_locale: Option<String>,
     force: bool,
+    local_audio_path: Option<PathBuf>,
     model_base_url: Option<String>,
 }
 
@@ -342,6 +353,7 @@ fn parse_transcribe_args(body: &Value) -> Result<ParsedTranscribeArgs, SdkError>
                 | "language_hint"
                 | "ui_locale"
                 | "force"
+                | "local_audio_path"
         ) || (cfg!(test) && key == "model_base_url");
         if !allowed {
             return Err(refused(
@@ -359,6 +371,19 @@ fn parse_transcribe_args(body: &Value) -> Result<ParsedTranscribeArgs, SdkError>
     };
     let language_hint =
         opt_string_field(map, "language_hint", 64)?.unwrap_or_else(|| "auto".to_owned());
+    let local_audio_path = match opt_string_field(map, "local_audio_path", 4096)? {
+        None => None,
+        Some(raw) => {
+            let path = PathBuf::from(&raw);
+            if !crate::attachment_send::offline_cache::is_safe_local_disk_audio_path(&path) {
+                return Err(refused(
+                    GeneratedErrorCode::InvalidArgument,
+                    "local_audio_path must be a normalized local-disk absolute path",
+                ));
+            }
+            Some(path)
+        }
+    };
     let model_base_url =
         if cfg!(test) { opt_string_field(map, "model_base_url", 1024)? } else { None };
     Ok(ParsedTranscribeArgs {
@@ -369,6 +394,7 @@ fn parse_transcribe_args(body: &Value) -> Result<ParsedTranscribeArgs, SdkError>
         language_hint,
         ui_locale: opt_string_field(map, "ui_locale", 64)?,
         force,
+        local_audio_path,
         model_base_url,
     })
 }
@@ -578,6 +604,7 @@ fn prepare_direct_voice(
         &resolved_id,
         att_idx,
         &media_ref,
+        args.local_audio_path.as_deref(),
     ) {
         Ok(src) => src,
         Err(err) => {
@@ -597,6 +624,7 @@ fn prepare_direct_voice(
         }
     };
 
+    let captured_cache = audio_source.captured_cache_handle();
     let dedup_key = (db.path.clone(), scope.dedup_id());
     Ok(TranscribePrepareOutcome::NeedInference(Box::new(PreparedVoiceTranscribe {
         scope,
@@ -610,6 +638,7 @@ fn prepare_direct_voice(
             ui_locale: args.ui_locale,
             model_base_url: args.model_base_url,
         },
+        captured_cache,
     })))
 }
 
@@ -751,6 +780,7 @@ async fn prepare_mls_voice(
         &raw_group_id,
         &raw_post_id,
         att_idx,
+        args.local_audio_path.as_deref(),
     )
     .await
     {
@@ -799,6 +829,7 @@ async fn prepare_mls_voice(
         (mime_type, hint_duration_ms)
     };
 
+    let captured_cache = audio_source.captured_cache_handle();
     Ok(TranscribePrepareOutcome::NeedInference(Box::new(PreparedVoiceTranscribe {
         scope: scope.clone(),
         job: EngineJobInput {
@@ -811,6 +842,7 @@ async fn prepare_mls_voice(
             ui_locale: args.ui_locale,
             model_base_url: args.model_base_url,
         },
+        captured_cache,
     })))
 }
 
@@ -852,6 +884,7 @@ pub(crate) fn commit_transcribe_voice(
 
     match &commit.scope {
         TranscriptScope::Direct { conversation_id, message_id } => {
+            crate::attachment_send::retire::barrier(&account.client, message_id)?;
             db.write_transaction(|| {
                 let row = db
                     .direct_message_by_id(message_id)?
@@ -897,6 +930,10 @@ pub(crate) fn commit_transcribe_voice(
             })?;
         }
         TranscriptScope::Group { raw_group_id, post_id_b64, raw_post_id, group_id_b64, .. } => {
+            crate::attachment_send::retire::barrier(
+                &account.client,
+                &crate::attachment_send::group_import::message_id(raw_group_id, raw_post_id),
+            )?;
             let store = GroupStore::with_owner(db.mls_kv(), db.local_account_id.clone());
             db.join_write(|| -> Result<(), SdkError> {
                 let group = store.group(raw_group_id)?.ok_or_else(|| SdkError::Mls {
@@ -948,6 +985,19 @@ pub(crate) fn commit_transcribe_voice(
         }
     }
 
+    if let Some(cache) =
+        commit.captured_cache.and_then(|arc| arc.lock().ok().and_then(|mut slot| slot.take()))
+    {
+        let _ = crate::attachment_send::offline_cache::persist_verified_voice_segments(
+            db,
+            &cache.message_id,
+            cache.index,
+            cache.plaintext_length,
+            &cache.segments,
+            &crate::attachment_send::live_import_ids(),
+        );
+    }
+
     Ok(response_json(&commit.scope, &stored, false))
 }
 
@@ -968,9 +1018,10 @@ pub(crate) async fn execute_direct_on_daemon_state(
         TranscribePrepareOutcome::NeedInference(prepared) => prepared,
     };
     let scope = prepared.scope;
+    let captured_cache = prepared.captured_cache;
     let result = run_or_join_transcribe_job(prepared.job, |_| {}).await;
     let account = crate::bus::dispatch::local_bus_account(state, account_id)?;
-    commit_transcribe_voice(account, TranscribeCommitInput { scope, result })
+    commit_transcribe_voice(account, TranscribeCommitInput { scope, result, captured_cache })
 }
 
 fn find_direct_voice_media(

@@ -7,7 +7,8 @@
 //! or verified `attachment-imports/` segment cache) synchronously, and defers any live relay
 //! streaming (`VoiceAudioSource::Remote`) off the `AccountActor` into Phase 2 worker execution.
 
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use prost::Message as _;
 use zeroize::Zeroizing;
@@ -23,10 +24,19 @@ use super::codes::{
 };
 use super::group_bundle::array;
 use super::import_job::{
-    CachedStreamTarget, Importer, Opened, SourcePin, canonical, open_entry, stream_owned,
-    stream_remote, try_stream_cached,
+    CachedStreamTarget, Importer, Opened, SourcePin, canonical, open_entry,
+    open_entry_for_local_cache, stream_owned, stream_remote_collecting_segments, try_stream_cached,
 };
-use super::{Plane, bus, group_import, group_journal, handles, recovery, retire};
+use super::{Plane, bus, group_import, group_journal, handles, offline_cache, recovery, retire};
+
+/// Verified remote ciphertext segments captured during Phase 2 off-Actor download so Phase 3
+/// commit can persist them to the account's local encrypted `attachment-imports/` cache.
+pub(crate) struct CapturedVoiceCache {
+    pub message_id: String,
+    pub index: u64,
+    pub plaintext_length: u64,
+    pub segments: Vec<(u32, Vec<u8>)>,
+}
 
 /// Hard memory ceiling for a single voice-note audio blob (`32 MiB`, well above 30 min Opus/AAC).
 const MAX_VOICE_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
@@ -36,19 +46,49 @@ const MAX_VOICE_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
 /// outside `AccountActor` under the 2-worker `TinyASR` semaphore.
 pub(crate) enum VoiceAudioSource {
     Ready(Zeroizing<Vec<u8>>),
-    Remote { opened: Box<Opened>, plane: Arc<dyn Plane>, cap: usize },
+    Remote {
+        opened: Box<Opened>,
+        plane: Arc<dyn Plane>,
+        cap: usize,
+        message_id: String,
+        index: u64,
+        captured_cache: Arc<Mutex<Option<CapturedVoiceCache>>>,
+    },
 }
 
 impl VoiceAudioSource {
+    /// Returns the shared handle populated during Phase 2 `materialize()` when remote segments
+    /// are downloaded, so Phase 3 `commit_transcribe_voice` can persist them to disk.
+    pub fn captured_cache_handle(&self) -> Option<Arc<Mutex<Option<CapturedVoiceCache>>>> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Remote { captured_cache, .. } => Some(Arc::clone(captured_cache)),
+        }
+    }
+
     /// Materializes and authenticates the decrypted audio bytes on the background ASR worker.
     pub fn materialize(self) -> Result<Zeroizing<Vec<u8>>, VoiceAsrError> {
         match self {
             Self::Ready(bytes) => Ok(bytes),
-            Self::Remote { opened, plane, cap } => {
+            Self::Remote { opened, plane, cap, message_id, index, captured_cache } => {
                 let mut buf = Zeroizing::new(Vec::with_capacity(cap.min(16 * 1024 * 1024)));
                 let local_meter = Meter::default();
-                stream_remote(plane.as_ref(), &opened, &mut *buf, &|| false, &local_meter, None)
-                    .map_err(|r| map_remote_refusal_to_asr(&r))?;
+                let segments = stream_remote_collecting_segments(
+                    plane.as_ref(),
+                    &opened,
+                    &mut *buf,
+                    &|| false,
+                    &local_meter,
+                )
+                .map_err(|r| map_remote_refusal_to_asr(&r))?;
+                if let Ok(mut slot) = captured_cache.lock() {
+                    *slot = Some(CapturedVoiceCache {
+                        message_id,
+                        index,
+                        plaintext_length: opened.plaintext_length(),
+                        segments,
+                    });
+                }
                 Ok(buf)
             }
         }
@@ -71,6 +111,7 @@ pub(crate) fn prepare_direct_voice_source(
     message_id: &str,
     index: u64,
     media: &ramflux_protocol::message::MediaRef,
+    local_audio_path: Option<&Path>,
 ) -> Result<VoiceAudioSource, SdkError> {
     retire::barrier(&account.client, message_id)?;
     let reference = canonical(media)?;
@@ -105,25 +146,46 @@ pub(crate) fn prepare_direct_voice_source(
         return Ok(VoiceAudioSource::Ready(out));
     }
 
-    // 3. Remote peer or sibling attachment: try local verified import cache first, else defer WAN fetch off-Actor.
+    // 3. Remote peer or sibling attachment: try local verified import cache first (works 100%
+    //    offline even after relay capability expiry or without an online authority pin!), else
+    //    defer WAN fetch off-Actor.
     let anchor = account.client.own_account_anchor()?;
     let local = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
     let secret = account.client.attachment_device_secret()?;
-    let pin = match bus::authority(&account.client) {
-        Ok(pin) => pin,
-        Err(_) if !has_live_plane(account) => {
-            return Err(VoiceAsrError::AttachmentUnavailableOffline.into_sdk_error());
-        }
-        Err(err) => return Err(err),
+    let importer = Importer {
+        account_anchor: &anchor,
+        device_id: &local.device_id,
+        device_epoch: local.device_epoch,
+        secret: &secret,
     };
+    let account_dir = bus::account_dir(&account.client)?;
+    if let Ok(local_opened) = open_entry_for_local_cache(media, &importer) {
+        let mut cached_out = Zeroizing::new(Vec::new());
+        if try_stream_cached(
+            &CachedStreamTarget { account_dir: &account_dir, db, message_id, index },
+            &local_opened,
+            &mut *cached_out,
+            &meter,
+        )? {
+            return Ok(VoiceAudioSource::Ready(cached_out));
+        }
+        if let Some(verified) = offline_cache::try_read_verified_local_audio_path(
+            local_audio_path,
+            &local_opened,
+            &meter,
+        ) {
+            return Ok(VoiceAudioSource::Ready(verified));
+        }
+    }
+
+    if !has_live_plane(account) {
+        return Err(VoiceAsrError::AttachmentUnavailableOffline.into_sdk_error());
+    }
+    let pin =
+        bus::authority(&account.client).map_err(|err| map_offline_plane_error(account, err))?;
     let opened = open_entry(
         media,
-        &Importer {
-            account_anchor: &anchor,
-            device_id: &local.device_id,
-            device_epoch: local.device_epoch,
-            secret: &secret,
-        },
+        &importer,
         &SourcePin {
             source: &pin.source,
             generation: pin.generation,
@@ -131,23 +193,15 @@ pub(crate) fn prepare_direct_voice_source(
             now: bus::unix_now()?,
         },
     )?;
-
-    let account_dir = bus::account_dir(&account.client)?;
-    let mut cached_out = Zeroizing::new(Vec::new());
-    if try_stream_cached(
-        &CachedStreamTarget { account_dir: &account_dir, db, message_id, index },
-        &opened,
-        &mut *cached_out,
-        &meter,
-    )? {
-        return Ok(VoiceAudioSource::Ready(cached_out));
-    }
-
-    if !has_live_plane(account) {
-        return Err(VoiceAsrError::AttachmentUnavailableOffline.into_sdk_error());
-    }
     let plane = bus::plane_for(account).map_err(|err| map_offline_plane_error(account, err))?;
-    Ok(VoiceAudioSource::Remote { opened: Box::new(opened), plane, cap })
+    Ok(VoiceAudioSource::Remote {
+        opened: Box::new(opened),
+        plane,
+        cap,
+        message_id: message_id.to_owned(),
+        index,
+        captured_cache: Arc::new(Mutex::new(None)),
+    })
 }
 
 /// Prepares authenticated voice-note audio access for an MLS Group post attachment, deferring any
@@ -158,6 +212,7 @@ pub(crate) async fn prepare_group_voice_source(
     group: &[u8; 32],
     post: &[u8; 16],
     index: u64,
+    local_audio_path: Option<&Path>,
 ) -> Result<VoiceAudioSource, SdkError> {
     let group_b64 = b64_id(group);
     let post_b64 = b64_id(post);
@@ -195,7 +250,9 @@ pub(crate) async fn prepare_group_voice_source(
     }
 
     // 2. Offline-capable local segment cache or zero-await remote descriptor when bundle is already hydrated.
-    if let Some(source) = try_prepare_hydrated_group_voice(account, group, post, index, &meter)? {
+    if let Some(source) =
+        try_prepare_hydrated_group_voice(account, group, post, index, local_audio_path, &meter)?
+    {
         return Ok(source);
     }
 
@@ -214,7 +271,14 @@ pub(crate) async fn prepare_group_voice_source(
     }
     let cap = usize::try_from(length).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
     let plane = bus::plane_for(account).map_err(|err| map_offline_plane_error(account, err))?;
-    Ok(VoiceAudioSource::Remote { opened: Box::new(opened), plane, cap })
+    Ok(VoiceAudioSource::Remote {
+        opened: Box::new(opened),
+        plane,
+        cap,
+        message_id: group_msg_id,
+        index,
+        captured_cache: Arc::new(Mutex::new(None)),
+    })
 }
 
 fn try_prepare_hydrated_group_voice(
@@ -222,8 +286,45 @@ fn try_prepare_hydrated_group_voice(
     group: &[u8; 32],
     post: &[u8; 16],
     index: u64,
+    local_audio_path: Option<&Path>,
     meter: &Meter,
 ) -> Result<Option<VoiceAudioSource>, SdkError> {
+    let account_dir = bus::account_dir(&account.client)?;
+    let group_msg_id = group_import::message_id(group, post);
+    if let Some(local_opened) =
+        offline_cache::open_hydrated_group_for_local_cache(&account.client, group, post, index)
+    {
+        let length = local_opened.plaintext_length();
+        if length == 0 {
+            return Err(VoiceAsrError::AudioInvalid("voice attachment is empty").into_sdk_error());
+        }
+        if length > MAX_VOICE_ATTACHMENT_BYTES {
+            return Err(VoiceAsrError::AudioTooLong.into_sdk_error());
+        }
+        let mut out = Zeroizing::new(Vec::new());
+        if try_stream_cached(
+            &CachedStreamTarget {
+                account_dir: &account_dir,
+                db: account.client.account_db()?,
+                message_id: &group_msg_id,
+                index,
+            },
+            &local_opened,
+            &mut *out,
+            meter,
+        )
+        .unwrap_or(false)
+        {
+            return Ok(Some(VoiceAudioSource::Ready(out)));
+        }
+        if let Some(verified) = offline_cache::try_read_verified_local_audio_path(
+            local_audio_path,
+            &local_opened,
+            meter,
+        ) {
+            return Ok(Some(VoiceAudioSource::Ready(verified)));
+        }
+    }
     let Ok(pin) = bus::authority(&account.client) else {
         return Ok(None);
     };
@@ -273,28 +374,17 @@ fn try_prepare_hydrated_group_voice(
     let Ok(opened) = Opened::group(bound) else {
         return Ok(None);
     };
-    let account_dir = bus::account_dir(&account.client)?;
-    let group_msg_id = group_import::message_id(group, post);
-    let mut out = Zeroizing::new(Vec::new());
-    if try_stream_cached(
-        &CachedStreamTarget {
-            account_dir: &account_dir,
-            db: account.client.account_db()?,
-            message_id: &group_msg_id,
-            index,
-        },
-        &opened,
-        &mut *out,
-        meter,
-    )
-    .unwrap_or(false)
-    {
-        return Ok(Some(VoiceAudioSource::Ready(out)));
-    }
     if has_live_plane(account)
         && let Ok(plane) = bus::plane_for(account)
     {
-        return Ok(Some(VoiceAudioSource::Remote { opened: Box::new(opened), plane, cap }));
+        return Ok(Some(VoiceAudioSource::Remote {
+            opened: Box::new(opened),
+            plane,
+            cap,
+            message_id: group_msg_id,
+            index,
+            captured_cache: Arc::new(Mutex::new(None)),
+        }));
     }
     Ok(None)
 }

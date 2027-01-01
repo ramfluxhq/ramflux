@@ -42,6 +42,14 @@ impl PendingInboxRow {
         }
     }
 
+    #[must_use]
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        match &self.payload {
+            PendingInboxPayload::Wal(wal) => wal.record_byte_len(),
+            PendingInboxPayload::Inline(entry) => inline_entry_estimated_bytes(entry),
+        }
+    }
+
     pub(crate) fn demote_to_wal(&mut self, wal: WalBackedInboxEntry) {
         let meta = wal.meta();
         if self.inbox_seq == meta.inbox_seq
@@ -108,3 +116,21 @@ impl PartialEq for PendingInboxRow {
 }
 
 impl Eq for PendingInboxRow {}
+
+fn inline_entry_estimated_bytes(entry: &InboxEntry) -> u64 {
+    let env = &entry.envelope;
+    let ext_bytes: usize = env
+        .ext
+        .ext
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.as_str().map_or(64, str::len)))
+        .sum();
+    let total = 256_usize
+        .saturating_add(entry.target_delivery_id.len())
+        .saturating_add(env.envelope_id.len())
+        .saturating_add(env.encrypted_payload.len())
+        .saturating_add(env.signed.signature.len())
+        .saturating_add(env.signed.signing_key_id.len())
+        .saturating_add(ext_bytes);
+    u64::try_from(total).unwrap_or(u64::MAX)
+}

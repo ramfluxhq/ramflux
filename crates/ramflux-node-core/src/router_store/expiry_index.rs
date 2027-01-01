@@ -83,7 +83,7 @@ pub(crate) fn remove_inbox_row(
     Ok(true)
 }
 
-pub(super) fn index_replay_row(
+pub(crate) fn index_replay_row(
     txn: &redb::WriteTransaction,
     replay_key: &str,
     expires_at: i64,
@@ -95,7 +95,7 @@ pub(super) fn index_replay_row(
     Ok(())
 }
 
-pub(super) fn index_local_delivery_row(
+pub(crate) fn index_local_delivery_row(
     txn: &redb::WriteTransaction,
     envelope_id: &str,
     expires_at: i64,

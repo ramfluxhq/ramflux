@@ -256,6 +256,7 @@ pub(crate) fn clear_dm_played(
     db.remove_actor_state(&format!("{DEFERRED_PREFIX}dm/{digest}"))?;
     let _ = drain_early_dm(db, &digest)?;
     crate::client::voice_transcript::clear_dm_transcript(db, conversation_id, message_id)?;
+    crate::attachment_send::offline_cache::purge_cached_imports_for_message_db(db, message_id);
     crate::bus::dispatch::notepad::clear_deferred_notepad_media(db, message_id)?;
     Ok(())
 }
@@ -278,6 +279,11 @@ pub(crate) fn clear_group_post_deferred(
 ) -> Result<(), SdkError> {
     if let Ok(db) = client.account_db() {
         db.remove_actor_state(&group_deferred_key(group_id, post_id))?;
+        let group_msg_id = crate::attachment_send::group_import::message_id(group_id, post_id);
+        crate::attachment_send::offline_cache::purge_cached_imports_for_message_db(
+            db,
+            &group_msg_id,
+        );
     }
     Ok(())
 }

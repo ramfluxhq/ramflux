@@ -35,11 +35,22 @@ impl TryFrom<StoredInbox> for OpaqueDeviceInbox {
                 }
             }
         }
+        let mut pending_bytes = BTreeMap::new();
+        for (target, entries) in &stored.pending {
+            let bytes: u64 = entries
+                .values()
+                .map(PendingInboxRow::estimated_bytes)
+                .fold(0_u64, u64::saturating_add);
+            if bytes > 0 {
+                pending_bytes.insert(target.clone(), bytes);
+            }
+        }
         Ok(Self {
             next_seq: stored.next_seq,
             aborted_ranges: stored.aborted_ranges,
             incarnations: stored.incarnations,
             pending: stored.pending,
+            pending_bytes,
             cursors: stored.cursors,
             retain_until: stored.retain_until,
             ..Self::default()

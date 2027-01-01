@@ -648,6 +648,7 @@ fn transcript_read_model_hydration_journal_metadata_privacy_and_atomic_deletion_
                         model_pack: Some("en-ru-uk".to_owned()),
                         duration_ms: 3_600,
                     }),
+                    captured_cache: None,
                 },
             )?;
             assert_eq!(out_dm["cached"].as_bool(), Some(false));
@@ -661,6 +662,7 @@ fn transcript_read_model_hydration_journal_metadata_privacy_and_atomic_deletion_
                         message_id: dm_mid_2.clone(),
                     },
                     result: Ok(EngineTranscript::no_speech(2_100)),
+                    captured_cache: None,
                 },
             )?;
             let _ = commit_transcribe_voice(
@@ -677,6 +679,7 @@ fn transcript_read_model_hydration_journal_metadata_privacy_and_atomic_deletion_
                         model_pack: Some("zh".to_owned()),
                         duration_ms: 4_200,
                     }),
+                    captured_cache: None,
                 },
             )?;
         }
@@ -882,6 +885,7 @@ fn transcript_read_model_hydration_journal_metadata_privacy_and_atomic_deletion_
                         model_pack: Some("en-ru-uk".into()),
                         duration_ms: 3_100,
                     }),
+                    captured_cache: None,
                 },
             )?;
             let played_res = crate::client::voice_played::mark_group_voice_played_json(
@@ -944,6 +948,7 @@ fn transcript_read_model_hydration_journal_metadata_privacy_and_atomic_deletion_
                         model_pack: Some("en-ru-uk".into()),
                         duration_ms: 1_900,
                     }),
+                    captured_cache: None,
                 },
             )?;
             assert!(
@@ -1033,6 +1038,7 @@ fn transcript_read_model_hydration_journal_metadata_privacy_and_atomic_deletion_
                         model_pack: Some("en-ru-uk".into()),
                         duration_ms: 3_600,
                     }),
+                    captured_cache: None,
                 },
             );
             assert!(late_res.is_err(), "commit after delete must fail closed");

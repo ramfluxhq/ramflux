@@ -75,6 +75,7 @@ impl RouterRedbStore {
             }
             if !dry_run {
                 self.publish_retention_checkpoints(&committed, core.clone())?;
+                removed = removed.saturating_add(self.compact_checkpointed_wal(now)?);
             }
             Ok(removed)
         })

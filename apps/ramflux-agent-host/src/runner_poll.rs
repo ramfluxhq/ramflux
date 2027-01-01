@@ -3,7 +3,6 @@
 
 //! Poll the bounded inbox and provider work without per-conversation pacing.
 use crate::{AgentBus, AgentHost, EngineProvider, Error, OutputRefusal, Result};
-use serde_json::json;
 
 impl<E: EngineProvider> AgentHost<E> {
     /// Poll the authenticated inbox and recheck due surface actions without sleeping per conversation.
@@ -22,21 +21,61 @@ impl<E: EngineProvider> AgentHost<E> {
         now_ms: u64,
         jobs: bool,
     ) -> Result<()> {
-        if let Err(error) = bus
-            .request("message.receive", json!({"limit":32,"auto_fetch_attachments":false}), None)
-            .await
-        {
-            if error.stops_host() || matches!(error, Error::Bus | Error::Resync) {
-                return Err(error);
+        if self.poll_backoff.is_active_at(now_ms) {
+            for signal in self.voice.drain_ready_signals() {
+                self.process_voice_signal(bus, signal, now_ms).await?;
             }
-            let refusal = OutputRefusal {
-                conversation_id: String::new(),
-                surface_id: None,
-                reason: crate::runner_policy::refusal(&error),
-            };
-            if self.state.last_refusal.as_ref() != Some(&refusal) {
-                self.state.last_refusal = Some(refusal);
-                self.store.save(&self.state)?;
+            self.flush_voice_speech_deltas()?;
+            if self.engine.has_parked_submit() {
+                let parked_events = self.engine.poll_parked(now_ms).await?;
+                self.save_engine_state_if_changed()?;
+                self.commit_submission_seqs()?;
+                if !parked_events.is_empty() {
+                    let seq = self.state.cursor.unwrap_or(0);
+                    self.handle_engine_events(bus, parked_events, seq, now_ms).await?;
+                }
+            }
+            return Ok(());
+        }
+        match bus.poll_inbox_receive().await {
+            Ok(crate::bus::PollInboxOutcome::Ready) => {
+                self.poll_backoff.reset();
+            }
+            Ok(crate::bus::PollInboxOutcome::Backoff(reason)) => {
+                let _delay_ms = self.poll_backoff.record_transient(
+                    self.config.poll_interval_ms,
+                    now_ms,
+                    &self.config.account_id,
+                    reason,
+                );
+                for signal in self.voice.drain_ready_signals() {
+                    self.process_voice_signal(bus, signal, now_ms).await?;
+                }
+                self.flush_voice_speech_deltas()?;
+                if self.engine.has_parked_submit() {
+                    let parked_events = self.engine.poll_parked(now_ms).await?;
+                    self.save_engine_state_if_changed()?;
+                    self.commit_submission_seqs()?;
+                    if !parked_events.is_empty() {
+                        let seq = self.state.cursor.unwrap_or(0);
+                        self.handle_engine_events(bus, parked_events, seq, now_ms).await?;
+                    }
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                if error.stops_host() || matches!(error, Error::Bus | Error::Resync) {
+                    return Err(error);
+                }
+                let refusal = OutputRefusal {
+                    conversation_id: String::new(),
+                    surface_id: None,
+                    reason: crate::runner_policy::refusal(&error),
+                };
+                if self.state.last_refusal.as_ref() != Some(&refusal) {
+                    self.state.last_refusal = Some(refusal);
+                    self.store.save(&self.state)?;
+                }
             }
         }
         self.recover_pending(bus).await?;

@@ -74,7 +74,15 @@ impl RamfluxClient {
         conversation_id: &str,
         now: i64,
     ) -> Result<Vec<MessageTombstoneRecord>, SdkError> {
-        Ok(self.account_db()?.expire_disappearing_messages(conversation_id, now)?)
+        let db = self.account_db()?;
+        let expired = db.expire_disappearing_messages(conversation_id, now)?;
+        let now_u64 = u64::try_from(now.max(0)).unwrap_or(0);
+        for tomb in &expired {
+            let _ = crate::attachment_send::fence_deleted(db, &tomb.message_id, now_u64);
+            let _ =
+                crate::client::voice_played::clear_dm_played(db, conversation_id, &tomb.message_id);
+        }
+        Ok(expired)
     }
 
     /// # Errors

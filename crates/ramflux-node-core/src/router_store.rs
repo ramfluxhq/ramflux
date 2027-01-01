@@ -170,11 +170,11 @@ enum RouterCommitOp {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct LocalDeliveryEnvelopeRecord {
-    target_delivery_id: String,
-    expires_at: i64,
+pub(crate) struct LocalDeliveryEnvelopeRecord {
+    pub(crate) target_delivery_id: String,
+    pub(crate) expires_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    assignment: Option<sender_retry::SenderAssignment>,
+    pub(crate) assignment: Option<sender_retry::SenderAssignment>,
 }
 
 impl RouterCommitWriter {
@@ -416,7 +416,7 @@ fn record_local_delivery_envelope_in_txn(
     Ok(())
 }
 
-fn local_delivery_storage_key(
+pub(crate) fn local_delivery_storage_key(
     sender_root_commitment: &str,
     envelope_id: &str,
     target: &str,
@@ -1679,7 +1679,7 @@ impl RouterRedbStore {
         Ok(Some(router))
     }
 
-    fn demote_published_entry(&self, backed: crate::router_wal::WalBackedInboxEntry) {
+    pub(crate) fn demote_published_entry(&self, backed: crate::router_wal::WalBackedInboxEntry) {
         let core =
             self.publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(core) = core {
@@ -1989,7 +1989,9 @@ impl RouterRedbStore {
             .collect()
     }
 
-    fn load_incremental_cursor_states(&self) -> Result<Vec<CursorAckState>, NodeCoreError> {
+    pub(crate) fn load_incremental_cursor_states(
+        &self,
+    ) -> Result<Vec<CursorAckState>, NodeCoreError> {
         let cursors: Vec<CursorAckState> = load_table_values(&self.db, ROUTER_CURSOR_STATE_TABLE)?;
         let mut cursors = cursors
             .into_iter()

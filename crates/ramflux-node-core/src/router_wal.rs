@@ -3,6 +3,7 @@
 
 use crate::{InboxEntry, NodeCoreError, durability_io};
 
+pub(crate) mod compaction;
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
@@ -480,6 +481,11 @@ impl WalBackedInboxEntry {
         &self.expected
     }
 
+    #[must_use]
+    pub(crate) fn record_byte_len(&self) -> u64 {
+        u64::from(self.disk_location.location.len)
+    }
+
     pub(crate) fn load(&self) -> Result<InboxEntry, NodeCoreError> {
         let mut cache = RouterWalFileCache::default();
         self.load_cached(&mut cache)
@@ -641,6 +647,105 @@ impl RouterWalState {
                 }
                 self.index_replay(&record);
                 self.submissions_by_replay_key.insert(replay_key, record);
+            }
+        }
+    }
+
+    fn apply_compacted_in_shard(
+        &mut self,
+        payload: RouterWalPayload,
+        shard_id: Option<usize>,
+        location: RouterWalRecordLocation,
+        sender_assigned: bool,
+        old_location: &RouterWalDiskLocation,
+    ) {
+        match payload {
+            RouterWalPayload::Submission {
+                replay_key,
+                replay_expires_at,
+                entry,
+                accepted_at,
+                local_delivery,
+            } => {
+                let new_disk_location = RouterWalDiskLocation { shard_id, location };
+                let mut entry_meta = None;
+                let mut sender_assignment = None;
+                if let Some(entry) = entry.as_ref() {
+                    let issued =
+                        self.issued_by_target.entry(entry.target_delivery_id.clone()).or_default();
+                    *issued = (*issued).max(entry.inbox_seq);
+                    let retain_until = accepted_at.map_or(i64::MIN, |accepted_at| {
+                        crate::inbox_retain_until(&entry.envelope, accepted_at)
+                    });
+                    if local_delivery.is_some() && sender_assigned {
+                        sender_assignment = self
+                            .incarnations
+                            .get(&entry.target_delivery_id)
+                            .map(|id| {
+                                crate::router_store::sender_retry::SenderAssignment::new(
+                                    entry,
+                                    id.clone(),
+                                    retain_until,
+                                )
+                            })
+                            .transpose()
+                            .unwrap_or_else(|_| {
+                                crate::fatal_durability::fence(false);
+                                None
+                            });
+                    }
+                    entry_meta = Some(RouterWalEntryMeta {
+                        inbox_seq: entry.inbox_seq,
+                        target_delivery_id: entry.target_delivery_id.clone(),
+                        envelope_id: entry.envelope.envelope_id.clone(),
+                        retain_until,
+                    });
+                }
+                // Only migrate `entries_by_coord` if the coordinate is still unsettled at
+                // `old_location` (never resurrect an entry settled concurrently during fsync).
+                if let Some(meta) = entry_meta.clone() {
+                    let coord = (meta.target_delivery_id.clone(), meta.inbox_seq);
+                    let still_at_old = self
+                        .entries_by_coord
+                        .get(&coord)
+                        .is_some_and(|existing| &existing.disk_location == old_location);
+                    if still_at_old {
+                        let pinned = RouterWalPinnedEntry {
+                            replay_key: replay_key.clone(),
+                            replay_expires_at,
+                            meta,
+                            accepted_at,
+                            local_delivery: local_delivery.clone(),
+                            disk_location: new_disk_location.clone(),
+                        };
+                        self.insert_pinned_entry(pinned);
+                    }
+                }
+                // Only re-point `submissions_by_replay_key` if it still references `old_location`
+                // (never clobber a newer replacement submission on a later segment).
+                let replace_replay = self
+                    .submissions_by_replay_key
+                    .get(&replay_key)
+                    .is_some_and(|existing| &existing.disk_location == old_location);
+                if replace_replay
+                    && let Some(previous) = self.submissions_by_replay_key.remove(&replay_key)
+                {
+                    let preserved_expires = replay_expires_at.max(previous.replay_expires_at);
+                    let preserved_assignment =
+                        previous.sender_assignment.clone().or(sender_assignment);
+                    self.unindex_replay(&previous);
+                    let record = RouterWalIndexedSubmission {
+                        replay_key: replay_key.clone(),
+                        replay_expires_at: preserved_expires,
+                        logged_entry_meta: entry_meta,
+                        accepted_at,
+                        local_delivery,
+                        disk_location: new_disk_location,
+                        sender_assignment: preserved_assignment,
+                    };
+                    self.index_replay(&record);
+                    self.submissions_by_replay_key.insert(replay_key, record);
+                }
             }
         }
     }
@@ -1247,7 +1352,11 @@ impl RouterWalStore {
         incremental_replay_tuples: &mut Vec<(String, i64)>,
     ) -> Result<(), NodeCoreError> {
         let (indexed_replays, pinned_entries) = {
-            let state = self.state.lock().map_err(identity::error)?;
+            let mut state = self.state.lock().map_err(identity::error)?;
+            for cursor in incremental_cursors {
+                state.observe_settlement(cursor);
+            }
+            let _ = state.prune(now_unix_seconds);
             (
                 state
                     .submissions_by_replay_key
@@ -1463,6 +1572,8 @@ struct RouterWalWriterShard {
 
 struct RouterWalAppendRequest {
     payload: RouterWalPayload,
+    sender_assigned: bool,
+    compacted_from: Option<RouterWalDiskLocation>,
     reply: RouterWalAppendReply,
 }
 
@@ -1605,7 +1716,12 @@ impl RouterWalWriter {
         let shard = self.shard_for_payload(&payload)?;
         self.submit(
             shard,
-            RouterWalAppendRequest { payload, reply: RouterWalAppendReply::Sync(reply) },
+            RouterWalAppendRequest {
+                payload,
+                sender_assigned: true,
+                compacted_from: None,
+                reply: RouterWalAppendReply::Sync(reply),
+            },
         )?;
         let location = response.recv().map_err(|source| {
             crate::fatal_durability::fence(false);
@@ -1623,7 +1739,12 @@ impl RouterWalWriter {
         let shard = self.shard_for_payload(&payload)?;
         self.submit_async(
             shard,
-            RouterWalAppendRequest { payload, reply: RouterWalAppendReply::Async(reply, lease) },
+            RouterWalAppendRequest {
+                payload,
+                sender_assigned: true,
+                compacted_from: None,
+                reply: RouterWalAppendReply::Async(reply, lease),
+            },
         )
         .await?;
         let location = response.await.map_err(|source| {
@@ -1631,6 +1752,34 @@ impl RouterWalWriter {
             NodeCoreError::ItestJson(format!("router WAL append response closed: {source}"))
         })??;
         Ok((shard, location))
+    }
+
+    fn append_compacted_in_exact_shard(
+        &self,
+        shard: Option<usize>,
+        payload: RouterWalPayload,
+        sender_assigned: bool,
+        old_location: RouterWalDiskLocation,
+    ) -> Result<(usize, RouterWalRecordLocation), NodeCoreError> {
+        let (reply, response) = mpsc::sync_channel(1);
+        let target_shard = match shard {
+            Some(idx) if idx < self.shards.len() => idx,
+            _ => self.shard_for_payload(&payload)?,
+        };
+        self.submit(
+            target_shard,
+            RouterWalAppendRequest {
+                payload,
+                sender_assigned,
+                compacted_from: Some(old_location),
+                reply: RouterWalAppendReply::Sync(reply),
+            },
+        )?;
+        let location = response.recv().map_err(|source| {
+            crate::fatal_durability::fence(false);
+            NodeCoreError::ItestJson(format!("router WAL compaction response closed: {source}"))
+        })??;
+        Ok((target_shard, location))
     }
 
     fn shard_for_payload(&self, payload: &RouterWalPayload) -> Result<usize, NodeCoreError> {
@@ -1775,18 +1924,22 @@ impl RouterWalWriterState {
 
     fn append_batch(
         &mut self,
-        payloads: &[RouterWalPayload],
+        payloads: &[(RouterWalPayload, bool)],
     ) -> Result<Vec<RouterWalRecordLocation>, NodeCoreError> {
         crate::fatal_durability::run(|| {
             let mut locations = Vec::with_capacity(payloads.len());
             let write_started = Instant::now();
-            for payload in payloads {
+            for (payload, sender_assigned) in payloads {
                 crate::fatal_durability::check()?;
                 if self.poisoned {
                     return Err(identity::error("router WAL writer fenced"));
                 }
                 writer_check(&self.root, "wal_convert")?;
-                let stored = identity::encode_payload(self.association.as_deref(), payload)?;
+                let stored = identity::encode_payload_with_assignment(
+                    self.association.as_deref(),
+                    payload,
+                    *sender_assigned,
+                )?;
                 writer_check(&self.root, "wal_serialize")?;
                 let encoded = postcard::to_allocvec(&stored)
                     .map_err(|source| NodeCoreError::SnapshotSerialization(source.to_string()))?;
@@ -1825,19 +1978,23 @@ impl RouterWalWriterState {
 
     fn append_batch_no_sync(
         &mut self,
-        payloads: &[RouterWalPayload],
+        payloads: &[(RouterWalPayload, bool)],
     ) -> Result<RouterWalAppendGroup, NodeCoreError> {
         crate::fatal_durability::run(|| {
             let mut locations = Vec::with_capacity(payloads.len());
             let mut sync_files = Vec::with_capacity(1);
             let write_started = Instant::now();
-            for payload in payloads {
+            for (payload, sender_assigned) in payloads {
                 crate::fatal_durability::check()?;
                 if self.poisoned {
                     return Err(identity::error("router WAL writer fenced"));
                 }
                 writer_check(&self.root, "wal_convert")?;
-                let stored = identity::encode_payload(self.association.as_deref(), payload)?;
+                let stored = identity::encode_payload_with_assignment(
+                    self.association.as_deref(),
+                    payload,
+                    *sender_assigned,
+                )?;
                 writer_check(&self.root, "wal_serialize")?;
                 let encoded = postcard::to_allocvec(&stored)
                     .map_err(|source| NodeCoreError::SnapshotSerialization(source.to_string()))?;
@@ -1916,7 +2073,7 @@ struct RouterWalAppendGroup {
 
 struct RouterWalFsyncGroup {
     batch: Vec<RouterWalAppendRequest>,
-    payloads: Vec<RouterWalPayload>,
+    payloads: Vec<(RouterWalPayload, bool, Option<RouterWalDiskLocation>)>,
     locations: Vec<RouterWalRecordLocation>,
     sync_files: Vec<(PathBuf, Arc<File>)>,
 }
@@ -1962,13 +2119,22 @@ fn router_wal_writer_loop(
                 }
             }
         }
-        let payloads = batch.iter().map(|request| request.payload.clone()).collect::<Vec<_>>();
-        match state.append_batch(&payloads) {
+        let write_inputs = batch
+            .iter()
+            .map(|request| (request.payload.clone(), request.sender_assigned))
+            .collect::<Vec<_>>();
+        let ack_inputs = batch
+            .iter()
+            .map(|request| {
+                (request.payload.clone(), request.sender_assigned, request.compacted_from.clone())
+            })
+            .collect::<Vec<_>>();
+        match state.append_batch(&write_inputs) {
             Ok(locations) => {
                 router_wal_ack_success(
                     shard_id,
                     batch,
-                    &payloads,
+                    &ack_inputs,
                     locations,
                     wal_state,
                     &state.root,
@@ -2021,8 +2187,17 @@ fn router_wal_pipeline_writer_loop(
                 }
             }
         }
-        let payloads = batch.iter().map(|request| request.payload.clone()).collect::<Vec<_>>();
-        match state.append_batch_no_sync(&payloads) {
+        let write_inputs = batch
+            .iter()
+            .map(|request| (request.payload.clone(), request.sender_assigned))
+            .collect::<Vec<_>>();
+        let payloads = batch
+            .iter()
+            .map(|request| {
+                (request.payload.clone(), request.sender_assigned, request.compacted_from.clone())
+            })
+            .collect::<Vec<_>>();
+        match state.append_batch_no_sync(&write_inputs) {
             Ok(group) => {
                 let fsync_group = RouterWalFsyncGroup {
                     batch,
@@ -2107,7 +2282,7 @@ fn router_wal_fsync_loop(
 fn router_wal_ack_success(
     shard_id: Option<usize>,
     batch: Vec<RouterWalAppendRequest>,
-    payloads: &[RouterWalPayload],
+    payloads: &[(RouterWalPayload, bool, Option<RouterWalDiskLocation>)],
     locations: Vec<RouterWalRecordLocation>,
     wal_state: &Arc<Mutex<RouterWalState>>,
     path: &Path,
@@ -2124,8 +2299,20 @@ fn router_wal_ack_success(
         .map_err(|source| source.to_string())
         .map(|mut guard| {
             let _gate = crate::fatal_durability::publication().map_err(|e| e.to_string())?;
-            for (payload, location) in payloads.iter().cloned().zip(locations.iter().cloned()) {
-                guard.apply_in_shard(payload, shard_id, location, true);
+            for ((payload, sender_assigned, compacted_from), location) in
+                payloads.iter().cloned().zip(locations.iter().cloned())
+            {
+                if let Some(old_loc) = compacted_from {
+                    guard.apply_compacted_in_shard(
+                        payload,
+                        shard_id,
+                        location,
+                        sender_assigned,
+                        &old_loc,
+                    );
+                } else {
+                    guard.apply_in_shard(payload, shard_id, location, sender_assigned);
+                }
             }
             Ok::<_, String>(())
         })
