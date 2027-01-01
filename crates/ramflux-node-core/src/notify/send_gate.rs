@@ -253,6 +253,19 @@ impl NotifyRedbStore {
             now,
             |root| {
                 let tx = self.db.begin_read().map_err(error)?;
+                if root == crate::send_authority::reservation::system_root()
+                    && tx
+                        .open_table(NOTIFY_CREDENTIAL_TABLE)
+                        .map_err(error)?
+                        .iter()
+                        .map_err(error)?
+                        .next()
+                        .transpose()
+                        .map_err(error)?
+                        .is_some()
+                {
+                    return Ok(false);
+                }
                 if super::wake_admission::nonempty(&tx, root)? {
                     return Ok(false);
                 }
@@ -265,23 +278,49 @@ impl NotifyRedbStore {
                     .map_err(error)?
                     .is_none())
             },
-            |tx, record| {
-                let AuthorityRecord::LocalRows {
+            |tx, record| match record {
+                AuthorityRecord::LocalRows {
                     resource: LocalAuthorityResource::TargetRoutes,
                     scope_key,
                     ..
-                } = record
-                else {
-                    return Err(SendAuthorityError::Invalid.into());
-                };
-                for definition in [NOTIFY_ROUTE_TABLE, OWNERS, MARKS] {
-                    tx.open_table(definition)
+                } => {
+                    for definition in [NOTIFY_ROUTE_TABLE, OWNERS, MARKS] {
+                        tx.open_table(definition)
+                            .map_err(error)?
+                            .remove(scope_key.as_str())
+                            .map_err(error)?;
+                    }
+                    tx.open_table(FENCES)
                         .map_err(error)?
                         .remove(scope_key.as_str())
                         .map_err(error)?;
+                    Ok(())
                 }
-                tx.open_table(FENCES).map_err(error)?.remove(scope_key.as_str()).map_err(error)?;
-                Ok(())
+                AuthorityRecord::Owner { target_delivery_id, revoked: true, .. } => {
+                    for definition in [NOTIFY_ROUTE_TABLE, OWNERS, MARKS] {
+                        tx.open_table(definition)
+                            .map_err(error)?
+                            .remove(target_delivery_id.as_str())
+                            .map_err(error)?;
+                    }
+                    tx.open_table(FENCES)
+                        .map_err(error)?
+                        .remove(target_delivery_id.as_str())
+                        .map_err(error)?;
+                    Ok(())
+                }
+                AuthorityRecord::LocalRows {
+                    resource: LocalAuthorityResource::Credential,
+                    scope_key,
+                    ..
+                } => {
+                    tx.open_table(NOTIFY_CREDENTIAL_TABLE)
+                        .map_err(error)?
+                        .remove(scope_key.as_str())
+                        .map_err(error)?;
+                    Ok(())
+                }
+                _ => Err(SendAuthorityError::Invalid.into()),
             },
         )
     }

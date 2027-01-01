@@ -162,9 +162,10 @@ impl RouterRedbStore {
                 if seg_id >= head {
                     break;
                 }
-                if wal.reader.has_pinned_segment(shard_id, seg_id) {
-                    break;
-                }
+                // Migrate sparse unsettled deliveries out of `seg_id` first so `RouterCore`'s
+                // `WalBackedInboxEntry` drops its old `WalSegmentPin` via `demote_published_entry`;
+                // any genuinely in-flight concurrent reader still holding a cloned `WalSegmentPin`
+                // remains visible in `wal.reader.has_pinned_segment` right below and blocks retirement.
                 self.migrate_live_entries_from_segment(wal, shard_id, seg_id, now)?;
                 let pinned_or_live = {
                     let state = wal.state.lock().map_err(identity::error)?;

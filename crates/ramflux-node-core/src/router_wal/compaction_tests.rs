@@ -139,11 +139,14 @@ fn chained_wal_compaction_reclaims_cold_segments_migrates_sparse_live_rows_and_s
         ..CursorAckState::default()
     })?;
 
-    // Simulate a cold router restart-before-compaction path: close & reopen the store BEFORE
-    // running compaction so recovery loads all 16+ segments from disk and reconciles durable
-    // `ROUTER_CURSOR_STATE_TABLE` settlement watermarks into `RouterWalState`!
+    // Simulate a cold router restart-before-compaction path WITH a bound live `RouterCore`
+    // (`load_router` + `bind_publication`, matching `apps/ramflux-router/src/startup.rs` where
+    // `RouterCore`'s `WalBackedInboxEntry` rows hold `WalSegmentPin`s until `demote_published_entry`
+    // transfers them to the migrated tail segment!).
     drop(store);
     let store = incarnation::test_store(&root, 2, 900)?;
+    let live_router = store.load_router()?.expect("non-empty router core");
+    live_router.bind_publication(&store)?;
 
     let unlinked = store.compact_checkpointed_wal_with_retained(now, 1)?;
     assert!(unlinked >= 12, "expected >= 12 cold prefix segments unlinked, got {unlinked}");
@@ -157,6 +160,13 @@ fn chained_wal_compaction_reclaims_cold_segments_migrates_sparse_live_rows_and_s
         "steady-state follow-up sweep must not churn pure-unsettled tail segments"
     );
 
+    // Verify the live bound `RouterCore` seamlessly resolves both migrated sparse entries from
+    // their new tail WAL coordinates after the old cold segments were physically unlinked!
+    let live_resumed = live_router.resume("sparse-offline", 0, 10);
+    assert_eq!(live_resumed.len(), 2);
+    assert_eq!(live_resumed[0].envelope.envelope_id, "env-sparse-1");
+    assert_eq!(live_resumed[1].envelope.envelope_id, "env-sparse-2");
+
     let segments_after = router_wal_segment_ids(&shard_dir)?;
     assert!(
         segments_after.len() <= 4,
@@ -169,6 +179,7 @@ fn chained_wal_compaction_reclaims_cold_segments_migrates_sparse_live_rows_and_s
     );
 
     // 4. Independent store close & reopen (`open_associated_config` runs full v2 chained header preflight).
+    drop(live_router);
     drop(store);
     let reopened = incarnation::test_store(&root, 2, 900)?;
 

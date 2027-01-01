@@ -546,6 +546,29 @@ mod tests {
             &sealed_phone,
             Some(1_000_000)
         )?);
+
+        // Regression: an account deleted without any prior push-route row writes a local
+        // `AuthorityRecord::Owner { revoked: true }` under `notify`'s own local reservation.
+        // Startup/periodic `sweep_retention` MUST keep that denial pinned before `SHARED_HORIZON`
+        // (`7d + 120s`) and retire it cleanly without `send_authority_invalid` once the horizon
+        // expires.
+        let unrouted_anchor = encode_base64url([63; 32]);
+        let unrouted_target = ramflux_protocol::qualified_device_id(&unrouted_anchor, "dev-0")?;
+        assert_eq!(
+            store.purge_account_delete(
+                std::slice::from_ref(&unrouted_anchor),
+                std::slice::from_ref(&unrouted_target),
+                now + 2,
+            )?,
+            Vec::<PurgeRouteItem>::new()
+        );
+        // Before `SHARED_HORIZON` (`604_800 + 120`), `sweep_retention` after `orphan_horizon`
+        // (`+120s`) must succeed without `send_authority_invalid` and keep the denial pinned.
+        store.sweep_retention(now + 120)?;
+        // After `SHARED_HORIZON` elapses, `sweep_retention` retires both the routed and unrouted
+        // deleted-account local `Owner { revoked: true }` + `TargetRoutes` scopes cleanly!
+        let retired = store.sweep_retention(now + 604_800 + 240)?;
+        assert!(retired >= 2, "expected retired deleted-account local roots >= 2, got {retired}");
         Ok(())
     }
 }
