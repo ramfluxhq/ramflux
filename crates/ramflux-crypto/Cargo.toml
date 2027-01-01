@@ -41,7 +41,7 @@ thiserror = "2.0"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
 curve25519-dalek = "5.0.0"
-voprf = { version = "=0.6.0-pre.2", default-features = false, features = ["ristretto255-ciphersuite", "alloc"] }
+voprf = { version = "=0.6.0-pre.3", default-features = false, features = ["ristretto255-ciphersuite", "alloc"] }
 
 [lints]
 workspace = true
