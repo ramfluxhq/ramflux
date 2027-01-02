@@ -601,6 +601,87 @@ impl NotifyWalStore {
             .map_or_else(|_| Vec::new(), |state| state.pending_wakes_without_attempts(limit))
     }
 
+    /// Returns active unattempted `QueueEntry` IDs for the same `(device_delivery_id, delivery_class)`
+    /// that are collapsible current `WakeV2` rows with `expires_at <= incoming.expires_at`.
+    #[must_use]
+    pub(crate) fn superseded_collapsible_v2_candidates(
+        &self,
+        incoming: &NotifyQueueEntry,
+    ) -> Vec<String> {
+        if !notification_wake_is_collapsible_v2(&incoming.wake)
+            || incoming.device_delivery_id.is_empty()
+        {
+            return Vec::new();
+        }
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .entries_by_id
+            .iter()
+            .filter_map(|(queue_id, record)| {
+                if queue_id == &incoming.queue_id
+                    || state.provider_attempts_by_queue.contains_key(queue_id)
+                {
+                    return None;
+                }
+                let NotifyWalPayload::QueueEntry(existing) = &record.payload else {
+                    return None;
+                };
+                (existing.status == crate::NotifyQueueStatus::Pending
+                    && existing.device_delivery_id == incoming.device_delivery_id
+                    && existing.wake.delivery_class == incoming.wake.delivery_class
+                    && existing.expires_at <= incoming.expires_at
+                    && notification_wake_is_collapsible_v2(&existing.wake))
+                .then(|| queue_id.clone())
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn active_pending_ids(&self) -> std::collections::BTreeSet<String> {
+        let Ok(state) = self.state.lock() else {
+            return std::collections::BTreeSet::new();
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for (id, record) in &state.entries_by_id {
+            if let NotifyWalPayload::QueueEntry(entry) = &record.payload
+                && entry.status == crate::NotifyQueueStatus::Pending
+            {
+                ids.insert(id.clone());
+            }
+        }
+        for id in state.raw_wakes_by_id.keys() {
+            ids.insert(id.clone());
+        }
+        ids
+    }
+
+    #[must_use]
+    pub(crate) fn has_active_wake(&self, queue_id: &str) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        !state.closed_ids.contains_key(queue_id)
+            && (state.entries_by_id.contains_key(queue_id)
+                || state.raw_wakes_by_id.contains_key(queue_id))
+    }
+
+    #[must_use]
+    pub(crate) fn active_raw_wakes(&self) -> Vec<NotifyWalRawWake> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .raw_wakes_by_id
+            .values()
+            .filter_map(|recovered| match &recovered.payload {
+                NotifyWalPayload::RawWake(raw) => Some(raw.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// # Errors
     /// Returns an error when the raw wake cannot be durably appended.
     pub fn record_raw_wake(
@@ -1486,6 +1567,23 @@ pub(crate) fn notification_wake_is_current_v2(wake: &ramflux_protocol::Notificat
     wake.version == 2
         && wake.schema == ramflux_protocol::domain::NOTIFICATION_WAKE_V2
         && wake.domain == ramflux_protocol::domain::NOTIFICATION_WAKE_V2
+}
+
+/// `true` for current `WakeV2` hintless collapsible content/clear wakes (`m` / `x`) where a newer
+/// pending wake with an equal-or-later deadline strictly supersedes an older unsent pending wake
+/// for the exact same `(device_delivery_id, delivery_class)`.
+#[must_use]
+pub(crate) fn notification_wake_is_collapsible_v2(
+    wake: &ramflux_protocol::NotificationWake,
+) -> bool {
+    notification_wake_is_current_v2(wake)
+        && wake.encrypted_hint.is_none()
+        && wake.collapse_key.is_none()
+        && matches!(
+            wake.delivery_class,
+            ramflux_protocol::NotificationDeliveryClass::UserContentNotification
+                | ramflux_protocol::NotificationDeliveryClass::ClearNotification
+        )
 }
 
 fn legacy_wake_ids(state: &NotifyWalState) -> Vec<String> {

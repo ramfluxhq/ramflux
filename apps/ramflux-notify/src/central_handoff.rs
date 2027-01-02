@@ -234,7 +234,10 @@ impl CentralPush {
                 let at = ceil_secs(not_before_ms).min(entry.expires_at);
                 return Ok(if at > now_seconds { CentralDue::Retry(at) } else { CentralDue::Idle });
             }
-            PolicyGate::Withheld => return Ok(CentralDue::Idle),
+            PolicyGate::Withheld => {
+                store.settle_withheld_wake(&entry.queue_id)?;
+                return Ok(CentralDue::Idle);
+            }
         }
         // No state file yet: no session has reported `dir.served`, so nothing is submitted (A6.4).
         // Re-check on a fixed interval instead of waiting for another pulse (H3).

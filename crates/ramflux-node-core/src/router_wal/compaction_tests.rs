@@ -283,13 +283,25 @@ fn wal_segment_pin_defers_unlinking_pinned_segment_and_broken_chain_header_fails
     assert!(segs.len() >= 6);
     let pinned_seg = segs[2];
 
-    // NEGATIVE CONTROL 3: Holding an active WalSegmentPin on `pinned_seg` prevents unlinking `pinned_seg`!
-    let pin = store.submission_wal.as_ref().expect("wal").reader.pin_segment(Some(0), pinned_seg);
+    // NEGATIVE CONTROL 3: Holding an active WalSegmentPin on `pinned_seg` prevents unlinking
+    // `pinned_seg` AND prevents `chain.anchor` from advancing past `pinned_seg`!
+    let wal_ref = store.submission_wal.as_ref().expect("wal");
+    let pin = wal_ref.reader.pin_segment(Some(0), pinned_seg);
     let _first_unlinked = store.compact_checkpointed_wal_with_retained(now, 1)?;
     let while_pinned = router_wal_segment_ids(&shard_dir)?;
     assert!(
         while_pinned.contains(&pinned_seg),
         "segment {pinned_seg} must NOT be unlinked while an active WalSegmentPin is held"
+    );
+    let (anchor_while_pinned, _head_while_pinned) = wal_ref
+        .association
+        .as_ref()
+        .expect("association")
+        .current_chain(&shard_dir)?
+        .expect("recorded chain");
+    assert!(
+        anchor_while_pinned <= pinned_seg,
+        "chain.anchor ({anchor_while_pinned}) must never advance past pinned_seg ({pinned_seg})"
     );
 
     // Releasing the pin immediately allows compaction to retire `pinned_seg` and advance anchor!
@@ -409,6 +421,277 @@ fn dead_sibling_pending_byte_cap_evicts_oldest_overflow_and_unlocks_wal_compacti
         "dead-sibling backlog eviction must unlock cold WAL segment truncation: {segs_after:?}"
     );
 
+    drop(store);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn enospc_during_live_migration_unlinks_pure_settled_prefix_first_and_recovers_without_abort()
+-> TestResult {
+    let root = fixture("enospc-prefix-and-defer");
+    let now = i64::try_from(crate::now_unix_seconds()).expect("server time");
+    let replay_deadline = now.saturating_add(3_600);
+    let store = incarnation::test_store(&root, 2, 900)?;
+    let shard_dir = router_wal_shard_root(&root.join("wal"), 0);
+
+    // 1. Write 5 pure-settled prefix deliveries across early segments.
+    let mut prefix_replays = Vec::new();
+    for seq in 1..=5_u64 {
+        let entry = make_entry("settled-prefix", &format!("env-pre-{seq}"), seq, 0x31);
+        let replay = crate::tests::request_replay_fixture(&format!("replay-pre-{seq}"));
+        store.record_submission_increment(&replay, replay_deadline, Some(&entry))?;
+        prefix_replays.push(replay);
+    }
+    store.retain_cursor_checkpoint(&CursorAckState {
+        target_delivery_id: "settled-prefix".into(),
+        inbox_seq: 5,
+        issued_inbox_seq: 5,
+        settled_inbox_seq: 5,
+        last_acknowledged_inbox_seq: Some(5),
+        retired_inbox_seqs: (1..=5).collect(),
+        ..CursorAckState::default()
+    })?;
+
+    // 2. Place 1 sparse unsettled delivery right after the pure-settled prefix.
+    let sparse_entry = make_entry("sparse-enospc", "env-sparse-enospc-1", 1, 0xE5);
+    let sparse_replay = crate::tests::request_replay_fixture("replay-sparse-enospc-1");
+    store.record_submission_increment(&sparse_replay, replay_deadline, Some(&sparse_entry))?;
+    let (sparse_inc_before, _) = store.inbox_status("sparse-enospc")?;
+
+    // 3. Roll 6 settled suffix deliveries behind `sparse-enospc` so compaction wants to migrate
+    //    `sparse-enospc` after unlinking the leading pure-settled prefix.
+    for seq in 1..=6_u64 {
+        let entry = make_entry("settled-suffix", &format!("env-suf-{seq}"), seq, 0x52);
+        let replay = crate::tests::request_replay_fixture(&format!("replay-suf-{seq}"));
+        store.record_submission_increment(&replay, replay_deadline, Some(&entry))?;
+    }
+    store.retain_cursor_checkpoint(&CursorAckState {
+        target_delivery_id: "settled-suffix".into(),
+        inbox_seq: 6,
+        issued_inbox_seq: 6,
+        settled_inbox_seq: 6,
+        last_acknowledged_inbox_seq: Some(6),
+        retired_inbox_seqs: (1..=6).collect(),
+        ..CursorAckState::default()
+    })?;
+
+    let mut segs_before = router_wal_segment_ids(&shard_dir)?;
+    segs_before.sort_unstable();
+    assert!(segs_before.len() >= 10, "expected >= 10 segments, got {segs_before:?}");
+
+    // NEGATIVE CONTROL: Inject real ENOSPC (`io::ErrorKind::StorageFull`, mapped from OS `ENOSPC`)
+    // on any compaction WAL append or roll while running `sweep_delivery_retention`.
+    let enospc_hits = std::sync::Arc::new(AtomicU64::new(0));
+    let hits_observer = std::sync::Arc::clone(&enospc_hits);
+    let hook = crate::durability_test_hooks::observe(
+        shard_dir.clone(),
+        std::sync::Arc::new(move |_path, op, after| {
+            if !after && matches!(op, "compaction_record_write" | "compaction_roll_write") {
+                hits_observer.fetch_add(1, Ordering::SeqCst);
+                #[cfg(unix)]
+                return Err(std::io::Error::from_raw_os_error(28));
+                #[cfg(not(unix))]
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+            }
+            Ok(())
+        }),
+    );
+
+    // Must NOT abort (`SIGABRT`) or trip `fatal_durability`; pure-settled prefix MUST unlink first!
+    let _sweep = store.sweep_delivery_retention(now, false)?;
+    crate::fatal_durability::check()?;
+    assert!(enospc_hits.load(Ordering::SeqCst) >= 1, "ENOSPC hook must fire on live migration");
+    drop(hook);
+
+    let mut segs_during_enospc = router_wal_segment_ids(&shard_dir)?;
+    segs_during_enospc.sort_unstable();
+    assert!(
+        segs_during_enospc.len() <= segs_before.len().saturating_sub(3),
+        "pure-settled prefix segments must unlink with zero WAL appends under ENOSPC: before={segs_before:?}, during={segs_during_enospc:?}"
+    );
+
+    // Reopen independently while still unmigrated: chain headers, incarnation, unsettled entry,
+    // and compacted prefix replay tuples must all verify cleanly.
+    drop(store);
+    let reopened = incarnation::test_store(&root, 2, 900)?;
+    assert_eq!(reopened.inbox_status("sparse-enospc")?, (sparse_inc_before, 1));
+    let (inbox_mid, replays_mid) = reopened.load_delivery_state(now)?;
+    let pending_mid: Vec<_> =
+        inbox_mid.pending_entries().filter(|e| e.target_delivery_id == "sparse-enospc").collect();
+    assert_eq!(pending_mid.len(), 1);
+    assert_eq!(pending_mid[0].envelope.envelope_id, "env-sparse-enospc-1");
+    drop(pending_mid);
+    drop(inbox_mid);
+    let replay_set: std::collections::BTreeSet<&str> = replays_mid
+        .accepted_entries()
+        .filter_map(|(k, &exp)| (exp >= now).then_some(k.as_str()))
+        .collect();
+    for key in &prefix_replays {
+        assert!(replay_set.contains(key.as_str()), "prefix replay {key} must survive ENOSPC");
+    }
+
+    // Once ENOSPC clears, the next compaction migrates `sparse-enospc` and reclaims the suffix!
+    let live_router = reopened.load_router()?.expect("router");
+    live_router.bind_publication(&reopened)?;
+    let unlinked_after_clear = reopened.compact_checkpointed_wal_with_retained(now, 1)?;
+    assert!(unlinked_after_clear >= 4, "expected suffix segments reclaimed once ENOSPC clears");
+    assert_eq!(live_router.resume("sparse-enospc", 0, 10).len(), 1);
+
+    drop(live_router);
+    drop(reopened);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn unpersisted_cursor_never_unlinks_and_crash_before_unlink_self_heals_orphan_files() -> TestResult
+{
+    let root = fixture("unpersisted-and-orphan-crash");
+    let now = i64::try_from(crate::now_unix_seconds()).expect("server time");
+    let store = incarnation::test_store(&root, 2, 900)?;
+    let shard_dir = router_wal_shard_root(&root.join("wal"), 0);
+
+    let mut replays = Vec::new();
+    for seq in 1..=8_u64 {
+        let entry = make_entry("cursor-target", &format!("env-cur-{seq}"), seq, 0x64);
+        let replay = crate::tests::request_replay_fixture(&format!("replay-cur-{seq}"));
+        store.record_submission_increment(&replay, now + 3_600, Some(&entry))?;
+        replays.push(replay);
+    }
+    let mut segs_initial = router_wal_segment_ids(&shard_dir)?;
+    segs_initial.sort_unstable();
+    assert!(segs_initial.len() >= 6);
+
+    // NEGATIVE CONTROL A: Acknowledge/evict in memory WITHOUT calling `retain_cursor_checkpoint`!
+    let (mut in_memory_inbox, _) = store.load_delivery_state(now)?;
+    let mut evicted = Vec::new();
+    in_memory_inbox.enforce_pending_bounds_with_limits(0, u64::MAX, &mut evicted);
+    assert_eq!(evicted.len(), 8);
+    let _unpersisted_due = in_memory_inbox.take_checkpoint_due();
+    assert_eq!(
+        store.compact_checkpointed_wal_with_retained(now, 1)?,
+        0,
+        "unpersisted in-memory cursor must NEVER allow WAL segments to unlink"
+    );
+    assert_eq!(router_wal_segment_ids(&shard_dir)?.len(), segs_initial.len());
+
+    // Now durably checkpoint `1..=8`, copy the cold prefix `.wal` files aside, run compaction so
+    // `redb` advances `chain.anchor`, and then write the cold `.wal` files back onto disk below
+    // `chain.anchor` to simulate a crash immediately after the `redb` checkpoint commit and right
+    // before `fs::remove_file` unlinked the retired `.wal` files!
+    let saved_first_two: Vec<(u64, Vec<u8>)> = segs_initial[..2]
+        .iter()
+        .map(|&id| Ok((id, fs::read(router_wal_segment_path(&shard_dir, id))?)))
+        .collect::<Result<_, std::io::Error>>()?;
+
+    store.retain_cursor_checkpoint(&CursorAckState {
+        target_delivery_id: "cursor-target".into(),
+        inbox_seq: 8,
+        issued_inbox_seq: 8,
+        settled_inbox_seq: 8,
+        last_acknowledged_inbox_seq: Some(8),
+        retired_inbox_seqs: (1..=8).collect(),
+        ..CursorAckState::default()
+    })?;
+    let (inc_before, _) = store.inbox_status("cursor-target")?;
+    assert!(store.compact_checkpointed_wal_with_retained(now, 1)? >= 4);
+    let (committed_anchor, _) = store
+        .submission_wal
+        .as_ref()
+        .expect("wal")
+        .association
+        .as_ref()
+        .expect("assoc")
+        .current_chain(&shard_dir)?
+        .expect("chain");
+    drop(store);
+
+    // Restore retired `.wal` files `< committed_anchor` to simulate crash-before-unlink residue.
+    for (seg_id, bytes) in &saved_first_two {
+        assert!(*seg_id < committed_anchor);
+        fs::write(router_wal_segment_path(&shard_dir, *seg_id), bytes)?;
+    }
+
+    // Reopen MUST succeed with zero incarnation rotation, preserve all replay tuples, and unlink
+    // the `< committed_anchor` orphan `.wal` files on the next compaction pass!
+    let reopened = incarnation::test_store(&root, 2, 900)?;
+    assert_eq!(reopened.inbox_status("cursor-target")?, (inc_before, 8));
+    let (_, recovered_replays) = reopened.load_delivery_state(now)?;
+    let active: std::collections::BTreeSet<&str> = recovered_replays
+        .accepted_entries()
+        .filter_map(|(k, &exp)| (exp >= now).then_some(k.as_str()))
+        .collect();
+    for key in &replays {
+        assert!(active.contains(key.as_str()));
+    }
+    let orphan_cleaned = reopened.compact_checkpointed_wal_with_retained(now, 1)?;
+    assert_eq!(orphan_cleaned, saved_first_two.len());
+    for (seg_id, _) in &saved_first_two {
+        assert!(!router_wal_segment_path(&shard_dir, *seg_id).exists());
+    }
+
+    drop(reopened);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn explicit_segment_refcounts_detect_settled_replay_paired_with_unpaired_live_entry() -> TestResult
+{
+    let root = fixture("explicit-refcounts-edge");
+    let now = i64::try_from(crate::now_unix_seconds()).expect("server time");
+    let store = incarnation::test_store(&root, 2, 1_500)?;
+    let shard_dir = router_wal_shard_root(&root.join("wal"), 0);
+
+    // Put BOTH a replay-only record (0 live entries, 1 settled replay) AND a live entry (1 live
+    // entry, 1 replay) into segment 0 (`4_096`-byte segment fits two ~600B records), then re-submit
+    // the live entry's replay key as a replay-only update after rolling into later pure-unsettled
+    // segments so segment 0 has `live_entry_count == 1` and `settled_replay_count == 1`
+    // (`total_refs == 2 == 2 * live_entries`, where the retired `total_refs > 2 * live_entries`
+    // heuristic falsely returned `false`!).
+    let settled_only_replay = crate::tests::request_replay_fixture("replay-settled-only-seg0");
+    store.record_submission_increment(&settled_only_replay, now + 3_600, None)?;
+
+    let live_seg0 = make_entry("unsettled-seg0", "env-seg0-live", 1, 0x91);
+    let shared_replay = crate::tests::request_replay_fixture("replay-repointed-later");
+    store.record_submission_increment(&shared_replay, now + 3_600, Some(&live_seg0))?;
+
+    // Roll 4 pure-unsettled segments so segment 0 is outside `retained_closed_segments = 1`, while
+    // NO later segment has settled records (making segment 0 the ONLY segment eligible via
+    // `settled_replay_count > 0`!).
+    for seq in 1..=12_u64 {
+        let filler = make_entry("pure-unsettled", &format!("env-unsettled-{seq}"), seq, 0x22);
+        store.record_submission_increment(
+            &crate::tests::request_replay_fixture(&format!("replay-unsettled-{seq}")),
+            now + 3_600,
+            Some(&filler),
+        )?;
+    }
+    // Re-point `shared_replay` to the current head segment without touching `entries_by_coord` for
+    // `("unsettled-seg0", 1)` in segment 0!
+    store.record_submission_increment(&shared_replay, now + 7_200, None)?;
+
+    {
+        let wal = store.submission_wal.as_ref().expect("wal");
+        let state = wal.state.lock().expect("wal state");
+        assert_eq!(state.live_entry_count(Some(0), 0), 1);
+        assert_eq!(state.replay_count(Some(0), 0), 1);
+        assert_eq!(state.settled_replay_count(Some(0), 0), 1);
+        assert!(
+            state.segment_has_settled_records(Some(0), 0),
+            "explicit settled_replay_count must detect settled replay even when total_refs == 2 * live_entries"
+        );
+    }
+
+    let live_router = store.load_router()?.expect("router");
+    live_router.bind_publication(&store)?;
+    let unlinked = store.compact_checkpointed_wal_with_retained(now, 1)?;
+    assert_eq!(unlinked, 1, "segment 0 must migrate its 1 live entry and unlink");
+    assert!(!router_wal_segment_path(&shard_dir, 0).exists());
+    assert_eq!(live_router.resume("unsettled-seg0", 0, 10).len(), 1);
+
+    drop(live_router);
     drop(store);
     fs::remove_dir_all(root)?;
     Ok(())

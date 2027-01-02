@@ -322,6 +322,12 @@ impl NotifyRedbStore {
             .map(|row| row.not_before_ms))
     }
 
+    pub(super) fn is_withheld_hold(&self, queue_id: &str) -> Result<bool, NodeCoreError> {
+        Ok(self
+            .hold_row(queue_id)?
+            .is_some_and(|row| matches!(row.state, HoldState::Muted | HoldState::Dropped)))
+    }
+
     /// Policy gate for one direct-mode provider push. Returns true when the normal send
     /// path may run now; false when the wake is held, muted or dropped (the decision and
     /// its counters are written here, once per wake).
@@ -349,7 +355,11 @@ impl NotifyRedbStore {
                     tracing::info!(target: "ramflux_notify_policy", event = "policy.held_sent", "held wake sent");
                     Ok(true)
                 }
-                HoldState::Held | HoldState::Dropped | HoldState::Muted => Ok(false),
+                HoldState::Held => Ok(false),
+                HoldState::Dropped | HoldState::Muted => {
+                    self.settle_withheld_wake(&entry.queue_id)?;
+                    Ok(false)
+                }
                 HoldState::Sent => Ok(true),
             };
         }
@@ -375,6 +385,7 @@ impl NotifyRedbStore {
                     put_hold(txn, &entry.queue_id, &row(HoldState::Muted, 0))?;
                     bump_stats(txn, now, |hour| hour.muted += 1)
                 })?;
+                self.settle_withheld_wake(&entry.queue_id)?;
                 tracing::info!(target: "ramflux_notify_policy", event = "policy.muted", "wake dropped: device muted");
                 Ok(false)
             }
@@ -421,7 +432,9 @@ impl NotifyRedbStore {
         let mut kept = Vec::with_capacity(entries.len());
         for mut entry in entries {
             match self.hold_row(&entry.queue_id)? {
-                Some(row) if matches!(row.state, HoldState::Muted | HoldState::Dropped) => {}
+                Some(row) if matches!(row.state, HoldState::Muted | HoldState::Dropped) => {
+                    self.settle_withheld_wake(&entry.queue_id)?;
+                }
                 Some(row) if row.state == HoldState::Held => {
                     entry.not_before_ms = row.not_before_ms;
                     kept.push(entry);
@@ -463,7 +476,7 @@ impl NotifyRedbStore {
             })
             .cloned()
             .collect();
-        self.policy_write(|txn| {
+        let (outcome, dropped_queue_ids) = self.policy_write(|txn| {
             let mut outcome = PolicyClearOutcome::default();
             let mut drop_ids = Vec::new();
             {
@@ -479,8 +492,10 @@ impl NotifyRedbStore {
                     }
                 }
             }
+            let mut settled_ids = Vec::with_capacity(drop_ids.len());
             for (queue_id, hold) in drop_ids {
                 put_hold(txn, &queue_id, &PolicyHoldRow { state: HoldState::Dropped, ..hold })?;
+                settled_ids.push(queue_id);
                 outcome.held_dropped += 1;
             }
             {
@@ -508,8 +523,12 @@ impl NotifyRedbStore {
                 hour.muted += outcome.muted;
                 hour.clears_conn += outcome.clears_conn;
             })?;
-            Ok(outcome)
-        })
+            Ok((outcome, settled_ids))
+        })?;
+        for queue_id in dropped_queue_ids {
+            self.settle_withheld_wake(&queue_id)?;
+        }
+        Ok(outcome)
     }
 
     /// Devices owed an internal clear (wire class `x`) that are not yet acknowledged.

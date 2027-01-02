@@ -148,7 +148,19 @@ impl RouterRedbStore {
             return Ok(unlinked_in_dir);
         }
 
-        for candidate_slice in bounded_eligible.chunks(ROUTER_WAL_COMPACT_BATCH_SEGMENTS) {
+        let (phase1_unlinked, remaining_start, phase1_halted) =
+            compact_pure_settled_prefix(params, &bounded_eligible)?;
+        unlinked_in_dir = unlinked_in_dir.saturating_add(phase1_unlinked);
+        if phase1_halted {
+            return Ok(unlinked_in_dir);
+        }
+
+        // Phase 2: Migrate sparse unsettled deliveries from remaining eligible cold segments in
+        // bounded batches. If a tail-migration append encounters a recoverable error (such as
+        // `ENOSPC`), commit and unlink any already-completed prefix segments in the current batch
+        // and exit the compaction round cleanly without losing progress or tripping `SIGABRT`.
+        let remaining_slice = bounded_eligible.get(remaining_start..).unwrap_or(&[]);
+        for candidate_slice in remaining_slice.chunks(ROUTER_WAL_COMPACT_BATCH_SEGMENTS) {
             crate::fatal_durability::check()?;
             let Some((anchor, head)) = association.current_chain(directory)? else {
                 break;
@@ -158,59 +170,53 @@ impl RouterRedbStore {
             }
 
             let mut retirable_prefix = Vec::with_capacity(candidate_slice.len());
+            let mut stop_after_prefix = false;
             for &seg_id in candidate_slice {
                 if seg_id >= head {
+                    stop_after_prefix = true;
                     break;
                 }
-                // Migrate sparse unsettled deliveries out of `seg_id` first so `RouterCore`'s
-                // `WalBackedInboxEntry` drops its old `WalSegmentPin` via `demote_published_entry`;
-                // any genuinely in-flight concurrent reader still holding a cloned `WalSegmentPin`
-                // remains visible in `wal.reader.has_pinned_segment` right below and blocks retirement.
-                self.migrate_live_entries_from_segment(wal, shard_id, seg_id, now)?;
+                let has_live_before = {
+                    let state = wal.state.lock().map_err(identity::error)?;
+                    state.live_entry_count(shard_id, seg_id) > 0
+                };
+                if has_live_before
+                    && let Err(err) =
+                        self.migrate_live_entries_from_segment(wal, shard_id, seg_id, now)
+                {
+                    crate::fatal_durability::check()?;
+                    tracing::warn!(
+                        shard_id = ?shard_id,
+                        segment_id = seg_id,
+                        %err,
+                        "router WAL live-entry migration deferred; preserving completed prefix"
+                    );
+                    stop_after_prefix = true;
+                    break;
+                }
                 let pinned_or_live = {
                     let state = wal.state.lock().map_err(identity::error)?;
-                    state_has_live_entries_in_segment(&state, shard_id, seg_id)
+                    state.live_entry_count(shard_id, seg_id) > 0
                         || wal.reader.has_pinned_segment(shard_id, seg_id)
                 };
                 if pinned_or_live {
+                    stop_after_prefix = true;
                     break;
                 }
                 retirable_prefix.push(seg_id);
             }
 
-            let Some(&retired_last) = retirable_prefix.last() else {
-                break;
-            };
-            let mut current_ids = router_wal_segment_ids(directory)?;
-            current_ids.sort_unstable();
-            let Some(new_anchor) =
-                current_ids.into_iter().find(|&id| id > retired_last && id <= head)
-            else {
-                break;
-            };
-
-            let Some(checkpoint_batch) =
-                snapshot_settled_segment_metadata(wal, shard_id, &retirable_prefix, now)?
-            else {
-                // Concurrent reader pin or live entry appeared before snapshot; retry next sweep.
-                break;
-            };
-
-            let committed = association.checkpoint_retire_through(
-                directory,
-                retired_last,
-                new_anchor,
-                |txn, assoc_ids| write_settled_wal_checkpoint(txn, &checkpoint_batch, assoc_ids),
-            )?;
-            if !committed {
+            if retirable_prefix.is_empty() {
                 break;
             }
-
-            unindex_checkpointed_replays(wal, &checkpoint_batch.retired_replay_keys)?;
-            let batch_unlinked =
-                unlink_retired_segments(wal, shard_id, directory, &retirable_prefix)?;
+            let Some(batch_unlinked) =
+                commit_and_unlink_retirable_prefix(params, &retirable_prefix, head)?
+            else {
+                break;
+            };
             unlinked_in_dir = unlinked_in_dir.saturating_add(batch_unlinked);
-            if retirable_prefix.len() < candidate_slice.len()
+            if stop_after_prefix
+                || retirable_prefix.len() < candidate_slice.len()
                 || batch_unlinked < retirable_prefix.len()
             {
                 break;
@@ -351,7 +357,7 @@ fn plan_bounded_eligible_segments(
         eligible_ids
             .iter()
             .copied()
-            .rfind(|&seg_id| segment_has_settled_records(&state, shard_id, seg_id))
+            .rfind(|&seg_id| state.segment_has_settled_records(shard_id, seg_id))
     };
     let Some(compact_through_seg) = last_segment_with_settled else {
         return Ok(Vec::new());
@@ -359,28 +365,93 @@ fn plan_bounded_eligible_segments(
     Ok(eligible_ids.into_iter().take_while(|&seg_id| seg_id <= compact_through_seg).collect())
 }
 
-fn segment_has_settled_records(
-    state: &super::RouterWalState,
-    shard_id: Option<usize>,
-    segment_id: u64,
-) -> bool {
-    let total_refs = state.segment_record_counts.get(&(shard_id, segment_id)).copied().unwrap_or(0);
-    if total_refs == 0 {
-        // An empty closed segment with zero live records can always be unlinked cleanly.
-        return true;
+/// Phase 1 (`ENOSPC`-safe zero-append prefix truncation): checkpoints and unlinks any contiguous
+/// leading pure-settled prefix (`live_entry_count == 0` and unpinned) strictly BEFORE attempting
+/// any WAL tail-migration append. Returns `(unlinked_count, next_index, halted)`.
+fn compact_pure_settled_prefix(
+    params: &WalDirectoryCompact<'_>,
+    bounded_eligible: &[u64],
+) -> Result<(usize, usize, bool), NodeCoreError> {
+    let WalDirectoryCompact { wal, association, shard_id, directory, .. } = *params;
+    let mut unlinked = 0_usize;
+    let mut remaining_start = 0_usize;
+    while let Some(slice) = bounded_eligible.get(remaining_start..).filter(|s| !s.is_empty()) {
+        crate::fatal_durability::check()?;
+        let Some((anchor, head)) = association.current_chain(directory)? else {
+            return Ok((unlinked, remaining_start, true));
+        };
+        if slice.first().copied() != Some(anchor) {
+            break;
+        }
+        let max_batch = slice.len().min(ROUTER_WAL_COMPACT_BATCH_SEGMENTS);
+        let mut pure_settled_prefix = Vec::with_capacity(max_batch);
+        {
+            let state = wal.state.lock().map_err(identity::error)?;
+            for seg_id in slice.iter().copied().take(max_batch) {
+                if seg_id >= head
+                    || state.live_entry_count(shard_id, seg_id) > 0
+                    || wal.reader.has_pinned_segment(shard_id, seg_id)
+                {
+                    break;
+                }
+                pure_settled_prefix.push(seg_id);
+            }
+        }
+        if pure_settled_prefix.is_empty() {
+            break;
+        }
+        let Some(batch_unlinked) =
+            commit_and_unlink_retirable_prefix(params, &pure_settled_prefix, head)?
+        else {
+            return Ok((unlinked, remaining_start, true));
+        };
+        unlinked = unlinked.saturating_add(batch_unlinked);
+        if batch_unlinked < pure_settled_prefix.len() {
+            return Ok((unlinked, remaining_start, true));
+        }
+        remaining_start = remaining_start.saturating_add(pure_settled_prefix.len());
+        if pure_settled_prefix.len() < max_batch {
+            break;
+        }
     }
-    let live_entries = state
-        .entries_by_coord
-        .values()
-        .filter(|pinned| {
-            pinned.disk_location.shard_id == shard_id
-                && pinned.disk_location.location.segment_id == segment_id
-        })
-        .count();
-    // Each unsettled entry contributes 2 references (`entries_by_coord` + `submissions_by_replay_key`).
-    // Any remaining references (`total_refs > 2 * live_entries`) or `live_entries == 0` indicate
-    // settled records ready to be checkpointed and reclaimed.
-    live_entries == 0 || total_refs > live_entries.saturating_mul(2)
+    Ok((unlinked, remaining_start, false))
+}
+
+fn commit_and_unlink_retirable_prefix(
+    params: &WalDirectoryCompact<'_>,
+    retirable_prefix: &[u64],
+    head_ceiling: u64,
+) -> Result<Option<usize>, NodeCoreError> {
+    let WalDirectoryCompact { wal, association, shard_id, directory, now, .. } = *params;
+    let Some(&retired_last) = retirable_prefix.last() else {
+        return Ok(None);
+    };
+    let current_head =
+        association.current_chain(directory)?.map_or(head_ceiling, |(_, h)| h.max(head_ceiling));
+    let mut current_ids = router_wal_segment_ids(directory)?;
+    current_ids.sort_unstable();
+    let Some(new_anchor) =
+        current_ids.into_iter().find(|&id| id > retired_last && id <= current_head)
+    else {
+        return Ok(None);
+    };
+    let Some(checkpoint_batch) =
+        snapshot_settled_segment_metadata(wal, shard_id, retirable_prefix, now)?
+    else {
+        return Ok(None);
+    };
+    let committed = association.checkpoint_retire_through(
+        directory,
+        retired_last,
+        new_anchor,
+        |txn, assoc_ids| write_settled_wal_checkpoint(txn, &checkpoint_batch, assoc_ids),
+    )?;
+    if !committed {
+        return Ok(None);
+    }
+    unindex_checkpointed_replays(wal, &checkpoint_batch.retired_replay_keys)?;
+    let batch_unlinked = unlink_retired_segments(wal, shard_id, directory, retirable_prefix)?;
+    Ok(Some(batch_unlinked))
 }
 
 fn state_has_live_entries_in_segment(
@@ -388,10 +459,7 @@ fn state_has_live_entries_in_segment(
     shard_id: Option<usize>,
     segment_id: u64,
 ) -> bool {
-    state.entries_by_coord.values().any(|pinned| {
-        pinned.disk_location.shard_id == shard_id
-            && pinned.disk_location.location.segment_id == segment_id
-    })
+    state.live_entry_count(shard_id, segment_id) > 0
 }
 
 fn snapshot_settled_segment_metadata(

@@ -437,10 +437,10 @@ pub(crate) fn plane_for(
     let handle = account.connection.clone().ok_or_else(|| {
         super::because(CODE_AUTHORITY_UNAVAILABLE, "the account has no live gateway connection")
     })?;
-    Ok(std::sync::Arc::new(crate::bus::attachment_plane::GatewayPlane::new(
-        handle,
-        tokio::runtime::Handle::current(),
-    )))
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+        super::because(CODE_AUTHORITY_UNAVAILABLE, "the attachment plane has no async runtime")
+    })?;
+    Ok(std::sync::Arc::new(crate::bus::attachment_plane::GatewayPlane::new(handle, runtime)))
 }
 
 pub(crate) fn unix_now() -> Result<u64, SdkError> {

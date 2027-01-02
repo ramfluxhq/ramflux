@@ -168,14 +168,30 @@ pub(super) fn retire_finished_files(
     keep_encrypted_segments: bool,
     live_ids: &BTreeSet<String>,
 ) {
-    let _ = fs::remove_file(job_path);
-    let _ = fs::remove_file(job_dir.join("body.part"));
+    remove_file_logged(job_path);
+    remove_file_logged(&job_dir.join("body.part"));
     if !keep_encrypted_segments {
-        let _ = fs::remove_dir_all(job_dir);
+        remove_dir_all_logged(job_dir);
         return;
     }
     if let (Ok(db), Ok(account_dir)) = (client.account_db(), bus::account_dir(client)) {
         prune_excess_completed_caches(db, &account_dir, live_ids);
+    }
+}
+
+fn remove_file_logged(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(kind = ?error.kind(), "attachment staging file cleanup failed");
+    }
+}
+
+fn remove_dir_all_logged(path: &Path) {
+    if let Err(error) = fs::remove_dir_all(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(kind = ?error.kind(), "cached attachment directory cleanup failed");
     }
 }
 
@@ -254,10 +270,12 @@ pub(crate) fn purge_cached_imports_for_message_db(db: &AccountDb, message_id: &s
         if record.message_id != message_id {
             continue;
         }
-        let _ = fs::remove_dir_all(account_dir.join("attachment-imports").join(&record.import_id));
+        remove_dir_all_logged(&account_dir.join("attachment-imports").join(&record.import_id));
         if !record.verified.is_empty() && record.verified.iter().any(|b| *b) {
             record.verified.fill(false);
-            let _ = import_journal::save_record(db, &record);
+            if let Err(error) = import_journal::save_record(db, &record) {
+                tracing::warn!(%error, "cached attachment record scrub failed");
+            }
         }
     }
 }
@@ -281,10 +299,12 @@ pub(crate) fn purge_cached_imports_for_group_db(db: &AccountDb, group: &[u8; 32]
         if !record.message_id.starts_with(&prefix) {
             continue;
         }
-        let _ = fs::remove_dir_all(account_dir.join("attachment-imports").join(&record.import_id));
+        remove_dir_all_logged(&account_dir.join("attachment-imports").join(&record.import_id));
         if !record.verified.is_empty() && record.verified.iter().any(|b| *b) {
             record.verified.fill(false);
-            let _ = import_journal::save_record(db, &record);
+            if let Err(error) = import_journal::save_record(db, &record) {
+                tracing::warn!(%error, "cached attachment record scrub failed");
+            }
         }
     }
 }
@@ -432,10 +452,12 @@ fn prune_excess_completed_caches(db: &AccountDb, account_dir: &Path, live_ids: &
     completed.sort_by_key(|(mtime, _, _)| *mtime);
     let evict_count = completed.len().saturating_sub(MAX_COMPLETED_IMPORT_CACHES);
     for (_, mut record, dir) in completed.into_iter().take(evict_count) {
-        let _ = fs::remove_dir_all(&dir);
+        remove_dir_all_logged(&dir);
         if !record.verified.is_empty() {
             record.verified.fill(false);
-            let _ = import_journal::save_record(db, &record);
+            if let Err(error) = import_journal::save_record(db, &record) {
+                tracing::warn!(%error, "evicted attachment cache record scrub failed");
+            }
         }
     }
 }

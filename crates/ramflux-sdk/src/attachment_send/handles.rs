@@ -340,7 +340,7 @@ fn launch(
     let cached_probe = if matches!(&source, Source::Cached { .. })
         && super::offline_cache::has_live_plane(account)
     {
-        bus::plane_for(account).ok().map(import_job::CachedRevocationProbe::new)
+        Some(import_job::CachedRevocationProbe::new(bus::plane_for(account)?))
     } else {
         None
     };

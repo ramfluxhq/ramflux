@@ -1313,3 +1313,196 @@ fn tinyasr_worker_with_handle_block_on_plane_never_triggers_nested_tokio_runtime
     drop(account_rt);
     Ok(())
 }
+
+#[test]
+fn unverified_bitmap_missing_online_plane_and_failed_fence_fail_closed() -> TestResult {
+    const PAYLOAD: &[u8] = b"OggS\x00\x02AUDIT_NEGATIVE_CONTROL_VOICE";
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let (mut state, account_id, mid, media, import_id, _root_guard, _relay_guard) =
+        rt.block_on(async {
+            let fixture = Box::pin(Fixture::new("audit-nc-bitmap-plane-fence")).await?;
+            let account_id = fixture.client.account_db()?.local_account_id.clone();
+            let own_anchor = fixture.client.own_account_anchor()?;
+            let target_dev = recipient_media_device(&fixture.client)?;
+            let reader = reader_owner(&fixture.client)?;
+            let now = super::bus::unix_now()?;
+
+            let relay_dir = tempfile::tempdir()?;
+            let (sender_key, sender_owner) = owner_pair();
+            let listener =
+                Arc::new(Listener::open_at(relay_dir.path(), sender_owner.clone(), now)?);
+            listener.set_reader(reader);
+            let sender_store =
+                Store::open(relay_dir.path(), "sender", [93; 32]).map_err(SdkError::from)?;
+            let row = accept_at(&sender_store, "prep-audit-nc", PAYLOAD, now)?;
+            let mut media = publish_voice_at(
+                &sender_store,
+                &listener,
+                (&sender_key, &sender_owner),
+                std::slice::from_ref(&target_dev),
+                &row,
+                now,
+            )?;
+            media.mime_type = "audio/ogg".into();
+            media.duration_ms = Some(1_000);
+            media.voice_note = Some(true);
+
+            let authority_pk = SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes();
+            let mid = seed_remote_voice_dm(&fixture.client, "dm:audit-nc", 1, media.clone())?;
+            fixture.client.account_db()?.persist_client_record(
+                "conversation",
+                "dm:audit-nc",
+                &json!({
+                    "kind": "direct",
+                    "participants": [&account_id, "peer-sender"],
+                    "participant_roots": [&own_anchor, "peer-sender-anchor"],
+                }),
+            )?;
+            fixture.client.account_db()?.persist_client_record(
+                CONFIG_DIRECTORY,
+                CONFIG_ID,
+                &json!({
+                    "enabled": true,
+                    "source": "node-a",
+                    "authority_generation": 4,
+                    "authority_public_key": hex_encode(&authority_pk),
+                    "home_node_id": "node-a",
+                }),
+            )?;
+
+            let mut bus_account = fixture.into_bus();
+            let plane: Arc<dyn super::Plane> = Arc::clone(&listener) as Arc<dyn super::Plane>;
+            bus_account.client.attachment_plane = Some(plane);
+
+            let root = tempfile::tempdir()?;
+            let mut state = LocalBusDaemonState {
+                account_index: None,
+                nodes: crate::node::NodeStore::load(root.path(), &[])?,
+                config: LocalBusConfig::new(root.path().join("bus.sock"), root.path()),
+                accounts: BTreeMap::from([(account_id.clone(), bus_account)]),
+                active_account_id: Some(account_id.clone()),
+                attended_accounts: BTreeSet::new(),
+                subscribers: BTreeMap::new(),
+            };
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let mut conn = LocalBusConnectionState::new(1, tx);
+            let (import_id, bytes) = run_import_begin_read_finish(
+                &mut state,
+                &mut conn,
+                &account_id,
+                "audit-seed",
+                &mid,
+            )
+            .await?;
+            assert_eq!(bytes, PAYLOAD);
+
+            Ok::<_, Box<dyn std::error::Error>>((
+                state, account_id, mid, media, import_id, root, relay_dir,
+            ))
+        })?;
+    drop(rt);
+
+    // Switch offline and verify baseline positive control works with `verified = [true]`.
+    {
+        let acc = state.accounts.get_mut(&account_id).ok_or("missing account")?;
+        acc.client.attachment_plane = None;
+    }
+    {
+        let acc = state.accounts.get(&account_id).ok_or("missing account")?;
+        let src = prepare_direct_voice_source(acc, &account_id, &mid, 0, &media, None)?;
+        assert_eq!(src.materialize().map_err(|e| e.message())?.as_slice(), PAYLOAD);
+    }
+
+    // NEGATIVE CONTROL (d): Even with valid `seg-000000.bin` intact on disk, clearing
+    // `record.verified` (`vec![false]`) or marking `phase = Failed` MUST make both
+    // `try_stream_cached` and `find_verified_cached_dir` reject the cache fail-closed!
+    {
+        let acc = state.accounts.get(&account_id).ok_or("missing account")?;
+        let db = acc.client.account_db()?;
+        let mut unverified =
+            super::import_journal::load_record(db, &import_id)?.ok_or("missing ImportRecord")?;
+        assert!(
+            super::bus::account_dir(&acc.client)?
+                .join("attachment-imports")
+                .join(&import_id)
+                .join("seg-000000.bin")
+                .is_file(),
+            "seg-000000.bin must remain present on disk for bitmap negative control"
+        );
+        unverified.verified = vec![false];
+        super::import_journal::save_record(db, &unverified)?;
+        assert!(
+            prepare_direct_voice_source(acc, &account_id, &mid, 0, &media, None).is_err(),
+            "unverified bitmap bit must reject cached segment directory even when seg-000000.bin exists"
+        );
+
+        unverified.verified = vec![true];
+        unverified.phase = super::import_journal::ImportPhase::Failed;
+        unverified.failure = Some("seal_failed".into());
+        super::import_journal::save_record(db, &unverified)?;
+        assert!(
+            prepare_direct_voice_source(acc, &account_id, &mid, 0, &media, None).is_err(),
+            "Failed ImportPhase must reject cached segment directory"
+        );
+
+        // Restore valid Finished + verified=[true] record.
+        unverified.phase = super::import_journal::ImportPhase::Finished;
+        unverified.failure = None;
+        super::import_journal::save_record(db, &unverified)?;
+    }
+
+    // NEGATIVE CONTROL (e): When `has_live_plane(account)` is `true` (`NetworkingState::Live`
+    // connection handle without `attachment_plane`) and `bus::plane_for(account)` fails (called
+    // outside a Tokio runtime so `Handle::try_current()` fails), `prepare_direct_voice_source`
+    // MUST propagate the plane error instead of swallowing `.ok()` and bypassing revocation probe!
+    {
+        let handle = crate::bus::connection_manager::ConnectionHandle::test_live_detached_handle();
+        let acc = state.accounts.get_mut(&account_id).ok_or("missing account")?;
+        acc.connection = Some(handle);
+        assert!(
+            super::offline_cache::has_live_plane(acc),
+            "account must report live plane when connection state is Live"
+        );
+        let Err(err) = prepare_direct_voice_source(acc, &account_id, &mid, 0, &media, None) else {
+            return Err("failed plane_for while online must fail closed, never skip probe".into());
+        };
+        assert!(
+            matches!(err, SdkError::LocalBusRefused { ref code, .. } if code == CODE_AUTHORITY_UNAVAILABLE),
+            "expected authority_unavailable when online plane construction fails, got {err:?}"
+        );
+        acc.connection = None;
+    }
+
+    // NEGATIVE CONTROL (f): `commit_transcribe_voice` on `CODE_ATTACHMENT_DELETED` must propagate
+    // `fence_deleted` / SQLite write failures (via a read-only `AccountDb` backup handle) instead
+    // of swallowing `let _ = fence_deleted(...)` and returning `Ok`/`AttachmentFetchFailed`!
+    {
+        let acc = state.accounts.get_mut(&account_id).ok_or("missing account")?;
+        let readonly_db = acc.client.account_db()?.open_backup_reader()?;
+        let writable_db = acc.client.active_account_db.replace(readonly_db);
+        let scope = crate::client::voice_transcript::TranscriptScope::Direct {
+            conversation_id: "dm:audit-nc".into(),
+            message_id: mid.clone(),
+        };
+        let commit_res = crate::client::voice_transcript::commit_transcribe_voice(
+            acc,
+            crate::client::voice_transcript::TranscribeCommitInput {
+                scope,
+                result: Err(crate::voice_asr::VoiceAsrError::AttachmentFetchFailed(
+                    CODE_ATTACHMENT_DELETED,
+                )),
+                captured_cache: None,
+            },
+        );
+        acc.client.active_account_db = writable_db;
+        let commit_err = commit_res
+            .expect_err("read-only DB failure in fence_deleted must propagate, not be swallowed");
+        assert!(
+            matches!(commit_err, SdkError::Storage(_)),
+            "expected Storage error from failed fence_deleted, got {commit_err:?}"
+        );
+    }
+
+    Ok(())
+}

@@ -1290,4 +1290,41 @@ impl ConnectionHandle {
     pub(crate) fn test_finished(&self) -> bool {
         *self.finished.borrow()
     }
+
+    pub(crate) fn test_live_detached_handle() -> Self {
+        let cfg =
+            GatewaySessionConfig::tcp_tls(crate::gateway::protocol::GatewayTcpTlsEndpointConfig {
+                bind_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                gateway_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                server_name: "localhost".into(),
+                ca_cert: std::path::PathBuf::new(),
+                principal_id: "test".into(),
+                device_id: "dev".into(),
+                target_delivery_id: "target".into(),
+                prekey_http_url: None,
+            });
+        let shared = new_shared(&cfg, &RuntimeTimeouts::default(), 1, None, None);
+        {
+            let mut snap = shared.snapshot.write().expect("test: snapshot lock");
+            snap.state = NetworkingState::Live;
+        }
+        let (calls, _calls_rx) = mpsc::channel(1);
+        let (children, _children_rx) = mpsc::channel(1);
+        let (safety_refresh, _safety_rx) = mpsc::channel(1);
+        let (stop, _stop_rx) = watch::channel(false);
+        let (_finished_tx, finished) = watch::channel(false);
+        let (task_delivery, _task_receivers) =
+            crate::bus::task_courier_apply::background::Queue::new();
+        Self {
+            shared,
+            calls,
+            places: Arc::new(Semaphore::new(1)),
+            priority_places: Arc::new(Semaphore::new(1)),
+            children,
+            safety_refresh,
+            task_delivery,
+            stop,
+            finished,
+        }
+    }
 }

@@ -330,11 +330,12 @@ pub(crate) fn settle_guarded(
     let relay_revoked = incoming.phase == ImportPhase::Failed
         && incoming.failure.as_deref() == Some(CODE_ATTACHMENT_DELETED);
     if relay_revoked {
-        let _ = super::retire::fence_deleted(
+        super::retire::fence_deleted(
             db,
             &incoming.message_id,
             crate::time::now_unix_timestamp().cast_unsigned(),
-        );
+        )
+        .map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
     }
     let stored = db
         .load_actor_state::<AckRecord>(key)

@@ -442,7 +442,8 @@ pub(crate) fn try_stream_cached(
     meter: &budget::Meter,
 ) -> Result<bool, Refusal> {
     let (count, _) = opened.layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-    if opened.manifest.segment_digests.len() != count as usize {
+    let slot_count = usize::try_from(count).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    if opened.manifest.segment_digests.len() != slot_count {
         return Err(Refusal::new(CODE_LAYOUT_INVALID));
     }
     let keys = target
@@ -459,12 +460,20 @@ pub(crate) fn try_stream_cached(
         if record.message_id != target.message_id
             || record.index != target.index
             || record.plaintext_length != opened.manifest.plaintext_length
+            || matches!(
+                record.phase,
+                super::import_journal::ImportPhase::Failed
+                    | super::import_journal::ImportPhase::Cancelled
+            )
+            || record.verified.len() != slot_count
+            || !record.verified.iter().all(|&bit| bit)
         {
             continue;
         }
         let dir = target.account_dir.join("attachment-imports").join(&record.import_id);
         let ready_body = dir.join("body.bin");
-        if ready_body.is_file()
+        if record.phase == super::import_journal::ImportPhase::Ready
+            && ready_body.is_file()
             && let Ok(raw_bytes) = std::fs::read(&ready_body)
         {
             let bytes = zeroize::Zeroizing::new(raw_bytes);
@@ -522,7 +531,8 @@ pub(crate) fn find_verified_cached_dir(
     opened: &Opened,
 ) -> Result<Option<PathBuf>, Refusal> {
     let (count, _) = opened.layout.dimensions().map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
-    if opened.manifest.segment_digests.len() != count as usize {
+    let slot_count = usize::try_from(count).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    if opened.manifest.segment_digests.len() != slot_count {
         return Err(Refusal::new(CODE_LAYOUT_INVALID));
     }
     let keys = target
@@ -539,6 +549,13 @@ pub(crate) fn find_verified_cached_dir(
         if record.message_id != target.message_id
             || record.index != target.index
             || record.plaintext_length != opened.manifest.plaintext_length
+            || matches!(
+                record.phase,
+                super::import_journal::ImportPhase::Failed
+                    | super::import_journal::ImportPhase::Cancelled
+            )
+            || record.verified.len() != slot_count
+            || !record.verified.iter().all(|&bit| bit)
         {
             continue;
         }

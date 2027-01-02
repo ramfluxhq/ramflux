@@ -858,30 +858,7 @@ pub(crate) fn commit_transcribe_voice(
     let mut engine_out = match commit.result {
         Ok(out) => out,
         Err(err) => {
-            if matches!(
-                &err,
-                VoiceAsrError::AttachmentFetchFailed(code)
-                    if *code == crate::attachment_send::CODE_ATTACHMENT_DELETED
-            ) {
-                let fence_id = match &commit.scope {
-                    TranscriptScope::Direct { conversation_id, message_id } => {
-                        let _ = clear_dm_transcript(db, conversation_id, message_id);
-                        message_id.clone()
-                    }
-                    TranscriptScope::Group { raw_group_id, raw_post_id, .. } => {
-                        let store =
-                            GroupStore::with_owner(db.mls_kv(), db.local_account_id.clone());
-                        let _ = clear_group_post_transcript(&store, raw_group_id, raw_post_id);
-                        crate::attachment_send::group_import::message_id(raw_group_id, raw_post_id)
-                    }
-                };
-                let _ = crate::attachment_send::retire::fence_deleted(
-                    db,
-                    &fence_id,
-                    crate::time::now_unix_timestamp().cast_unsigned(),
-                );
-            }
-            let _ = append_transcript_journal_event(
+            if let Err(journal_err) = append_transcript_journal_event(
                 db,
                 &JournalTranscriptEvent {
                     scope: &commit.scope,
@@ -891,7 +868,32 @@ pub(crate) fn commit_transcribe_voice(
                     stored: None,
                     error_code: Some(err.reason_code()),
                 },
-            );
+            ) {
+                tracing::warn!(error = %journal_err, "failed voice transcript journal append deferred");
+            }
+            if matches!(
+                &err,
+                VoiceAsrError::AttachmentFetchFailed(code)
+                    if *code == crate::attachment_send::CODE_ATTACHMENT_DELETED
+            ) {
+                let fence_id = match &commit.scope {
+                    TranscriptScope::Direct { conversation_id, message_id } => {
+                        clear_dm_transcript(db, conversation_id, message_id)?;
+                        message_id.clone()
+                    }
+                    TranscriptScope::Group { raw_group_id, raw_post_id, .. } => {
+                        let store =
+                            GroupStore::with_owner(db.mls_kv(), db.local_account_id.clone());
+                        clear_group_post_transcript(&store, raw_group_id, raw_post_id)?;
+                        crate::attachment_send::group_import::message_id(raw_group_id, raw_post_id)
+                    }
+                };
+                crate::attachment_send::retire::fence_deleted(
+                    db,
+                    &fence_id,
+                    crate::time::now_unix_timestamp().cast_unsigned(),
+                )?;
+            }
             return Err(err.into_sdk_error());
         }
     };
@@ -1010,15 +1012,16 @@ pub(crate) fn commit_transcribe_voice(
 
     if let Some(cache) =
         commit.captured_cache.and_then(|arc| arc.lock().ok().and_then(|mut slot| slot.take()))
-    {
-        let _ = crate::attachment_send::offline_cache::persist_verified_voice_segments(
+        && let Err(error) = crate::attachment_send::offline_cache::persist_verified_voice_segments(
             db,
             &cache.message_id,
             cache.index,
             cache.plaintext_length,
             &cache.segments,
             &crate::attachment_send::live_import_ids(),
-        );
+        )
+    {
+        tracing::warn!(%error, "voice attachment ciphertext cache persistence deferred");
     }
 
     Ok(response_json(&commit.scope, &stored, false))

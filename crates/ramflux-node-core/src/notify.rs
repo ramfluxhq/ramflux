@@ -61,11 +61,14 @@ pub use policy::{
 };
 pub use policy_store::{PolicyClearOutcome, PolicyGate};
 
+type CollapsibleWakeGroupMap = BTreeMap<(String, String), Vec<(u64, u64, String)>>;
+
 const NOTIFY_WAKE_DUE: TableDefinition<(u64, &str), u8> =
     TableDefinition::new("notify_wake_due_v1");
 const NOTIFY_WAKE_FORMAT: TableDefinition<&str, u64> =
     TableDefinition::new("notify_wake_state_format");
 const NOTIFY_WAKE_CLEANUP_LIMIT: usize = 128;
+const NOTIFY_WAKE_SWEEP_MAX_BATCHES: usize = 16;
 
 pub const NOTIFY_RATE_ALIAS_PER_MINUTE: usize = 60;
 pub const NOTIFY_RATE_ALIAS_PER_HOUR: usize = 600;
@@ -1464,12 +1467,16 @@ impl NotifyRedbStore {
             let shard = shards.get(shard_id).ok_or_else(|| {
                 NodeCoreError::ItestJson(format!("notify WAL shard {shard_id} not available"))
             })?;
+            let superseded = shard.store.superseded_collapsible_v2_candidates(&entry);
             shard.store.append(NotifyWalPayload::QueueEntry(entry.clone()))?;
+            self.retire_superseded_collapsible_wakes(&superseded)?;
         } else {
+            let superseded = self.superseded_collapsible_v2_redb_candidates(&entry)?;
             self.commit_writer.commit(NotifyCommitOp::QueueEntry {
                 entry: Box::new(entry.clone()),
                 bounded_state: None,
             })?;
+            self.retire_superseded_collapsible_wakes(&superseded)?;
         }
         self.note_delivery_work();
         Ok(entry)
@@ -1506,14 +1513,18 @@ impl NotifyRedbStore {
             let shard = shards.get(shard_id).ok_or_else(|| {
                 NodeCoreError::ItestJson(format!("notify WAL shard {shard_id} not available"))
             })?;
+            let superseded = shard.store.superseded_collapsible_v2_candidates(&entry);
             shard.store.append_async(NotifyWalPayload::QueueEntry(entry.clone())).await?;
+            self.retire_superseded_collapsible_wakes(&superseded)?;
         } else {
+            let superseded = self.superseded_collapsible_v2_redb_candidates(&entry)?;
             self.commit_writer
                 .commit_async(NotifyCommitOp::QueueEntry {
                     entry: Box::new(entry.clone()),
                     bounded_state: None,
                 })
                 .await?;
+            self.retire_superseded_collapsible_wakes(&superseded)?;
         }
         self.note_delivery_work();
         Ok(entry)
@@ -1608,20 +1619,55 @@ impl NotifyRedbStore {
         } else {
             effective_expires_at
         };
-        if first
-            && let Err(error) = self.reserve_pending_wake(
+        if first {
+            let mut reserve_result = self.reserve_pending_wake(
                 &root,
                 &key,
                 &digest,
                 signed.body.call_intent_digest.as_deref(),
                 effective_expires_at,
-            )
-        {
-            self.send_authority.discard_unfunded_wake(&key)?;
-            return Err(error);
+            );
+            if matches!(
+                reserve_result,
+                Err(NodeCoreError::SendAuthority(
+                    crate::send_authority::SendAuthorityError::Capacity
+                ))
+            ) && self.try_prune_due_ledger_under_writer()? > 0
+            {
+                reserve_result = self.reserve_pending_wake(
+                    &root,
+                    &key,
+                    &digest,
+                    signed.body.call_intent_digest.as_deref(),
+                    effective_expires_at,
+                );
+            }
+            if let Err(error) = reserve_result {
+                self.send_authority.discard_unfunded_wake(&key)?;
+                return Err(error);
+            }
         }
         let mapping = if first { self.verified_call_mapping(signed)? } else { None };
-        self.persist_wake_claim(signed, &digest, mapping.as_ref(), effective_expires_at)
+        let claim_result =
+            self.persist_wake_claim(signed, &digest, mapping.as_ref(), effective_expires_at);
+        if matches!(
+            claim_result,
+            Err(NodeCoreError::SendAuthority(crate::send_authority::SendAuthorityError::Capacity))
+        ) && self.try_prune_due_ledger_under_writer()? > 0
+        {
+            return self.persist_wake_claim(
+                signed,
+                &digest,
+                mapping.as_ref(),
+                effective_expires_at,
+            );
+        }
+        claim_result
+    }
+
+    fn try_prune_due_ledger_under_writer(&self) -> Result<usize, NodeCoreError> {
+        let now = self.send_authority.retention_clock(now_unix_seconds())?;
+        self.prune_wake_ledger_batches_at(now, NOTIFY_WAKE_SWEEP_MAX_BATCHES)
     }
 
     fn persist_wake_claim(
@@ -1736,11 +1782,259 @@ impl NotifyRedbStore {
                 admitted_unix: 0,
             });
             row.terminal = true;
+            let _ = send_gate::uncharge_wake_work_in_txn(&txn, wake_id, &mut row)?;
             Self::charge_wake_row(&txn, wake_id, &row)?;
             write_ledger_row(&txn, &mut table, wake_id, &row)?;
         }
         txn.commit().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
         Ok(())
+    }
+
+    /// Settles a wake that policy permanently withheld (`Muted` / `Dropped`) or superseded so it
+    /// leaves active WAL/queue storage and immediately releases its `"work:*"` budget while keeping
+    /// its `"wake:*"` replay-dedup row in `NOTIFY_WAKE_LEDGER` until `retain_until`.
+    ///
+    /// # Errors
+    /// Returns an error when WAL or queue state cannot be updated.
+    pub fn settle_withheld_wake(&self, queue_id: &str) -> Result<(), NodeCoreError> {
+        if let Some(shards) = &self.wal_shards {
+            let mut matched_any = false;
+            for shard in shards {
+                if shard.store.has_active_wake(queue_id) {
+                    matched_any = true;
+                    if !shard.store.wake_is_closed(queue_id) {
+                        shard.store.mark_delivered(queue_id.to_owned())?;
+                    }
+                }
+            }
+            if !matched_any
+                && let Some(index) = self.wal_shard_index_for_queue_id(queue_id)
+                && let Some(shard) = shards.get(index)
+                && !shard.store.wake_is_closed(queue_id)
+            {
+                shard.store.mark_delivered(queue_id.to_owned())?;
+            }
+        } else {
+            self.cancel_decoded_queue(queue_id)?;
+        }
+        let _ = self.release_settled_wake_work(queue_id)?;
+        Ok(())
+    }
+
+    fn retire_superseded_collapsible_wakes(
+        &self,
+        candidates: &[String],
+    ) -> Result<usize, NodeCoreError> {
+        let mut retired = 0_usize;
+        for queue_id in candidates {
+            if self.held_until_ms(queue_id)?.is_some() {
+                continue;
+            }
+            self.settle_withheld_wake(queue_id)?;
+            retired = retired.saturating_add(1);
+        }
+        Ok(retired)
+    }
+
+    fn superseded_collapsible_v2_redb_candidates(
+        &self,
+        incoming: &NotifyQueueEntry,
+    ) -> Result<Vec<String>, NodeCoreError> {
+        if !crate::notify_wal::notification_wake_is_collapsible_v2(&incoming.wake)
+            || incoming.device_delivery_id.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let Some(state) = self.load_state()? else {
+            return Ok(Vec::new());
+        };
+        Ok(state
+            .entries_by_id
+            .iter()
+            .filter(|(queue_id, existing)| {
+                *queue_id != &incoming.queue_id
+                    && existing.status == NotifyQueueStatus::Pending
+                    && state.provider_attempts(queue_id).is_empty()
+                    && existing.device_delivery_id == incoming.device_delivery_id
+                    && existing.wake.delivery_class == incoming.wake.delivery_class
+                    && existing.expires_at <= incoming.expires_at
+                    && crate::notify_wal::notification_wake_is_collapsible_v2(&existing.wake)
+            })
+            .map(|(queue_id, _)| queue_id.clone())
+            .collect())
+    }
+
+    pub(crate) fn reconcile_pending_wakes_and_work_charges(
+        &self,
+        now: u64,
+    ) -> Result<usize, NodeCoreError> {
+        let mut settled_entries = 0_usize;
+        let active_entries: Vec<NotifyQueueEntry> = if let Some(shards) = &self.wal_shards {
+            let mut collected = Vec::new();
+            let mut seen_ids = BTreeSet::new();
+            for shard in shards {
+                for entry in shard.store.active_entries() {
+                    if seen_ids.insert(entry.queue_id.clone()) {
+                        collected.push(entry);
+                    }
+                }
+                for raw in shard.store.active_raw_wakes() {
+                    if !seen_ids.contains(&raw.queue_id)
+                        && let Ok(parsed) = Self::parse_raw_wake_entry(&raw)
+                        && seen_ids.insert(parsed.queue_id.clone())
+                    {
+                        collected.push(parsed);
+                    }
+                }
+            }
+            collected
+        } else {
+            self.load_state()?
+                .map_or_else(Vec::new, |state| state.entries_by_id.into_values().collect())
+        };
+
+        let mut collapsible_groups: CollapsibleWakeGroupMap = BTreeMap::new();
+        for entry in &active_entries {
+            if entry.status != NotifyQueueStatus::Pending {
+                continue;
+            }
+            if entry.expires_at <= now {
+                self.settle_withheld_wake(&entry.queue_id)?;
+                settled_entries = settled_entries.saturating_add(1);
+                continue;
+            }
+            let withheld = match self.hold_row_is_withheld_or_held(&entry.queue_id)? {
+                Some(true) => true,
+                Some(false) => continue,
+                None => false,
+            };
+            if withheld {
+                self.settle_withheld_wake(&entry.queue_id)?;
+                settled_entries = settled_entries.saturating_add(1);
+                continue;
+            }
+            if crate::notify_wal::notification_wake_is_collapsible_v2(&entry.wake)
+                && !entry.device_delivery_id.is_empty()
+                && !self.queue_entry_has_attempts(&entry.queue_id)?
+            {
+                let class_key = canonical_collapse_key(&entry.wake, &entry.device_delivery_id);
+                collapsible_groups
+                    .entry((entry.device_delivery_id.clone(), class_key))
+                    .or_default()
+                    .push((entry.expires_at, entry.queued_at, entry.queue_id.clone()));
+            }
+        }
+        for mut group in collapsible_groups.into_values() {
+            if group.len() <= 1 {
+                continue;
+            }
+            group.sort_unstable();
+            let _keep_newest = group.pop();
+            for (_expires_at, _queued_at, old_queue_id) in group {
+                self.settle_withheld_wake(&old_queue_id)?;
+                settled_entries = settled_entries.saturating_add(1);
+            }
+        }
+
+        self.reclaim_stale_wake_work_charges(now)?;
+        Ok(settled_entries)
+    }
+
+    fn reclaim_stale_wake_work_charges(&self, now: u64) -> Result<(), NodeCoreError> {
+        const IN_FLIGHT_ADMISSION_GRACE_SECONDS: u64 = 60;
+        let still_active_ids = self.collect_active_pending_queue_ids()?;
+        let stale_keys: Vec<String> = {
+            let read_tx =
+                self.db.begin_read().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+            let table = match read_tx.open_table(NOTIFY_WAKE_LEDGER) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                Err(source) => return Err(NodeCoreError::Redb(source.to_string())),
+            };
+            let mut found = Vec::new();
+            for entry in table.iter().map_err(|source| NodeCoreError::Redb(source.to_string()))? {
+                let (key, _) = entry.map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+                let wake_id = key.value();
+                let Some(row) = ledger_row(&table, wake_id)? else {
+                    continue;
+                };
+                if row.work_bytes == 0 {
+                    continue;
+                }
+                let expired = row.effective_expires_at != 0 && row.effective_expires_at <= now;
+                let closed_and_past_grace = !still_active_ids.contains(wake_id)
+                    && now >= row.admitted_unix.saturating_add(IN_FLIGHT_ADMISSION_GRACE_SECONDS);
+                if row.terminal || expired || closed_and_past_grace {
+                    found.push(wake_id.to_owned());
+                }
+            }
+            found
+        };
+        for wake_id in stale_keys {
+            let _ = self.release_settled_wake_work(&wake_id)?;
+        }
+        Ok(())
+    }
+
+    fn hold_row_is_withheld_or_held(&self, queue_id: &str) -> Result<Option<bool>, NodeCoreError> {
+        if self.held_until_ms(queue_id)?.is_some() {
+            return Ok(Some(false));
+        }
+        if self.is_withheld_hold(queue_id)? {
+            return Ok(Some(true));
+        }
+        Ok(None)
+    }
+
+    fn queue_entry_has_attempts(&self, queue_id: &str) -> Result<bool, NodeCoreError> {
+        if let Some(shards) = &self.wal_shards {
+            return Ok(shards
+                .iter()
+                .any(|shard| !shard.store.provider_attempts(queue_id).is_empty()));
+        }
+        let read_tx =
+            self.db.begin_read().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+        let table = match read_tx.open_table(NOTIFY_PROVIDER_ATTEMPT_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(source) => return Err(NodeCoreError::Redb(source.to_string())),
+        };
+        let prefix = format!("{queue_id}\u{1f}");
+        let upper = format!("{queue_id}\u{1f}\u{10ffff}");
+        let mut range = table
+            .range::<&str>(prefix.as_str()..=upper.as_str())
+            .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+        Ok(range
+            .next()
+            .transpose()
+            .map_err(|source| NodeCoreError::Redb(source.to_string()))?
+            .is_some())
+    }
+
+    fn collect_active_pending_queue_ids(&self) -> Result<BTreeSet<String>, NodeCoreError> {
+        if let Some(shards) = &self.wal_shards {
+            let mut ids = BTreeSet::new();
+            for shard in shards {
+                ids.extend(shard.store.active_pending_ids());
+            }
+            return Ok(ids);
+        }
+        let read_tx =
+            self.db.begin_read().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+        let table = match read_tx.open_table(NOTIFY_QUEUE_ENTRY_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(BTreeSet::new()),
+            Err(source) => return Err(NodeCoreError::Redb(source.to_string())),
+        };
+        let mut ids = BTreeSet::new();
+        for row in table.iter().map_err(|source| NodeCoreError::Redb(source.to_string()))? {
+            let (key, val) = row.map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+            let entry = deserialize_notify_queue_entry(val.value())?;
+            if entry.status == NotifyQueueStatus::Pending {
+                ids.insert(key.value().to_owned());
+            }
+        }
+        Ok(ids)
     }
 
     /// The signed wake is terminal, already handed to a provider, or past its deadline.
@@ -1804,33 +2098,46 @@ impl NotifyRedbStore {
         Ok(allowed)
     }
 
-    /// Delete ledger rows whose retain horizon has passed.
+    /// Delete up to one bounded batch (`NOTIFY_WAKE_CLEANUP_LIMIT`) of ledger rows whose retain
+    /// horizon has passed.
     ///
     /// # Errors
     /// Returns an error when the ledger cannot be read or written.
     pub fn prune_wake_ledger(&self, now: u64) -> Result<usize, NodeCoreError> {
         let now = self.send_authority.retention_clock(now)?;
-        self.prune_wake_ledger_at(now)
+        self.prune_wake_ledger_batches_at(now, 1)
     }
 
     // The caller has checkpointed the durable clock floor exactly once.
-    fn prune_wake_ledger_at(&self, now: u64) -> Result<usize, NodeCoreError> {
+    pub(super) fn prune_wake_ledger_batches_at(
+        &self,
+        now: u64,
+        max_batches: usize,
+    ) -> Result<usize, NodeCoreError> {
         self.prune_wake_copies(now)?;
-        let txn =
-            self.db.begin_write().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
-        let pending = wake_admission::prune(&txn, now)?;
-        let (ledger, changed) = {
-            let mut table = txn
-                .open_table(NOTIFY_WAKE_LEDGER)
-                .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
-            prune_open_ledger(&txn, &mut table, now)?
-        };
-        if pending != 0 || changed {
-            txn.commit().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
-        } else {
-            txn.abort().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+        let mut total_removed = 0_usize;
+        for _ in 0..max_batches.max(1) {
+            let txn =
+                self.db.begin_write().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+            let pending = wake_admission::prune(&txn, now)?;
+            let (ledger, changed) = {
+                let mut table = txn
+                    .open_table(NOTIFY_WAKE_LEDGER)
+                    .map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+                prune_open_ledger(&txn, &mut table, now)?
+            };
+            if pending != 0 || changed {
+                txn.commit().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+            } else {
+                txn.abort().map_err(|source| NodeCoreError::Redb(source.to_string()))?;
+                break;
+            }
+            total_removed = total_removed.saturating_add(pending).saturating_add(ledger);
+            if pending < NOTIFY_WAKE_CLEANUP_LIMIT && ledger < NOTIFY_WAKE_CLEANUP_LIMIT {
+                break;
+            }
         }
-        Ok(pending + ledger)
+        Ok(total_removed)
     }
 
     fn load_wake_ledger_row(&self, wake_id: &str) -> Result<Option<WakeLedgerRow>, NodeCoreError> {
@@ -1908,7 +2215,7 @@ impl NotifyRedbStore {
             return Some(shard_id);
         }
         for (shard_id, shard) in shards.iter().enumerate() {
-            if shard.store.active_entries().iter().any(|entry| entry.queue_id == queue_id) {
+            if shard.store.has_active_wake(queue_id) {
                 return Some(shard_id);
             }
         }
@@ -2426,26 +2733,24 @@ impl NotifyRedbStore {
         &self,
         attempt: ProviderPushAttempt,
     ) -> Result<(), NodeCoreError> {
-        if self
-            .load_wake_ledger_row(&attempt.queue_id)?
-            .is_some_and(|row| row.start_digest.is_some())
-        {
+        let queue_id = attempt.queue_id.clone();
+        if self.load_wake_ledger_row(&queue_id)?.is_some_and(|row| row.start_digest.is_some()) {
             if let Some(shards) = &self.wal_shards {
                 let index = self
-                    .wal_shard_index_for_queue_id(&attempt.queue_id)
+                    .wal_shard_index_for_queue_id(&queue_id)
                     .ok_or(crate::send_authority::SendAuthorityError::Invalid)?;
                 shards
                     .get(index)
                     .ok_or(crate::send_authority::SendAuthorityError::Invalid)?
                     .store
-                    .mark_delivered(attempt.queue_id)?;
+                    .mark_delivered(queue_id.clone())?;
             } else {
                 let tx = self.db.begin_write().map_err(|e| NodeCoreError::Redb(e.to_string()))?;
                 let mut table = tx
                     .open_table(NOTIFY_QUEUE_ENTRY_TABLE)
                     .map_err(|e| NodeCoreError::Redb(e.to_string()))?;
                 let bytes = table
-                    .get(attempt.queue_id.as_str())
+                    .get(queue_id.as_str())
                     .map_err(|e| NodeCoreError::Redb(e.to_string()))?
                     .map(|v| v.value().to_vec());
                 if let Some(bytes) = bytes {
@@ -2457,7 +2762,7 @@ impl NotifyRedbStore {
                     };
                     table
                         .insert(
-                            attempt.queue_id.as_str(),
+                            queue_id.as_str(),
                             serialize_notify_queue_entry_binary(&entry)?.as_slice(),
                         )
                         .map_err(|e| NodeCoreError::Redb(e.to_string()))?;
@@ -2465,25 +2770,35 @@ impl NotifyRedbStore {
                 drop(table);
                 tx.commit().map_err(|e| NodeCoreError::Redb(e.to_string()))?;
             }
+            let _ = self.release_settled_wake_work(&queue_id)?;
             return Ok(());
         }
+        let terminal_settlement = attempt.accepted
+            || attempt.error_class.as_deref() == Some("central_settled_without_acceptance")
+            || attempt
+                .error_class
+                .as_deref()
+                .is_some_and(|cls| cls.starts_with("raw_wake_parse_failed:"));
         self.charge_provider_diagnostic(&attempt)?;
         if let Some(shards) = &self.wal_shards {
             let shard_id = self
-                .wal_shard_index_for_queue_id(&attempt.queue_id)
+                .wal_shard_index_for_queue_id(&queue_id)
                 .ok_or_else(|| NodeCoreError::ItestJson("notify WAL is not enabled".to_owned()))?;
             let shard = shards.get(shard_id).ok_or_else(|| {
                 NodeCoreError::ItestJson(format!("notify WAL shard {shard_id} not available"))
             })?;
-            shard.store.record_provider_attempt(attempt.clone())?;
-            if attempt.accepted {
-                shard.store.mark_delivered(attempt.queue_id)?;
+            shard.store.record_provider_attempt(attempt)?;
+            if terminal_settlement {
+                shard.store.mark_delivered(queue_id.clone())?;
             }
-            Ok(())
         } else {
             self.commit_writer
-                .commit(NotifyCommitOp::ProviderAttempt { attempt: Box::new(attempt) })
+                .commit(NotifyCommitOp::ProviderAttempt { attempt: Box::new(attempt) })?;
         }
+        if terminal_settlement {
+            let _ = self.release_settled_wake_work(&queue_id)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]

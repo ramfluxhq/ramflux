@@ -176,15 +176,15 @@ pub(crate) fn prepare_direct_voice_source(
         let target = CachedStreamTarget { account_dir: &account_dir, db, message_id, index };
         let mut cached_out = Zeroizing::new(Vec::new());
         if try_stream_cached(&target, &local_opened, &mut *cached_out, &meter)? {
-            let cache_dir = find_verified_cached_dir(&target, &local_opened).ok().flatten();
-            return Ok(wrap_cached_voice_source(account, cached_out, local_opened, cache_dir));
+            let cache_dir = find_verified_cached_dir(&target, &local_opened)?;
+            return wrap_cached_voice_source(account, cached_out, local_opened, cache_dir);
         }
         if let Some(verified) = offline_cache::try_read_verified_local_audio_path(
             local_audio_path,
             &local_opened,
             &meter,
         ) {
-            return Ok(wrap_cached_voice_source(account, verified, local_opened, None));
+            return wrap_cached_voice_source(account, verified, local_opened, None);
         }
     }
 
@@ -318,16 +318,16 @@ fn try_prepare_hydrated_group_voice(
             index,
         };
         let mut out = Zeroizing::new(Vec::new());
-        if try_stream_cached(&target, &local_opened, &mut *out, meter).unwrap_or(false) {
-            let cache_dir = find_verified_cached_dir(&target, &local_opened).ok().flatten();
-            return Ok(Some(wrap_cached_voice_source(account, out, local_opened, cache_dir)));
+        if try_stream_cached(&target, &local_opened, &mut *out, meter)? {
+            let cache_dir = find_verified_cached_dir(&target, &local_opened)?;
+            return wrap_cached_voice_source(account, out, local_opened, cache_dir).map(Some);
         }
         if let Some(verified) = offline_cache::try_read_verified_local_audio_path(
             local_audio_path,
             &local_opened,
             meter,
         ) {
-            return Ok(Some(wrap_cached_voice_source(account, verified, local_opened, None)));
+            return wrap_cached_voice_source(account, verified, local_opened, None).map(Some);
         }
     }
     let Ok(pin) = bus::authority(&account.client) else {
@@ -379,9 +379,8 @@ fn try_prepare_hydrated_group_voice(
     let Ok(opened) = Opened::group(bound) else {
         return Ok(None);
     };
-    if has_live_plane(account)
-        && let Ok(plane) = bus::plane_for(account)
-    {
+    if has_live_plane(account) {
+        let plane = bus::plane_for(account)?;
         return Ok(Some(VoiceAudioSource::Remote {
             opened: Box::new(opened),
             plane,
@@ -399,18 +398,17 @@ fn wrap_cached_voice_source(
     bytes: Zeroizing<Vec<u8>>,
     opened: Opened,
     cache_dir: Option<std::path::PathBuf>,
-) -> VoiceAudioSource {
-    if has_live_plane(account)
-        && let Ok(plane) = bus::plane_for(account)
-    {
-        return VoiceAudioSource::CachedWithProbe {
+) -> Result<VoiceAudioSource, SdkError> {
+    if has_live_plane(account) {
+        let plane = bus::plane_for(account)?;
+        return Ok(VoiceAudioSource::CachedWithProbe {
             bytes,
             opened: Box::new(opened),
             probe: CachedRevocationProbe::new(plane),
             cache_dir,
-        };
+        });
     }
-    VoiceAudioSource::Ready(bytes)
+    Ok(VoiceAudioSource::Ready(bytes))
 }
 
 fn has_live_plane(account: &LocalBusAccountState) -> bool {
