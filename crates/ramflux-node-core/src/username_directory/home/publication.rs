@@ -37,7 +37,7 @@ impl HomeDirectory {
         &self,
         target: HomePublicationTarget<'_>,
         live: LiveHomeRevalidation,
-        master: &ed25519_dalek::VerifyingKey,
+        master: &ramflux_crypto::custody::HybridVerifyingKey,
         now: u64,
         encode: impl FnOnce(&HomeProfileView) -> Result<Vec<u8>>,
     ) -> Result<HomePublication> {

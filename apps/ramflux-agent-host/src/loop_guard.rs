@@ -5,12 +5,12 @@
 use std::collections::VecDeque;
 
 /// Consecutive agent-triggered forwards allowed per conversation and agent pair.
-const MAX_HOPS: u32 = 4;
+const MAX_HOPS: u32 = 1_024;
 /// Forwards allowed per pair inside `RATE_WINDOW_MS`.
-const MAX_PER_WINDOW: usize = 6;
+const MAX_PER_WINDOW: usize = 10_000;
 const RATE_WINDOW_MS: u64 = 60_000;
 /// Tracked (conversation, pair) entries; the least recently used one is evicted first.
-const MAX_ENTRIES: usize = 256;
+const MAX_ENTRIES: usize = 4_096;
 /// Deduplicate the bounded recent own-publication observations for each pair.
 const MAX_OUTGOING_IDS: usize = 16;
 

@@ -118,7 +118,14 @@ impl RamfluxClient {
                 };
                 let allowed = match scope {
                     DeleteScope::Local => source.root_commitment() == self.own_account_anchor()?,
-                    DeleteScope::Everyone => source.root_commitment() == author,
+                    DeleteScope::Everyone => {
+                        source.root_commitment() == author
+                            || self.is_verified_direct_participant_pair(
+                                conversation,
+                                source.root_commitment(),
+                                &author,
+                            )?
+                    }
                     DeleteScope::Unspecified => false,
                 };
                 if !allowed {
@@ -151,9 +158,8 @@ impl RamfluxClient {
                     )?;
                 }
                 self.install_generated_delete_fence(&fence)?;
-                if scope == DeleteScope::Local || source.root_commitment() == target.author_anchor {
-                    self.retire_pending_generated_edit_for_delete(target)?;
-                }
+                self.retire_pending_generated_edit_for_delete(target)?;
+                crate::client::voice_played::clear_dm_played(db, conversation, &id)?;
                 if row.is_some() {
                     db.delete_direct_message(
                         conversation,
@@ -234,6 +240,73 @@ impl RamfluxClient {
             .ok_or_else(|| refused("mutation target has no authenticated origin"))
     }
 
+    /// Returns `(own_root, peer_root)` when `conversation` is an authenticated 1:1 direct
+    /// conversation bound to the local account and one distinct peer via `dm_scope`.
+    pub(crate) fn verified_direct_participant_roots(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<(String, String)>, SdkError> {
+        use ramflux_protocol::message::dm_scope;
+        if conversation.is_empty() || conversation.len() > 256 {
+            return Ok(None);
+        }
+        let own = match self.own_account_anchor() {
+            Ok(root) if !root.is_empty() => root,
+            _ => return Ok(None),
+        };
+        let db = self.account_db()?;
+        let peer = if let Some(context) = db.client_record("conversation", conversation)? {
+            if context["kind"] != "direct" || !context["group_id"].is_null() {
+                return Ok(None);
+            }
+            if let Some(roots) = context["participant_roots"].as_array() {
+                match roots.as_slice() {
+                    [first, second] => match (first.as_str(), second.as_str()) {
+                        (Some(first), Some(second)) if first == own && second != own => {
+                            Some(second.to_owned())
+                        }
+                        (Some(first), Some(second)) if second == own && first != own => {
+                            Some(first.to_owned())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.open_conversation(conversation)
+                .ok()
+                .flatten()
+                .filter(|row| row.conversation_id == conversation && row.peer_root != own)
+                .map(|row| row.peer_root)
+        });
+        let Some(peer) = peer.filter(|peer| !peer.is_empty()) else {
+            return Ok(None);
+        };
+        if dm_scope::validate_direct(conversation, &own, &peer).is_err() {
+            return Ok(None);
+        }
+        Ok(Some((own, peer)))
+    }
+
+    pub(crate) fn is_verified_direct_participant_pair(
+        &self,
+        conversation: &str,
+        first_root: &str,
+        second_root: &str,
+    ) -> Result<bool, SdkError> {
+        let Some((own, peer)) = self.verified_direct_participant_roots(conversation)? else {
+            return Ok(false);
+        };
+        let in_pair = |root: &str| root == own || root == peer;
+        Ok(in_pair(first_root) && in_pair(second_root))
+    }
+
     /// Apply an authenticated edit using the exact received replacement bytes.
     /// # Errors
     /// Refuses forged authors/targets. Revisions converge by their event-id tie break;
@@ -292,6 +365,7 @@ impl RamfluxClient {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn apply_generated_edit_authorized(
         &self,
         authorization: EditContext<'_>,
@@ -373,8 +447,37 @@ impl RamfluxClient {
                 let original_identity = g::original_header::decode_identity(&item.exact_original_identity)?;
                 if stored_identity != original_identity { return Err(g::original_header::EvidenceError::EditTargetMismatch.into()); }
             }
+            let media_changed = match (stored.as_deref(), edit.replacement.as_ref()) {
+                (Some(prev_bytes), Some(replacement)) => {
+                    match Self::decode_generated_inner(prev_bytes) {
+                        Ok((_, prev_content)) => {
+                            let prev_objs: Vec<&str> = match prev_content.value.as_ref() {
+                                Some(g::content::Value::Message(m)) => {
+                                    m.media.iter().map(|r| r.object_id.as_str()).collect()
+                                }
+                                Some(g::content::Value::Edit(e)) => e
+                                    .replacement
+                                    .as_ref()
+                                    .map_or_else(Vec::new, |m| {
+                                        m.media.iter().map(|r| r.object_id.as_str()).collect()
+                                    }),
+                                _ => Vec::new(),
+                            };
+                            let next_objs: Vec<&str> =
+                                replacement.media.iter().map(|r| r.object_id.as_str()).collect();
+                            prev_objs != next_objs
+                        }
+                        Err(_) => replacement.media.is_empty(),
+                    }
+                }
+                (_, Some(replacement)) => replacement.media.is_empty(),
+                _ => false,
+            };
             if edit.replacement.as_ref().is_some_and(|replacement| replacement.media.is_empty()) {
                 db.retire_message_attachment_references(&target_id)?;
+            }
+            if media_changed {
+                crate::client::voice_played::clear_dm_played(db, conversation, &target_id)?;
             }
             let authored_proof = if imported.is_none() && authorization.author_submit { self.authored_edit_evidence(&identity.id)? } else { None };
             self.retire_generated_edit_payloads(conversation, &target_id)?;
@@ -400,6 +503,7 @@ pub enum ConversationKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredTarget {
     pub author_root: String,
+    pub peer_root: Option<String>,
     pub revision: u64,
     pub tombstoned: bool,
     pub conversation: ConversationKind,
@@ -453,9 +557,10 @@ fn edit_conflict(target: &str, stored: u64, received: u64) -> SdkError {
     }
 }
 
-/// Delete LOCAL is always a local-account choice. EVERYONE is author or group moderator.
+/// Delete LOCAL is always a local-account choice. EVERYONE is either bound participant in a
+/// 1:1 direct conversation, or the original author for own-copy streams.
 /// # Errors
-/// Refuses a recipient EVERYONE delete of a peer DM, unspecified scope, or missing proof.
+/// Refuses a non-participant EVERYONE delete of a DM, unspecified scope, or missing proof.
 pub fn authorize_delete(
     actor_root: &str,
     target: &StoredTarget,
@@ -464,11 +569,26 @@ pub fn authorize_delete(
     match scope {
         DeleteScope::Local => Ok(()),
         DeleteScope::Everyone => match target.conversation {
-            ConversationKind::Direct | ConversationKind::OwnCopy => {
+            ConversationKind::Direct => {
+                if !actor_root.is_empty()
+                    && (actor_root == target.author_root
+                        || target
+                            .peer_root
+                            .as_deref()
+                            .is_some_and(|peer| !peer.is_empty() && actor_root == peer))
+                {
+                    Ok(())
+                } else {
+                    Err(refused(
+                        "only a bound direct conversation participant may delete for everyone",
+                    ))
+                }
+            }
+            ConversationKind::OwnCopy => {
                 if actor_root == target.author_root {
                     Ok(())
                 } else {
-                    Err(refused("recipient cannot delete a peer DM for everyone"))
+                    Err(refused("recipient cannot delete an own-copy event for everyone"))
                 }
             }
         },

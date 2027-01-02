@@ -20,6 +20,10 @@ impl CustodyService {
         let Scope { router, store, peer, now, tick, .. } = scope;
         let holder = holder(peer, connection_id)?;
         let session = self.leases().session(session_id, &holder, now, tick)?;
+        if router.is_custody_anchor_deleted(&session.device_ref.account_anchor) {
+            self.leases().close(session_id);
+            return Err(CustodyRefusal::AccountDeleted);
+        }
         let publication = router
             .custody_record(&session.device_ref.account_anchor, now)
             .map_err(invalid)?

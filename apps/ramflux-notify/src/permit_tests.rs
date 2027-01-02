@@ -174,7 +174,10 @@ fn request_for(
     let ramflux_node_core::ProviderCredential::Apns(ref mut apns) = credential else {
         return Err("test: APNs fixture required".into());
     };
-    apns.p8_key_ref = format!("literal:{}", rcgen::KeyPair::generate()?.serialize_pem());
+    apns.p8_key_ref = format!(
+        "literal:{}",
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_pem()
+    );
     apns.provider_ca_pem_ref = Some(format!("literal:{}", peer.ca_pem));
     scenario.notify.update_provider_credential(&credential)?;
     let mut route = prepared.route.clone();

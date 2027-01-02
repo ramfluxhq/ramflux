@@ -255,3 +255,197 @@ async fn erase_session(
         save(db, key, record).map_err(EraseFailure::Local)?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::native_test_support::people::native_person;
+    use crate::prx_history::HISTORY_ERASE_TOPIC;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const UUID: &str = "5f1c2a3e-8b4d-4c6a-9e7f-0a1b2c3d4e5f";
+
+    async fn spawn_mock_prx(
+        unknown_session: String,
+        broken_session: String,
+    ) -> Result<(String, tokio::task::JoinHandle<Vec<String>>), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            let mut seen_paths = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 8192];
+                let Ok(read) = stream.read(&mut buf).await else { break };
+                if read == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..read]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                seen_paths.push(format!("{method} {path}"));
+                let (status, body) = if path == "/api/capabilities" {
+                    (
+                        "200 OK",
+                        json!({
+                            "prx_version": "0.1.0",
+                            "commit": "unknown",
+                            "api": 1,
+                            "capabilities": [
+                                "history_erase_v1",
+                                "targeted_agents_v1",
+                                "agent_main_readback_v1",
+                                "agent_crud_v1"
+                            ],
+                            "available": []
+                        })
+                        .to_string(),
+                    )
+                } else if path == format!("/api/sessions/{unknown_session}/messages") {
+                    (
+                        "404 Not Found",
+                        json!({"error":{"code":"session_unknown","message":"unknown session"}})
+                            .to_string(),
+                    )
+                } else if path == format!("/api/sessions/{broken_session}/messages") {
+                    (
+                        "500 Internal Server Error",
+                        json!({"error":{"code":"storage_unavailable","message":"sqlite io"}})
+                            .to_string(),
+                    )
+                } else if method == "GET" && path.ends_with("/messages") {
+                    (
+                        "200 OK",
+                        json!([{"role":"user","content":"hi","timestamp":"2026-12-24T00:00:00Z","agent":"main"}])
+                            .to_string(),
+                    )
+                } else if method == "GET" && path == "/api/agents/main" {
+                    (
+                        "200 OK",
+                        json!({
+                            "name": "main",
+                            "incarnation": UUID,
+                            "revision": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                            "config": {
+                                "provider": "openai",
+                                "model": "gpt-5",
+                                "autonomy": "full",
+                                "tools": ["*"]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if method == "DELETE" && path.ends_with("/agents/main/history") {
+                    let seg = path
+                        .strip_prefix("/api/sessions/")
+                        .and_then(|s| s.strip_suffix("/agents/main/history"))
+                        .unwrap_or("");
+                    (
+                        "200 OK",
+                        json!({
+                            "status": "erased",
+                            "scope": {"session": seg, "agent": "main", "incarnation": UUID},
+                            "erase_id": UUID,
+                            "generation": 1,
+                            "remaining": 0,
+                            "incarnation": UUID
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", json!({"error":{"code":"not_found"}}).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            seen_paths
+        });
+        Ok((format!("http://{addr}"), handle))
+    }
+
+    #[test]
+    fn agent_dm_everyone_erase_maps_colon_conversation_id_and_converges_completed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let owner = native_person("prx-erase-owner", "primary")?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async move {
+            let root = ramflux_test_support::TestPath::new()
+                .expect("test: root")
+                .child(format!("prx-erase-{}", std::process::id()));
+            std::fs::create_dir_all(&root)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let token_path = root.join("prx.token");
+            std::fs::write(&token_path, "secret-prx-bearer-token-123456\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+
+            let dm_live = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+            let dm_bridge_wiped = "dm:bridgeWipedAlreadyIn577msConversationId";
+            let dm_broken = "dm:brokenServerStorageFailureConversation";
+
+            let mapped_live = stable_key("rf-", dm_live);
+            let mapped_wiped = stable_key("rf-", dm_bridge_wiped);
+            let mapped_broken = stable_key("rf-", dm_broken);
+
+            let (base_url, server_handle) =
+                spawn_mock_prx(mapped_wiped.clone(), mapped_broken).await?;
+            let prx = PrxClient::new(&ramflux_prx_client::ClientConfig::new(&base_url, &token_path))?;
+
+            // Positive 1: colon-prefixed `dm:<anchor>` maps to `rf-<32hex>` and emits `completed`.
+            erase_if_configured(Some(&prx), &owner.client, &root, dm_live).await;
+            // Positive 2: already-erased bridge session (`404 session_unknown`) converges to `completed`.
+            erase_if_configured(Some(&prx), &owner.client, &root, dm_bridge_wiped).await;
+            // Negative control: genuine PRX 500 failure must still emit `failed_final`.
+            erase_if_configured(Some(&prx), &owner.client, &root, dm_broken).await;
+
+            server_handle.abort();
+            let events = owner
+                .client
+                .account_db()?
+                .journal_after(0, 128)?
+                .into_iter()
+                .filter(|row| row.topic == HISTORY_ERASE_TOPIC)
+                .collect::<Vec<_>>();
+
+            let state_for = |conv: &str| -> Option<String> {
+                events
+                    .iter()
+                    .rfind(|row| row.body["conversation_id"].as_str() == Some(conv))
+                    .and_then(|row| row.body["state"].as_str().map(str::to_owned))
+            };
+            assert_eq!(
+                state_for(dm_live).as_deref(),
+                Some("completed"),
+                "dm:<anchor> caller-keyed PRX erase must map session key and emit completed"
+            );
+            assert!(
+                mapped_live.starts_with("rf-") && !mapped_live.contains(':'),
+                "mapped session key must satisfy PRX path grammar"
+            );
+            assert_eq!(
+                state_for(dm_bridge_wiped).as_deref(),
+                Some("completed"),
+                "404 session_unknown after bridge wipe must converge to completed instead of failed_final"
+            );
+            assert_eq!(
+                state_for(dm_broken).as_deref(),
+                Some("failed_final"),
+                "negative control: genuine PRX 500 error must still emit failed_final"
+            );
+            Ok(())
+        })
+    }
+}

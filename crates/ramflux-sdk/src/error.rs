@@ -427,6 +427,37 @@ impl SdkError {
     pub const fn capacity_hint(&self) -> Option<ramflux_protocol::custody::CapacityHint> {
         if let Self::CustodyCapacity { capacity } = self { Some(*capacity) } else { None }
     }
+
+    /// Redacted static token (`[A-Za-z0-9_.]{1,48}`) for release diagnostic NDJSON `reason` fields.
+    #[must_use]
+    pub(crate) const fn diag_reason(&self) -> &'static str {
+        match self {
+            Self::Mls { code, .. } => code,
+            Self::NetworkingPending | Self::NetworkingPendingContext { .. } => "networking_pending",
+            Self::InboundPending(_) => "inbound_pending",
+            Self::InboundRejected(_) => "inbound_rejected",
+            Self::FreshHeadRequired { .. } => "fresh_head_required",
+            Self::SenderManifestRequired { .. } => "sender_manifest_required",
+            Self::DirectoryAuthorityUnavailable { .. } => "directory_authority_unavailable",
+            Self::CustodyExpired => "custody_expired",
+            Self::CustodySetupInvalid => "custody_setup_invalid",
+            Self::CustodyNetwork(_) => "custody_network",
+            Self::CustodyAdmission { .. } => "custody_admission",
+            Self::CustodyCapacity { .. } => "custody_capacity",
+            Self::GatewaySessionRejected(_) => "gateway_session_rejected",
+            Self::GatewaySessionNotEstablished => "gateway_not_established",
+            Self::GatewayWriterBusy => "gateway_writer_busy",
+            Self::GeneratedApi(_) => "generated_api",
+            Self::GeneratedRefused { code, .. } => code.as_str(),
+            Self::LocalBusRefused { .. } => "local_bus_refused",
+            Self::LocalBus(_) => "local_bus",
+            Self::Transport(_) => "transport",
+            Self::Protocol(_) => "protocol",
+            Self::Crypto(_) => "crypto",
+            Self::Storage(_) => "storage",
+            _ => "other",
+        }
+    }
 }
 
 impl From<StorageError> for SdkError {

@@ -6,6 +6,8 @@ use super::identity::lp;
 
 pub const DOMAIN: &str = "ramflux.message.dm_conversation.v1";
 pub const PREFIX: &str = "dm:";
+pub const NOTEPAD_DOMAIN: &str = "ramflux.message.notepad_conversation.v1";
+pub const NOTEPAD_PREFIX: &str = "notepad:";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DmScopeError {
@@ -85,6 +87,55 @@ pub fn validate_direct(conversation: &str, local: &str, peer: &str) -> Result<()
     Ok(())
 }
 
+/// Deterministic length-prefixed transcript for an account's built-in personal Notepad.
+/// # Errors
+/// Refuses malformed canonical root anchors.
+pub fn notepad_transcript(own_anchor: &str) -> Result<Vec<u8>, DmScopeError> {
+    anchor(own_anchor)?;
+    let mut bytes = Vec::with_capacity(96);
+    for value in [NOTEPAD_DOMAIN.as_bytes(), own_anchor.as_bytes()] {
+        lp(&mut bytes, value).map_err(|_| DmScopeError::Anchor)?;
+    }
+    Ok(bytes)
+}
+
+/// Derive the canonical personal Notepad conversation id for `own_anchor`.
+/// # Errors
+/// Refuses malformed canonical root anchors.
+pub fn derive_notepad(own_anchor: &str) -> Result<String, DmScopeError> {
+    Ok(format!(
+        "{NOTEPAD_PREFIX}{}",
+        crate::encode_base64url(blake3::hash(&notepad_transcript(own_anchor)?).as_bytes())
+    ))
+}
+
+/// True when `conversation` uses the reserved `notepad:` namespace prefix.
+#[must_use]
+pub fn is_notepad_id(conversation: &str) -> bool {
+    conversation.starts_with(NOTEPAD_PREFIX)
+}
+
+/// True when `conversation` is the exact canonical Notepad conversation id of `own_anchor`.
+#[must_use]
+pub fn is_own_notepad(conversation: &str, own_anchor: &str) -> bool {
+    is_notepad_id(conversation) && derive_notepad(own_anchor).is_ok_and(|id| id == conversation)
+}
+
+/// Validates any `notepad:`-prefixed conversation id against `own_anchor`.
+/// Returns `Ok(true)` for the caller's canonical Notepad id, `Ok(false)` for non-`notepad:` ids,
+/// and `Err(DmScopeError::WrongPair)` if a `notepad:` id belongs to another root or is forged.
+/// # Errors
+/// Refuses malformed anchors or forged/foreign `notepad:` ids.
+pub fn validate_notepad(conversation: &str, own_anchor: &str) -> Result<bool, DmScopeError> {
+    if !is_notepad_id(conversation) {
+        return Ok(false);
+    }
+    if conversation != derive_notepad(own_anchor)? {
+        return Err(DmScopeError::WrongPair);
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +195,19 @@ mod tests {
         assert_eq!(validate_direct("dm:wrong", A, B), Err(DmScopeError::WrongPair));
         let third = crate::encode_base64url([1; 32]);
         assert_eq!(validate_direct(ID, A, &third), Err(DmScopeError::WrongPair));
+
+        let notepad_a = derive_notepad(A)?;
+        let notepad_b = derive_notepad(B)?;
+        assert!(notepad_a.starts_with(NOTEPAD_PREFIX));
+        assert_eq!(notepad_a.len(), NOTEPAD_PREFIX.len() + 43);
+        assert_ne!(notepad_a, notepad_b);
+        assert_ne!(notepad_a, ID);
+        assert_eq!(validate_notepad(&notepad_a, A), Ok(true));
+        assert_eq!(validate_notepad(ID, A), Ok(false));
+        assert_eq!(validate_notepad(&notepad_b, A), Err(DmScopeError::WrongPair));
+        assert_eq!(validate_notepad("notepad:forged", A), Err(DmScopeError::WrongPair));
+        assert!(is_own_notepad(&notepad_a, A));
+        assert!(!is_own_notepad(&notepad_b, A));
         Ok(())
     }
 }

@@ -26,6 +26,7 @@ fn request(
 }
 fn changed_envelope(
     envelope: &ramflux_protocol::Envelope,
+    branch: &ramflux_crypto::DeviceBranch,
 ) -> std::result::Result<ramflux_protocol::Envelope, Box<dyn std::error::Error>> {
     let mut changed = envelope.clone();
     changed.encrypted_payload = ramflux_protocol::encode_base64url(
@@ -35,9 +36,9 @@ fn changed_envelope(
         ramflux_protocol::domain::ENVELOPE,
         changed.encrypted_payload.as_bytes(),
     );
-    changed.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+    changed.signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
         &ramflux_protocol::envelope_sender_signed_bytes(&changed)?,
-        [12; 32],
+        branch,
     );
     Ok(changed)
 }
@@ -62,9 +63,9 @@ fn native_sender_retries_attach_and_reuse_durable_assignment() -> Result {
                 "source_root_commitment".into(),
                 serde_json::json!(driver.reference.account_anchor),
             );
-            envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+            envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
                 &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?,
-                [12; 32],
+                &driver.branch,
             );
             let original = request(&driver, &session, envelope.clone(), 31)?;
             let retry = request(&driver, &session, envelope.clone(), 32)?;
@@ -74,7 +75,7 @@ fn native_sender_retries_attach_and_reuse_durable_assignment() -> Result {
                 held.arrived.recv_timeout(Duration::from_secs(30))?;
                 let second = scope.spawn(|| service.mesh(&router, &store, retry, PEER, NOW));
                 held.attachment.recv_timeout(Duration::from_secs(30))?;
-                let changed = changed_envelope(&envelope)?;
+                let changed = changed_envelope(&envelope, &driver.branch)?;
                 let conflict = service.mesh(
                     &router,
                     &store,
@@ -199,9 +200,9 @@ fn sender_signature_requires_ciphertext_hash_on_custody_delivery() -> Result {
         "source_root_commitment".into(),
         serde_json::json!(driver.reference.account_anchor),
     );
-    signed.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+    signed.signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
         &ramflux_protocol::envelope_sender_signed_bytes(&signed)?,
-        [12; 32],
+        &driver.branch,
     );
     let accepted =
         service.mesh(&router, &store, request(&driver, &session, signed.clone(), 71)?, PEER, NOW);

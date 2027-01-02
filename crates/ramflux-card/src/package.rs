@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const ENGINE_ID: &str =
-    "rquickjs=0.14.0;rquickjs-core=0.14.0;rquickjs-sys=0.14.0;quickjs-ng=0.16.2;bytecode=le";
+    "rquickjs=0.15.0;rquickjs-core=0.15.0;rquickjs-sys=0.15.0;quickjs-ng=0.18.0;bytecode=le";
 pub const HOST_ABI: u32 = 5;
 pub(crate) const MAX_PACKAGE: usize = 64 * 1024;
 pub(crate) const MAX_DESCRIPTOR: usize = 4096;
@@ -253,11 +253,11 @@ mod tests {
         let lock = include_str!("../../../Cargo.lock").replace("\r\n", "\n");
         for name in ["rquickjs", "rquickjs-core", "rquickjs-sys"] {
             assert!(
-                lock.contains(&format!("name = \"{name}\"\nversion = \"0.14.0\"")),
+                lock.contains(&format!("name = \"{name}\"\nversion = \"0.15.0\"")),
                 "signed engine pin differs from Cargo.lock for {name}"
             );
             assert!(
-                ENGINE_ID.contains(&format!("{name}=0.14.0")),
+                ENGINE_ID.contains(&format!("{name}=0.15.0")),
                 "signed engine descriptor omits {name}"
             );
         }

@@ -93,7 +93,7 @@ impl FullBootstrap {
             context: &self.context,
             account_id: prepared.local_account_id(),
         })?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &body.signing_bytes().map_err(|error| wire(&error))?,
             &signature,
             &self.context.initiator.branch_key,

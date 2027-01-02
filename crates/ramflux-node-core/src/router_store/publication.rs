@@ -131,10 +131,12 @@ pub(crate) struct PublishedInboxView {
 }
 pub(crate) type PublishedViews = BTreeMap<String, PublishedInboxView>;
 type EntryCleanup = Arc<dyn Fn(&str, u64) + Send + Sync>;
+type EntryDemote = Arc<dyn Fn(&str, u64, crate::router_wal::WalBackedInboxEntry) + Send + Sync>;
 type ReplayCleanup = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct Shared {
     entry_cleanup: OnceLock<EntryCleanup>,
+    entry_demote: OnceLock<EntryDemote>,
     replay_cleanup: OnceLock<ReplayCleanup>,
     registry: Mutex<Registry>,
     worker: OnceLock<thread::Thread>,
@@ -253,6 +255,21 @@ impl PublicationCore {
     pub(crate) fn install_cleanup(&self, entry: EntryCleanup, replay: ReplayCleanup) {
         let _ = self.shared.entry_cleanup.set(entry);
         let _ = self.shared.replay_cleanup.set(replay);
+    }
+
+    pub(crate) fn install_demote(&self, demote: EntryDemote) {
+        let _ = self.shared.entry_demote.set(demote);
+    }
+
+    pub(crate) fn demote_entry(
+        &self,
+        target: &str,
+        seq: u64,
+        wal: crate::router_wal::WalBackedInboxEntry,
+    ) {
+        if let Some(demote) = self.shared.entry_demote.get() {
+            demote(target, seq, wal);
+        }
     }
 
     pub(crate) fn register(

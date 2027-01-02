@@ -177,14 +177,25 @@ impl RamfluxClient {
         let identity = X25519KeyPair::from_seed(identity_seed);
         let signed_prekey = X25519KeyPair::from_seed(signed_prekey_seed);
         let signed_prekey_id = format!("{device_id}:signed:1");
-        let bundle = ramflux_crypto::create_prekey_bundle(
-            branch,
-            &identity,
-            &signed_prekey_id,
-            &signed_prekey,
-            None,
-            None,
-        )?;
+        let bundle = if branch.authority_seed().is_ok() {
+            ramflux_crypto::create_custody_prekey_bundle(
+                branch,
+                &identity,
+                &signed_prekey_id,
+                &signed_prekey,
+                None,
+                None,
+            )?
+        } else {
+            ramflux_crypto::create_prekey_bundle(
+                branch,
+                &identity,
+                &signed_prekey_id,
+                &signed_prekey,
+                None,
+                None,
+            )?
+        };
         let device = self.local_device_identity(device_id)?;
         let state = SdkX3dhPrivateState {
             principal_commitment: Some(device.root_commitment().to_owned()),

@@ -66,6 +66,14 @@ enum ResultBody {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason_code: Option<&'static str>,
     },
+    #[serde(rename = "error")]
+    Refused {
+        code: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason_code: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<Box<serde_json::Value>>,
+    },
 }
 pub(super) fn now() -> Result<u64, SdkError> {
     #[cfg(test)]
@@ -93,12 +101,21 @@ pub(super) async fn respond(
             if request.method.starts_with("account.create") {
                 return super::custody_response::error(request, &error);
             }
-            ResultBody::Error {
-                code: super::io::local_bus_error_code(&error),
-                reason_code: match &error {
-                    SdkError::CustodyVault(reason) => Some(reason.as_str()),
-                    _ => None,
-                },
+            if matches!(error, SdkError::LocalBusRefused { .. }) {
+                let mapped = super::io::local_bus_error_body(&error);
+                ResultBody::Refused {
+                    code: mapped.code,
+                    reason_code: mapped.reason_code,
+                    details: mapped.details,
+                }
+            } else {
+                ResultBody::Error {
+                    code: super::io::local_bus_error_code(&error),
+                    reason_code: match &error {
+                        SdkError::CustodyVault(reason) => Some(reason.as_str()),
+                        _ => None,
+                    },
+                }
             }
         }
     };
@@ -114,9 +131,9 @@ pub(super) async fn respond(
                 response::success(request, Challenge { positions })
             }
             ResultBody::Cancelled => response::success(request, Cancelled { cancelled: true }),
-            ResultBody::NetworkingPending { .. } | ResultBody::Error { .. } => {
-                response::error(request, &SdkError::NetworkingPending)
-            }
+            ResultBody::NetworkingPending { .. }
+            | ResultBody::Error { .. }
+            | ResultBody::Refused { .. } => response::error(request, &SdkError::NetworkingPending),
         };
     }
     crate::custody::serialize_secret(
@@ -183,6 +200,9 @@ async fn apply(
     super::requests::deadline(request)?;
     if request.kind != crate::LocalBusFrameKind::Request {
         return Err(SdkError::CustodySetupInvalid);
+    }
+    if !crate::custody::mobile_primary_allowed(config) {
+        return Err(crate::custody::mobile_client_required());
     }
     if request.operation_id.is_some() {
         return Err(SdkError::CustodyConfirmRejected(crate::CustodyConfirmReason::OperationId));

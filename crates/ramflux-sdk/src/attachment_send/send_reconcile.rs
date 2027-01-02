@@ -66,6 +66,10 @@ fn context(client: &RamfluxClient) -> Option<&Context> {
     client.conversation_send.as_ref().filter(|ctx| ctx.active.load(Ordering::Acquire))
 }
 
+pub(crate) fn current_client_message_id(client: &RamfluxClient) -> Option<&str> {
+    context(client).map(|ctx| ctx.client_message_id.as_str())
+}
+
 pub(crate) fn client_message_id(account: &str, operation: &str) -> Result<String, SdkError> {
     Ok(ramflux_crypto::blake3_256_base64url(
         "ramflux.conversation.send.v1",

@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS pairing_source_cleanup(
  record_hash TEXT NOT NULL CHECK(length(record_hash)=43),
  source_ref BLOB NOT NULL CHECK(length(source_ref) BETWEEN 1 AND 4096),
  primary_ref TEXT NOT NULL CHECK(length(primary_ref)=43),
- old_self_key TEXT NOT NULL CHECK(length(old_self_key)=43),
+ old_self_key TEXT NOT NULL CHECK(length(old_self_key)=2646),
  PRIMARY KEY(account_id,operation_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pairing_full_tail_apply(

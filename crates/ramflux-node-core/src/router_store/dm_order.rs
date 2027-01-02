@@ -310,10 +310,13 @@ fn read_after<T: ReadableTable<&'static [u8], &'static [u8]>>(
     let mut bytes = 0_usize;
     for row in table.range(start.as_slice()..=end.as_slice()).map_err(error)? {
         let (key, value) = row.map_err(error)?;
-        if out.len() >= max_entries || (!out.is_empty() && bytes >= max_bytes) {
+        if out.len() >= max_entries {
             return Ok((out, true));
         }
         let entry = DmLogEntry::decode(seq_of(key.value(), group.len())?, value.value())?;
+        if !out.is_empty() && bytes.saturating_add(entry.commit.len()) > max_bytes {
+            return Ok((out, true));
+        }
         bytes = bytes.saturating_add(entry.commit.len());
         out.push(entry);
     }

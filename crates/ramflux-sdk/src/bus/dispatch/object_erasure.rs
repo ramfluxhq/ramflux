@@ -9,7 +9,7 @@
 use crate::SdkError;
 use ramflux_storage::{AccountDb, StorageError};
 
-pub(super) fn preview(db: &AccountDb, message_id: &str) -> Result<Vec<(String, u64)>, SdkError> {
+pub(crate) fn preview(db: &AccountDb, message_id: &str) -> Result<Vec<(String, u64)>, SdkError> {
     if message_id.is_empty() {
         return Ok(Vec::new());
     }
@@ -20,9 +20,12 @@ pub(super) fn preview(db: &AccountDb, message_id: &str) -> Result<Vec<(String, u
 ///
 /// # Errors
 /// Returns an error when the erasure fence cannot be read.
-pub(super) fn confirm(db: &AccountDb, preview: &[(String, u64)]) -> Result<(bool, u64), SdkError> {
+pub(crate) fn confirm_counts(
+    db: &AccountDb,
+    preview: &[(String, u64)],
+) -> Result<(usize, u64), SdkError> {
     let mut seen = Vec::<&str>::new();
-    let mut erased = false;
+    let mut count = 0_usize;
     let mut bytes = 0_u64;
     for (object_id, length) in preview {
         if seen.iter().any(|seen_id| *seen_id == object_id) {
@@ -31,14 +34,19 @@ pub(super) fn confirm(db: &AccountDb, preview: &[(String, u64)]) -> Result<(bool
         seen.push(object_id);
         match db.check_object_access(object_id) {
             Err(StorageError::ObjectErased) => {
-                erased = true;
+                count = count.saturating_add(1);
                 bytes = bytes.saturating_add(*length);
             }
             Ok(()) => {}
             Err(error) => return Err(error.into()),
         }
     }
-    Ok((erased, bytes))
+    Ok((count, bytes))
+}
+
+pub(super) fn confirm(db: &AccountDb, preview: &[(String, u64)]) -> Result<(bool, u64), SdkError> {
+    let (count, bytes) = confirm_counts(db, preview)?;
+    Ok((count > 0, bytes))
 }
 
 pub(super) fn attach(body: &mut serde_json::Value, erased: bool, bytes: u64) {
@@ -369,6 +377,8 @@ mod tests {
             height: None,
             duration_ms: None,
             animated: None,
+            voice_note: None,
+            waveform: None,
             mime_type: "image/jpeg".into(),
             size: manifest.plaintext_length,
             key_slots: slots,

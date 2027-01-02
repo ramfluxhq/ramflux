@@ -24,7 +24,7 @@ struct Args {
 }
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match run().await {
+    match Box::pin(run()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("agent host stopped: {error}");
@@ -69,7 +69,7 @@ async fn run() -> ramflux_agent_host::Result<()> {
         let sync = bridge.sync.as_ref().map(|sync| {
             SyncTask::spawn(sync, &config.state_file, &config.socket, &config.account_id)
         });
-        let result = run_provider(config, provider, args.supervised).await;
+        let result = Box::pin(run_provider(config, provider, args.supervised)).await;
         if let Some(sync) = sync {
             if args.supervised {
                 drop(sync);
@@ -81,7 +81,7 @@ async fn run() -> ramflux_agent_host::Result<()> {
     } else if let Some(EngineConfig::Prx { prx }) = &config.engine {
         let provider = PrxEngine::new(prx, config.max_pending_turns)?;
         let sync = SyncTask::spawn(prx, &config.state_file, &config.socket, &config.account_id);
-        let result = run_provider(config, provider, args.supervised).await;
+        let result = Box::pin(run_provider(config, provider, args.supervised)).await;
         if args.supervised {
             drop(sync);
         } else {
@@ -90,7 +90,7 @@ async fn run() -> ramflux_agent_host::Result<()> {
         result
     } else {
         let provider = RuleEngine::new(&config)?;
-        run_provider(config, provider, args.supervised).await
+        Box::pin(run_provider(config, provider, args.supervised)).await
     }
 }
 async fn run_provider(

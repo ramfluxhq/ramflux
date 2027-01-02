@@ -474,6 +474,7 @@ pub(crate) struct CountingGateway {
     pub acks: u32,
     pub page_entries: Vec<crate::gateway::session_push::PageEntryRecord>,
     pub page_losses: Vec<crate::gateway::session_push::KnownLoss>,
+    pub dm_order_reply: Option<crate::mls::order::DmOrderReply>,
 }
 
 #[cfg(test)]
@@ -493,6 +494,7 @@ impl CountingGateway {
             acks: 0,
             page_entries: Vec::new(),
             page_losses: Vec::new(),
+            dm_order_reply: None,
         }
     }
 }
@@ -541,6 +543,9 @@ impl MlsFrameAccess for CountingGateway {
         _: crate::mls::order::DmOrderOp,
         _: Option<String>,
     ) -> GatewayCallFuture<'_, crate::mls::order::DmOrderReply> {
+        if let Some(reply) = self.dm_order_reply.clone() {
+            return Box::pin(async move { Ok(reply) });
+        }
         unused("dm_order")
     }
 }

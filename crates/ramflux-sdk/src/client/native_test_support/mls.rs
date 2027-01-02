@@ -426,6 +426,18 @@ fn ensure_pair(
         (Some(group_id), None) => {
             return join_dm_member(creator, joiner, anchor_creator, anchor_joiner, group_id, now);
         }
+        (None, Some(existing))
+            if crate::bus::dispatch::conversation_security::forgotten_scope_replaceable(
+                creator,
+                &creator_scope,
+                anchor_joiner,
+                &existing,
+            )? =>
+        {
+            let joiner_runtime = MlsRuntime::open_for(joiner, &[anchor_creator])?;
+            let store = ConvStore::new(joiner_runtime.mls().kv());
+            store.remove_scope(joiner_runtime.mls(), &joiner_scope.conversation_id)?;
+        }
         _ => {
             return Err(SdkError::Mls {
                 code: "internal",
@@ -437,7 +449,17 @@ fn ensure_pair(
     let package =
         joiner_runtime.mls().key_package(GroupKind::Dm, false)?.commit_plain().map_err(kv_error)?;
     let creator_runtime = MlsRuntime::open_for(creator, &[anchor_joiner])?;
-    let group_id = derived_id(MLS_KIND_DM, &creator_scope.conversation_id)?;
+    let default_group_id = derived_id(MLS_KIND_DM, &creator_scope.conversation_id)?;
+    let group_id = if crate::bus::dispatch::conversation_security::forgotten_scope_replaceable(
+        creator,
+        &creator_scope,
+        anchor_joiner,
+        &default_group_id,
+    )? {
+        ramflux_crypto::random_32()?
+    } else {
+        default_group_id
+    };
     let binding = RfConversation::dm(anchor_creator, anchor_joiner)?;
     let welcome =
         match stage_add(creator_runtime.mls(), GroupKind::Dm, group_id, &binding, &package.bytes) {

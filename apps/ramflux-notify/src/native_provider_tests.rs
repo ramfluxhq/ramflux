@@ -32,7 +32,8 @@ impl NativeWebPush {
                     vapid_public_key_ref: "literal:fixture-public".into(),
                     vapid_private_key_ref: format!(
                         "literal:{}",
-                        rcgen::KeyPair::generate()?.serialize_pem()
+                        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?
+                            .serialize_pem()
                     ),
                     subject: "mailto:ops@ramflux.example".into(),
                     provider_ca_pem_ref: Some(format!("literal:{}", peer.ca_pem)),

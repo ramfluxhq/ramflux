@@ -169,3 +169,61 @@ async fn repeated_demand_cannot_starve_timer_and_failed_roots_back_off() -> Test
     handle.stop().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn apply_work_failed_fetch_records_exponential_backoff() -> TestResult {
+    let (mut account, _native, _io) = account().await?;
+    let handle = account.connection.as_ref().ok_or("connection")?.clone();
+    let root = account.principal_commitment.clone();
+    let requested = fence(&account)?;
+    let plan = prepare(&mut account, requested.clone())?.ok_or("plan")?;
+    account.head_refresh.wake.notified().await; // consume the fixture's initial demand permit
+
+    tokio::time::pause();
+    let (reply, response) = tokio::sync::oneshot::channel();
+    apply_work(
+        &mut account,
+        Work::Apply {
+            plan: Arc::new(plan),
+            root: root.clone(),
+            fetched_after: Instant::now(),
+            outcome: Box::new(Err(ramflux_transport::TransportError::NotOpen.into())),
+            reply,
+        },
+    )?;
+    assert!(response.await?.is_err(), "failed Work::Apply must return error on reply");
+    assert!(prepare(&mut account, requested.clone())?.is_none(), "failed root must back off");
+
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(
+        prepare(&mut account, requested.clone())?.is_none(),
+        "failed root must stay backed off before 5s"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let retry = prepare(&mut account, requested.clone())?.ok_or("retry after 5s backoff")?;
+
+    let (reply, response) = tokio::sync::oneshot::channel();
+    apply_work(
+        &mut account,
+        Work::Apply {
+            plan: Arc::new(retry),
+            root,
+            fetched_after: Instant::now(),
+            outcome: Box::new(Err(ramflux_transport::TransportError::NotOpen.into())),
+            reply,
+        },
+    )?;
+    assert!(response.await?.is_err(), "second failed Work::Apply must return error on reply");
+
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert!(
+        prepare(&mut account, requested.clone())?.is_none(),
+        "second failure must back off for 10s"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(prepare(&mut account, requested)?.ok_or("second retry after 10s backoff")?);
+
+    tokio::time::resume();
+    handle.stop().await;
+    Ok(())
+}

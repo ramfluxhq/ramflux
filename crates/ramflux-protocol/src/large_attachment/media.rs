@@ -307,6 +307,8 @@ pub struct MediaRef {
     pub height: Option<u32>,
     pub duration_ms: Option<u64>,
     pub animated: Option<bool>,
+    pub voice_note: Option<bool>,
+    pub waveform: Option<Vec<u8>>,
     pub object_id: String,
     pub manifest_digest: [u8; 32],
     pub size: u64,
@@ -331,8 +333,19 @@ impl MediaRef {
     /// # Errors
     /// Rejects invalid metadata or bindings under the explicit audience context.
     pub fn canonical_bytes_for(&self, audience: MediaAudience) -> Result<Vec<u8>, FormatError> {
-        crate::message::media_metadata::validate_dimensions(self.width, self.height)
-            .map_err(|_| FormatError("media dimensions"))?;
+        crate::message::media_metadata::validate_media_fields(
+            crate::message::media_metadata::MediaMetadataFields {
+                mime_type: &self.mime_type,
+                width: self.width,
+                height: self.height,
+                duration_ms: self.duration_ms,
+                animated: self.animated,
+                voice_note: self.voice_note,
+                waveform: self.waveform.as_deref(),
+                has_thumbnail: self.inline_thumbnail.is_some(),
+            },
+        )
+        .map_err(|_| FormatError("media metadata"))?;
         if self.size != self.large_manifest.plaintext_length
             || self.key_slots != self.large_manifest.key_slots
             || self.manifest_digest != self.large_manifest.hash_for(audience)?
@@ -369,12 +382,16 @@ impl MediaRef {
             (10, self.height.map(u64::from)),
             (11, self.duration_ms),
             (12, self.animated.map(u64::from)),
+            (13, self.voice_note.map(u64::from)),
         ] {
             if let Some(value) = value {
                 // Optional scalars retain explicit zero/false presence.
                 varint(&mut out, tag << 3);
                 varint(&mut out, value);
             }
+        }
+        if let Some(waveform) = &self.waveform {
+            bytes(&mut out, 14, waveform);
         }
         if out.len() > MAX_MANIFEST_BYTES {
             return Err(FormatError("reference cap"));
@@ -403,6 +420,8 @@ impl MediaRef {
             height: None,
             duration_ms: None,
             animated: None,
+            voice_note: None,
+            waveform: None,
             large_manifest: MediaManifest::default(),
         };
         for field in fields(input)? {
@@ -425,6 +444,21 @@ impl MediaRef {
                         1 => true,
                         _ => return Err(FormatError("media animated boolean")),
                     });
+                }
+                13 => {
+                    r.voice_note = Some(match f.number()? {
+                        1 => true,
+                        _ => return Err(FormatError("media voice_note boolean")),
+                    });
+                }
+                14 => {
+                    let wf = f.data()?;
+                    if wf.is_empty()
+                        || wf.len() > crate::message::media_metadata::MAX_WAVEFORM_SAMPLES
+                    {
+                        return Err(FormatError("media waveform bounds"));
+                    }
+                    r.waveform = Some(wf.to_vec());
                 }
                 _ => return Err(FormatError("unknown reference field")),
             }
@@ -470,6 +504,8 @@ impl MediaRef {
             || self.height.is_some()
             || self.duration_ms.is_some()
             || self.animated.is_some()
+            || self.voice_note.is_some()
+            || self.waveform.is_some()
         {
             5
         } else {
@@ -480,6 +516,16 @@ impl MediaRef {
         } else {
             PeerMedia::CaptionWithUpgradeRequired { caption, required_layer }
         }
+    }
+
+    /// Graceful legacy fallback stripping `voice_note` / `waveform` while preserving `duration_ms`
+    /// and the audio container MIME so older decoders render a playable timed audio attachment.
+    #[must_use]
+    pub fn as_legacy_timed_audio(&self) -> Self {
+        let mut copy = self.clone();
+        copy.voice_note = None;
+        copy.waveform = None;
+        copy
     }
 }
 

@@ -270,7 +270,7 @@ mod tests {
     }
 
     fn public_key(device: &ramflux_crypto::DeviceBranch) -> String {
-        ramflux_protocol::encode_base64url(device.signing_key.verifying_key().to_bytes())
+        device.public_key_base64url()
     }
 
     fn signed_fields() -> ramflux_protocol::SignedFields {

@@ -96,18 +96,29 @@ impl RamfluxClient {
         state: &SdkX3dhPrivateState,
     ) -> Result<(), SdkError> {
         let branch = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        let expected_public = if branch.authority_seed().is_ok() {
+            branch.hybrid_public_key()?
+        } else {
+            ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
+        };
         if state.principal_commitment.as_deref() != Some(device.root_commitment())
             || state.device_id != device.device_id()
             || state.bundle.device_id != device.device_id()
-            || state.bundle.device_identity_ed25519_public
-                != ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes())
+            || state.bundle.device_identity_ed25519_public != expected_public
             || state.bundle.identity_key != X25519KeyPair::from_seed(state.identity_seed).public
             || state.bundle.signed_prekey
                 != X25519KeyPair::from_seed(state.signed_prekey_seed).public
         {
             return Err(invalid("private prekey root or key mismatch"));
         }
-        ramflux_crypto::verify_prekey_bundle(&branch.signing_key.verifying_key(), &state.bundle)?;
+        if branch.authority_seed().is_ok() {
+            ramflux_crypto::verify_custody_prekey_bundle(&expected_public, &state.bundle)?;
+        } else {
+            ramflux_crypto::verify_prekey_bundle(
+                &branch.signing_key.verifying_key(),
+                &state.bundle,
+            )?;
+        }
         Ok(())
     }
     pub(super) fn persist_owned_private_prekey(

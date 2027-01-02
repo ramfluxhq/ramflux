@@ -67,6 +67,10 @@ pub(crate) struct AgentIntent {
     pub(crate) max_concurrent_turns: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_cost_per_day_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_preset: Option<String>,
 }
 
 impl AgentIntent {
@@ -83,6 +87,8 @@ impl AgentIntent {
             revision: None,
             max_concurrent_turns: None,
             max_cost_per_day_cents: None,
+            voice_enabled: None,
+            voice_preset: None,
         }
     }
 }
@@ -125,6 +131,20 @@ pub(crate) struct StoredAgentRecord {
     pub(crate) max_concurrent_turns: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_cost_per_day_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_preset: Option<String>,
+}
+
+impl StoredAgentRecord {
+    /// Whether this agent record currently advertises real-time voice-call capability.
+    #[must_use]
+    pub(crate) fn voice_call_capable(&self) -> bool {
+        self.lifecycle == LIFECYCLE_ACTIVE
+            && self.enabled != Some(false)
+            && self.voice_enabled == Some(true)
+    }
 }
 
 /// Refuses a record whose fields are outside the closed shapes of this module.

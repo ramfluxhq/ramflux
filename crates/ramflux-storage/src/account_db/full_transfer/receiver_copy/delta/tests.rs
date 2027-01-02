@@ -60,10 +60,11 @@ fn receipt(
     stage: &mut FullTransferStage<'_>,
 ) -> TestResult<(super::super::FullAppliedDataReceipt, DataPacket)> {
     let proof = copy.commit_application(stage, 1000)?;
-    let signed = proof.signed_packet(ramflux_crypto::sign_canonical_bytes_with_seed(
-        &proof.packet().data_verified_signing_bytes()?,
-        [8; 32],
-    ))?;
+    let signed =
+        proof.signed_packet(crate::account_db::full_transfer::stage_tests::hybrid_sign(
+            &proof.packet().data_verified_signing_bytes()?,
+            8,
+        )?)?;
     copy.record_data_verified(stage, &proof, &signed, 1000)?;
     Ok((proof, signed))
 }
@@ -85,7 +86,8 @@ fn delta(
     body.chunk_count = U64(meta.chunk_count);
     body.chunks_root = encode_base64url(meta.chunks_root);
     body.source_erasure_generation = U64(meta.source_erasure_generation);
-    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(&body.signing_bytes()?, [7; 32]);
+    let signature =
+        crate::account_db::full_transfer::stage_tests::hybrid_sign(&body.signing_bytes()?, 7)?;
     Ok((
         SourceManifest { manifest: body, source_signature: signature },
         zeroize::Zeroizing::new(bytes),
@@ -251,10 +253,10 @@ fn pairing_full_duplex_requires_both_durable_original_receipts_and_final_delta()
     assert!(source.verified_duplex(1000).is_err(), "base-only receipt opened controls");
     let body = target.prepare_empty_reverse_manifest()?;
     let reverse = SourceManifest {
-        source_signature: ramflux_crypto::sign_canonical_bytes_with_seed(
+        source_signature: crate::account_db::full_transfer::stage_tests::hybrid_sign(
             &body.signing_bytes()?,
-            [8; 32],
-        ),
+            8,
+        )?,
         manifest: body,
     };
     let catalog = super::super::super::full_transfer_catalog()
@@ -264,10 +266,11 @@ fn pairing_full_duplex_requires_both_durable_original_receipts_and_final_delta()
     target.retain_reverse_manifest(&reverse, &catalog)?;
     source.retain_reverse_manifest(&reverse, &catalog)?;
     let proof = source.apply_empty_reverse(1000)?;
-    let reverse_packet = proof.signed_packet(ramflux_crypto::sign_canonical_bytes_with_seed(
-        &proof.packet().data_verified_signing_bytes()?,
-        [7; 32],
-    ))?;
+    let reverse_packet =
+        proof.signed_packet(crate::account_db::full_transfer::stage_tests::hybrid_sign(
+            &proof.packet().data_verified_signing_bytes()?,
+            7,
+        )?)?;
     source.record_reverse_application_receipt(&proof, &reverse_packet, 1000)?;
     a.connection.execute(
         "DELETE FROM object_payload_dependency WHERE parent_commitment=?1",

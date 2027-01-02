@@ -22,7 +22,7 @@ pub(crate) fn register_signing_seed(branch_public_key: &str, seed: [u8; 32]) {
     }
 }
 
-pub(crate) fn signing_seed(runtime: &crate::GatewaySessionRuntime) -> [u8; 32] {
+fn signing_seed(runtime: &crate::GatewaySessionRuntime) -> [u8; 32] {
     SIGNING_SEEDS
         .lock()
         .ok()
@@ -32,6 +32,17 @@ pub(crate) fn signing_seed(runtime: &crate::GatewaySessionRuntime) -> [u8; 32] {
 
 pub(super) fn unix_now() -> i64 {
     i64::try_from(ramflux_node_core::now_unix_seconds()).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn sign_for_runtime(runtime: &crate::GatewaySessionRuntime, bytes: &[u8]) -> String {
+    let seed = signing_seed(runtime);
+    if runtime.branch_public_key.len() == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&seed)
+            .sign_infallible_base64url(bytes)
+    } else {
+        ramflux_crypto::sign_canonical_bytes_with_seed(bytes, seed)
+    }
 }
 
 /// A correctly signed ephemeral submit from the fixture session; `change` edits the envelope
@@ -56,10 +67,8 @@ pub(crate) fn submit(
         );
     });
     change(&mut envelope);
-    envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?,
-        signing_seed(runtime),
-    );
+    envelope.signed.signature =
+        sign_for_runtime(runtime, &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?);
     let signed_request = signed_request_for(runtime, &envelope, now)?;
     Ok(ramflux_node_core::GatewaySubmitFrame {
         call_context: None,
@@ -84,7 +93,8 @@ fn signed_request_for(
         ramflux_protocol::domain::ENVELOPE,
         &ramflux_protocol::canonical_json_bytes(envelope)?,
     );
-    resign_with(&mut request, signing_seed(runtime))?;
+    request.signed.signature =
+        sign_for_runtime(runtime, &ramflux_protocol::signed_bytes(&request)?);
     Ok(request)
 }
 
@@ -209,13 +219,14 @@ async fn ephemeral_ingress_persists_nothing() -> TestResult {
     Ok(())
 }
 
-/// M1: the bucket belongs to the session; 40 consecutive submits at one instant, then the 41st.
+/// M1: the bucket belongs to the session; burst consecutive submits at one instant, then one past.
 #[tokio::test(flavor = "current_thread")]
 async fn ephemeral_session_rate_state() -> TestResult {
     let runtime = test_runtime()?;
     let instant = now_ms();
-    let mut frames = Vec::new();
-    for n in 0..41 {
+    let burst = super::EPHEMERAL_RATE_BURST as usize;
+    let mut frames = Vec::with_capacity(burst + 1);
+    for n in 0..=burst {
         frames.push(submit(&runtime, &format!("rate-{n}"), 5, |_| {})?);
     }
     let (send, written) = sink();
@@ -236,13 +247,17 @@ async fn ephemeral_session_rate_state() -> TestResult {
         .await?;
     }
     let written = written.lock().map_err(|_| anyhow::anyhow!("frames"))?.clone();
-    anyhow::ensure!(written.len() == 41, "one result per submit, got {}", written.len());
-    for (n, frame) in written.iter().take(40).enumerate() {
+    anyhow::ensure!(written.len() == burst + 1, "one result per submit, got {}", written.len());
+    for (n, frame) in written.iter().take(burst).enumerate() {
         anyhow::ensure!(*frame == accepted(&format!("rate-{n}")), "submit {n}: {frame}");
     }
-    anyhow::ensure!(written[40] == dropped("rate-40", "rate_limited"), "{}", written[40]);
-    anyhow::ensure!(route.calls.len() == 40, "41st submit routed: {}", route.calls.len());
-    anyhow::ensure!(enqueue.calls == 40);
+    anyhow::ensure!(
+        written[burst] == dropped(&format!("rate-{burst}"), "rate_limited"),
+        "{}",
+        written[burst]
+    );
+    anyhow::ensure!(route.calls.len() == burst, "overflow submit routed: {}", route.calls.len());
+    anyhow::ensure!(enqueue.calls == burst);
     Ok(())
 }
 

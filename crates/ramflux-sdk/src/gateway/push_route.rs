@@ -416,7 +416,17 @@ impl GatewaySessionEngine {
         let provider = body.provider;
         let mut body = body;
         let app = body.app.take();
-        let body = if self.config.push.is_central() {
+        // Central push pinning must fail closed: never strip `app` or transmit raw device
+        // tokens unsealed when the node reports direct mode or omits central push state.
+        let central_pinned = app.is_some()
+            || (crate::push_keyset::configured_push_centre().is_some()
+                && !matches!(provider, GatewayPushProvider::WebPush));
+        let body = if self.config.push.is_central() || central_pinned {
+            if !self.config.push.is_central() {
+                return Err(SdkError::PushRouteRefused(
+                    GatewayPushRouteRefusal::PushKeysetUnavailable,
+                ));
+            }
             self.config.push.retry_save();
             let node_key = crate::push_keyset::sealed_node_key(&self.config)?;
             crate::push_keyset::seal_registration(
@@ -1198,5 +1208,85 @@ mod tests {
         let rendered = format!("{body:?}");
         assert!(!rendered.contains("\"t\""));
         assert!(!rendered.contains("AAAAAAAAAAAAAAAAAAAAAA"));
+    }
+
+    #[tokio::test]
+    async fn central_pin_never_sends_raw_token_when_node_reports_direct_or_missing_keyset() {
+        let now = now_unix_timestamp().unsigned_abs();
+        let pin = crate::push_keyset::PushCentrePin {
+            centre_id: "central-test".into(),
+            keys: vec![("k1".into(), [0x42; 32])],
+        };
+        let pin_guard = crate::push_keyset::set_test_centre_pin(Some(pin));
+        let mut apns_with_app = apns("raw-apns-device-token");
+        apns_with_app.app = Some("org.ramflux.ios".into());
+        let fcm_no_app = GatewayPushRouteRegistration {
+            provider: GatewayPushProvider::Fcm,
+            token: "raw-fcm-device-token".into(),
+            route_tag: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+            environment: GatewayPushRouteEnvironment::Production,
+            capability: GatewayPushRouteCapability::Alert,
+            endpoint: None,
+            webpush_p256dh: None,
+            webpush_auth: None,
+            app: None,
+            sealed: None,
+        };
+
+        for mode in [Some("direct"), None, Some("central")] {
+            let (mut engine, registrations) = engine(now + 30 * 86_400);
+            engine.config.push.set_node_public_key("node-pk".into());
+            crate::push_keyset::adopt_establishment(
+                &engine.config,
+                mode,
+                None,
+                crate::push_keyset::unix_millis_now(),
+            );
+            for registration in [apns_with_app.clone(), fcm_no_app.clone()] {
+                let err = engine
+                    .set_push_route(Some(registration))
+                    .await
+                    .expect_err("central pin must refuse unsealed registration");
+                assert!(
+                    matches!(
+                        err,
+                        SdkError::PushRouteRefused(GatewayPushRouteRefusal::PushKeysetUnavailable)
+                    ),
+                    "mode {mode:?} expected PushKeysetUnavailable, got {err:?}"
+                );
+            }
+            engine.register_push_route().await.expect("register skips local keyset refusal");
+            engine.refresh_push_route_at(now).await;
+            assert!(
+                registrations.lock().expect("lock").is_empty(),
+                "mode {mode:?} must never transmit raw APNs/FCM tokens unsealed"
+            );
+        }
+
+        // Even without a centre pin, supplying `app` requires central sealing and fails closed.
+        drop(pin_guard);
+        let _no_pin = crate::push_keyset::set_test_centre_pin(None);
+        let (mut engine, registrations) = engine(now + 30 * 86_400);
+        crate::push_keyset::adopt_establishment(
+            &engine.config,
+            Some("direct"),
+            None,
+            crate::push_keyset::unix_millis_now(),
+        );
+        let err = engine
+            .set_push_route(Some(apns_with_app))
+            .await
+            .expect_err("app-scoped registration must refuse unsealed direct mode");
+        assert!(
+            matches!(
+                err,
+                SdkError::PushRouteRefused(GatewayPushRouteRefusal::PushKeysetUnavailable)
+            ),
+            "app-scoped direct mode expected PushKeysetUnavailable, got {err:?}"
+        );
+        assert!(
+            registrations.lock().expect("lock").is_empty(),
+            "app-scoped registration must never transmit raw token unsealed"
+        );
     }
 }

@@ -191,6 +191,9 @@ pub use own_message_copy_types::*;
 #[path = "own_sent_message.rs"]
 mod own_sent_message_types;
 pub use own_sent_message_types::*;
+#[path = "own_voice_note_played.rs"]
+mod own_voice_note_played_types;
+pub use own_voice_note_played_types::*;
 #[path = "pair_reset.rs"]
 mod pair_reset_types;
 pub use pair_reset_types::*;

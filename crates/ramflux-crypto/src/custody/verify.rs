@@ -150,6 +150,47 @@ impl VerifiedRecord {
             .saturating_add(CLOCK_SKEW_SECONDS);
         Ok(device_end.min(custodian_end))
     }
+
+    /// Authorize `capability` on `reference` at `now` (preserving 300 s clock-skew tolerance
+    /// for active device membership) and compute the exact non-skewed `(valid_from, valid_until)`
+    /// lease bounds clamped by any bound human custodian's `"register"` certificate window.
+    /// Returns `Ok(None)` when the clamped exact lease interval is empty (`valid_from > valid_until`).
+    /// # Errors
+    /// Returns the same errors as [`Self::authorize`].
+    pub fn exact_capability_bounds(
+        &self,
+        reference: &DeviceRef,
+        capability: &str,
+        now: u64,
+    ) -> Result<Option<(u64, u64)>, CryptoError> {
+        let cert = self.authorize(reference, capability, now)?;
+        let mut valid_from = cert.not_before;
+        let mut valid_until = cert.expires_at;
+        if let Some(human) = &self.human_custodian {
+            let primary = &self.envelope.body.master_certificate.body.primary_device_ref;
+            let human_cert = human.authorize(primary, "register", now)?;
+            valid_from = valid_from.max(human_cert.not_before);
+            valid_until = valid_until.min(human_cert.expires_at);
+        }
+        Ok((valid_from <= valid_until).then_some((valid_from, valid_until)))
+    }
+
+    /// Authorize `capability` on `reference` at `now` and return the exact non-skewed
+    /// `(valid_from, valid_until)` lease bounds, clamped by any bound human custodian's
+    /// `"register"` certificate window.
+    /// # Errors
+    /// Returns the same errors as [`Self::authorize`], or rejects when `now` falls only
+    /// within clock-skew padding outside the exact certificate bounds.
+    pub fn exact_capability_window(
+        &self,
+        reference: &DeviceRef,
+        capability: &str,
+        now: u64,
+    ) -> Result<(u64, u64), CryptoError> {
+        self.exact_capability_bounds(reference, capability, now)?
+            .filter(|(valid_from, valid_until)| *valid_from <= now && now <= *valid_until)
+            .ok_or_else(|| reject("custody device lease or capability unavailable"))
+    }
     #[must_use]
     pub fn capacity_pressure(&self) -> CapacityPressure {
         fn warn(used: usize, limit: usize) -> bool {

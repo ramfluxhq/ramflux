@@ -15,6 +15,7 @@ mod controls;
 mod delivery;
 mod prepared;
 pub(crate) use controls::ControlSend;
+pub(crate) use controls::clear_refused_control;
 pub(crate) use controls::enqueue_control;
 use delivery::DeviceCopy;
 pub(in crate::bus) use delivery::{Flight, complete, prepare_next};
@@ -154,6 +155,7 @@ pub(super) fn start(
         &resolved.root_commitment,
     )
     .map_err(|_| w::DirectoryCode::OwnershipMismatch)?;
+    let _ = account.client.account_db()?.unhide_conversation(&conversation)?;
     enqueue(
         account,
         Intent {
@@ -196,6 +198,7 @@ pub(super) fn reply(
     {
         return Err(crate::ContactReason::RequestClosed.into());
     }
+    let _ = account.client.account_db()?.unhide_conversation(&conversation_id)?;
     enqueue(
         account,
         Intent {

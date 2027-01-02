@@ -36,18 +36,20 @@ impl RouterCore {
         for shard in &self.target_shards {
             let (expired, evicted) = {
                 let mut guard = lock_unpoisoned(shard);
-                let expired = guard.inbox.expire_entries(now);
+                let expired = guard.inbox.expire_rows(now);
                 let evicted = guard.inbox.take_evicted_envelope_ids();
                 (expired, evicted)
             };
             removed += expired.len();
-            for entry in expired {
-                let mut index = lock_unpoisoned(
-                    &self.envelope_target_index_shards
-                        [envelope_target_index_shard_index(&entry.envelope.envelope_id)],
-                );
-                if index.get(&entry.envelope.envelope_id) == Some(&entry.target_delivery_id) {
-                    index.remove(&entry.envelope.envelope_id);
+            for (target_delivery_id, envelope_id) in expired {
+                if let Some(shard) = self
+                    .envelope_target_index_shards
+                    .get(envelope_target_index_shard_index(&envelope_id))
+                {
+                    let mut index = lock_unpoisoned(shard);
+                    if index.get(&envelope_id) == Some(&target_delivery_id) {
+                        index.remove(&envelope_id);
+                    }
                 }
             }
             self.unindex_evicted_envelopes(evicted);

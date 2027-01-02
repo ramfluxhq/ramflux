@@ -431,7 +431,7 @@ fn enroll_field_negatives(transcript: &Transcript) -> Result {
         peer.display_name = "mutated".into();
     })?;
     expect_commit_mismatch(transcript, PairingRole::Responder, |peer| {
-        peer.branch_key = encode_base64url([9; 32]);
+        peer.branch_key = encode_base64url([9; ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES]);
     })?;
     expect_commit_mismatch(transcript, PairingRole::Responder, |peer| {
         peer.agreement_key = encode_base64url([10; 32]);
@@ -457,7 +457,8 @@ fn enroll_field_negatives(transcript: &Transcript) -> Result {
         peer.common.issuer_seq = 2;
     })?;
     expect_commit_mismatch(transcript, PairingRole::Responder, |peer| {
-        peer.common.master_public_key = encode_base64url([15; 32]);
+        peer.common.master_public_key =
+            encode_base64url([15; ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES]);
     })?;
     expect_commit_mismatch(transcript, PairingRole::Responder, |peer| {
         peer.common.record_hash = encode_base64url([16; 32]);

@@ -308,6 +308,7 @@ mod tests {
 
                     device_label: None,
                     platform: None,
+                    rendezvous_qr: None,
                 })),
                 &mut service,
                 &rig.source.client,

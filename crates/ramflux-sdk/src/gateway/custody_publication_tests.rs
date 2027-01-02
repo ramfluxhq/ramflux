@@ -56,7 +56,7 @@ async fn refresh_at(
     let result =
         refresh_local_publication(&config, config.custody.as_ref().ok_or("custody")?).await;
     server.await??;
-    Ok(result)
+    Ok(result.map(|_| ()))
 }
 #[tokio::test]
 async fn native_public_tls_refresh_updates_local_head_without_accessing_branch_vault() -> TestResult

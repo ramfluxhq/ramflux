@@ -47,7 +47,7 @@ impl FullManagement {
         payload: FullControlPayload,
     ) -> Result<(), SdkError> {
         payload.require_sender(self.role.as_str()).map_err(|_| wrong())?;
-        if self.outbound.len() >= 66 {
+        if self.outbound.len() >= 130 {
             return Err(SdkError::PairingCode("Busy"));
         }
         self.outbound.push_back(payload);
@@ -66,7 +66,7 @@ impl FullManagement {
             return Err(SdkError::PairingCode("TransferCapacity"));
         }
         let bytes = canonical_json_bytes(&publication.record)?;
-        if bytes.is_empty() || bytes.len() > 524_288 {
+        if bytes.is_empty() || bytes.len() > 1_048_576 {
             return Err(SdkError::PairingCode("TransferCapacity"));
         }
         self.outbound.push_back(FullControlPayload::CandidateReady {
@@ -227,7 +227,7 @@ impl PairingActor {
             let Some(management) = &mut full.management else {
                 return Ok(());
             };
-            if c.role != PairingRole::Initiator || management.outbound.len() >= 66 {
+            if c.role != PairingRole::Initiator || management.outbound.len() >= 130 {
                 return Err(wrong());
             }
             let approved = full.affirmed.as_ref().ok_or_else(wrong)?;

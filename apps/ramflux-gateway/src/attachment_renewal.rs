@@ -37,13 +37,25 @@ fn session_requester(
     runtime: &GatewaySessionRuntime,
     home: &str,
 ) -> Result<QualifiedOwner, FormatError> {
-    let key = ramflux_protocol::decode_base64url(&runtime.branch_public_key)
-        .map_err(|_| FormatError("session key"))?;
+    let signing_public_key: [u8; 32] = if runtime.branch_public_key.len()
+        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&runtime.branch_public_key)
+            .map_err(|_| FormatError("session key"))?
+            .ed25519_bytes()
+    } else {
+        let key = ramflux_protocol::decode_base64url(&runtime.branch_public_key)
+            .map_err(|_| FormatError("session key"))?;
+        if ramflux_protocol::encode_base64url(&key) != runtime.branch_public_key {
+            return Err(FormatError("session key"));
+        }
+        key.try_into().map_err(|_| FormatError("session key"))?
+    };
     Ok(QualifiedOwner {
         account_anchor: runtime.source_identity.root_commitment().into(),
         device_id: runtime.source_identity.device_id().into(),
         device_epoch: runtime.device_epoch,
-        signing_public_key: key.try_into().map_err(|_| FormatError("session key"))?,
+        signing_public_key,
         home_node_id: home.into(),
     })
 }

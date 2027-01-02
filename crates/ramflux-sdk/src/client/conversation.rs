@@ -74,7 +74,15 @@ impl RamfluxClient {
         conversation_id: &str,
         now: i64,
     ) -> Result<Vec<MessageTombstoneRecord>, SdkError> {
-        Ok(self.account_db()?.expire_disappearing_messages(conversation_id, now)?)
+        let db = self.account_db()?;
+        let expired = db.expire_disappearing_messages(conversation_id, now)?;
+        let now_u64 = u64::try_from(now.max(0)).unwrap_or(0);
+        for tomb in &expired {
+            let _ = crate::attachment_send::fence_deleted(db, &tomb.message_id, now_u64);
+            let _ =
+                crate::client::voice_played::clear_dm_played(db, conversation_id, &tomb.message_id);
+        }
+        Ok(expired)
     }
 
     /// # Errors
@@ -243,6 +251,14 @@ impl RamfluxClient {
         Ok(self.account_db()?.hide_conversation_at(conversation_id, hidden_at)?)
     }
 
+    /// Clears `hidden_at` on `conversation_id` without altering `archived` or underlying history.
+    ///
+    /// # Errors
+    /// Returns an error when storage fails.
+    pub fn unhide_conversation(&self, conversation_id: &str) -> Result<bool, SdkError> {
+        Ok(self.account_db()?.unhide_conversation(conversation_id)?)
+    }
+
     /// # Errors
     /// Returns an error when validation, serialization, storage, or state checks fail.
     pub fn clear_conversation_at(
@@ -292,6 +308,7 @@ impl RamfluxClient {
             }
             let tombstone =
                 db.delete_direct_message(conversation_id, message_id, "local", tombstone_id)?;
+            crate::client::voice_played::clear_dm_played(db, conversation_id, message_id)?;
             if db.actor_state_exists(&format!("routed/generated-identity/{message_id}"))? {
                 let row = db.direct_message_by_id(message_id)?.ok_or_else(|| {
                     SdkError::InboundRejected("local erase target missing".into())
@@ -384,11 +401,30 @@ impl RamfluxClient {
     /// # Errors
     /// Returns storage or custody errors. A missing root is a null peer, not an error.
     pub fn conversation_list_rows(&self) -> Result<Vec<serde_json::Value>, SdkError> {
+        let db = self.account_db()?;
         let mut rows = Vec::new();
         for summary in self.conversation_list()? {
+            let list_state = db.peek_conversation_list_state(&summary.conversation_id)?;
             let mut row = serde_json::to_value(&summary)?;
+            row["id"] = serde_json::json!(summary.conversation_id);
+            row["is_notepad"] = serde_json::json!(
+                ramflux_protocol::message::dm_scope::is_notepad_id(&summary.conversation_id)
+            );
+            row["pinned"] = serde_json::json!(list_state.pin_order.is_some());
+            row["pin_order"] = serde_json::json!(list_state.pin_order);
+            row["archived"] = serde_json::json!(summary.is_archived);
+            row["hidden"] = serde_json::json!(list_state.hidden_at.is_some());
+            row["hidden_at"] = serde_json::json!(list_state.hidden_at);
+            row["cleared_at"] = serde_json::json!(list_state.cleared_at);
             if let Some(peer) = self.direct_list_peer(&summary.conversation_id)? {
+                let voice_capable = peer
+                    .get("anchor")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|anchor| self.principal_voice_call_capable(anchor, Some(anchor)));
+                row["voice_call_capable"] = serde_json::json!(voice_capable);
                 row["peer"] = peer;
+            } else {
+                row["voice_call_capable"] = serde_json::json!(false);
             }
             rows.push(row);
         }
@@ -417,6 +453,70 @@ impl RamfluxClient {
         let conversation_id = ramflux_protocol::message::dm_scope::derive(&own, peer_anchor)
             .map_err(dm_scope_error)?;
         Ok(serde_json::json!({ "conversation_id": conversation_id }))
+    }
+
+    /// Derive the canonical personal Notepad conversation id for the unlocked account.
+    ///
+    /// # Errors
+    /// Returns identity errors when no account anchor is loaded or valid.
+    pub fn own_notepad_conversation_id(&self) -> Result<String, SdkError> {
+        let own = self.own_account_anchor()?;
+        ramflux_protocol::message::dm_scope::derive_notepad(&own).map_err(dm_scope_error)
+    }
+
+    /// Ensures the canonical personal Notepad `"conversation"` directory record exists on disk.
+    ///
+    /// # Errors
+    /// Returns identity or storage errors.
+    pub fn ensure_notepad_conversation_record(&self) -> Result<String, SdkError> {
+        let own = self.own_account_anchor()?;
+        let notepad_id =
+            ramflux_protocol::message::dm_scope::derive_notepad(&own).map_err(dm_scope_error)?;
+        let db = self.account_db()?;
+        if db.client_record("conversation", &notepad_id)?.is_none() {
+            let principal = self.direct_local_principal()?;
+            db.persist_client_record(
+                "conversation",
+                &notepad_id,
+                &serde_json::json!({
+                    "id": notepad_id,
+                    "kind": "notepad",
+                    "title": serde_json::Value::Null,
+                    "group_id": serde_json::Value::Null,
+                    "participants": [principal],
+                    "participant_roots": [own],
+                }),
+            )?;
+        }
+        db.ensure_conversation_list_state(&notepad_id)?;
+        Ok(notepad_id)
+    }
+
+    /// Read-only O(1) lookup of the built-in personal Notepad conversation id and directory row.
+    ///
+    /// # Errors
+    /// Refuses unexpected request fields or locked/missing account identity.
+    pub fn conversation_notepad_get(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, SdkError> {
+        let fields = body.as_object().ok_or_else(|| {
+            crate::bindings::invalid("conversation.notepad.get requires an object body")
+        })?;
+        if fields.keys().any(|k| k != "account_id") {
+            return Err(crate::bindings::invalid(
+                "conversation.notepad.get accepts no extra parameters",
+            ));
+        }
+        let conversation_id = self.own_notepad_conversation_id()?;
+        let conversation = crate::bus::read_model::row(self, "conversation", &conversation_id)?;
+        let mut out = conversation.clone();
+        if let Some(map) = out.as_object_mut() {
+            map.insert("conversation_id".to_owned(), serde_json::Value::String(conversation_id));
+            map.insert("is_notepad".to_owned(), serde_json::Value::Bool(true));
+            map.insert("conversation".to_owned(), conversation);
+        }
+        Ok(out)
     }
 
     fn direct_list_peer(

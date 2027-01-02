@@ -19,7 +19,8 @@ fn control_request(
     control.expires_at = now + 60;
     control.payload_hash = control_payload_hash(action, &payload, evidence.authorization.as_ref())?;
     let authority = verify_record(&publication()?.record, now, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     Ok(Request {
         control: crypto::sign_actor(control, &branch, &authority, now)?,
         payload,

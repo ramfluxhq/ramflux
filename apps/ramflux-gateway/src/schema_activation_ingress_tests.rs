@@ -4,7 +4,7 @@
 //! Native signed clients through the real gateway and separately persisted router process.
 use super::*;
 use crate::pre_auth_transport_tests::{
-    auth_for,
+    auth_for_branch,
     support::{Fixture as Gateway, Route},
 };
 use ramflux_node_core::{GatewayClientFrame, GatewayServerFrame};
@@ -43,7 +43,7 @@ async fn run() -> Result {
     let mut open = crate::pre_auth_transport_tests::open("generation-one", 1, None)?;
     open.device_id = "primary".into();
     open.target_delivery_id.clone_from(&target);
-    let authenticated = auth_for(&open, [3; 32], "alice", anchor)?;
+    let authenticated = auth_for_branch(&open, &account.branch, "alice", anchor)?;
     assert!(
         matches!(
             client.exchange(open, authenticated).await?,

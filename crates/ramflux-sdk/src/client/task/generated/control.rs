@@ -156,7 +156,11 @@ impl RamfluxClient {
             self.check_generated_task_manifest(manifest, &original.principal_id)?;
         }
         let public = self.task_signer_key(&ack.signer_principal, &ack.signer_device)?;
-        ramflux_crypto::verify_canonical_signature(&ack_transcript(ack)?, &ack.signature, &public)?;
+        ramflux_crypto::verify_device_transport_signature(
+            &ack_transcript(ack)?,
+            &ack.signature,
+            &public,
+        )?;
         Ok(())
     }
 }

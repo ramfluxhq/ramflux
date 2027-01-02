@@ -531,6 +531,7 @@ fn actor_state_may_reference_message(key: &str) -> bool {
             "task/message/",
             "own-copy/",
             "own-device/",
+            "voice-transcript/",
             "inbox/",
             "backup/staging/",
             "legacy/replay/",

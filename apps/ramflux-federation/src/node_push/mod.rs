@@ -29,8 +29,9 @@ mod session;
 mod state;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use ramflux_node_core::{load_node_push_config, load_node_report_config};
 
@@ -40,6 +41,46 @@ use session::PushShared;
 
 /// Idle keep-alive so the edge connection stays warm (A9.1).
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+static PUSH_CONFIGURED: AtomicBool = AtomicBool::new(false);
+static PUSH_HANDLE: OnceLock<(tokio::runtime::Handle, Arc<PushShared>)> = OnceLock::new();
+
+pub(crate) fn is_configured() -> bool {
+    PUSH_CONFIGURED.load(Ordering::Acquire)
+}
+
+pub(crate) fn purge_routes_blocking(
+    batch_id_prefix: &str,
+    routes: &[ramflux_protocol::custody::PurgeRouteItem],
+) -> Result<bool, String> {
+    if !is_configured() {
+        return Ok(false);
+    }
+    if routes.is_empty() {
+        return Ok(true);
+    }
+    let start = Instant::now();
+    let (handle, shared) = loop {
+        if let Some(pair) = PUSH_HANDLE.get() {
+            break pair.clone();
+        }
+        if start.elapsed() >= Duration::from_secs(2) {
+            return Err("push session handle not yet initialized".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let prefix = batch_id_prefix.to_owned();
+    let owned_routes = routes.to_vec();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let _ = tx.send(session::send_purge_routes(&shared, &prefix, &owned_routes).await);
+    });
+    match rx.recv_timeout(Duration::from_secs(12)) {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err("push purge_routes timed out".into()),
+    }
+}
 
 /// Starts the push session and the handoff socket when `[push_central]` is present.
 /// # Errors
@@ -53,6 +94,7 @@ pub(crate) fn start(discovery: &FederationDiscoverySurface, seed: [u8; 32]) -> R
     let report = load_node_report_config(std::env::args().skip(1))
         .map_err(|error| error.to_string())?
         .ok_or("[push_central] requires [node_report] (centre id, edge address and CA)")?;
+    PUSH_CONFIGURED.store(true, Ordering::Release);
     let centre: SocketAddr = report
         .centre
         .addr
@@ -99,6 +141,7 @@ pub(crate) fn start(discovery: &FederationDiscoverySurface, seed: [u8; 32]) -> R
                     return;
                 }
             };
+            let _ = PUSH_HANDLE.set((tokio::runtime::Handle::current(), Arc::clone(&shared)));
             let handoff_shared = Arc::clone(&shared);
             let handoff_socket = push.handoff_socket.clone();
             let handoff = tokio::spawn(async move {

@@ -62,6 +62,7 @@ pub(crate) fn request_delete(db: &AccountDb, message_id: &str, now: u64) -> Resu
 pub(crate) fn fence_deleted(db: &AccountDb, message_id: &str, now: u64) -> Result<(), SdkError> {
     db.persist_client_record(TOMBSTONE, message_id, &json!({ "revoked_at": now }))?;
     handles::fence_message(message_id);
+    super::offline_cache::purge_cached_imports_for_message_db(db, message_id);
     if load_record(db, message_id)?.is_some_and(|record| !record.revoked) {
         db.persist_actor_state(&format!("{DELETE_PENDING}{message_id}"), &false)?;
     }
@@ -365,6 +366,7 @@ pub(crate) fn revoke_local(
         ctx.db.persist_client_record(TOMBSTONE, message_id, &json!({ "revoked_at": now }))?;
     }
     handles::fence_message(message_id);
+    super::offline_cache::purge_cached_imports_for_message_db(ctx.db, message_id);
     ctx.db.persist_client_record(INNER, message_id, &json!({ "retired": true }))?;
     for file in &record.files {
         ctx.store.retire_and_wipe(&file.prepare_id)?;
@@ -393,7 +395,7 @@ pub(crate) fn sweep(
     source: &Source<'_>,
     now: u64,
 ) -> Result<Delivery, SdkError> {
-    ctx.store.cleanup_cancelled()?;
+    ctx.store.cleanup_cancelled(now)?;
     deliver(ctx, plane, source, now)
 }
 

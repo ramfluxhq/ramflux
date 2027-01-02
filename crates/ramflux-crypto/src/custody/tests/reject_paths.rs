@@ -42,10 +42,8 @@ fn with_checkpoint(mut body: DeviceSet, ids: &[String]) -> Result<DeviceSet> {
         issued_at: body.issued_at,
     };
     // The fixture's primary seed signs the checkpoint under its real wire domain.
-    let signature = crate::sign_canonical_bytes_with_seed(
-        &signing_bytes(domain::CUSTODY_REVOKED_CHECKPOINT, &checkpoint)?,
-        [2; 32],
-    );
+    let signature = SelfSigningKey::from_vault_seed(&Zeroizing::new([2; 32]))
+        .sign_bytes(&signing_bytes(domain::CUSTODY_REVOKED_CHECKPOINT, &checkpoint)?)?;
     body.revoked_device_checkpoint = Some(Envelope { body: checkpoint, signature });
     Ok(body)
 }
@@ -60,7 +58,7 @@ fn enroll_secondary(
         genesis.body.devices[0].branch_certificate.as_ref().ok_or("branch")?.body.clone();
     branch.device_id = "secondary".into();
     branch.cert_id = encode_base64url([27; 32]);
-    let signer = crate::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let signer = crate::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let message_layer = crate::custody::sign_enrollment_layer(&signer, &branch)?;
     primary
         .enroll_device(&current, primary.certify_branch(branch)?, message_layer, now + 1)
@@ -124,7 +122,7 @@ fn compacted_names_reject_blank_invisible_bidi_and_reserved_prefixes() -> Result
 fn message_layer_declaration_requires_branch_proof_and_bounded_validity() -> Result {
     let (_, primary, genesis) = fixture()?;
     let now = genesis.body.issued_at;
-    let branch = crate::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch = crate::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let device = DeviceRef {
         account_anchor: genesis.body.account_anchor.clone(),
         device_id: "primary".into(),
@@ -132,10 +130,7 @@ fn message_layer_declaration_requires_branch_proof_and_bounded_validity() -> Res
     };
     let sign_declaration = |declaration: LayerDeclaration| -> Result<SignedLayerDeclaration> {
         let bytes = signing_bytes(domain::CUSTODY_MESSAGE_LAYER_DECLARATION, &declaration)?;
-        Ok(SignedLayerDeclaration {
-            branch_signature: crate::sign_canonical_bytes_with_device_branch(&bytes, &branch),
-            declaration,
-        })
+        Ok(SignedLayerDeclaration { branch_signature: branch.sign_hybrid(&bytes)?, declaration })
     };
 
     let declaration = LayerDeclaration {
@@ -152,7 +147,7 @@ fn message_layer_declaration_requires_branch_proof_and_bounded_validity() -> Res
     verify_record(&valid, now, None, None)?;
 
     let mut bad_signature = signed;
-    bad_signature.branch_signature = encode_base64url([0; 64]);
+    bad_signature.branch_signature = encode_base64url([0; HYBRID_SIGNATURE_BYTES]);
     body.devices[0].message_layer = Some(bad_signature);
     assert!(matches!(
         primary.sign_record(body.clone()),
@@ -211,7 +206,7 @@ fn message_layer_declaration_requires_branch_proof_and_bounded_validity() -> Res
 fn message_layer_reject_paths_are_isolated_and_exact() -> Result {
     let (_, primary, genesis) = fixture()?;
     let now = genesis.body.issued_at;
-    let branch = crate::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch = crate::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let device = DeviceRef {
         account_anchor: genesis.body.account_anchor.clone(),
         device_id: "primary".into(),
@@ -219,10 +214,7 @@ fn message_layer_reject_paths_are_isolated_and_exact() -> Result {
     };
     let sign_declaration = |declaration: LayerDeclaration| -> Result<SignedLayerDeclaration> {
         let bytes = signing_bytes(domain::CUSTODY_MESSAGE_LAYER_DECLARATION, &declaration)?;
-        Ok(SignedLayerDeclaration {
-            branch_signature: crate::sign_canonical_bytes_with_device_branch(&bytes, &branch),
-            declaration,
-        })
+        Ok(SignedLayerDeclaration { branch_signature: branch.sign_hybrid(&bytes)?, declaration })
     };
     let valid = LayerDeclaration {
         device: device.clone(),
@@ -483,7 +475,7 @@ fn declared_record(
     genesis: &Envelope<DeviceSet>,
 ) -> Result<Envelope<DeviceSet>> {
     let now = genesis.body.issued_at;
-    let branch = crate::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch = crate::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let declaration = LayerDeclaration {
         device: DeviceRef {
             account_anchor: genesis.body.account_anchor.clone(),
@@ -497,10 +489,8 @@ fn declared_record(
     };
     let bytes = signing_bytes(domain::CUSTODY_MESSAGE_LAYER_DECLARATION, &declaration)?;
     let mut body = genesis.body.clone();
-    body.devices[0].message_layer = Some(SignedLayerDeclaration {
-        branch_signature: crate::sign_canonical_bytes_with_device_branch(&bytes, &branch),
-        declaration,
-    });
+    body.devices[0].message_layer =
+        Some(SignedLayerDeclaration { branch_signature: branch.sign_hybrid(&bytes)?, declaration });
     let declared = primary.sign_record(body)?;
     verify_record(&declared, now, None, None)?;
     Ok(declared)
@@ -527,8 +517,12 @@ fn recovery_clears_device_declarations_on_superseded_devices() -> Result {
     let verified = verify_record(&declared, now, None, None)?;
     let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[0; 32])?)?;
     let replacement = SelfSigningKey::generate()?;
-    let branch =
-        crate::create_device_branch(&declared.body.principal_id, "replacement", 1, [19; 32]);
+    let branch = crate::create_custody_device_branch(
+        &declared.body.principal_id,
+        "replacement",
+        1,
+        [19; 32],
+    );
     let next = recover_primary(
         &master,
         &replacement,

@@ -20,12 +20,20 @@ fn signed_control(
     if matches!(control.body, ramflux_protocol::CallAction::Invite { .. }) {
         let branch = sender.client.device_branch.as_ref().ok_or("test: sender branch missing")?;
         let created_at = u64::try_from(control.created_at)?;
+        let (signature_alg, signing_key_id) = if branch.is_custody() {
+            (
+                ramflux_protocol::WakeSignatureAlg::Ed25519MlDsa65,
+                ramflux_crypto::device_signing_key_commitment(
+                    branch.hybrid_public_key_bytes()?.as_slice(),
+                ),
+            )
+        } else {
+            (ramflux_protocol::WakeSignatureAlg::Ed25519, branch.public_key_base64url())
+        };
         let body = ramflux_protocol::CallIntentV1 {
             version: 1,
-            signing_key_id: ramflux_protocol::encode_base64url(
-                branch.signing_key.verifying_key().to_bytes(),
-            ),
-            signature_alg: ramflux_protocol::WakeSignatureAlg::Ed25519,
+            signing_key_id,
+            signature_alg,
             audience: ramflux_protocol::GATEWAY_CALL_INTENT_AUDIENCE.into(),
             sender_device: ramflux_protocol::qualified_device_id(
                 &sender.manifest.principal_commitment,

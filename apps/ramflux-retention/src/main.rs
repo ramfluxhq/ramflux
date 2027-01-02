@@ -375,7 +375,7 @@ fn start_gc_scheduler(
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(86_400)
-            .max(86_400);
+            .max(1);
     if let Err(error) = ramflux_node_core::spawn_service_worker("retention-gc", move |_| {
         let mesh_client = ramflux_transport::MeshHttpClient::new();
         while !ramflux_node_core::service_shutdown_token().is_cancelled() {

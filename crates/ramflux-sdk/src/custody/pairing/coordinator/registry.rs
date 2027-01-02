@@ -13,7 +13,10 @@ use std::{
 };
 
 mod events;
-pub(crate) use events::{PairingEventSubscription, pairing_event_stream};
+pub(crate) use events::{
+    EventStream, PairingEventSubscription, ensure_event_stream, pairing_event_stream,
+    release_event_stream_if_unused,
+};
 
 type Key = (PathBuf, String);
 fn key(root: &Path, account: &str) -> Result<Key, SdkError> {
@@ -26,8 +29,7 @@ pub(super) struct Entry {
     credential_provider: Option<Arc<dyn crate::custody::pairing::LocalCredentialProvider>>,
     full_runtime: Arc<super::full::cancel::FullRuntimeCancel>,
     work: Arc<tokio::sync::Notify>,
-    events: Mutex<events::Events>,
-    event_signal: Arc<tokio::sync::Notify>,
+    event_stream: Arc<events::EventStream>,
     writer: Mutex<Option<super::PairingLocalWriterService>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -88,8 +90,7 @@ pub(crate) fn install_actor_with_writer(
             || Arc::new(tokio::sync::Notify::new()),
             super::PairingLocalWriterService::work_signal,
         ),
-        events: Mutex::new(events::Events::default()),
-        event_signal: Arc::new(tokio::sync::Notify::new()),
+        event_stream: events::ensure_event_stream_for_key(&key),
         writer: Mutex::new(writer),
         pump: Mutex::new(None),
     });
@@ -183,7 +184,7 @@ fn remove_entry(root: &Path, account_id: &str) -> Result<Option<Arc<Entry>>, Sdk
             provider.cancel();
         }
         entry.cancelled.store(true, Ordering::Release);
-        entry.event_signal.notify_waiters();
+        events::retire_actor_stream(&key, &entry.event_stream);
         entry.full_runtime.stop();
         if let Some(pump) =
             entry.pump.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
@@ -217,6 +218,23 @@ pub(crate) async fn rebase_idle_actor(
 }
 pub(crate) fn work_signal(root: &Path, account: &str) -> Option<Arc<tokio::sync::Notify>> {
     find(root, account).ok().map(|entry| entry.work.clone())
+}
+/// True when no actor owns `(root, account)` or the installed staging actor is terminal/idle and
+/// holds no frontend writer, tail job, or recovered full-transfer installation.
+pub(crate) async fn can_replace_staging_actor(root: &Path, account: &str) -> bool {
+    let Ok(entry) = find(root, account) else { return true };
+    if entry.require_live().is_err() {
+        return true;
+    }
+    if entry.writer.lock().map_or(true, |writer| writer.is_some()) {
+        return false;
+    }
+    let actor = entry.actor.lock().await;
+    actor.local_writer.is_none()
+        && actor.tail_jobs.is_empty()
+        && actor.recovered_installation.is_none()
+        && actor.recovered_tail_status.is_none()
+        && actor.ceremony.as_ref().is_none_or(|c| super::terminal(&c.phase))
 }
 pub(crate) fn service_frontend(
     root: &Path,
@@ -265,14 +283,7 @@ pub(crate) fn take_installed_recipient(
         return Ok(None);
     }
     let participant = actor.participant.clone().ok_or(SdkError::PairingCode("WrongContext"))?;
-    let node_id = actor
-        .ceremony
-        .as_ref()
-        .and_then(|c| c.full.as_ref())
-        .and_then(|full| full.node.as_ref())
-        .or(actor.full_node.as_ref())
-        .map(|node| node.envelope().body.node_id.clone())
-        .ok_or(SdkError::PairingCode("WrongContext"))?;
+    let node_id = actor.verified_node_id().ok_or(SdkError::PairingCode("WrongContext"))?;
     let mut client = crate::RamfluxClient::new();
     participant.return_client(&mut client)?;
     let bind = (|| {

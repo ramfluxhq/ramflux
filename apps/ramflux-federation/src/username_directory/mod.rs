@@ -20,7 +20,11 @@ mod tcp;
 mod tls;
 mod wire;
 mod witness;
-pub(crate) use home::{local as local_home, start as start_home};
+pub(crate) use home::{
+    abort_local_root as abort_home_local_root,
+    delete_account_with_snapshot as home_delete_account_with_snapshot,
+    is_configured as is_home_configured, local as local_home, start as start_home,
+};
 
 use ramflux_node_core::username_directory as directory;
 

@@ -115,7 +115,7 @@ impl RamfluxClient {
             self.decode_generated_task_certificate(&certificate.encode_to_vec())?;
             check_resolution(&carrier, certificate)?;
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &transcript(&carrier)?,
             &carrier.signature,
             &public,

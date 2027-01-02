@@ -34,6 +34,7 @@ mod runner_retry;
 mod runner_run_approval;
 mod runner_surface;
 mod surface_plan;
+mod voice_call;
 pub use bridge::BridgeEngine;
 pub use bus::{AgentBus, RfdBus};
 pub use checkpoint::{Checkpoint, CheckpointStore, OutputRefusal};
@@ -42,9 +43,9 @@ pub use config::{
     Rule, SurfaceRule,
 };
 pub use engine::{
-    ActionInput, ConversationInput, EngineApproval, EngineApprovalDecider, EngineApprovalOutcome,
-    EngineEvent, EngineFailure, EngineInput, EngineProvider, InboundDisposition, Intent,
-    RuleEngine,
+    ActionInput, ConversationInput, CustodianApprovalScope, EngineApproval, EngineApprovalDecider,
+    EngineApprovalOutcome, EngineEvent, EngineFailure, EngineInput, EngineProvider,
+    InboundDisposition, Intent, RuleEngine, SpeechDelta,
 };
 pub use owner_stream::OwnerStream;
 pub use provisioning::{CredentialVault, import_provisioning_bundle, unlock_provisioned_account};
@@ -99,6 +100,9 @@ pub enum Error {
     /// PRX asked the host to wait. The job or owner decision is still outstanding.
     #[error("engine rate limit; retry after {retry_after_ms} ms")]
     RateLimited { retry_after_ms: u64 },
+    /// Task state resolved before the signed approval decision packet or local grant view landed.
+    #[error("signed approval decision packet or grant is still in flight")]
+    ApprovalAuthorityPending,
 }
 
 impl Error {

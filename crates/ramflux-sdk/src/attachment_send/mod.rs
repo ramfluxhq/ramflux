@@ -8,7 +8,7 @@
 //! It stays usable when this account's own layer declaration is absent or expired.
 
 mod budget;
-mod bus;
+pub(crate) mod bus;
 mod group_avatar;
 pub(crate) use group_avatar::avatar_prepare;
 mod chunks;
@@ -32,9 +32,13 @@ mod import_job;
 pub(crate) mod import_journal;
 pub(crate) mod limits;
 #[cfg(test)]
-mod listener;
+pub(crate) mod listener;
 mod meta;
 mod metadata;
+pub(crate) mod notepad_copy;
+pub(crate) mod offline_cache;
+#[cfg(test)]
+mod offline_cache_tests;
 mod owner_wire;
 mod path_admit;
 mod plane;
@@ -45,7 +49,7 @@ mod r2_import_tests;
 #[cfg(test)]
 mod r2_store_tests;
 pub(crate) mod recovery;
-mod retire;
+pub(crate) mod retire;
 #[cfg(test)]
 mod retire_tests;
 mod scheduler;
@@ -60,15 +64,16 @@ mod targets;
 mod thumbnail;
 pub(crate) mod transfer;
 pub(crate) mod upload;
+pub(crate) mod voice_read;
 
 pub(crate) use bus::{
     AuthorityPin, authority, dispatch, open_store, phase_name, plane_for, transfer_body,
     transfer_list, unix_now,
 };
 pub(crate) use codes::{
-    CODE_AUTHORITY_UNAVAILABLE, CODE_CANCELLED, CODE_DUPLICATE, CODE_LAYOUT_INVALID,
-    CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, CODE_STREAM_CLOSED, Refusal, because, home_unpinned,
-    refusal_for,
+    CODE_ATTACHMENT_DELETED, CODE_AUTHORITY_UNAVAILABLE, CODE_CANCELLED, CODE_DUPLICATE,
+    CODE_LAYOUT_INVALID, CODE_MANIFEST_TOO_LARGE, CODE_SEAL_FAILED, CODE_STREAM_CLOSED, Refusal,
+    because, home_unpinned, refusal_for,
 };
 pub use digest::PlaintextDigester;
 pub(crate) use grant_wrap::{load as grants_of, stored_media};
@@ -94,6 +99,7 @@ pub(crate) use handles::{read_import, remember_sent};
 pub(crate) fn fence_group_post(group: &[u8; 32], post: &[u8; 16]) {
     handles::fence_message(&group_import::message_id(group, post));
 }
+pub(crate) use handles::live_import_ids;
 pub(crate) use hooks::Binding;
 #[cfg(test)]
 pub(crate) use meta::Intent;

@@ -17,7 +17,8 @@ fn custody_daily_failure_never_promotes_a_listener_to_authenticated()
             ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?)
         ));
     {
-        let store = crate::RouterRedbStore::open_without_wal(&path)?;
+        let mut store = crate::RouterRedbStore::open_without_wal(&path)?;
+        store.set_custody_budgets_for_test(Some(8), None);
         let router = crate::RouterCore::new();
         store.bootstrap_router(&router)?;
         let refused = Driver::new("final-refused", 170)?;

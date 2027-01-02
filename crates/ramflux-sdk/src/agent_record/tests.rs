@@ -86,6 +86,17 @@ fn an_invalid_access_policy_or_persona_refuses_and_writes_nothing() -> TestResul
     no_name.name = "  ".into();
     let refused = create_from_plan(&records, &plan, &AgentIntent::new(no_name, owner_access()));
     assert!(matches!(refused, Err(SdkError::AgentCreationRefused("persona_invalid"))));
+
+    for reserved in ["catalog", "CATALOG", " main "] {
+        let mut bad_name = persona();
+        bad_name.name = reserved.into();
+        let refused =
+            create_from_plan(&records, &plan, &AgentIntent::new(bad_name, owner_access()));
+        assert!(
+            matches!(refused, Err(SdkError::AgentCreationRefused("field_invalid"))),
+            "reserved persona name {reserved:?} must refuse with field_invalid"
+        );
+    }
     assert!(records.load(&plan.agent_anchor)?.is_none(), "no record after a refusal");
     Ok(())
 }
@@ -196,5 +207,189 @@ fn a_retired_anchor_is_never_created_again_on_this_device() -> TestResult {
         "a replayed creation of a retired anchor refuses"
     );
     assert_eq!(records.load(&plan.agent_anchor)?.ok_or("the tombstone stays")?.lifecycle, "X");
+    Ok(())
+}
+
+#[test]
+fn voice_capability_replicates_across_sibling_devices_projects_to_wire_and_refuses_bad_presets()
+-> TestResult {
+    let (plan, records, fixture) = planned()?;
+    let mut intent = AgentIntent::new(persona(), owner_access());
+    intent.provider = Some("openai".into());
+    intent.model = Some("gpt".into());
+    intent.enabled = Some(true);
+    intent.voice_enabled = Some(true);
+    intent.voice_preset = Some("aura-warm-zh".into());
+
+    // Positive control 1: creation stores voice_enabled + voice_preset and marks voice_call_capable.
+    let created = create_from_plan(&records, &plan, &intent)?;
+    assert_eq!(created.voice_enabled, Some(true));
+    assert_eq!(created.voice_preset.as_deref(), Some("aura-warm-zh"));
+    assert!(created.voice_call_capable());
+    let wire = crate::agent_record::to_wire(&created);
+    assert_eq!(wire.voice_call_capable, Some(true));
+    assert_eq!(wire.config.as_ref().and_then(|c| c.voice_enabled), Some(true));
+    assert_eq!(wire.config.as_ref().and_then(|c| c.voice_preset.as_deref()), Some("aura-warm-zh"));
+
+    // Positive control 2: same-owner multi-device AgentMetadata replication preserves voice capability.
+    let sibling_dir = fixture.root.0.to_path_buf().join("sibling-agent-records");
+    let sibling_store = AgentRecordStore::at(sibling_dir);
+    let packet = crate::agent_record::metadata_of(&created);
+    assert_eq!(packet.voice_enabled, Some(true));
+    assert_eq!(packet.voice_preset.as_deref(), Some("aura-warm-zh"));
+    crate::agent_record::apply_metadata(
+        &sibling_store,
+        &plan.human_primary.account_anchor,
+        &packet,
+    )?
+    .ok_or("sibling device must accept initial metadata")?;
+    let applied = sibling_store
+        .load(&plan.agent_anchor)?
+        .ok_or("sibling device must persist replicated agent record")?;
+    assert!(applied.voice_call_capable());
+    assert_eq!(applied.voice_preset.as_deref(), Some("aura-warm-zh"));
+
+    // Positive control 3: pausing (`enabled = Some(false)`) or retiring (`lifecycle = "X"`) drops voice_call_capable to false.
+    let paused =
+        edit_record(&records, &plan.agent_anchor, &created.identity, &plan.desktop, 2, |r| {
+            r.enabled = Some(false);
+        })?;
+    assert!(!paused.voice_call_capable());
+    assert_eq!(crate::agent_record::to_wire(&paused).voice_call_capable, Some(false));
+
+    let reenabled =
+        edit_record(&records, &plan.agent_anchor, &paused.identity, &plan.desktop, 3, |r| {
+            r.enabled = Some(true);
+        })?;
+    assert!(reenabled.voice_call_capable());
+
+    let retired = retire(&records, &plan.agent_anchor, &reenabled.identity, &plan.desktop, 4)?;
+    assert!(!retired.voice_call_capable());
+
+    // Negative control: invalid voice_preset characters or empty/oversized strings fail closed.
+    for invalid in ["", "../escape", "voice with spaces", &"a".repeat(129)] {
+        assert!(
+            !crate::agent_record::config::voice_preset_ok(invalid),
+            "invalid preset {invalid:?} must fail voice_preset_ok"
+        );
+    }
+    let mut bad_record = created;
+    bad_record.voice_preset = Some("../escape".into());
+    assert!(
+        matches!(super::check_record(&bad_record), Err(SdkError::CustodySetupInvalid)),
+        "corrupted voice_preset on record must fail check_record"
+    );
+    Ok(())
+}
+
+#[test]
+fn observe_verified_agent_profile_enforces_monotonic_profile_epoch_within_custody_head()
+-> TestResult {
+    use ramflux_crypto::custody::{
+        GenesisInput, MasterKey, RecoveryPhrase, SelfSigningKey, create_genesis, verify_record,
+    };
+    use ramflux_protocol::{
+        PrincipalKind,
+        agent_profile::{AgentProfileV1, encode_agent_profile},
+        custody::object_hash,
+        domain, encode_base64url,
+    };
+    use zeroize::Zeroizing;
+
+    const NOW: u64 = 1_700_000_000;
+    let human_master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[10; 32])?)?;
+    let human_primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([12; 32]));
+    let human_branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [13; 32]);
+    let human_agree = ramflux_crypto::X25519KeyPair::from_seed([14; 32]);
+    let human_env = create_genesis(
+        &human_master,
+        &human_primary,
+        &human_branch,
+        &human_agree,
+        GenesisInput {
+            principal_kind: PrincipalKind::Human,
+            display_name: "Owner".into(),
+            issued_at: NOW,
+            master_cert_id: encode_base64url([5; 32]),
+            branch_cert_id: encode_base64url([6; 32]),
+            external_human_primary: None,
+        },
+    )?;
+    let human = verify_record(&human_env, NOW, None, None)?;
+
+    let agent_master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[20; 32])?)?;
+    let agent_primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([22; 32]));
+    let agent_branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "agent-1", 1, [23; 32]);
+    let agent_agree = ramflux_crypto::X25519KeyPair::from_seed([24; 32]);
+    let custodian_ref = human.envelope().body.master_certificate.body.primary_device_ref.clone();
+    let agent_env = create_genesis(
+        &agent_master,
+        &agent_primary,
+        &agent_branch,
+        &agent_agree,
+        GenesisInput {
+            principal_kind: PrincipalKind::HeadlessAi,
+            display_name: "Voice Agent".into(),
+            issued_at: NOW,
+            master_cert_id: encode_base64url([25; 32]),
+            branch_cert_id: encode_base64url([26; 32]),
+            external_human_primary: Some(custodian_ref.clone()),
+        },
+    )?;
+    let agent = verify_record(&agent_env, NOW, None, Some(&human))?;
+    let agent_anchor = agent.envelope().body.account_anchor.clone();
+    let agent_hash = object_hash(agent.envelope())?;
+
+    let mk_profile =
+        |epoch: u64, voice_capable: bool| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let body = AgentProfileV1 {
+                schema: domain::AGENT_PROFILE.into(),
+                version: 1,
+                agent_anchor: agent_anchor.clone(),
+                agent_custody_hash: agent_hash.clone(),
+                custodian_anchor: human.envelope().body.account_anchor.clone(),
+                custodian_primary: custodian_ref.clone(),
+                kind: "headless_ai".into(),
+                profile_epoch: epoch,
+                responsibility: "Voice bridge".into(),
+                provider: "local".into(),
+                model: "prx".into(),
+                persona_version: 1,
+                persona_hash: encode_base64url([7; 32]),
+                voice_call_capable: Some(voice_capable),
+            };
+            let signed = agent_primary.sign_agent_profile(body, &agent, &human, NOW)?;
+            Ok(encode_agent_profile(&signed)?)
+        };
+
+    let dir = tempfile::tempdir()?;
+    let index = ramflux_storage::AccountIndex::open(dir.path())?;
+    index.create_account("observer", &human.envelope().body.account_anchor)?;
+    let key = ramflux_storage::AccountDbKey::derive("observer", b"observer-secret");
+    let db = ramflux_storage::AccountDb::open(&index, "observer", &key)?;
+    let mut client = crate::RamfluxClient::new();
+    client.active_account_db = Some(db);
+
+    // Epoch 2 (`voice_call_capable = false`) after Epoch 1 (`voice_call_capable = true`) advances cleanly.
+    let p_epoch1 = mk_profile(1, true)?;
+    let p_epoch2 = mk_profile(2, false)?;
+    assert!(client.observe_verified_agent_profile(&p_epoch1, &agent, &human, NOW)?);
+    assert!(client.principal_voice_call_capable("peer-agent", Some(&agent_anchor)));
+    assert!(!client.observe_verified_agent_profile(&p_epoch2, &agent, &human, NOW)?);
+    assert!(!client.principal_voice_call_capable("peer-agent", Some(&agent_anchor)));
+
+    // Negative control: replaying older Epoch 1 (`voice_call_capable = true`) under the same
+    // custody head MUST fail closed with `CustodySetupInvalid` and leave Epoch 2 intact (`false`)!
+    let rollback = client.observe_verified_agent_profile(&p_epoch1, &agent, &human, NOW);
+    assert!(
+        matches!(rollback, Err(SdkError::CustodySetupInvalid)),
+        "stale profile_epoch replay must fail closed with CustodySetupInvalid: {rollback:?}"
+    );
+    assert!(
+        !client.principal_voice_call_capable("peer-agent", Some(&agent_anchor)),
+        "failed stale replay must not resurrect voice_call_capable=true"
+    );
     Ok(())
 }

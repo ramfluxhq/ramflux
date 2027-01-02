@@ -133,7 +133,11 @@ impl GatewaySessionHub {
         self.snapshot().await.get(target).map(|entry| entry.ephemeral)
     }
 
-    async fn update<F>(&self, edit: F) -> anyhow::Result<Option<GatewayHubEntry>>
+    async fn update_with_mode<F>(
+        &self,
+        closing_with_frame: bool,
+        edit: F,
+    ) -> anyhow::Result<Option<GatewayHubEntry>>
     where
         F: Fn(&mut Index<GatewayHubEntry>) -> Option<GatewayHubEntry>,
     {
@@ -145,7 +149,11 @@ impl GatewaySessionHub {
                 let mut current = self.senders_by_target.lock().await;
                 if Arc::ptr_eq(&snapshot, &current) {
                     if let Some(old) = &result {
-                        old.queue.prevent_admission();
+                        if closing_with_frame {
+                            old.queue.begin_close_with_frame();
+                        } else {
+                            old.queue.prevent_admission();
+                        }
                     }
                     let old = std::mem::replace(&mut *current, Arc::new(next));
                     drop(current);
@@ -158,6 +166,13 @@ impl GatewaySessionHub {
         })
         .await
         .map_err(Into::into)
+    }
+
+    async fn update<F>(&self, edit: F) -> anyhow::Result<Option<GatewayHubEntry>>
+    where
+        F: Fn(&mut Index<GatewayHubEntry>) -> Option<GatewayHubEntry>,
+    {
+        self.update_with_mode(false, edit).await
     }
 
     #[cfg(test)]
@@ -335,6 +350,51 @@ impl GatewaySessionHub {
         if let Some(entry) = removed {
             entry.queue.retire();
         }
+    }
+    pub(crate) async fn close_target(&self, target_delivery_id: &str, reason: &str) -> bool {
+        let frame = ramflux_node_core::GatewayServerFrame::Close { reason: reason.to_owned() };
+        let close_bytes = serde_json::to_vec(&frame).ok();
+        let removed = self
+            .update_with_mode(close_bytes.is_some(), |index| index.remove(target_delivery_id))
+            .await
+            .ok()
+            .flatten();
+        let Some(entry) = removed else {
+            return false;
+        };
+        if let Some(bytes) = close_bytes {
+            entry.queue.close_with_frame(&entry.sender, &bytes).await;
+        } else {
+            entry.queue.retire_with_sink(&entry.sender).await;
+        }
+        true
+    }
+    pub(crate) async fn close_anchors(&self, anchors: &[String], reason: &str) -> usize {
+        use std::collections::BTreeSet;
+        let anchor_set: BTreeSet<&str> = anchors.iter().map(String::as_str).collect();
+        if anchor_set.is_empty() {
+            return 0;
+        }
+        let targets: Vec<String> = self
+            .snapshot()
+            .await
+            .iter()
+            .filter_map(|(target, _)| {
+                let matched = anchor_set.contains(target)
+                    || ramflux_protocol::parse_qualified_device_id(target)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(root, _)| anchor_set.contains(root.as_str()));
+                matched.then(|| target.to_owned())
+            })
+            .collect();
+        let mut closed = 0;
+        for target in targets {
+            if self.close_target(&target, reason).await {
+                closed += 1;
+            }
+        }
+        closed
     }
     #[cfg(test)]
     pub(crate) async fn flushed(&self, target: &str) -> anyhow::Result<()> {

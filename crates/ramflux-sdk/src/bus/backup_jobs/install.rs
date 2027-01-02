@@ -105,6 +105,13 @@ impl BackupJobs {
         // The staging is owned here: it is discarded when this call ends, success or refusal.
         let installed = self.install_native(job, &staging, &metadata, (native_key, native_setup));
         drop(staging);
+        if let Ok((ref account, _, _)) = installed
+            && let Ok(activation) = ramflux_storage::local_search::SearchActivation::configured()
+        {
+            let _ = self
+                .index
+                .admit_local_search_after_floor_validation(&activation, &account.local_account_id);
+        }
         installed
     }
 }

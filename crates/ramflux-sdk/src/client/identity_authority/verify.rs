@@ -205,10 +205,7 @@ impl crate::RamfluxClient {
             {
                 return Err(invalid("native prekey differs from current authority"));
             }
-            ramflux_crypto::verify_prekey_bundle(
-                &ramflux_crypto::verifying_key_from_base64url(&cert.branch_signing_public_key)?,
-                bundle,
-            )?;
+            ramflux_crypto::verify_custody_prekey_bundle(&cert.branch_signing_public_key, bundle)?;
             return Ok(());
         }
         let remote = identity.storage_key();
@@ -238,10 +235,14 @@ impl crate::RamfluxClient {
             .get("signing_public_key")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| invalid("recipient signing key missing"))?;
-        ramflux_crypto::verify_prekey_bundle(
-            &ramflux_crypto::verifying_key_from_base64url(key)?,
-            bundle,
-        )?;
+        if key.len() == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN {
+            ramflux_crypto::verify_custody_prekey_bundle(key, bundle)?;
+        } else {
+            ramflux_crypto::verify_prekey_bundle(
+                &ramflux_crypto::verifying_key_from_base64url(key)?,
+                bundle,
+            )?;
+        }
         Ok(())
     }
 }

@@ -34,6 +34,10 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     boundary(path, "directory_sync", || open_dir(path)?.sync_all())
 }
 
+pub(crate) fn open_dir_for_compaction_sync(path: &Path) -> io::Result<()> {
+    open_dir(path)?.sync_all()
+}
+
 #[cfg(windows)]
 fn open_dir(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;

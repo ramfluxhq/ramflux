@@ -35,6 +35,7 @@ pub(crate) mod local_credential;
 pub mod private_credential;
 pub(crate) mod publication;
 pub(crate) mod recipient;
+pub(crate) mod rendezvous;
 pub mod sas_comparison;
 pub mod transfer_payload;
 mod transport;
@@ -44,8 +45,9 @@ pub use coordinator::{
     pairing_enabled, remove_actor, remove_actor_and_drain, validate_head_advance,
 };
 pub(crate) use coordinator::{
-    PairingEventSubscription, install_actor_with_writer, pairing_event_stream, rebase_idle_actor,
-    service_frontend, take_installed_recipient, work_signal,
+    PairingEventSubscription, bus_body, can_replace_staging_actor, install_actor_with_writer,
+    pairing_event_stream, rebase_idle_actor, service_frontend, take_installed_recipient,
+    work_signal,
 };
 pub use install_gate::{Admission, ReopenGate, reopen};
 pub use install_store::{Install, decode, encode, write_installed, write_pending};
@@ -79,3 +81,20 @@ pub(crate) mod branch_renewal;
 pub(crate) mod refresh_owner;
 
 pub(crate) mod lease_wake;
+
+pub(crate) fn require_enrollment_capacity(
+    record: &ramflux_protocol::custody::Envelope<ramflux_protocol::custody::DeviceSet>,
+) -> Result<(), crate::SdkError> {
+    let active = record
+        .body
+        .devices
+        .iter()
+        .filter(|device| device.status == ramflux_protocol::DeviceSetStatus::Active)
+        .count();
+    if active >= ramflux_protocol::custody::MAX_ACTIVE_DEVICES
+        || record.body.devices.len() >= ramflux_protocol::custody::MAX_ENROLLMENT_ROSTER
+    {
+        return Err(crate::SdkError::PairingCode("DeviceLimitReached"));
+    }
+    Ok(())
+}

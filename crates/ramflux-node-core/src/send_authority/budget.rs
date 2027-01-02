@@ -52,6 +52,12 @@ fn charge_bucket(
     .map_err(storage)
 }
 
+/// Maximum non-slot authority charge units per account root (aligned with the 32 MiB byte cap so
+/// multi-device 24-hour wake replay/dedup retention cannot exhaust units at <1% of the byte cap,
+/// while per-call slots remain strictly bounded at 16/48 units and 128/384 KiB).
+const MAX_ROOT_CHARGE_UNITS: u64 = 65_536;
+const MAX_ROOT_CHARGE_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Replace one actual row/mirror charge in the writer's authoritative transaction.
 /// Each call's origin/notify partition is 48/16 units and 192/64 KiB.
 pub(crate) fn charge(
@@ -87,11 +93,11 @@ pub(crate) fn charge(
         })
         .ok_or(SendAuthorityError::Capacity)?;
     let (max_units, max_bytes) = if root == reservation::system_root() {
-        (8192, 32 * 1024 * 1024)
+        (MAX_ROOT_CHARGE_UNITS, MAX_ROOT_CHARGE_BYTES)
     } else if slot.is_some() {
-        if notify { (16, 64 * 1024) } else { (48, 192 * 1024) }
+        if notify { (16, 128 * 1024) } else { (48, 384 * 1024) }
     } else {
-        (2048, 8 * 1024 * 1024)
+        (MAX_ROOT_CHARGE_UNITS, MAX_ROOT_CHARGE_BYTES)
     };
     if total_units > max_units || total_bytes > max_bytes {
         return Err(SendAuthorityError::Capacity);

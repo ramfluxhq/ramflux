@@ -256,4 +256,128 @@ impl RamfluxClient {
         db.prune_local_task_intent_status(now)?;
         Ok(())
     }
+
+    fn verify_resolution_receipts(
+        &self,
+        principal: &str,
+        conversation: &str,
+        resolve: &ramflux_protocol::TaskResolve,
+    ) -> Result<(), SdkError> {
+        let receipts = self.account_db()?.task_record_page::<super::approval_retention::Receipt>(
+            "task/approval_receipt/",
+            "task/approval_receipt/",
+            101,
+        )?;
+        let requested_approved = resolve.decision == ramflux_protocol::TaskDecision::Resume;
+        for (_, receipt) in &receipts {
+            if receipt.binding.conversation_id == conversation
+                && receipt.binding.task_id == resolve.task_id
+                && receipt.binding.step_id == resolve.step_id
+                && receipt.approval_id == resolve.decision_id
+            {
+                if receipt.binding.requester != principal {
+                    return Err(crate::task_refusal::refused(
+                        crate::TaskRefusalCode::NotRequester,
+                        "only the task requester may resolve interventions",
+                    ));
+                }
+                if receipt.approved != requested_approved {
+                    return Err(crate::task_refusal::refused(
+                        crate::TaskRefusalCode::DecisionConsumed,
+                        "task approval decision conflicts with recorded grant decision",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn existing_task_resolution(
+        &self,
+        principal: &str,
+        conversation: &str,
+        resolve: &ramflux_protocol::TaskResolve,
+    ) -> Result<Option<serde_json::Value>, SdkError> {
+        self.verify_resolution_receipts(principal, conversation, resolve)?;
+        let db = self.account_db()?;
+        let history = self.task_history(conversation, &resolve.task_id)?;
+        let state = history.state()?;
+        if let Some(task) = state.task()
+            && task.requester.as_deref() != Some(principal)
+        {
+            return Err(crate::task_refusal::refused(
+                crate::TaskRefusalCode::NotRequester,
+                "only the task requester may resolve interventions",
+            ));
+        }
+        for accepted in &history.events {
+            if accepted.carrier.principal_id != principal {
+                continue;
+            }
+            let Ok(event) = accepted.carrier.verify(&accepted.public_key) else {
+                continue;
+            };
+            if let TaskEventBody::Resolve(prev) = event.event()
+                && prev.step_id == resolve.step_id
+                && prev.decision_id == resolve.decision_id
+            {
+                if prev == resolve {
+                    return Ok(Some(serde_json::json!({
+                        "accepted": true,
+                        "pending": false,
+                        "task_id": resolve.task_id,
+                        "message_id": accepted.carrier.message_id,
+                        "delivery_state": "submitted",
+                        "actor_kind": super::carrier_actor_kind(self, &accepted.carrier),
+                        "actor_kind_verified": super::carrier_kind_verified(self, &accepted.carrier),
+                    })));
+                }
+                return Err(crate::task_refusal::refused(
+                    crate::TaskRefusalCode::DecisionConsumed,
+                    "task approval decision already consumed",
+                ));
+            }
+        }
+        let mut cursor = "task/local_pending/".to_owned();
+        for _ in 0..6 {
+            let page = db.task_record_page::<Pending>("task/local_pending/", &cursor, 101)?;
+            let done = page.len() < 101;
+            if let Some((key, _)) = page.last() {
+                cursor.clone_from(key);
+            }
+            for (_, pending) in page {
+                if pending.conversation != conversation
+                    || pending.task_id != resolve.task_id
+                    || pending.carrier.principal_id != principal
+                {
+                    continue;
+                }
+                let event = pending.carrier.event()?;
+                if let TaskEventBody::Resolve(prev) = event.event()
+                    && prev.step_id == resolve.step_id
+                    && prev.decision_id == resolve.decision_id
+                {
+                    if prev == resolve {
+                        return Ok(Some(serde_json::json!({
+                            "accepted": false,
+                            "pending": true,
+                            "task_id": resolve.task_id,
+                            "message_id": pending.message,
+                            "delivery_state": "submitted",
+                            "actor_kind": super::carrier_actor_kind(self, &pending.carrier),
+                            "actor_kind_verified": super::carrier_kind_verified(self, &pending.carrier),
+                        })));
+                    }
+                    return Err(crate::task_refusal::refused(
+                        crate::TaskRefusalCode::DecisionConsumed,
+                        "task approval decision conflicts with pending resolution",
+                    ));
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(None)
+    }
 }

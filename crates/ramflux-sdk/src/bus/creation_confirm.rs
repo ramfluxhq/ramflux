@@ -40,7 +40,13 @@ async fn confirm(
     disconnected: &mut watch::Receiver<bool>,
 ) -> Result<crate::LocalBusCreatedAccount, SdkError> {
     super::requests::deadline(request)?;
-    if request.kind != crate::LocalBusFrameKind::Request || request.operation_id.is_some() {
+    if request.kind != crate::LocalBusFrameKind::Request {
+        return Err(SdkError::CustodySetupInvalid);
+    }
+    if !crate::custody::mobile_primary_allowed(&supervisor.config) {
+        return Err(crate::custody::mobile_client_required());
+    }
+    if request.operation_id.is_some() {
         return Err(SdkError::CustodySetupInvalid);
     }
     let mut pending = ceremony.take().ok_or(SdkError::CustodySetupInvalid)?;

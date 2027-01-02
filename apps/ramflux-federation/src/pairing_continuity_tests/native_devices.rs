@@ -51,8 +51,8 @@ async fn pairing_tls_fedwire_enrollment_activates_independent_native_sdk_stores(
         let (bk, _, br) = b.vault.local_branch(target.record())?;
         assert_ne!(ar, br, "test: enrolled phone reused primary's branch reference");
         assert_ne!(
-            ak.signing_key.verifying_key(),
-            bk.signing_key.verifying_key(),
+            ak.public_key_base64url(),
+            bk.public_key_base64url(),
             "test: enrolled phone reused source signing key"
         );
         wire.primary.lock().await?;

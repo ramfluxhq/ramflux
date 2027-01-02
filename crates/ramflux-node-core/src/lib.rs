@@ -9,13 +9,16 @@ compile_error!("durability-test-hooks must not be enabled in a production build"
 #[cfg(all(feature = "itest-http", any(ramflux_production, ramflux_release_profile)))]
 compile_error!("itest-http must not be enabled in release or production builds");
 
+mod account_delete_mesh;
 mod attachment_reader;
 mod attachment_wire;
+pub use account_delete_mesh::*;
 pub use attachment_reader::*;
 mod authority_refusal;
 pub mod call_signal_trace;
 mod config;
 mod log_path;
+pub(crate) mod redb_open;
 pub use log_path::log_path;
 mod node_directory_config;
 mod node_push_config;
@@ -51,6 +54,7 @@ pub use federation_attachment::{
 };
 mod federation_store;
 mod federation_types;
+mod federation_wake;
 mod foreign_device_heads;
 mod foreign_device_store;
 mod franking;
@@ -157,6 +161,7 @@ pub use federation_store::{
     FederationRedbStore, MAX_AUTHORITY_NODES,
 };
 pub use federation_types::*;
+pub use federation_wake::*;
 pub use franking::*;
 pub use gateway_auth::{
     gateway_open_hash, validate_gateway_auth, validate_gateway_auth_source,
@@ -233,7 +238,9 @@ pub use router_store::key_packages::{
 };
 pub use router_store::publication;
 pub use router_store::{
-    CustodyPublicationBudgetRow, IdentityJournalDiscardReport, RouterRedbStore, SubmissionLease,
+    AccountDeleteCoordinator, AccountDeleteOutboxEntryV1, CustodyPublicationBudgetRow,
+    DELETED_ACCOUNT_TOMBSTONE_SCHEMA, DeletedAccountTombstoneV1, IdentityJournalDiscardReport,
+    RouterRedbStore, SubmissionLease,
 };
 pub use router_wal::*;
 pub use service_signing::*;

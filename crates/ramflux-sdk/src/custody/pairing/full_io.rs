@@ -532,7 +532,7 @@ impl FullReverseManifestDraft {
             return Err(wrong());
         }
         let signature = sign(&self.manifest, &self.scope.destination_key)?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &self.manifest.signing_bytes().map_err(|error| wire(&error))?,
             &signature,
             &self.scope.destination_key,

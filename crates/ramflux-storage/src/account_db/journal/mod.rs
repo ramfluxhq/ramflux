@@ -109,8 +109,11 @@ impl AccountDb {
             params![source],
             row,
         )?;
-        if inserted != 0 && topic.contains("message") {
-            self.register_journal_message_footprint(event.seq, topic, &bytes)?;
+        if inserted != 0 {
+            self.journal_dirty.set(true);
+            if topic.contains("message") {
+                self.register_journal_message_footprint(event.seq, topic, &bytes)?;
+            }
         }
         self.connection.execute(
             "UPDATE runtime_journal_bounds SET head_seq=max(head_seq,?1) WHERE singleton=1",

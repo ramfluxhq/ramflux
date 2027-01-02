@@ -44,11 +44,7 @@ impl RamfluxClient {
         g::identity::verify(identity).map_err(|_| refused("invalid reaction identity"))?;
         let order =
             g::identity::order_key(identity).map_err(|_| refused("reaction order missing"))?;
-        let source_epoch = self
-            .account_db()?
-            .client_device_record(source)?
-            .and_then(|record| record["device_epoch"].as_u64())
-            .ok_or_else(|| refused("reaction source epoch unavailable"))?;
+        let source_epoch = self.reaction_source_epoch(source)?;
         let target = reaction.target.as_ref().ok_or_else(|| refused("reaction target missing"))?;
         let id = ramflux_protocol::encode_base64url(&target.id);
         if target.conversation_id != conversation
@@ -113,6 +109,49 @@ impl RamfluxClient {
             db.persist_message_actor_state(&id, &operation, reaction)?;
             Ok(true)
         })
+    }
+
+    fn reaction_source_epoch(
+        &self,
+        source: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<u64, SdkError> {
+        let now = crate::custody::network_now()?;
+        if self.owned_device_identity().is_ok_and(|local| &local == source) {
+            if let Ok(Some(authority)) =
+                self.current_custody_authority(source.root_commitment(), now)
+                && let Some(entry) = authority
+                    .envelope()
+                    .body
+                    .devices
+                    .iter()
+                    .find(|entry| entry.device_id == source.device_id())
+            {
+                return Ok(entry.device_epoch);
+            }
+            if let Some(branch) = &self.device_branch
+                && branch.device_id == source.device_id()
+            {
+                return Ok(branch.device_epoch);
+            }
+        }
+        if let Some(epoch) = self
+            .account_db()?
+            .client_device_record(source)?
+            .and_then(|record| record["device_epoch"].as_u64())
+        {
+            return Ok(epoch);
+        }
+        if let Ok(Some(authority)) = self.current_custody_authority(source.root_commitment(), now)
+            && let Some(entry) = authority
+                .envelope()
+                .body
+                .devices
+                .iter()
+                .find(|entry| entry.device_id == source.device_id())
+        {
+            return Ok(entry.device_epoch);
+        }
+        Err(refused("reaction source epoch unavailable"))
     }
 
     /// Deterministic visible selection; capacity counts absent markers as well as present ones.

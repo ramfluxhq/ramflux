@@ -828,14 +828,14 @@ fn notify_wal_store_prepares_recovered_raw_wake_for_provider_push()
     use crate::test_support::notification_authority::NativeScenario;
     let directory = tempfile::TempDir::new()?;
     let scenario = NativeScenario::new_with_wal(directory.path())?;
-    let (caller, target, mut signed) = scenario.call_wake()?;
+    let (_caller, target, mut signed) = scenario.call_wake()?;
     let now = now_unix_seconds();
     signed.body.class = ramflux_protocol::WakeClass::Message;
     signed.body.call_intent_digest = None;
     signed.body.expires_at = now + 600;
-    signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+    signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
         &ramflux_protocol::wake_signing_bytes(&signed.body)?,
-        &caller.branch,
+        [73; 32],
     );
     let body = serde_json::to_vec(&serde_json::json!({
         "device_delivery_id": target.target,

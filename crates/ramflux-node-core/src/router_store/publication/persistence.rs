@@ -78,6 +78,7 @@ impl RouterRedbStore {
         }
         let shared = Arc::new(Shared {
             entry_cleanup: OnceLock::new(),
+            entry_demote: OnceLock::new(),
             replay_cleanup: OnceLock::new(),
             registry: Mutex::new(registry),
             worker: OnceLock::new(),

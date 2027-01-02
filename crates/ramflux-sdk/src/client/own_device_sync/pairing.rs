@@ -9,8 +9,10 @@ use ramflux_storage::PairingOwnSyncJob;
 /// Whether the durable history transfer for an enrolled device has finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PairingHistoryProgress {
-    /// Pages remain; the transfer is durable and resumes after a restart.
-    Pending,
+    /// Sibling has not published prekey/route metadata yet; wait with exponential backoff.
+    WaitingForTarget,
+    /// Durable history transfer row is staged and pages remain in flight.
+    TransferInFlight,
     /// The gateway durably accepted every page for the target.
     Complete,
 }
@@ -84,19 +86,19 @@ impl RamfluxClient {
         // Enrollment authorizes the sibling before its prekey-backed route is projected.
         // Retry the verified job once publication supplies that metadata.
         if self.account_db()?.client_device_record(&target)?.is_none() {
-            return Ok(PairingHistoryProgress::Pending);
+            return Ok(PairingHistoryProgress::WaitingForTarget);
         }
         // Retry block staging even when the history transfer was already created. A prior
         // failed block stage must not be hidden by the durable history job's progress.
         self.stage_block_decisions_to(&target, crate::time::now_unix_timestamp())?;
         match self.generated_history_transfer_done(&target)? {
             Some(true) => Ok(PairingHistoryProgress::Complete),
-            Some(false) => Ok(PairingHistoryProgress::Pending),
+            Some(false) => Ok(PairingHistoryProgress::TransferInFlight),
             None => match self.stage_generated_history_transfer(&target) {
-                Ok(_) => Ok(PairingHistoryProgress::Pending),
+                Ok(_) => Ok(PairingHistoryProgress::TransferInFlight),
                 // The sibling is not sync-admitted or its prekey is not published yet.
                 Err(SdkError::GeneratedRefused { .. } | SdkError::InboundPending(_)) => {
-                    Ok(PairingHistoryProgress::Pending)
+                    Ok(PairingHistoryProgress::WaitingForTarget)
                 }
                 Err(error) => Err(error),
             },
@@ -122,6 +124,6 @@ fn history_target_wait(
     if same_device {
         Err(SdkError::PairingCode("HeadChanged"))
     } else {
-        Ok(PairingHistoryProgress::Pending)
+        Ok(PairingHistoryProgress::WaitingForTarget)
     }
 }

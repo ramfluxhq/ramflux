@@ -65,9 +65,7 @@ pub(crate) async fn identity(
     account: &str,
 ) -> Result<Option<String>> {
     let status = bus.request("account.status", json!({}), None).await?;
-    if !status_ready(&status) {
-        return Err(Error::IdentityLost);
-    }
+    check_status(&status)?;
     let principal = field(&status, "principal_id").map_err(|_| Error::IdentityLost)?;
     let devices = bus.request("device.list", json!({}), None).await?;
     let device = field(&devices, "local_device_id").map_err(|_| Error::IdentityLost)?;
@@ -92,6 +90,16 @@ pub(crate) async fn identity(
     state.account_id = account.into();
     state.principal_id = principal.into();
     state.device_id = device.into();
+    if let Some(anchor) = own
+        .get("contact_identity_commitment")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            status.get("principal_commitment").and_then(Value::as_str).filter(|s| !s.is_empty())
+        })
+    {
+        anchor.clone_into(&mut state.agent_anchor);
+    }
     Ok(status
         .get("custodian_account_id")
         .and_then(Value::as_str)
@@ -99,21 +107,40 @@ pub(crate) async fn identity(
         .map(str::to_owned))
 }
 
-fn status_ready(status: &Value) -> bool {
+pub(crate) fn check_status(status: &Value) -> Result<()> {
     if status.get("client_mode").is_some() {
-        return status["client_mode"] == "headless_ai" && status["local_device_authorized"] == true;
+        return if status["client_mode"] == "headless_ai"
+            && status["local_device_authorized"] == true
+        {
+            Ok(())
+        } else {
+            Err(Error::IdentityLost)
+        };
     }
     if status["principal_kind"] != "headless_ai"
         || status["authority_blocked"] == true
         || status["local_device_authorized"] != true
+        || status["state"] == "locked"
     {
-        return false;
+        return Err(Error::IdentityLost);
     }
-    match status.get("networking").and_then(Value::as_str) {
+    if matches!(
+        status.pointer("/networking_reason/kind").and_then(Value::as_str),
+        Some("branch_revoked" | "account_deleted" | "credential_rejected" | "device_revoked")
+    ) {
+        return Err(Error::IdentityLost);
+    }
+    let ready = match status.get("networking").and_then(Value::as_str) {
         Some("live") => status.get("networking_reason").is_none_or(serde_json::Value::is_null),
         Some(_) => false,
         None => status["state"] == "unlocked",
-    }
+    };
+    if ready { Ok(()) } else { Err(Error::Bus) }
+}
+
+#[cfg(test)]
+fn status_ready(status: &Value) -> bool {
+    check_status(status).is_ok()
 }
 
 pub(crate) async fn conversation(
@@ -139,7 +166,7 @@ pub(crate) async fn conversation(
 }
 
 /// A group id is 32 bytes as base64url (43 chars) or hex (64 chars).
-fn is_group_id(id: &str) -> bool {
+pub(crate) fn is_group_id(id: &str) -> bool {
     (id.len() == 43
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
         || (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -546,12 +573,39 @@ mod status_tests {
         pending["networking"] = json!("networking_pending");
         pending["networking_reason"] = json!({"kind":"node_unreachable","retry_after_ms":100});
         assert!(!status_ready(&pending));
+        let pending_err = check_status(&pending).expect_err("pending networking is not ready");
+        assert!(
+            matches!(pending_err, Error::Bus) && !pending_err.stops_host(),
+            "transient networking_pending must return retryable Error::Bus, never IdentityLost"
+        );
+        for transient_kind in ["node_busy", "no_node_selected", "rate_limited"] {
+            let mut churn = native.clone();
+            churn["networking"] = json!("networking_pending");
+            churn["networking_reason"] = json!({"kind": transient_kind, "retry_after_ms": 250});
+            let err = check_status(&churn).expect_err("transient networking reason must retry");
+            assert!(matches!(err, Error::Bus) && !err.stops_host(), "{transient_kind}");
+        }
         let mut revoked = native.clone();
         revoked["local_device_authorized"] = json!(false);
         assert!(!status_ready(&revoked));
+        let revoked_err = check_status(&revoked).expect_err("unauthorized device must stop host");
+        assert!(matches!(revoked_err, Error::IdentityLost) && revoked_err.stops_host());
+        let mut branch_revoked = native.clone();
+        branch_revoked["networking"] = json!("networking_pending");
+        branch_revoked["networking_reason"] = json!({"kind":"branch_revoked"});
+        let branch_err =
+            check_status(&branch_revoked).expect_err("negative control: branch_revoked stops host");
+        assert!(matches!(branch_err, Error::IdentityLost) && branch_err.stops_host());
+        let mut locked = native.clone();
+        locked["state"] = json!("locked");
+        let locked_err =
+            check_status(&locked).expect_err("negative control: locked account stops host");
+        assert!(matches!(locked_err, Error::IdentityLost) && locked_err.stops_host());
         let mut fenced = native;
         fenced["authority_blocked"] = json!(true);
         assert!(!status_ready(&fenced));
+        let fenced_err = check_status(&fenced).expect_err("negative control: fenced stops host");
+        assert!(matches!(fenced_err, Error::IdentityLost) && fenced_err.stops_host());
         assert!(status_ready(&json!({"client_mode":"headless_ai","local_device_authorized":true})));
     }
 }

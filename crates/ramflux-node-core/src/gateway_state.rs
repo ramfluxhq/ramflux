@@ -14,7 +14,10 @@ mod replay_gc;
 mod replay_journal;
 #[path = "gateway_session_overlay.rs"]
 mod session_overlay;
-pub use session_overlay::GatewaySessionCheckpoint;
+pub use session_overlay::{
+    GATEWAY_PURGE_SESSIONS_PATH, GatewayPurgeSessionsRequest, GatewayPurgeSessionsResponse,
+    GatewaySessionCheckpoint, MAX_GATEWAY_PURGE_SESSIONS_BYTES,
+};
 #[path = "gateway_pre_auth.rs"]
 mod pre_auth_state;
 #[path = "gateway_store_format.rs"]
@@ -49,7 +52,8 @@ mod gateway_call_intent;
 #[path = "gateway_wake_dedup.rs"]
 mod gateway_wake_dedup;
 pub use gateway_call_intent::{
-    CallGrant, CallIntentAdmission, CallIntentEffect, WakeOwnerLookup, WakeResolution,
+    CALL_ALREADY_TERMINAL_REASON, CallGrant, CallIntentAdmission, CallIntentEffect,
+    WakeOwnerLookup, WakeResolution,
 };
 pub use gateway_wake_dedup::{
     WakeAdmitOutcome, WakeAdmitRequest, WakeDedupRecord, WakeDedupTerminal,

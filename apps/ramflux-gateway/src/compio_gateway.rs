@@ -169,6 +169,9 @@ async fn handle_gateway_compio_quic_stream(
     let crate::ingress::Ingress::Request(request) = first else {
         anyhow::bail!("gateway ingress dispatch mismatch");
     };
+    let use_custody_budget = request.method == "GET"
+        && (request.path.starts_with("/mvp1/device-manifest/")
+            || request.path.starts_with(ramflux_protocol::custody::CUSTODY_HISTORY_PATH_PREFIX));
     let response =
         if let Some(response) = crate::principal_directory::reject_unauthenticated(&request) {
             response
@@ -181,7 +184,11 @@ async fn handle_gateway_compio_quic_stream(
             )
             .await?
         };
-    send.write_json_message(&response).await?;
+    if use_custody_budget {
+        send.write_custody_json_message(&response).await?;
+    } else {
+        send.write_json_message(&response).await?;
+    }
     send.finish()?;
     Ok(())
 }

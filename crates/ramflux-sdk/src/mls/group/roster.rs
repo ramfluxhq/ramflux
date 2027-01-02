@@ -239,11 +239,17 @@ pub(super) fn activate(store: &Store, id: &[u8; 32], added: &[[u8; 32]]) -> Resu
 
 pub(super) fn cache_tree(parts: &Parts<'_>, id: &[u8; 32]) -> Result<(), SdkError> {
     let status = parts.mls.status(id)?;
+    let anchors: Vec<(u32, Option<[u8; 32]>, Option<String>)> = status
+        .members
+        .iter()
+        .map(|row| (row.leaf, row.pseudonym_pk, row.root_commitment.clone()))
+        .collect();
     let tree: Vec<([u8; 32], u32)> = status
         .members
         .into_iter()
         .filter_map(|row| row.pseudonym_pk.map(|p| (p, row.leaf)))
         .collect();
+    parts.store.write("rf/lg/tree-anchors", id, &anchors)?;
     parts.store.write("rf/lg/tree", id, &tree)
 }
 

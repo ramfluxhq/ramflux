@@ -256,12 +256,20 @@ fn intent_body(
     times: &IntentTimes<'_>,
 ) -> Result<CallIntentV1, SdkError> {
     let branch = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let signing_key_id =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    let (signature_alg, signing_key_id) = if branch.is_custody() {
+        (
+            WakeSignatureAlg::Ed25519MlDsa65,
+            ramflux_crypto::device_signing_key_commitment(
+                branch.hybrid_public_key_bytes()?.as_slice(),
+            ),
+        )
+    } else {
+        (WakeSignatureAlg::Ed25519, branch.public_key_base64url())
+    };
     Ok(CallIntentV1 {
         version: 1,
         signing_key_id,
-        signature_alg: WakeSignatureAlg::Ed25519,
+        signature_alg,
         audience: GATEWAY_CALL_INTENT_AUDIENCE.to_owned(),
         sender_device: account.client.owned_device_identity()?.storage_key().to_owned(),
         sender_epoch: branch.device_epoch,

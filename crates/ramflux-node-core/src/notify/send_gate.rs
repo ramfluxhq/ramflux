@@ -135,6 +135,28 @@ impl NotifyRedbStore {
         tx.commit().map_err(error)
     }
 
+    pub(super) fn release_settled_wake_work(&self, key: &str) -> Result<bool, NodeCoreError> {
+        let tx = self.db.begin_write().map_err(error)?;
+        let changed = {
+            let mut table = tx.open_table(NOTIFY_WAKE_LEDGER).map_err(error)?;
+            let Some(mut row) = ledger_row(&table, key)? else {
+                return Ok(false);
+            };
+            let changed = uncharge_wake_work_in_txn(&tx, key, &mut row)?;
+            if changed {
+                Self::charge_wake_row(&tx, key, &row)?;
+                super::write_ledger_row(&tx, &mut table, key, &row)?;
+            }
+            changed
+        };
+        if changed {
+            tx.commit().map_err(error)?;
+        } else {
+            tx.abort().map_err(error)?;
+        }
+        Ok(changed)
+    }
+
     fn prepared_work_charge(
         row: &WakeLedgerRow,
         pushes: &[PreparedProviderPush],
@@ -248,11 +270,24 @@ impl NotifyRedbStore {
     pub fn prune_notification_authority(&self, now: u64) -> Result<usize, NodeCoreError> {
         let now = self.send_authority.retention_clock(now)?;
         let _writer = self.local_writer.try_lock().map_err(|_| SendAuthorityError::Busy)?;
-        self.prune_wake_ledger_at(now)?;
+        self.prune_wake_ledger_batches_at(now, super::NOTIFY_WAKE_SWEEP_MAX_BATCHES)?;
         self.send_authority.prune_local_roots(
             now,
             |root| {
                 let tx = self.db.begin_read().map_err(error)?;
+                if root == crate::send_authority::reservation::system_root()
+                    && tx
+                        .open_table(NOTIFY_CREDENTIAL_TABLE)
+                        .map_err(error)?
+                        .iter()
+                        .map_err(error)?
+                        .next()
+                        .transpose()
+                        .map_err(error)?
+                        .is_some()
+                {
+                    return Ok(false);
+                }
                 if super::wake_admission::nonempty(&tx, root)? {
                     return Ok(false);
                 }
@@ -265,23 +300,49 @@ impl NotifyRedbStore {
                     .map_err(error)?
                     .is_none())
             },
-            |tx, record| {
-                let AuthorityRecord::LocalRows {
+            |tx, record| match record {
+                AuthorityRecord::LocalRows {
                     resource: LocalAuthorityResource::TargetRoutes,
                     scope_key,
                     ..
-                } = record
-                else {
-                    return Err(SendAuthorityError::Invalid.into());
-                };
-                for definition in [NOTIFY_ROUTE_TABLE, OWNERS, MARKS] {
-                    tx.open_table(definition)
+                } => {
+                    for definition in [NOTIFY_ROUTE_TABLE, OWNERS, MARKS] {
+                        tx.open_table(definition)
+                            .map_err(error)?
+                            .remove(scope_key.as_str())
+                            .map_err(error)?;
+                    }
+                    tx.open_table(FENCES)
                         .map_err(error)?
                         .remove(scope_key.as_str())
                         .map_err(error)?;
+                    Ok(())
                 }
-                tx.open_table(FENCES).map_err(error)?.remove(scope_key.as_str()).map_err(error)?;
-                Ok(())
+                AuthorityRecord::Owner { target_delivery_id, revoked: true, .. } => {
+                    for definition in [NOTIFY_ROUTE_TABLE, OWNERS, MARKS] {
+                        tx.open_table(definition)
+                            .map_err(error)?
+                            .remove(target_delivery_id.as_str())
+                            .map_err(error)?;
+                    }
+                    tx.open_table(FENCES)
+                        .map_err(error)?
+                        .remove(target_delivery_id.as_str())
+                        .map_err(error)?;
+                    Ok(())
+                }
+                AuthorityRecord::LocalRows {
+                    resource: LocalAuthorityResource::Credential,
+                    scope_key,
+                    ..
+                } => {
+                    tx.open_table(NOTIFY_CREDENTIAL_TABLE)
+                        .map_err(error)?
+                        .remove(scope_key.as_str())
+                        .map_err(error)?;
+                    Ok(())
+                }
+                _ => Err(SendAuthorityError::Invalid.into()),
             },
         )
     }
@@ -936,14 +997,38 @@ pub(crate) fn retire_call_wakes(
             .map_err(error)?
             .remove(key.as_str())
             .map_err(error)?;
-        crate::send_authority::uncharge_resource(
-            tx,
-            root,
-            Some(&slot),
-            true,
-            &format!("wake:{key}"),
-        )?;
+        for kind in ["wake", "work"] {
+            crate::send_authority::uncharge_resource(
+                tx,
+                root,
+                Some(&slot),
+                true,
+                &format!("{kind}:{key}"),
+            )?;
+        }
     }
     retired.extend(rows.into_iter().map(|(key, _)| key));
     Ok(retired)
+}
+
+pub(super) fn uncharge_wake_work_in_txn(
+    tx: &redb::WriteTransaction,
+    key: &str,
+    row: &mut WakeLedgerRow,
+) -> Result<bool, NodeCoreError> {
+    if row.work_bytes == 0 {
+        return Ok(false);
+    }
+    if let Some(root) = row.recipient_root.as_deref() {
+        let slot = row.start_digest.as_deref().map(|digest| call_slot(root, digest)).transpose()?;
+        crate::send_authority::uncharge_resource(
+            tx,
+            root,
+            slot.as_deref(),
+            true,
+            &format!("work:{key}"),
+        )?;
+    }
+    row.work_bytes = 0;
+    Ok(true)
 }

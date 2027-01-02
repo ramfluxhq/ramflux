@@ -43,7 +43,8 @@ fn invitation() -> ResultOf<Invitation> {
 /// The responder encapsulates to the initiator's ML-KEM key from the clear context offer.
 fn ceremony(role: PairingRole, offered_kem_key: Option<String>) -> ResultOf<Ceremony> {
     let invitation = invitation()?;
-    let master = ramflux_crypto::public_key_base64url_from_seed(&[10; 32]);
+    let master =
+        ramflux_crypto::custody::HybridSigningKey::from_seed(&[10; 32])?.public_key_base64url();
     let full = CommonV3::from_full_invitation(&invitation, master.clone())?;
     let common = invitation.project_common(master)?;
     let mut c = PairingActor::open_ceremony(CeremonyOpen {
@@ -65,7 +66,8 @@ fn ceremony(role: PairingRole, offered_kem_key: Option<String>) -> ResultOf<Cere
         &mut c,
         &reference,
         Some((
-            ramflux_crypto::public_key_base64url_from_seed(&[seed; 32]),
+            ramflux_crypto::custody::HybridSigningKey::from_seed(&[seed; 32])?
+                .public_key_base64url(),
             encode_base64url(X25519KeyPair::from_seed([seed; 32]).public),
         )),
     )?;

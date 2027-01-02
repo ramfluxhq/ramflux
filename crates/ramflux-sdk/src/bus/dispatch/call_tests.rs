@@ -163,3 +163,6 @@ fn generated_call_ids_are_full_length_and_never_look_like_cli_flags() -> Result<
     }
     Ok(())
 }
+
+#[path = "call_bus_sframe_tests.rs"]
+mod bus_sframe_tests;

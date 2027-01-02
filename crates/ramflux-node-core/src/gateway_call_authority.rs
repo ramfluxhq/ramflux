@@ -171,7 +171,7 @@ impl GatewayRedbStore {
                     deadline: Instant::now() + Duration::from_secs(10),
                 },
                 |tx, bytes| {
-                    if bytes.len() > 65536 {
+                    if bytes.len() > 131_072 {
                         return Err(SendAuthorityError::Capacity.into());
                     }
                     let staged: StagedCall = ramflux_protocol::parse_i_json(bytes)

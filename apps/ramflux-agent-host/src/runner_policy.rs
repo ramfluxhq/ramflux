@@ -36,6 +36,7 @@ impl<E: EngineProvider> AgentHost<E> {
                         conversation_id: event.body["conversation_id"]
                             .as_str()
                             .or_else(|| event.body["message"]["conversation_id"].as_str())
+                            .or_else(|| event.body["group_id"].as_str())
                             .unwrap_or_default()
                             .chars()
                             .take(1024)

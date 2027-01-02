@@ -17,6 +17,13 @@ impl RamfluxClient {
     ) -> Result<bool, SdkError> {
         let bad = EvidenceError::OriginCommitmentMismatch;
         let db = self.account_db()?;
+        if g::dm_scope::is_notepad_id(&original.conversation_id)
+            && self
+                .notepad_cleared_hlc(&original.conversation_id)?
+                .is_some_and(|cutoff| original.hlc <= cutoff)
+        {
+            return Ok(false);
+        }
         let id = ramflux_protocol::encode_base64url(&original.id);
         if db.message_is_deleted(&id)? || self.apply_generated_delete_fence(original)? {
             return Ok(false);

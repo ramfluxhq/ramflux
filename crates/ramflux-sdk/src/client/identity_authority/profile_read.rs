@@ -116,7 +116,14 @@ impl RamfluxClient {
         let Some(roster) = self.custody_message_roster(commitment, principal)? else {
             return Ok(None);
         };
-        let hash = ramflux_protocol::custody::object_hash(roster.authority.envelope())?;
+        let hash = match self
+            .verified_authority_cache
+            .borrow()
+            .object_hash_for(commitment, &roster.authority)
+        {
+            Some(hash) => hash,
+            None => ramflux_protocol::custody::object_hash(roster.authority.envelope())?,
+        };
         let key = (hash, [0; 32]);
         if let Some(cached) = self
             .profile_read_cache

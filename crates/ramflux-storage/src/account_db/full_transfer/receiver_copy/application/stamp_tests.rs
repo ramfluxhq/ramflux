@@ -66,10 +66,11 @@ mod tests {
         // A fresh actual byte/root check may establish a new data-only observation.
         copy.verify_materialization(&stage)?;
         let proof = copy.commit_application(&mut stage, 1000)?;
-        let signed = proof.signed_packet(ramflux_crypto::sign_canonical_bytes_with_seed(
-            &proof.packet().data_verified_signing_bytes()?,
-            [8; 32],
-        ))?;
+        let signed =
+            proof.signed_packet(crate::account_db::full_transfer::stage_tests::hybrid_sign(
+                &proof.packet().data_verified_signing_bytes()?,
+                8,
+            )?)?;
         copy.record_data_verified(&mut stage, &proof, &signed, 1000)?;
         assert_eq!(
             stage.connection.query_row(

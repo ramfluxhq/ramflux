@@ -85,7 +85,17 @@ impl RamfluxClient {
                             && task.assignee != carrier.principal_id
                     }
                     TaskEventBody::Update(_) => task.assignee == carrier.principal_id,
-                    TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_) => {
+                    TaskEventBody::Cancel(_) => {
+                        if task.state == ramflux_protocol::TaskStatus::Proposed
+                            && task.requester.is_none()
+                        {
+                            task.proposer.as_deref() != Some(carrier.principal_id.as_str())
+                                && task.assignee != carrier.principal_id
+                        } else {
+                            task.requester.as_deref() == Some(carrier.principal_id.as_str())
+                        }
+                    }
+                    TaskEventBody::Resolve(_) => {
                         task.requester.as_deref() == Some(carrier.principal_id.as_str())
                     }
                     _ => false,

@@ -63,7 +63,7 @@ fn seed(
             store.record_submission_increment(
                 &crate::tests::request_replay_fixture(&format!("seed-{}", row.inbox_seq)),
                 row.envelope.created_at + 3600,
-                Some(row),
+                Some(row.as_ref()),
             )?;
         }
     }

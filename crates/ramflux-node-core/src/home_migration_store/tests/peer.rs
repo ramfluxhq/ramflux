@@ -92,7 +92,8 @@ fn former_home_read_requires_current_home_and_exact_current_owner_control() -> T
     control.action = Action::Status;
     let pubn = publication()?;
     let authority = verify_record(&pubn.record, NOW + 2, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let control = crypto::sign_actor(control, &branch, &authority, NOW + 2)?;
     let call = s.a.node.peer_read_call("B", control, NOW + 2)?;
     let invoke = |call: &MigrationPeerCall| {

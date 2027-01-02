@@ -24,7 +24,12 @@ pub(super) async fn remove_known_revoked(
         return Ok(());
     }
     let before = runtime.mls().status(&state.group_id)?;
-    let leaves = lifecycle::revoked_leaves(runtime.mls(), &state.group_id)?;
+    let leaves: Vec<u32> = before
+        .members
+        .iter()
+        .filter(|member| member.revoked && member.leaf != before.own_leaf)
+        .map(|member| member.leaf)
+        .collect();
     if leaves.is_empty() {
         return Ok(());
     }

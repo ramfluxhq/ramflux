@@ -34,15 +34,15 @@ use super::key_packages::{self, FetchedKeyPackage, b64};
 use crate::SdkError;
 use crate::gateway::access::MlsFrameAccess;
 
-/// `submit` per anchor per minute at the orderer.
+/// `submit` per anchor per minute at the orderer (anti-DoS ceiling only).
 #[allow(dead_code)]
-pub(crate) const SUBMIT_PER_MINUTE: usize = 30;
-/// `since` per anchor per minute.
+pub(crate) const SUBMIT_PER_MINUTE: usize = 60_000;
+/// `since` per anchor per minute (anti-DoS ceiling only).
 #[allow(dead_code)]
-pub(crate) const SINCE_PER_MINUTE: usize = 120;
-/// `status` per anchor per minute.
+pub(crate) const SINCE_PER_MINUTE: usize = 60_000;
+/// `status` per anchor per minute (anti-DoS ceiling only).
 #[allow(dead_code)]
-pub(crate) const STATUS_PER_MINUTE: usize = 60;
+pub(crate) const STATUS_PER_MINUTE: usize = 60_000;
 /// Most commits in one `since` answer.
 #[allow(dead_code)]
 pub(crate) const SINCE_MAX_ENTRIES: usize = 64;

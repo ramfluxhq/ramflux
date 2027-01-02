@@ -334,9 +334,7 @@ impl SendAuthorityStore {
         for key in &keys {
             let row = read_scope(&table, key)?.ok_or(SendAuthorityError::Invalid)?;
             if shared_closed(&row.desired) && row.mutation.phase == AuthorityPhase::Stable {
-                if matches!(row.desired, AuthorityRecord::LocalRows { .. })
-                    && row.shared_retire_after.is_none_or(|at| at > now)
-                {
+                if row.shared_retire_after.is_none_or(|at| at > now) {
                     return Ok(None);
                 }
                 records.push((key.clone(), row));

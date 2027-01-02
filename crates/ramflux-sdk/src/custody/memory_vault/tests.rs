@@ -41,7 +41,7 @@ fn home_migration_memory_fixture_requires_a_new_explicit_approval_for_each_exact
         next_home_epoch: 1,
         old_node: "source".into(),
         destination_node: "destination".into(),
-        destination_key: SelfSigningKey::from_vault_seed(&Zeroizing::new([6; 32])).public_key(),
+        destination_key: ramflux_crypto::public_key_base64url_from_seed(&[6; 32]),
         gateway_tcp_addr: "127.0.0.1:1".into(),
         offer_hash: hash(3),
         delivery_map_hash: hash(4),

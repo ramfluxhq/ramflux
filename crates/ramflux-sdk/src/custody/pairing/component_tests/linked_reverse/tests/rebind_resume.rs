@@ -3,7 +3,6 @@
 
 //! A lost Rebind send is replayed after fresh A3 without recutting data or restoring approval.
 use super::*;
-use ed25519_dalek::Signer as _;
 use ramflux_crypto::custody::{VerifiedRecord, pairing::PairingRole};
 use ramflux_protocol::custody::pairing::full_transfer::DataPacket;
 
@@ -61,17 +60,11 @@ fn retain_without_send(
         &grant.source_ref,
         &grant.branch_keys.source,
         |branch| {
-            Ok(ramflux_protocol::encode_base64url(
-                branch
-                    .signing
-                    .signing_key
-                    .sign(
-                        &packet
-                            .rebind_signing_bytes()
-                            .map_err(|error| crate::custody::pairing::transport::wire(&error))?,
-                    )
-                    .to_bytes(),
-            ))
+            Ok(branch.signing.sign_hybrid(
+                &packet
+                    .rebind_signing_bytes()
+                    .map_err(|error| crate::custody::pairing::transport::wire(&error))?,
+            )?)
         },
     )?;
     let DataPacket::Rebind { source_signature, .. } = &mut packet else {

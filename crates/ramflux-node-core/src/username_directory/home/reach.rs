@@ -100,7 +100,7 @@ pub(super) fn state(
 
 fn decode(bytes: &[u8]) -> Result<ReachCommit> {
     super::super::require(
-        bytes.len() <= ramflux_protocol::custody::MAX_RECORD_BYTES + 2048,
+        bytes.len() <= crate::username_directory::MAX_REACH_RECORD_BYTES,
         "reach_record_size",
     )?;
     let commit: ReachCommit = serde_json::from_slice(bytes)?;

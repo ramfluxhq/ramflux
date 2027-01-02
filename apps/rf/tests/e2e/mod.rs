@@ -731,8 +731,15 @@ pub fn exchange_contacts(a: &Daemon, alice: &Account, b: &Daemon, bob: &Account)
     let bob_card = contact_card_json(b, &bob.id)?;
     let alice_text = required_str(&alice_card, "card")?;
     let bob_text = required_str(&bob_card, "card")?;
-    rf_json(&b.socket, &["contact", "add", "--account", &bob.id, "--card", &alice_text])?;
-    rf_json(&a.socket, &["contact", "add", "--account", &alice.id, "--card", &bob_text])?;
+    let cards = tempfile::TempDir::new()?;
+    let alice_path = cards.path().join("alice.card");
+    let bob_path = cards.path().join("bob.card");
+    std::fs::write(&alice_path, &alice_text)?;
+    std::fs::write(&bob_path, &bob_text)?;
+    let alice_path_str = alice_path.to_str().ok_or("non-utf8 alice card path")?;
+    let bob_path_str = bob_path.to_str().ok_or("non-utf8 bob card path")?;
+    rf_json(&b.socket, &["contact", "add", "--account", &bob.id, "--card-file", alice_path_str])?;
+    rf_json(&a.socket, &["contact", "add", "--account", &alice.id, "--card-file", bob_path_str])?;
     wait_contact(a, alice, bob)?;
     wait_contact(b, bob, alice)?;
     Ok(())

@@ -28,6 +28,7 @@ mod input_config;
 mod media;
 mod method_policy;
 mod native_error;
+mod network;
 mod projection;
 #[cfg(test)]
 mod review_tests;
@@ -58,6 +59,10 @@ pub use exports::{
     ramflux_v2_operation_poll, ramflux_v2_operation_release, ramflux_v2_receipt_present,
     ramflux_v2_set_credential_provider, ramflux_v2_set_host_credential_provider,
     ramflux_v2_username_authorize,
+};
+pub use network::{
+    RAMFLUX_V2_NETWORK_AVAILABLE, RAMFLUX_V2_NETWORK_CHANGED, RAMFLUX_V2_NETWORK_LOST,
+    RAMFLUX_V2_NETWORK_MAX_LABEL_BYTES, ramflux_v2_network_changed,
 };
 pub use snapshot::ramflux_v2_shared_snapshot;
 pub use suspend::{ramflux_v2_client_resume, ramflux_v2_client_suspend};

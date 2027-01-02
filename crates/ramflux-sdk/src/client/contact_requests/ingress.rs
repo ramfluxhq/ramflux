@@ -18,7 +18,7 @@ impl RamfluxClient {
             .ok_or_else(|| invalid("sender root address required"))?;
         // Consent can arrive through own-device sync before the sender's device directory.
         // A cold device cache needs normal authenticated refresh, not request-body decoding.
-        if self.friend_link_peer_is_accepted(&root)? {
+        if self.peer_has_effective_consent(&root)? {
             return Ok(false);
         }
         let cached = self.device_identity(&reference).and_then(|identity| {
@@ -30,11 +30,12 @@ impl RamfluxClient {
                 let closed = db.contact_request(&root, "inbound")?.is_some_and(|row| {
                     matches!(row.state.as_str(), "declined" | "blocked" | "expired")
                 });
-                let outbound = db.contact_request(&root, "outbound")?.is_some_and(|row| {
-                    matches!(row.state.as_str(), "pending" | "accepted")
-                        && row.expires_at > now_unix_timestamp()
-                });
-                if !closed || outbound || self.friend_link_peer_is_accepted(&root)? {
+                let outbound = self.signs_contact_consent_locally()?
+                    && db.contact_request(&root, "outbound")?.is_some_and(|row| {
+                        matches!(row.state.as_str(), "pending" | "accepted")
+                            && row.expires_at > now_unix_timestamp()
+                    });
+                if !closed || outbound || self.peer_has_effective_consent(&root)? {
                     return Ok(false);
                 }
                 // A closed direct relationship must not steal independently
@@ -77,9 +78,7 @@ impl RamfluxClient {
             crate::client::foreign_manifest::fetch_sender_manifest(gateway, origin, &root).await?;
         let conversation =
             ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
-                .map_err(|_| {
-                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
-                })?;
+                .map_err(|_| invalid("contact requester root matches local root"))?;
         let own = if self.open_direct_allowed(&root, &conversation)? {
             self.confirm_contact_candidate_manifest(entry, &manifest)?;
             self.own_account_anchor()?
@@ -97,15 +96,14 @@ impl RamfluxClient {
         let root = self.contact_candidate_root(entry)?;
         let conversation =
             ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
-                .map_err(|_| {
-                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
-                })?;
+                .map_err(|_| invalid("contact requester root matches local root"))?;
         if self.open_direct_allowed(&root, &conversation)? {
             return Ok(root);
         }
         let db = self.account_db()?;
         let now = now_unix_timestamp();
-        for (bucket, limit) in [(format!("bootstrap:{root}"), 32), (format!("inbound:{root}"), 4)] {
+        for (bucket, limit) in [(format!("bootstrap:{root}"), 32), (format!("inbound:{root}"), 64)]
+        {
             if !db.contact_request_budget_available(&bucket, limit, now)? {
                 return Err(invalid("contact requester rate limit exceeded"));
             }
@@ -131,9 +129,7 @@ impl RamfluxClient {
         }
         let conversation =
             ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
-                .map_err(|_| {
-                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
-                })?;
+                .map_err(|_| invalid("contact requester root matches local root"))?;
         let open = self.open_direct_allowed(&root, &conversation)?;
         if !open && entry.envelope.encrypted_payload.len() > 262_144 {
             return Err(invalid("contact envelope exceeds its byte budget"));
@@ -147,13 +143,7 @@ impl RamfluxClient {
         if db
             .contact_request_fence(&root, now_unix_timestamp())?
             .is_some_and(|(state, _)| state == "blocked" || !open)
-            || db.contact_request(&root, "inbound")?.is_some_and(|record| {
-                record.state == "blocked"
-                    || (!open
-                        && record.state == "declined"
-                        && now_unix_timestamp()
-                            < record.updated_at.saturating_add(super::DECLINE_COOLDOWN_SECONDS))
-            })
+            || db.contact_request(&root, "inbound")?.is_some_and(|record| record.state == "blocked")
         {
             return Err(invalid("contact requests from this root are closed"));
         }
@@ -169,9 +159,7 @@ impl RamfluxClient {
         self.confirm_contact_candidate_manifest(entry, manifest)?;
         let conversation =
             ramflux_protocol::message::dm_scope::derive(&self.own_account_anchor()?, &root)
-                .map_err(|_| {
-                    ramflux_protocol::username_directory::DirectoryCode::OwnershipMismatch
-                })?;
+                .map_err(|_| invalid("contact requester root matches local root"))?;
         if self.open_direct_allowed(&root, &conversation)? {
             return self.own_account_anchor();
         }
@@ -221,7 +209,7 @@ impl RamfluxClient {
             .iter()
             .find(|device| device.device_id == entry.envelope.source_device_id)
             .ok_or_else(|| invalid("contact requester device is not current"))?;
-        crate::client::routed::verify_sender_record(
+        self.verify_sender_record_cached(
             entry,
             &serde_json::json!({
             "principal_id":manifest.principal_id,"signing_public_key":sender.branch_public_key}),
@@ -264,21 +252,25 @@ impl RamfluxClient {
         }
         let db = self.account_db()?;
         let now = now_unix_timestamp();
-        Ok(db.charge_contact_request(&format!("welcome:{peer}"), 4, 3600, now)?
+        Ok(db.charge_contact_request(&format!("welcome:{peer}"), 64, 3600, now)?
             && db.charge_contact_request("welcome-account", 64, 3600, now)?)
     }
 
     /// Read-only half of [`Self::admit_stranger_welcome`]: whether a join would be admitted now
-    /// (primary device, no fence or closed request, capacity and both buckets available). A
-    /// parked Welcome is replayed when this turns true after the buckets refill.
+    /// (active authorized device of this account, no fence or blocked request, capacity and both
+    /// buckets available). Online secondary devices join `before_consent` so pending inbound
+    /// friend requests remain visible while the primary phone is offline; direct traffic stays
+    /// held until consent is signed and accepted.
     ///
     /// # Errors
     /// Returns an error when the account state cannot be read.
     pub(crate) fn stranger_welcome_admissible(&self, peer: &str) -> Result<bool, SdkError> {
         let Some(born) = self.born_v3_account.as_deref() else { return Ok(false) };
-        if born.record().body.master_certificate.body.primary_device_ref.device_id
-            != born.local_device_id()?
-        {
+        let local_id = born.local_device_id()?;
+        if !born.record().body.devices.iter().any(|entry| {
+            entry.device_id == local_id
+                && entry.status != ramflux_protocol::DeviceSetStatus::Revoked
+        }) {
             return Ok(false);
         }
         if self.contact_request_rejection_reason(peer)?.is_some() {
@@ -287,15 +279,29 @@ impl RamfluxClient {
         let db = self.account_db()?;
         let now = now_unix_timestamp();
         if db.contact_request_fence(peer, now)?.is_some()
-            || db
-                .contact_request(peer, "inbound")?
-                .is_some_and(|row| matches!(row.state.as_str(), "blocked" | "declined"))
+            || db.contact_request(peer, "inbound")?.is_some_and(|row| row.state == "blocked")
             || !self.contact_admission_capacity(Some(peer), now)?
         {
             return Ok(false);
         }
-        Ok(db.contact_request_budget_available(&format!("welcome:{peer}"), 4, now)?
+        Ok(db.contact_request_budget_available(&format!("welcome:{peer}"), 64, now)?
             && db.contact_request_budget_available("welcome-account", 64, now)?)
+    }
+
+    /// Whether an undecryptable `no_group` ciphertext from `root` belongs to a permanently blocked
+    /// or actively fenced sender (settle immediately) rather than a sender whose fresh Welcome may
+    /// arrive out of order (park).
+    pub(crate) fn stranger_sender_permanently_closed(&self, root: &str) -> Result<bool, SdkError> {
+        if self.friend_rejection_reason(root)?.is_some() {
+            return Ok(true);
+        }
+        if self.friend_link_peer_is_accepted(root)? || root == self.own_account_anchor()? {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        let now = now_unix_timestamp();
+        Ok(db.contact_request_fence(root, now)?.is_some()
+            || db.contact_request(root, "inbound")?.is_some_and(|row| row.state == "blocked"))
     }
 
     pub(crate) fn contact_route_gate(

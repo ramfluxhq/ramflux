@@ -17,7 +17,7 @@ fn ack(key: &str) -> AccountCommand {
 #[tokio::test]
 async fn concurrent_keyed_network_calls_share_one_effect_and_effects_started_fail_closed() -> Case {
     LocalSet::new()
-        .run_until(crate::bus::connection_manager::tests::watchdog(async {
+        .run_until(crate::bus::connection_manager::tests::watchdog(Box::pin(async {
             let Fixture { actor, connection, mut io, temp, reader, router } =
                 fixture(Duration::from_secs(600)).await?;
             let owner = actor.clone();
@@ -73,6 +73,6 @@ async fn concurrent_keyed_network_calls_share_one_effect_and_effects_started_fai
             router.await?;
             temp.close()?;
             Ok(())
-        }))
+        })))
         .await
 }

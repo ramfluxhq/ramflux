@@ -16,6 +16,12 @@ fn signed(v: Value) -> Value {
     value["body"] = v;
     value
 }
+fn hybrid_signed(v: Value) -> Value {
+    let mut value =
+        json!({"signature":encode_base64url([7; crate::custody::HYBRID_SIGNATURE_BYTES])});
+    value["body"] = v;
+    value
+}
 fn exact<T: PairingWire>(v: &Value) -> TestResult {
     closed::<T>(v)?;
     nested_shapes::<T>(v)?;
@@ -238,8 +244,8 @@ fn result_cases(fixture_values: &Value, transcript_value: &Value) -> TestResult 
 fn channel_cases(transcript_value: &Value, common_value: &Value) -> TestResult {
     let digest_value = hash();
     let transcript = decode_value::<Transcript>(transcript_value)?;
-    let proposal = signed(
-        json!({"schema":"ramflux.identity.pairing.enrollment.v1","version":1,"invitation_id":common_value["invitation_id"],"transcript_hash":digest_value,"base_record_hash":common_value["record_hash"],"base_epoch":common_value["device_set_epoch"],"recipient_ref":transcript_value["responder"]["device_ref"],"branch_signing_key":transcript_value["responder"]["branch_key"],"agreement_key":transcript_value["responder"]["agreement_key"],"requested_role":"secondary","capabilities":common_value["capabilities"],"lease_expires_at":common_value["lease_expires_at"],"display_name":transcript_value["responder"]["display_name"],"message_layer":{"declaration":{"device":transcript_value["responder"]["device_ref"],"max_layer":1,"declaration_sequence":1,"issued_at":1,"expires_at":2},"branch_signature":encode_base64url([7u8; 64])}}),
+    let proposal = hybrid_signed(
+        json!({"schema":"ramflux.identity.pairing.enrollment.v1","version":1,"invitation_id":common_value["invitation_id"],"transcript_hash":digest_value,"base_record_hash":common_value["record_hash"],"base_epoch":common_value["device_set_epoch"],"recipient_ref":transcript_value["responder"]["device_ref"],"branch_signing_key":transcript_value["responder"]["branch_key"],"agreement_key":transcript_value["responder"]["agreement_key"],"requested_role":"secondary","capabilities":common_value["capabilities"],"lease_expires_at":common_value["lease_expires_at"],"display_name":transcript_value["responder"]["display_name"],"message_layer":{"declaration":{"device":transcript_value["responder"]["device_ref"],"max_layer":1,"declaration_sequence":1,"issued_at":1,"expires_at":2},"branch_signature":encode_base64url([7u8; crate::custody::HYBRID_SIGNATURE_BYTES])}}),
     );
     let make = |p| {
         obj(
@@ -282,7 +288,7 @@ fn channel_cases(transcript_value: &Value, common_value: &Value) -> TestResult {
     ] {
         exact::<Channel>(&make(p))?;
     }
-    for (kind, total, count) in [("hpke", 819_200, 100), ("candidate", 524_288, 64)] {
+    for (kind, total, count) in [("hpke", 819_200, 100), ("candidate", 1_048_576, 128)] {
         for index in [0, count - 1] {
             let v = make(
                 json!({"kind":"artifact_chunk","object_kind":kind,"object_id":digest_value,"index":index,"count":count,"total_bytes":total,"bytes":encode_base64url(vec![1;8192])}),
@@ -489,7 +495,7 @@ fn transfer_envelopes(transcript_value: &Value) -> TestResult {
     field::<PreservationBody>(&preservation, "/policy", json!("discard"), "policy")?;
     let ready = obj(
         "Channel",
-        json!({"invitation_id":digest_value,"transcript_hash":digest_value,"payload":{"kind":"transfer_ready","transfer_id":digest_value,"record_hash":digest_value,"compacted_ids_hash":digest_value,"preservation":signed(preservation)}}),
+        json!({"invitation_id":digest_value,"transcript_hash":digest_value,"payload":{"kind":"transfer_ready","transfer_id":digest_value,"record_hash":digest_value,"compacted_ids_hash":digest_value,"preservation":hybrid_signed(preservation)}}),
     );
     exact::<Channel>(&ready)?;
     field::<Channel>(
@@ -506,7 +512,7 @@ fn transfer_envelopes(transcript_value: &Value) -> TestResult {
         json!(MAX_SAFE_JSON_INTEGER - 301),
         "binding_lifetime",
     )?;
-    let hpke = json!({"schema":"ramflux.identity.transfer.hpke.v1","version":1,"transfer_id":digest_value,"transcript_hash":digest_value,"current_record_hash":digest_value,"device_set_epoch":MAX_SAFE_JSON_INTEGER,"sender_binding":signed(binding),"enc":digest_value,"ciphertext":encode_base64url([0;16])});
+    let hpke = json!({"schema":"ramflux.identity.transfer.hpke.v1","version":1,"transfer_id":digest_value,"transcript_hash":digest_value,"current_record_hash":digest_value,"device_set_epoch":MAX_SAFE_JSON_INTEGER,"sender_binding":hybrid_signed(binding),"enc":digest_value,"ciphertext":encode_base64url([0;16])});
     legacy_exact::<HpkeEnvelope>(&hpke)?;
     field::<HpkeEnvelope>(&hpke, "/ciphertext", json!(encode_base64url([0; 15])), "ciphertext")?;
     field::<HpkeEnvelope>(
@@ -600,7 +606,7 @@ fn transfer_contexts(source: &Value) -> TestResult {
         Err(WireError::Field("data_consent"))
     );
     let binding = json!({"schema":"ramflux.identity.transfer_binding.v1","version":1,"transfer_id":common["transfer_id"],"transcript_hash":digest,"current_record_hash":common["record_hash"],"device_set_epoch":common["device_set_epoch"],"sender_device_ref":transcript["initiator"]["device_ref"],"sender_hpke_key":transcript["initiator"]["hpke_key"],"recipient_hpke_key":transcript["responder"]["hpke_key"],"issued_at":0,"expires_at":0});
-    let envelope = json!({"schema":"ramflux.identity.transfer.hpke.v1","version":1,"transfer_id":common["transfer_id"],"transcript_hash":digest,"current_record_hash":common["record_hash"],"device_set_epoch":common["device_set_epoch"],"sender_binding":signed(binding),"enc":hash(),"ciphertext":encode_base64url([0;16])});
+    let envelope = json!({"schema":"ramflux.identity.transfer.hpke.v1","version":1,"transfer_id":common["transfer_id"],"transcript_hash":digest,"current_record_hash":common["record_hash"],"device_set_epoch":common["device_set_epoch"],"sender_binding":hybrid_signed(binding),"enc":hash(),"ciphertext":encode_base64url([0;16])});
     decode_value::<HpkeEnvelope>(&envelope)?.validate_context(&frozen, &digest)?;
     let mut wrong = envelope.clone();
     wrong["sender_binding"]["body"]["sender_hpke_key"] = json!(encode_base64url([9; 32]));

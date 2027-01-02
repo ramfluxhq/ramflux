@@ -1,0 +1,20 @@
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Lightweight pure-Rust speech recognition library and INT4 Zipformer/Zapformer + Silero VAD + tinylid + tinypar runtime."
+keywords = ["speech-to-text", "asr", "speech-recognition", "transcription", "audio"]
+repository = "https://github.com/dkaraush/tinyasr"
+include = ["src/**", "Cargo.toml", "LICENSE"]
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["std"]
+std = []
+c-api = []
+
+[dependencies]

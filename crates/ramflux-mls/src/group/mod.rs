@@ -209,8 +209,6 @@ pub struct StatusOutput {
     pub leaves: usize,
     /// Members, bounded by the group leaf cap (DM/self use [`STATUS_MEMBER_LIMIT`]).
     pub members: Vec<MemberSummary>,
-    /// Row statistics of the whole account store.
-    pub rows: RowStats,
 }
 
 /// A processed incoming message.
@@ -718,6 +716,31 @@ impl<K: MlsKv> Mls<K> {
             .map_err(MlsError::mls)
     }
 
+    /// Validate one fetched device `KeyPackage` against `kind` and current directory authority
+    /// before a group exists, checking that its embedded credential names `(expected_anchor,
+    /// expected_device_id)`.
+    ///
+    /// # Errors
+    /// Invalid package signatures, lifetimes, credentials, mismatched `(anchor, device_id)` or
+    /// current directory authority rejection.
+    pub fn check_device_key_package(
+        &self,
+        kind: crate::credential::GroupKind,
+        expected_anchor: &str,
+        expected_device_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), MlsError> {
+        let package = parse_key_package(bytes, &self.crypto)?;
+        let op = self.begin()?;
+        let identity = op.gate(kind).check_key_package(&package, true)?;
+        if identity.device_key() != Some((expected_anchor, expected_device_id)) {
+            return Err(MlsError::CredentialRejected(
+                "KeyPackage credential does not match its directory slot".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Add already parsed `KeyPackages` (also used by the debug bulk path).
     pub(crate) fn add_parsed<'a>(
         op: Op<'a, K>,
@@ -1159,7 +1182,7 @@ impl<K: MlsKv> Mls<K> {
         Ok(Zeroizing::new(secret.as_slice().to_vec()))
     }
 
-    /// Status of a group, plus the account row statistics.
+    /// Status of a group without scanning account-wide `mls_kv` statistics.
     ///
     /// # Errors
     /// `not_found` or a storage failure.
@@ -1186,8 +1209,24 @@ impl<K: MlsKv> Mls<K> {
                 .map_or_default(|leaf| leaf.signature_key().as_slice().to_vec()),
             leaves: gate::leaf_count(&loaded.group),
             members: Self::summarize(&op, loaded.kind, &loaded.group)?,
-            rows: self.kv.row_stats()?,
         })
+    }
+
+    /// Check whether `group_id` is stored locally via `O(1)` primary-key probes without loading
+    /// or deserializing the group ratchet tree or scanning `mls_kv`.
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn has_group(&self, group_id: &[u8]) -> Result<bool, MlsError> {
+        let op = self.begin()?;
+        let storage = op.provider.mls_storage();
+        if !storage.has_openmls_group(group_id)? {
+            return Ok(false);
+        }
+        Ok(storage
+            .rf_get(RF_LABEL_GROUP_KIND, group_id)?
+            .and_then(|raw| std::str::from_utf8(&raw).ok().and_then(GroupKind::parse))
+            .is_some())
     }
 
     /// Row statistics of the account store (no group needed).
@@ -1248,6 +1287,190 @@ mod tests {
             package.extensions().contains(ExtensionType::LastResort),
             "a last-resort KeyPackage carries the legacy last_resort extension"
         );
+        Ok(())
+    }
+
+    type CountingRows = std::collections::BTreeMap<(String, Vec<u8>), Zeroizing<Vec<u8>>>;
+
+    struct CountingKv {
+        rows: std::sync::Mutex<CountingRows>,
+        row_stats_calls: std::sync::atomic::AtomicUsize,
+        exists_calls: std::sync::atomic::AtomicUsize,
+        get_calls: std::sync::atomic::AtomicUsize,
+        get_bytes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingKv {
+        fn new() -> Self {
+            Self {
+                rows: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                row_stats_calls: std::sync::atomic::AtomicUsize::new(0),
+                exists_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_bytes: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counters(&self) {
+            use std::sync::atomic::Ordering;
+            self.row_stats_calls.store(0, Ordering::SeqCst);
+            self.exists_calls.store(0, Ordering::SeqCst);
+            self.get_calls.store(0, Ordering::SeqCst);
+            self.get_bytes.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl MlsKv for CountingKv {
+        type Tx<'a> = ();
+
+        fn get(
+            &self,
+            label: &str,
+            key: &[u8],
+        ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, MlsKvError> {
+            use std::sync::atomic::Ordering;
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self.rows.lock().map_err(|_| MlsKvError::Poisoned)?;
+            let val = guard.get(&(label.to_owned(), key.to_vec())).cloned();
+            if let Some(bytes) = &val {
+                self.get_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+            }
+            Ok(val)
+        }
+
+        fn exists(&self, label: &str, key: &[u8]) -> Result<bool, MlsKvError> {
+            use std::sync::atomic::Ordering;
+            self.exists_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self.rows.lock().map_err(|_| MlsKvError::Poisoned)?;
+            Ok(guard.contains_key(&(label.to_owned(), key.to_vec())))
+        }
+
+        fn row_stats(&self) -> Result<RowStats, MlsKvError> {
+            use std::sync::atomic::Ordering;
+            self.row_stats_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self.rows.lock().map_err(|_| MlsKvError::Poisoned)?;
+            let largest = guard.values().map(|v| v.len() as u64).max().unwrap_or(0);
+            Ok(RowStats { rows: guard.len() as u64, largest_value_bytes: largest })
+        }
+
+        fn commit_batch<F>(&self, batch: WriteBatch, caller: F) -> Result<(), MlsKvError>
+        where
+            F: for<'a> FnOnce(&mut Self::Tx<'a>) -> Result<(), crate::storage::kv::MlsKvError>
+                + Send
+                + 'static,
+        {
+            let mut guard = self.rows.lock().map_err(|_| MlsKvError::Poisoned)?;
+            for op in batch.ops {
+                match op {
+                    crate::storage::kv::WriteOp::Put { label, key, value } => {
+                        guard.insert((label, key), value);
+                    }
+                    crate::storage::kv::WriteOp::Delete { label, key } => {
+                        guard.remove(&(label, key));
+                    }
+                }
+            }
+            drop(guard);
+            caller(&mut ())
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn status_and_has_group_never_invoke_row_stats_and_detect_missing_group_rows()
+    -> Result<(), MlsError> {
+        use std::sync::atomic::Ordering;
+
+        let crypto = CryptoHandle::init()?;
+        let kv = CountingKv::new();
+        {
+            let mut guard = kv.rows.lock().map_err(|_| MlsError::internal("lock"))?;
+            for idx in 0..2000_u32 {
+                guard.insert(
+                    ("MessageSecrets".to_owned(), format!("filler-{idx:05}").into_bytes()),
+                    Zeroizing::new(vec![0x5A; 8192]),
+                );
+            }
+        }
+        let mls = Mls::new(kv, crypto);
+        let created = mls
+            .create(GroupKind::Group, Some(Tier::Members1000))?
+            .commit_plain()
+            .map_err(MlsError::from)?;
+        let group_id = created.group_id.as_slice();
+
+        mls.kv().reset_counters();
+        let status = mls.status(group_id)?;
+        assert_eq!(status.leaves, 1);
+        assert_eq!(
+            mls.kv().row_stats_calls.load(Ordering::SeqCst),
+            0,
+            "Mls::status must never scan full-table row_stats"
+        );
+        assert!(
+            mls.kv().get_bytes.load(Ordering::SeqCst) < 65_536,
+            "Mls::status byte reads must be O(1) in single-group state, ignoring 16 MiB filler"
+        );
+
+        mls.kv().reset_counters();
+        assert!(mls.has_group(group_id)?);
+        assert_eq!(mls.kv().row_stats_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mls.kv().exists_calls.load(Ordering::SeqCst), 10);
+        assert_eq!(mls.kv().get_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            mls.kv().get_bytes.load(Ordering::SeqCst) <= 16,
+            "Mls::has_group must read only the tiny rf/group_kind tag (<= 16 bytes)"
+        );
+
+        // Negative sensitivity control 1a: deleting a secret row required by MlsGroup::load
+        // (`EpochSecrets`) must immediately flip has_group -> false alongside status -> NotFound,
+        // and restoring it restores both.
+        let gid_key = crate::storage::message_secrets_row_key(group_id)?;
+        let saved_epoch_secrets = {
+            let mut guard = mls.kv().rows.lock().map_err(|_| MlsError::internal("lock"))?;
+            guard
+                .remove(&(crate::storage::LABEL_EPOCH_SECRETS.to_owned(), gid_key.clone()))
+                .ok_or_else(|| MlsError::internal("missing EpochSecrets row"))?
+        };
+        assert!(
+            !mls.has_group(group_id)?,
+            "negative control: missing EpochSecrets row must report has_group == false"
+        );
+        assert!(matches!(mls.status(group_id), Err(MlsError::NotFound(_))));
+        {
+            let mut guard = mls.kv().rows.lock().map_err(|_| MlsError::internal("lock"))?;
+            guard.insert(
+                (crate::storage::LABEL_EPOCH_SECRETS.to_owned(), gid_key),
+                saved_epoch_secrets,
+            );
+        }
+        assert!(mls.has_group(group_id)?);
+
+        // Negative sensitivity control 1b: deleting Tree row immediately flips has_group -> false
+        // and status -> NotFound.
+        {
+            let mut guard = mls.kv().rows.lock().map_err(|_| MlsError::internal("lock"))?;
+            let tree_keys: Vec<_> = guard
+                .keys()
+                .filter(|(label, _)| label == crate::storage::LABEL_TREE)
+                .cloned()
+                .collect();
+            assert_eq!(tree_keys.len(), 1);
+            for key in tree_keys {
+                guard.remove(&key);
+            }
+        }
+        assert!(
+            !mls.has_group(group_id)?,
+            "negative control: missing Tree row must report has_group == false"
+        );
+        assert!(matches!(mls.status(group_id), Err(MlsError::NotFound(_))));
+
+        // Negative sensitivity control 2: explicit debug row_stats() still scans all >2,000 rows.
+        let row_totals = mls.row_stats()?;
+        assert_eq!(mls.kv().row_stats_calls.load(Ordering::SeqCst), 1);
+        assert!(row_totals.rows >= 2000);
+        assert_eq!(row_totals.largest_value_bytes, 8192);
         Ok(())
     }
 }

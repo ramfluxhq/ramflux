@@ -135,6 +135,7 @@ fn install(
     if super::join_key::public_of(&secret)? != public {
         return Err(host::fail("policy_rejected", "join key pair"));
     }
+    super::presentation::sync_stored_warnings(parts.store, group)?;
     group.join_pk = public;
     group.join_sk = secret;
     parts.store.put_group_progress(group)

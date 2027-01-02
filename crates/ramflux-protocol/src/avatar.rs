@@ -8,7 +8,7 @@ pub const AUTHOR_DOMAIN: &[u8] = b"ramflux.avatar.author.v1";
 /// Plaintext digest domain. The bytes are the sanitised PNG, with no NUL separator.
 pub const CONTENT_DOMAIN: &[u8] = b"ramflux.identity.avatar_content.v1";
 /// Largest canonical signed author record carried in `AvatarAuthor`.
-pub const MAX_SIGNED_RECORD_BYTES: usize = 8192;
+pub const MAX_SIGNED_RECORD_BYTES: usize = 16 * 1024;
 /// One self-sync forward chunk, before base64 framing.
 pub const MAX_FORWARD_CHUNK: usize = 4096;
 

@@ -401,9 +401,10 @@ async fn ephemeral_rate_owned_entry_is_never_evicted() -> TestResult {
     let base = 10_000_u64;
     let owned = registry.bucket("session", base);
     exhaust(&owned, base).await?;
-    // Not yet refilled (500 ms = 10 tokens): kept, and exactly the refilled tokens are admitted.
+    // Not yet fully refilled (500 ms < full refill): kept, and exact refilled tokens admitted.
+    let expected_refill = u32::try_from(500 / super::EPHEMERAL_RATE_REFILL_MS).unwrap_or(0);
     anyhow::ensure!(Arc::ptr_eq(&registry.bucket("session", base + 500), &owned));
-    anyhow::ensure!(admitted(&owned, base + 500).await == 10);
+    anyhow::ensure!(admitted(&owned, base + 500).await == expected_refill);
     // Idle far past the refill bound while owned: still the same entry, exactly 40 admitted.
     let idle = base + 500 + 5 * EPHEMERAL_RATE_FULL_REFILL_MS;
     anyhow::ensure!(Arc::ptr_eq(&registry.bucket("session", idle), &owned));

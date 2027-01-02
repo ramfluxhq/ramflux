@@ -53,12 +53,24 @@ fn refused(request_id: &str, code: &str) -> AttachmentReplyFrame {
 /// The requester the session proved. The account anchor is the root commitment of the
 /// authenticated source identity; the key is the session's registered branch key.
 pub(crate) fn requester_of(runtime: &GatewaySessionRuntime, node: &str) -> Option<RequesterWire> {
-    let key = ramflux_protocol::decode_base64url(&runtime.branch_public_key).ok()?;
+    let signing_public_key: [u8; 32] = if runtime.branch_public_key.len()
+        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&runtime.branch_public_key)
+            .ok()?
+            .ed25519_bytes()
+    } else {
+        let key = ramflux_protocol::decode_base64url(&runtime.branch_public_key).ok()?;
+        if ramflux_protocol::encode_base64url(&key) != runtime.branch_public_key {
+            return None;
+        }
+        key.try_into().ok()?
+    };
     Some(RequesterWire {
         account_anchor: runtime.source_identity.root_commitment().to_owned(),
         device_id: runtime.source_identity.device_id().to_owned(),
         device_epoch: runtime.device_epoch,
-        signing_public_key: key.try_into().ok()?,
+        signing_public_key,
         home_node_id: node.to_owned(),
     })
 }
@@ -92,6 +104,8 @@ fn oversize(call: &AttachmentCall) -> bool {
         AttachmentCall::ReaderAuthority { capability } => {
             capability.0.is_empty() || capability.0.len() > 8192
         }
+        // Internal router-to-relay call only; clients may never send it via the gateway.
+        AttachmentCall::RetireOwners { .. } => true,
     }
 }
 

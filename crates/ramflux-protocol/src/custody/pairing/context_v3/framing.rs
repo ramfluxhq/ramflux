@@ -16,7 +16,7 @@ pub struct ContextOfferV3 {
     pub kem_encapsulation_key: String,
 }
 impl PairingWire for ContextOfferV3 {
-    const LIMIT: usize = 16_384;
+    const LIMIT: usize = super::super::MAX_COMMON_BYTES;
     fn normalize(&mut self) {
         self.common.normalize();
     }
@@ -38,7 +38,7 @@ pub struct RevealV3 {
     pub context: RoleContextV3,
 }
 impl PairingWire for RevealV3 {
-    const LIMIT: usize = 24_576;
+    const LIMIT: usize = super::super::MAX_ROLE_BYTES;
     fn normalize(&mut self) {
         self.context.normalize();
     }

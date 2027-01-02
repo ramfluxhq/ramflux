@@ -60,7 +60,7 @@ pub fn center(
         request.path(),
         &body,
         deadline,
-        8192,
+        directory::MAX_AUTHORITY_RESPONSE_BYTES,
     )?;
     let expected = if let directory::AuthorityResponse::Refused { failure } = &response {
         directory::http_status(failure.code)
@@ -138,7 +138,7 @@ fn connect(
     let config = client_config(node, ca)?;
     let mut connection =
         rustls::ClientConnection::new(Arc::new(config), name.to_owned().try_into()?)?;
-    connection.set_buffer_limit(Some(2 * 1024 * 1024));
+    connection.set_buffer_limit(Some(directory::MAX_REPORT_BYTES + 65_536));
     let mut stream = rustls::StreamOwned::new(connection, socket);
     while stream.conn.is_handshaking() {
         check(deadline)?;

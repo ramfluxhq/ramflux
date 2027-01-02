@@ -79,6 +79,18 @@ impl NodeServiceSigningKey {
         ramflux_crypto::sign_node_report_receipt_with_seed(&input, self.seed)
     }
 
+    /// Sign a [`ramflux_protocol::custody::NodeAccountDeleteReceiptV1`] with this node's Ed25519 key.
+    /// # Errors
+    /// Refuses malformed receipt fields or canonical encoding errors.
+    pub fn sign_node_account_delete_receipt(
+        &self,
+        body: ramflux_protocol::custody::NodeAccountDeleteReceiptBodyV1,
+    ) -> Result<ramflux_protocol::custody::NodeAccountDeleteReceiptV1, NodeCoreError> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&self.seed);
+        ramflux_crypto::custody::sign_node_account_delete_receipt(&key, body)
+            .map_err(|err| NodeCoreError::InvalidConfiguration(err.to_string()))
+    }
+
     /// # Errors
     /// Returns an error when the parameter body cannot be canonicalized.
     pub fn sign_send_cost_parameters(

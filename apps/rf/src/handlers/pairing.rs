@@ -89,6 +89,7 @@ async fn dispatch(
                     lease_expires_at,
                     device_label,
                     platform,
+                    rendezvous_qr: None,
                 },
                 invitation_out,
                 display,

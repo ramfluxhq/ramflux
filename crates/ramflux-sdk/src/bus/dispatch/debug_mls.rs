@@ -425,6 +425,7 @@ mod enabled {
             }));
         };
         let status = mls.status(&from_hex(gid)?)?;
+        let rows = mls.row_stats()?;
         let mut reply = json!({
             "epoch": status.epoch,
             "kind": status.kind.as_str(),
@@ -433,8 +434,8 @@ mod enabled {
             "own_sig_pk_hex": to_hex(&status.own_sig_pk),
             "leaves": status.leaves,
             "members": members(&status.members),
-            "kv_rows": status.rows.rows,
-            "largest_value_bytes": status.rows.largest_value_bytes,
+            "kv_rows": rows.rows,
+            "largest_value_bytes": rows.largest_value_bytes,
         });
         if let Some(tier) = status.tier {
             reply["tier"] = json!(tier.members());

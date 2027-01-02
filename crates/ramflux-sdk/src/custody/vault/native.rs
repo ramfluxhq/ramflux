@@ -253,7 +253,7 @@ impl Items for KeychainItems {
         copy(*self, reference, true, presence)?
             .map(|value| {
                 let data = value.downcast::<CFData>().ok_or_else(unavailable)?;
-                if data.len() > 1024 {
+                if data.len() > 4096 {
                     return Err(unavailable());
                 }
                 Ok(Zeroizing::new(data.bytes().to_vec()))
@@ -273,7 +273,7 @@ impl Items for KeychainItems {
         Ok(true)
     }
     fn journal(&self, reference: &str, bytes: &[u8]) -> Result<(), SdkError> {
-        if bytes.len() > 1024 {
+        if bytes.len() > 4096 {
             return Err(unavailable());
         }
         if self.insert(reference, bytes, false)? {

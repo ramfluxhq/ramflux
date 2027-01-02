@@ -38,7 +38,7 @@ const CLOCK: TableDefinition<&str, u64> = TableDefinition::new("notify_send_cloc
 const ROWS: TableDefinition<&str, &[u8]> = TableDefinition::new("notify_send_authority_v1");
 const RECEIPT_SCOPES: TableDefinition<(&str, &str), u8> =
     TableDefinition::new("notify_send_authority_receipt_scopes_v1");
-const MAX_SCOPE_BYTES: usize = 65536;
+const MAX_SCOPE_BYTES: usize = 2 * 1024 * 1024 + 65536;
 const MAX_MIRRORS: usize = 4096;
 const MAX_MIRROR_BYTES: usize = 64 * 1024 * 1024;
 

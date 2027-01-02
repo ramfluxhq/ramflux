@@ -100,10 +100,14 @@ async fn send_direct(
     let mut failure = None;
     for (root, principal) in peer_commitments(account, carrier, thread)? {
         let engine = account.session_client().await?;
-        let manifest = account
-            .client
-            .cache_verified_device_manifest(engine.config(), &root, "surface_peer")
-            .await;
+        let manifest = super::conversation_send::surface_peer_manifest(
+            &account.client,
+            engine.config(),
+            &carrier.conversation_id,
+            &root,
+            "surface_peer",
+        )
+        .await;
         account.apply_session_metadata(engine);
         let manifest = match manifest {
             Ok(manifest)
@@ -136,6 +140,7 @@ async fn send_direct(
             match super::message::submit_message(account, body).await {
                 Ok(_) => devices.push(json!({"root":root,"device_id":id,"state":"submitted"})),
                 Err(error) => {
+                    account.client.forget_device_manifest_on_refusal(&root, &error);
                     devices.push(json!({"root":root,"device_id":id,"state":"failed","error":"delivery_failed"}));
                     failure.get_or_insert(error);
                 }
@@ -155,10 +160,14 @@ async fn prepare_direct_target(
         .next()
         .ok_or_else(|| invalid("surface direct peer missing"))?;
     let engine = account.session_client().await?;
-    let manifest = account
-        .client
-        .cache_verified_device_manifest(engine.config(), &root, "surface_prepare")
-        .await;
+    let manifest = super::conversation_send::surface_peer_manifest(
+        &account.client,
+        engine.config(),
+        &carrier.conversation_id,
+        &root,
+        "surface_prepare",
+    )
+    .await;
     account.apply_session_metadata(engine);
     let manifest = manifest?;
     let target =
@@ -354,8 +363,14 @@ async fn send_private_to_manifest(
     root: &str,
 ) -> Result<(), SdkError> {
     crate::client::surface::check_delivery_size(carrier.bytes()?.len())?;
-    let manifest =
-        client.cache_verified_device_manifest(engine.config(), root, "surface_peer").await?;
+    let manifest = super::conversation_send::surface_peer_manifest(
+        client,
+        engine.config(),
+        &carrier.conversation_id,
+        root,
+        "surface_peer",
+    )
+    .await?;
     let control = client
         .surface_control_packet(carrier, crate::client::surface::ControlKind::Peer, None)?
         .bytes()?;
@@ -375,7 +390,10 @@ async fn send_private_to_manifest(
             created_at: now_unix_timestamp(),
             ttl: client.content_ttl()?,
         };
-        submit_pair_control(client, engine, message, &control).await?;
+        if let Err(error) = submit_pair_control(client, engine, message, &control).await {
+            client.forget_device_manifest_on_refusal(root, &error);
+            return Err(error);
+        }
         sent += 1;
     }
     if sent == 0 {

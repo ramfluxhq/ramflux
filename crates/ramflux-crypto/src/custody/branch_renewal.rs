@@ -5,8 +5,11 @@
 use super::{SelfSigningKey, VerifiedRecord, validate::reject};
 use crate::CryptoError;
 use ramflux_protocol::{
-    DeviceSetStatus,
-    custody::{self, BranchCertificate, DeviceSet, Envelope, MigrationState},
+    DeviceSetStatus, PrincipalKind,
+    custody::{
+        self, BranchCertificate, CAPABILITY_MOBILE_ACCOUNT_DELETE, DeviceSet, Envelope,
+        MigrationState, decode_epoch,
+    },
 };
 
 /// The bounded lead preserves useful progress even for short branch leases.
@@ -147,6 +150,70 @@ pub fn verify_branch_renewal_only(
 }
 
 impl SelfSigningKey {
+    /// Upgrade the active local human primary device's branch certificate in place to add
+    /// [`CAPABILITY_MOBILE_ACCOUNT_DELETE`], keeping its lease window and device identity intact.
+    ///
+    /// # Errors
+    /// Rejects non-human custody, missing/inactive primary branch, already-present capability,
+    /// rollback time, or exhausted revision.
+    pub fn upgrade_mobile_primary_delete_capability(
+        &self,
+        current: &VerifiedRecord,
+        now: u64,
+    ) -> Result<Envelope<DeviceSet>, CryptoError> {
+        let revision = decode_epoch(current.envelope().body.device_set_epoch)?
+            .1
+            .checked_add(1)
+            .ok_or_else(|| reject("custody revision exhausted"))?;
+        self.upgrade_mobile_primary_delete_capability_at_revision(current, now, revision)
+    }
+
+    /// Upgrade the active local human primary device's branch certificate at a reserved revision.
+    ///
+    /// # Errors
+    /// Rejects non-human custody, missing/inactive primary branch, already-present capability,
+    /// rollback time, or invalid revision.
+    pub fn upgrade_mobile_primary_delete_capability_at_revision(
+        &self,
+        current: &VerifiedRecord,
+        now: u64,
+        revision: u64,
+    ) -> Result<Envelope<DeviceSet>, CryptoError> {
+        let old = current.envelope();
+        if old.body.principal_kind != PrincipalKind::Human
+            || old.body.master_certificate.body.custody_kind != custody::CustodyKind::LocalHuman
+        {
+            return Err(reject("mobile account delete upgrade requires local human custody"));
+        }
+        let primary_ref = &old.body.master_certificate.body.primary_device_ref;
+        let mut body = Self::next_body_at_revision(current, now, revision)?;
+        let device = body
+            .devices
+            .iter_mut()
+            .find(|d| {
+                d.device_id == primary_ref.device_id
+                    && d.device_epoch == primary_ref.device_epoch
+                    && d.status == DeviceSetStatus::Active
+                    && d.migration_state == MigrationState::Native
+            })
+            .ok_or_else(|| {
+                reject("mobile account delete upgrade requires active primary branch")
+            })?;
+        let certificate = device
+            .branch_certificate
+            .as_ref()
+            .ok_or_else(|| reject("mobile account delete upgrade missing primary certificate"))?;
+        let mut branch = certificate.body.clone();
+        if branch.capabilities.iter().any(|cap| cap == CAPABILITY_MOBILE_ACCOUNT_DELETE) {
+            return Err(reject("primary branch already has mobile_account_delete"));
+        }
+        branch.capabilities.push(CAPABILITY_MOBILE_ACCOUNT_DELETE.to_owned());
+        branch.capabilities.sort();
+        branch.cert_id = ramflux_protocol::encode_base64url(crate::random_32()?);
+        device.branch_certificate = Some(self.certify_branch(branch)?);
+        self.sign_record(body)
+    }
+
     /// Renew all due active native branches in one head at an already durably reserved revision.
     /// Secondary declarations are preserved only when wholly inside the extended lease.
     /// # Errors

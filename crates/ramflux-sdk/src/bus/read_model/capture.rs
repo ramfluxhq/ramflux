@@ -28,6 +28,25 @@ pub(crate) fn initialize(account: &LocalBusAccountState) -> Result<(), SdkError>
     device["principal_commitment"] = json!(account.principal_commitment);
     device["device_id"] = json!(config.device_id);
     db.persist_client_record("device", &config.device_id, &device)?;
+    if let Ok(notepad_id) =
+        ramflux_protocol::message::dm_scope::derive_notepad(&account.principal_commitment)
+    {
+        if db.client_record("conversation", &notepad_id)?.is_none() {
+            db.persist_client_record(
+                "conversation",
+                &notepad_id,
+                &json!({
+                    "id": notepad_id,
+                    "kind": "notepad",
+                    "title": Value::Null,
+                    "group_id": Value::Null,
+                    "participants": [config.principal_id],
+                    "participant_roots": [account.principal_commitment],
+                }),
+            )?;
+        }
+        db.ensure_conversation_list_state(&notepad_id)?;
+    }
     Ok(())
 }
 
@@ -39,9 +58,7 @@ fn initialize_own_identity(account: &LocalBusAccountState) -> Result<(), SdkErro
     let mut device = devices.iter().find(|d|d["device_id"]==config.device_id).cloned().unwrap_or_else(||json!({"id":config.device_id,"device_id":config.device_id,"label":null,"last_seen":null}));
     device["target_delivery_id"] = json!(config.target_delivery_id);
     if let Some(branch) = &account.client.device_branch {
-        device["signing_public_key"] = json!(ramflux_protocol::encode_base64url(
-            branch.signing_key.verifying_key().to_bytes()
-        ));
+        device["signing_public_key"] = json!(branch.public_key_base64url());
     }
     if let Some(native) = &account.client.born_v3_account
         && let Some(certificate) = native

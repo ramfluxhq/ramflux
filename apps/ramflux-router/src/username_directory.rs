@@ -22,7 +22,7 @@ impl directory::UsernameHomeBackend for Backend {
             call,
         };
         let body = ramflux_protocol::canonical_json_bytes(&local).map_err(|_| unavailable())?;
-        if body.len() > directory::MAX_REPORT_BYTES + 16384 {
+        if body.len() > directory::MAX_LOCAL_USERNAME_FRAME_BYTES {
             return Err(unavailable());
         }
         let bytes = ramflux_transport::bounded_http_post(ramflux_transport::BoundedHttpPost {
@@ -31,10 +31,10 @@ impl directory::UsernameHomeBackend for Backend {
             body: &body,
             tls: None,
             deadline,
-            max_bytes: directory::MAX_REPORT_BYTES + 16384,
+            max_bytes: directory::MAX_LOCAL_USERNAME_FRAME_BYTES,
         })
         .map_err(|_| unavailable())?;
-        ramflux_protocol::home_migration::decode(&bytes, directory::MAX_REPORT_BYTES + 16384)
+        ramflux_protocol::custody::decode(&bytes, directory::MAX_LOCAL_USERNAME_FRAME_BYTES)
             .map_err(|_| unavailable())
     }
 }

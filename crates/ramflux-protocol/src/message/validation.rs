@@ -260,7 +260,16 @@ pub fn validate_message(message: &Message) -> Result<(), ValidationError> {
         }
     }
     for media in &message.media {
-        super::media_metadata::validate_dimensions(media.width, media.height)?;
+        super::media_metadata::validate_media_fields(super::media_metadata::MediaMetadataFields {
+            mime_type: &media.mime_type,
+            width: media.width,
+            height: media.height,
+            duration_ms: media.duration_ms,
+            animated: media.animated,
+            voice_note: media.voice_note,
+            waveform: media.waveform.as_deref(),
+            has_thumbnail: media.inline_thumbnail.is_some(),
+        })?;
         if media
             .inline_thumbnail
             .as_ref()

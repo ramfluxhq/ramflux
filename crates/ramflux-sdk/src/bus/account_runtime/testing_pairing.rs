@@ -139,6 +139,7 @@ impl AccountSessionHarness {
             }
             // The enrollment history job re-checks its durable transfer on every pass.
             Box::pin(source.runtime.service_pairing_own_sync()).await?;
+            let _ = Box::pin(self.runtime.record_local_maintenance()).await?;
             // Either writer may have work; a bounded wait on each keeps both advancing.
             if let Ok(Some(work)) = tokio::time::timeout(
                 std::time::Duration::from_millis(50),

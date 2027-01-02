@@ -26,7 +26,7 @@ pub(crate) const REFILL_TARGET: usize = 50;
 /// Largest `KeyPackage` the node accepts or a fetch hands out.
 pub(crate) const KEY_PACKAGE_MAX_BYTES: usize = 64 * 1024;
 /// Most devices one fetch answer may name.
-pub(crate) const FETCH_DEVICES_MAX: usize = 64;
+pub(crate) const FETCH_DEVICES_MAX: usize = 16;
 
 /// Base64url form of binary fields in the JSON frames.
 pub(crate) mod b64 {
@@ -190,6 +190,17 @@ impl TopUpPlan {
     pub(crate) const fn is_empty(self) -> bool {
         self.one_time == 0 && !self.last_resort
     }
+
+    /// Take at most one [`PUBLISH_FRAME_ONE_TIME_MAX`] frame chunk from an initial top-up plan
+    /// without re-evaluating [`TOP_UP_BELOW`] mid-refill, so staged unlocks still reach
+    /// [`REFILL_TARGET`].
+    pub(crate) fn take_frame_chunk(&mut self) -> Self {
+        let total = self.one_time.min(PUBLISH_ONE_TIME_MAX);
+        let chunk = total.min(PUBLISH_FRAME_ONE_TIME_MAX);
+        self.one_time = total.saturating_sub(chunk);
+        let last_resort = std::mem::replace(&mut self.last_resort, false);
+        Self { one_time: chunk, last_resort }
+    }
 }
 
 /// The publish plan for the node's answer to `KeyPackageStatus`. A device that never published
@@ -254,14 +265,98 @@ pub(crate) enum TopUpOutcome {
     NotYetAvailable,
 }
 
+/// Most one-time `KeyPackages` sent in a single gateway JSON frame so born-hybrid `0xF0D1`
+/// packages (`~34.5 KiB` base64url each) keep every publish frame well below `1 MiB`.
+const PUBLISH_FRAME_ONE_TIME_MAX: usize = 16;
+
 /// Ask the node what it holds and publish what the plan asks for.
 ///
 /// # Errors
 /// Gateway failures other than the not-yet-available answer, a refused publish, minting errors.
+#[cfg(test)]
 pub(crate) async fn top_up<K: MlsKv>(
     access: &mut impl MlsFrameAccess,
     mls: &Mls<K>,
     now: u64,
+) -> Result<TopUpOutcome, SdkError> {
+    top_up_batched(access, mls, now, None).await
+}
+
+/// Most top-up publish frames needed to satisfy [`PUBLISH_ONE_TIME_MAX`] plus one last-resort.
+pub(crate) const TOP_UP_MAX_FRAMES: usize =
+    PUBLISH_ONE_TIME_MAX.div_ceil(PUBLISH_FRAME_ONE_TIME_MAX);
+
+/// Ask the node what it holds and publish what the plan asks for on the active account's MLS
+/// runtime, coalescing each frame's `KeyPackage` mint savepoints into one `AccountDb` transaction.
+///
+/// # Errors
+/// Missing active account database, MLS runtime open failure, gateway failures other than the
+/// not-yet-available answer, a refused publish, or minting errors.
+pub(crate) async fn top_up_client(
+    client: &crate::RamfluxClient,
+    access: &mut impl MlsFrameAccess,
+    now: u64,
+) -> Result<TopUpOutcome, SdkError> {
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    top_up_batched(access, runtime.mls(), now, Some(client.account_db()?)).await
+}
+
+/// Query [`MlsFrameAccess::key_package_status`] once and build the full [`TopUpPlan`] up to
+/// [`REFILL_TARGET`]. Returns `Ok(None)` when the node does not yet serve MLS frames.
+///
+/// # Errors
+/// As [`top_up_client`].
+pub(crate) async fn plan_client_top_up(
+    client: &crate::RamfluxClient,
+    access: &mut impl MlsFrameAccess,
+    now: u64,
+) -> Result<Option<TopUpPlan>, SdkError> {
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    let rotate = runtime.mls().last_resort_due(now)?;
+    let status = match access.key_package_status().await {
+        Ok(status) => Some(status),
+        Err(error) if is_not_yet_available(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut plan = plan_top_up(status.as_ref(), rotate);
+    plan.one_time = plan.one_time.min(PUBLISH_ONE_TIME_MAX);
+    Ok(Some(plan))
+}
+
+/// Mint and publish one [`PUBLISH_FRAME_ONE_TIME_MAX`] chunk taken from `plan`, returning
+/// `Ok(true)` while further chunks remain in `plan`.
+///
+/// # Errors
+/// As [`top_up_client`].
+pub(crate) async fn publish_client_top_up_chunk(
+    client: &crate::RamfluxClient,
+    access: &mut impl MlsFrameAccess,
+    plan: &mut TopUpPlan,
+) -> Result<bool, SdkError> {
+    if plan.is_empty() {
+        return Ok(false);
+    }
+    let chunk = plan.take_frame_chunk();
+    let mut slot = None;
+    let runtime = client.mls_runtime(&mut slot)?;
+    let request = client.account_db()?.join_write(|| mint(runtime.mls(), chunk))?;
+    match access.publish_key_packages(request).await {
+        Ok(KeyPackagePublishOutcome::Stored { .. }) => Ok(!plan.is_empty()),
+        Ok(KeyPackagePublishOutcome::Refused { code }) => {
+            Err(SdkError::Mls { code: code.code(), detail: format!("publish refused: {code:?}") })
+        }
+        Err(error) if is_not_yet_available(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn top_up_batched<K: MlsKv>(
+    access: &mut impl MlsFrameAccess,
+    mls: &Mls<K>,
+    now: u64,
+    db: Option<&ramflux_storage::AccountDb>,
 ) -> Result<TopUpOutcome, SdkError> {
     let status = match access.key_package_status().await {
         Ok(status) => Some(status),
@@ -272,15 +367,34 @@ pub(crate) async fn top_up<K: MlsKv>(
     if plan.is_empty() {
         return Ok(TopUpOutcome::Sufficient);
     }
-    let request = mint(mls, plan)?;
-    match access.publish_key_packages(request).await {
-        Ok(KeyPackagePublishOutcome::Stored { status }) => Ok(TopUpOutcome::Published(status)),
-        Ok(KeyPackagePublishOutcome::Refused { code }) => {
-            Err(SdkError::Mls { code: code.code(), detail: format!("publish refused: {code:?}") })
+    let mut remaining = plan.one_time.min(PUBLISH_ONE_TIME_MAX);
+    let mut include_last_resort = plan.last_resort;
+    let mut last_status = None;
+    while remaining > 0 || include_last_resort {
+        let chunk = remaining.min(PUBLISH_FRAME_ONE_TIME_MAX);
+        let chunk_plan = TopUpPlan { one_time: chunk, last_resort: include_last_resort };
+        let request = match db {
+            Some(db) => db.join_write(|| mint(mls, chunk_plan))?,
+            None => mint(mls, chunk_plan)?,
+        };
+        remaining -= chunk;
+        include_last_resort = false;
+        match access.publish_key_packages(request).await {
+            Ok(KeyPackagePublishOutcome::Stored { status }) => last_status = Some(status),
+            Ok(KeyPackagePublishOutcome::Refused { code }) => {
+                return Err(SdkError::Mls {
+                    code: code.code(),
+                    detail: format!("publish refused: {code:?}"),
+                });
+            }
+            Err(error) if is_not_yet_available(&error) => return Ok(TopUpOutcome::NotYetAvailable),
+            Err(error) => return Err(error),
         }
-        Err(error) if is_not_yet_available(&error) => Ok(TopUpOutcome::NotYetAvailable),
-        Err(error) => Err(error),
     }
+    let Some(status) = last_status else {
+        return Ok(TopUpOutcome::Sufficient);
+    };
+    Ok(TopUpOutcome::Published(status))
 }
 
 /// How a fetch ended.
@@ -394,5 +508,22 @@ mod tests {
         });
         let devices: Vec<&str> = kept.iter().map(|entry| entry.device_id.as_str()).collect();
         assert_eq!(devices, ["a", "d"], "duplicates, empty and oversized entries are dropped");
+    }
+
+    #[test]
+    fn frame_chunking_drains_full_refill_target_without_early_hysteresis_abort() {
+        let mut plan = plan_top_up(None, false);
+        let mut chunks = Vec::new();
+        for _ in 0..=TOP_UP_MAX_FRAMES {
+            if plan.is_empty() {
+                break;
+            }
+            let chunk = plan.take_frame_chunk();
+            chunks.push((chunk.one_time, chunk.last_resort));
+        }
+        assert!(plan.is_empty());
+        assert_eq!(chunks, vec![(16, true), (16, false), (16, false), (2, false)]);
+        let total_one_time: usize = chunks.iter().map(|(n, _)| *n).sum();
+        assert_eq!(total_one_time, REFILL_TARGET);
     }
 }

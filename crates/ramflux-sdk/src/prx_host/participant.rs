@@ -26,13 +26,56 @@ pub(crate) struct Settings {
     pub(crate) bridge_sockets: BTreeMap<String, PathBuf>,
 }
 
+const AGENT_HOST_BINARY_NAME: &str = "ramflux-agent-host";
+
+fn is_trusted_executable_file(path: &Path) -> bool {
+    let uid = rustix::process::getuid().as_raw();
+    let trusted_owner = |meta: &std::fs::Metadata| meta.uid() == uid || meta.uid() == 0;
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !trusted_owner(&link_meta) {
+        return false;
+    }
+    std::fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && trusted_owner(&meta)
+            && (meta.mode() & 0o111) != 0
+            && (meta.mode() & 0o002) == 0
+    })
+}
+
+fn sibling_candidate(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+    let sibling = dir.join(AGENT_HOST_BINARY_NAME);
+    is_trusted_executable_file(&sibling).then(|| std::path::absolute(&sibling).unwrap_or(sibling))
+}
+
+fn resolve_agent_host_from(current_exe: Option<&Path>) -> PathBuf {
+    if let Some(exe) = current_exe {
+        if let Some(sibling) = sibling_candidate(exe) {
+            return sibling;
+        }
+        if let Ok(canonical) = std::fs::canonicalize(exe)
+            && let Some(sibling) = sibling_candidate(&canonical)
+        {
+            return sibling;
+        }
+    }
+    PathBuf::from(AGENT_HOST_BINARY_NAME)
+}
+
+pub(crate) fn resolve_agent_host_binary() -> PathBuf {
+    resolve_agent_host_from(std::env::current_exe().ok().as_deref())
+}
+
 impl Settings {
     pub(crate) fn bridge(
         workspace: &Path,
         client: std::sync::Arc<ramflux_prx_client::PrxClient>,
     ) -> Result<Self, SdkError> {
         Ok(Self {
-            binary: PathBuf::from("ramflux-agent-host"),
+            binary: resolve_agent_host_binary(),
             client,
             probes: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             workspace: Self::checked_workspace(workspace)?,
@@ -298,22 +341,48 @@ impl Host {
         let directory = files::directory(root, &self.launch.account)?;
         let config = settings.config(&self.launch, socket, &directory.join("bridge-state.json"))?;
         let path = files::write_config(&directory, &config)?;
-        let mut command = Command::new(&settings.binary);
+        let resolved_binary = if settings.binary == Path::new(AGENT_HOST_BINARY_NAME) {
+            resolve_agent_host_binary()
+        } else {
+            settings.binary.clone()
+        };
+        let mut command = Command::new(&resolved_binary);
         command
             .arg("--config")
             .arg(path)
             .arg("--supervised")
             .kill_on_drop(true)
-            .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit());
-        for name in ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
+        apply_supervised_agent_host_env(&mut command, |name| std::env::var_os(name));
         Ok(command.spawn()?)
+    }
+}
+
+/// Sanitized environment allowlist forwarded across `.env_clear()` when `rfd` spawns a supervised
+/// `ramflux-agent-host`, keeping `rfa-voice-host` data/socket discovery (`RFA_DATA_DIR`,
+/// `XDG_DATA_HOME`, `XDG_CONFIG_HOME`) aligned with `aura_host`.
+pub(crate) const SUPERVISED_AGENT_HOST_PASSTHROUGH_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "RFA_DATA_DIR",
+];
+
+fn apply_supervised_agent_host_env(
+    command: &mut Command,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    command.env_clear();
+    for name in SUPERVISED_AGENT_HOST_PASSTHROUGH_ENV {
+        if let Some(value) = lookup(name) {
+            command.env(name, value);
+        }
     }
 }
 
@@ -339,4 +408,148 @@ pub(crate) async fn stop(children: Vec<Child>) -> Result<(), SdkError> {
         result.map_err(|_| SdkError::LocalBus("agent host stop interrupted".into()))??;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn resolves_executable_agent_host_adjacent_to_current_exe_or_symlink_target() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let bin_dir = dir.path().join("bin");
+        let link_dir = dir.path().join("links");
+        std::fs::create_dir_all(&bin_dir)?;
+        std::fs::create_dir_all(&link_dir)?;
+
+        let rf_exe = bin_dir.join("rf");
+        std::fs::write(&rf_exe, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&rf_exe, std::fs::Permissions::from_mode(0o755))?;
+
+        // Negative control 1: missing sibling falls back to PATH lookup name.
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "missing sibling binary must fall back to PATH"
+        );
+
+        // Negative control 2: directory with the binary name must not be selected.
+        let sibling = bin_dir.join(AGENT_HOST_BINARY_NAME);
+        std::fs::create_dir(&sibling)?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "directory named ramflux-agent-host must be ignored"
+        );
+        std::fs::remove_dir(&sibling)?;
+
+        // Negative control 3: non-executable regular file must not be selected.
+        std::fs::write(&sibling, b"not executable")?;
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o644))?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "non-executable sibling file must fall back to PATH"
+        );
+
+        // Negative control 4: bare executable name without parent directory must never probe CWD.
+        assert_eq!(
+            resolve_agent_host_from(Some(Path::new("rf"))),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "bare executable name without parent directory must fall back to PATH"
+        );
+
+        // Negative control 5: world-writable executable must be rejected.
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o777))?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            PathBuf::from(AGENT_HOST_BINARY_NAME),
+            "world-writable sibling file must fall back to PATH"
+        );
+
+        // Positive control 1: trusted executable sibling regular file next to exe is selected.
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755))?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&rf_exe)),
+            std::path::absolute(&sibling)?,
+            "executable sibling binary next to current_exe must win over PATH"
+        );
+
+        // Positive control 2: symlinked executable resolves sibling next to canonical target.
+        let symlink_rf = link_dir.join("rf");
+        std::os::unix::fs::symlink(&rf_exe, &symlink_rf)?;
+        assert_eq!(
+            resolve_agent_host_from(Some(&symlink_rf)),
+            std::fs::canonicalize(&sibling)?,
+            "symlinked current_exe must resolve executable sibling next to canonical target"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervised_agent_host_env_passthrough_forwards_aura_dirs_and_strips_unapproved_vars()
+    -> TestResult {
+        use std::ffi::OsString;
+        use tokio::io::AsyncReadExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let rfa_dir = dir.path().join("custom-aura");
+        let xdg_data = dir.path().join("custom-xdg-data");
+        let xdg_cfg = dir.path().join("custom-xdg-cfg");
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                "printf 'RFA=%s\\nXDG_DATA=%s\\nXDG_CFG=%s\\nSECRET=%s\\n' \
+                 \"$RFA_DATA_DIR\" \"$XDG_DATA_HOME\" \"$XDG_CONFIG_HOME\" \
+                 \"$RAMFLUX_TEST_UNAPPROVED_SECRET\"",
+            )
+            .kill_on_drop(true)
+            .env("RAMFLUX_TEST_UNAPPROVED_SECRET", "pre-set-secret")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+
+        apply_supervised_agent_host_env(&mut command, |name| match name {
+            "PATH" => std::env::var_os("PATH"),
+            "RFA_DATA_DIR" => Some(rfa_dir.as_os_str().to_owned()),
+            "XDG_DATA_HOME" => Some(xdg_data.as_os_str().to_owned()),
+            "XDG_CONFIG_HOME" => Some(xdg_cfg.as_os_str().to_owned()),
+            "RAMFLUX_TEST_UNAPPROVED_SECRET" => Some(OsString::from("lookup-secret")),
+            _ => None,
+        });
+
+        let rendered = crate::client::native_test_support::watchdog::within(async {
+            let mut child = command.spawn()?;
+            let stdout = child.stdout.take().ok_or("test: missing child stdout")?;
+            let mut buf = Vec::new();
+            stdout.take(4096).read_to_end(&mut buf).await?;
+            let status = child.wait().await?;
+            assert!(status.success(), "env probe child must exit cleanly");
+            Ok::<String, Box<dyn std::error::Error>>(String::from_utf8(buf)?)
+        })
+        .await??;
+        assert!(
+            rendered.contains(&format!("RFA={}\n", rfa_dir.display())),
+            "RFA_DATA_DIR must be forwarded to supervised agent-host: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("XDG_DATA={}\n", xdg_data.display())),
+            "XDG_DATA_HOME must be forwarded to supervised agent-host: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("XDG_CFG={}\n", xdg_cfg.display())),
+            "XDG_CONFIG_HOME must be forwarded to supervised agent-host: {rendered}"
+        );
+        // Negative control: unapproved env vars set before `.env_clear()` or present in parent
+        // environment must never leak into the supervised child process.
+        assert!(
+            rendered.contains("SECRET=\n"),
+            "unapproved secret environment variable must be stripped across env_clear: {rendered}"
+        );
+        Ok(())
+    }
 }

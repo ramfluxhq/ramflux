@@ -140,12 +140,15 @@ impl RamfluxClient {
                 next_before: None,
                 snapshot_sequence: db.journal_bounds()?.head_seq,
             };
-            let total = rows.len();
-            for (_, identity, sequence) in rows.into_iter().take(limit as usize) {
+            let mut valid_rows = Vec::with_capacity(rows.len());
+            for (_, identity, sequence) in rows {
                 let id = ramflux_protocol::encode_base64url(&identity.id);
-                let message = db
-                    .direct_message_by_id(&id)?
-                    .ok_or_else(|| SdkError::InboundRejected("page row missing".into()))?;
+                if let Some(message) = db.direct_message_by_id(&id)? {
+                    valid_rows.push((identity, sequence, message));
+                }
+            }
+            let total = valid_rows.len();
+            for (identity, sequence, message) in valid_rows.into_iter().take(limit as usize) {
                 let previous = page.next_before.replace(identity);
                 page.messages.push(self.generated_message_update(
                     &message,
@@ -198,15 +201,25 @@ impl RamfluxClient {
         ))? {
             g::message_update::State::Unsupported(view)
         } else {
-            let bytes = db.message_content(&message.message_id)?.ok_or_else(|| {
-                SdkError::InboundRejected("generated message content missing".into())
-            })?;
-            let (_, mut content) = Self::decode_generated_inner(&bytes)?;
-            if let Some(g::content::Value::Edit(edit)) = content.value.as_ref() {
-                content.value = edit.replacement.clone().map(g::content::Value::Message);
+            match db.message_content(&message.message_id)? {
+                Some(bytes) => match Self::decode_generated_inner(&bytes) {
+                    Ok((_, mut content)) => {
+                        if let Some(g::content::Value::Edit(edit)) = content.value.as_ref() {
+                            content.value =
+                                edit.replacement.clone().map(g::content::Value::Message);
+                        }
+                        g::private_revision::redact_content(&mut content);
+                        g::message_update::State::Content(content)
+                    }
+                    Err(_) => g::message_update::State::Unsupported(
+                        Self::fallback_unsupported_view(&bytes),
+                    ),
+                },
+                None => g::message_update::State::Unsupported(g::UnsupportedView {
+                    reason: "body_undecodable".into(),
+                    ..Default::default()
+                }),
             }
-            g::private_revision::redact_content(&mut content);
-            g::message_update::State::Content(content)
         };
         Ok(g::MessageUpdate {
             account_id: db.local_account_id.clone(),
@@ -214,6 +227,32 @@ impl RamfluxClient {
             identity: Some(identity),
             state: Some(state),
         })
+    }
+
+    fn fallback_unsupported_view(bytes: &[u8]) -> g::UnsupportedView {
+        use prost::Message as _;
+        let raw_digest = ramflux_crypto::blake3_256("ramflux.message.raw-inner.v1", bytes).to_vec();
+        let raw_length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        if let Ok(scanned) = g::validation::scan_inner(bytes) {
+            return g::UnsupportedView {
+                layer: scanned.layer,
+                kind: scanned.kind,
+                raw_digest,
+                raw_length,
+                raw_handle: Vec::new(),
+                reason: g::unsupported::reason(&scanned).into(),
+            };
+        }
+        let (layer, kind) =
+            g::Inner::decode(bytes).map_or((0, 0), |inner| (inner.layer, inner.kind));
+        g::UnsupportedView {
+            layer,
+            kind,
+            raw_digest,
+            raw_length,
+            raw_handle: Vec::new(),
+            reason: "body_undecodable".into(),
+        }
     }
 
     fn generated_tombstone_projection(
@@ -368,6 +407,149 @@ mod tests {
         cache.resync(refusal);
         assert!(cache.get("c", b"message").is_none());
         drop(fixture);
+        Ok(())
+    }
+
+    fn seed_flanking_and_corrupt_dm_rows(
+        client: &RamfluxClient,
+        conv: &str,
+        own_anchor: &str,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let db = client.account_db()?;
+        let mut stored_ids = Vec::new();
+        for (idx, text) in
+            [(1_u64, "good-before"), (2_u64, "corrupt-middle"), (3_u64, "good-after")]
+        {
+            let author = g::QualifiedDevice {
+                account_anchor: own_anchor.to_owned(),
+                device_id: "d1".into(),
+                device_epoch: 1,
+            };
+            let raw_id = g::identity::derive(&author, conv, idx)?;
+            let msg_id = ramflux_protocol::encode_base64url(raw_id);
+            let identity = g::EventIdentity {
+                id: raw_id.to_vec(),
+                conversation_id: conv.to_owned(),
+                author: Some(author),
+                device_sequence: idx,
+                hlc: 1_798_166_300_000 + idx,
+            };
+            g::identity::verify(&identity)?;
+            let inner_bytes = if idx == 2 {
+                // Truncated varint / malformed protobuf bytes that fail `decode_generated_inner`.
+                vec![0x08, 0x01, 0x10, 0x01, 0x22, 0xff, 0xff, 0x7f]
+            } else {
+                RamfluxClient::encode_generated_inner(
+                    identity.clone(),
+                    &g::Content {
+                        value: Some(g::content::Value::Message(g::Message {
+                            text: text.into(),
+                            ..Default::default()
+                        })),
+                    },
+                )?
+            };
+            if idx == 2 {
+                assert!(
+                    RamfluxClient::decode_generated_inner(&inner_bytes).is_err(),
+                    "negative control: corrupted bytes must fail strict decode_generated_inner"
+                );
+            } else {
+                assert!(
+                    RamfluxClient::decode_generated_inner(&inner_bytes).is_ok(),
+                    "precondition: flanking messages must be valid generated Inner payloads"
+                );
+            }
+            let _seq = db.append_journal(
+                &format!("test-typed-malformed:{idx}"),
+                "message.received",
+                &serde_json::json!({"conversation_id": conv, "message_id": msg_id}),
+                1_798_166_300 + i64::try_from(idx)?,
+                None,
+            )?;
+            db.send_direct_message(conv, &msg_id, "typed-malformed-a", &inner_bytes)?;
+            db.store_message_content(conv, &msg_id, &inner_bytes)?;
+            db.persist_actor_state(&format!("routed/generated-identity/{msg_id}"), &identity)?;
+            stored_ids.push(msg_id);
+        }
+        Ok(stored_ids)
+    }
+
+    #[test]
+    fn malformed_single_row_degrades_to_unsupported_without_aborting_message_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let alice =
+            crate::client::native_test_support::account::blocking("typed-malformed-a", "d1")?;
+        let bob = crate::client::native_test_support::account::blocking("typed-malformed-b", "d2")?;
+        let client = &alice.client;
+        let own_anchor = client.own_account_anchor()?;
+        let peer_anchor = bob.client.own_account_anchor()?;
+        let conv = ramflux_protocol::message::dm_scope::derive(&own_anchor, &peer_anchor)?;
+        let stored_ids = seed_flanking_and_corrupt_dm_rows(client, &conv, &own_anchor)?;
+
+        let page = client.generated_message_page(&conv, None, 20)?;
+        assert_eq!(
+            page.messages.len(),
+            3,
+            "single corrupt row must not abort generated_message_page"
+        );
+        let view_page = client.generated_message_view_page(&conv, None, 20)?;
+        assert_eq!(
+            view_page.messages.len(),
+            3,
+            "single corrupt row must not abort message.read generated_message_view_page"
+        );
+
+        let after_view = view_page
+            .messages
+            .iter()
+            .find(|m| m.id == stored_ids[2])
+            .ok_or("missing good-after row")?;
+        assert_eq!(after_view.state, "content");
+        assert_eq!(after_view.text.as_deref(), Some("good-after"));
+
+        let before_view = view_page
+            .messages
+            .iter()
+            .find(|m| m.id == stored_ids[0])
+            .ok_or("missing good-before row")?;
+        assert_eq!(before_view.state, "content");
+        assert_eq!(before_view.text.as_deref(), Some("good-before"));
+
+        let raw_corrupt = page
+            .messages
+            .iter()
+            .find(|u| {
+                u.identity
+                    .as_ref()
+                    .is_some_and(|id| ramflux_protocol::encode_base64url(&id.id) == stored_ids[1])
+            })
+            .ok_or("missing raw degraded update")?;
+        let Some(g::message_update::State::Unsupported(raw_unsupported)) = &raw_corrupt.state
+        else {
+            return Err("expected Unsupported state on raw update".into());
+        };
+        assert!(
+            raw_unsupported.raw_handle.is_empty(),
+            "fallback view must not expose an unbacked raw handle"
+        );
+        assert_eq!(raw_unsupported.raw_digest.len(), 32);
+
+        let corrupt_view = view_page
+            .messages
+            .iter()
+            .find(|m| m.id == stored_ids[1])
+            .ok_or("missing degraded corrupt-middle row")?;
+        assert_eq!(
+            corrupt_view.state, "unsupported",
+            "corrupt row must degrade to per-row unsupported view"
+        );
+        let unsupported =
+            corrupt_view.unsupported.as_ref().ok_or("missing UnsupportedPlaceholder")?;
+        assert_eq!(unsupported.reason, "body_undecodable");
+
+        drop(alice);
+        drop(bob);
         Ok(())
     }
 }

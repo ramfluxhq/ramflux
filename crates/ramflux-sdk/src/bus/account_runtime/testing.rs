@@ -165,7 +165,7 @@ impl AccountSessionHarness {
             }
         });
         let (connection_sender, connection_work) =
-            crate::bus::connection_manager::WorkSender::channel(2);
+            crate::bus::connection_manager::WorkSender::channel_with_urgent(2);
         let (head_completion_sender, head_rx) =
             crate::bus::connection_manager::WorkSender::channel(1);
         let mut runtime = AccountRuntime {
@@ -177,6 +177,7 @@ impl AccountSessionHarness {
             receiver,
             lifecycle,
             preempt,
+            journal_wake: tokio::sync::watch::channel(0_u64).0,
             command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             readers: Arc::new(RoutingMutex::new(None)),
             events,
@@ -624,11 +625,22 @@ impl AccountSessionHarness {
             .ok_or(SdkError::AccountDbNotUnlocked)?
             .client
             .account_db()?;
-        db.persist_actor_state(
-            "own-contact/last-refresh",
-            &(crate::time::now_unix_timestamp() + 600),
-        )?;
-        Ok(())
+        db.write_transaction(|| {
+            db.persist_actor_state(
+                "own-contact/last-refresh",
+                &(crate::time::now_unix_timestamp() + 600),
+            )?;
+            for entry in db.pending_outbox(256)? {
+                if entry.table_name == "runtime_actor_state"
+                    && entry.keys.get("state_kind").and_then(serde_json::Value::as_str)
+                        == Some("own-contact/last-refresh")
+                {
+                    db.mark_outbox_published(entry.sequence)?;
+                }
+            }
+            db.drop_published_outbox()?;
+            Ok::<_, SdkError>(())
+        })
     }
 
     /// Snapshot the actual owned account's durable journal/outbox/actor state.

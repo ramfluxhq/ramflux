@@ -244,6 +244,21 @@ impl RouterCore {
         envelope: &ramflux_protocol::Envelope,
         now: u64,
     ) -> Result<Option<RouterSubmitOutcome>, NodeCoreError> {
+        if let Some(anchor) = account_anchor(&envelope.target_delivery_id)
+            && self.is_custody_anchor_deleted(&anchor)
+        {
+            return Ok(Some(RouterSubmitOutcome::RejectedDeleted {
+                target_delivery_id: envelope.target_delivery_id.clone(),
+            }));
+        }
+        if let Some(anchor) =
+            envelope.ext.ext.get("source_root_commitment").and_then(serde_json::Value::as_str)
+            && self.is_custody_anchor_deleted(anchor)
+        {
+            return Ok(Some(RouterSubmitOutcome::RejectedDeleted {
+                target_delivery_id: envelope.target_delivery_id.clone(),
+            }));
+        }
         if !self.envelope_reaches_fenced_agent(store, envelope, now)? {
             return Ok(None);
         }
@@ -265,10 +280,13 @@ impl RouterCore {
         now: u64,
     ) -> Result<SessionDescriptor, NodeCoreError> {
         let target = descriptor.target_delivery_id.clone();
-        if let Some(anchor) = account_anchor(&target)
-            && self.agent_anchor_fenced(store, &anchor, now)?
-        {
-            return Err(NodeCoreError::AgentPublishRefused(CustodyRefusal::AgentRetired));
+        if let Some(anchor) = account_anchor(&target) {
+            if self.is_custody_anchor_deleted(&anchor) {
+                return Err(NodeCoreError::AccountDeleted);
+            }
+            if self.agent_anchor_fenced(store, &anchor, now)? {
+                return Err(NodeCoreError::AgentPublishRefused(CustodyRefusal::AgentRetired));
+            }
         }
         self.clear_ephemeral_capability(&target);
         self.upsert_session(descriptor)?;

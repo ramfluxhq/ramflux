@@ -80,9 +80,7 @@ fn invite(
         inviter_principal_id: branch.principal_id.clone(),
         inviter_device_id: branch.device_id.clone(),
         inviter_device_epoch: branch.device_epoch,
-        inviter_device_public_key_base64url: ramflux_protocol::encode_base64url(
-            branch.signing_key.verifying_key().to_bytes(),
-        ),
+        inviter_device_public_key_base64url: branch.public_key_base64url(),
         guardian_principal_id: target.principal_id.clone(),
         recovery_quorum_id: "quorum".into(),
         share: SdkGuardianRecoveryShare {
@@ -117,9 +115,7 @@ fn accept(
         guardian_principal_id: branch.principal_id.clone(),
         guardian_device_id: branch.device_id.clone(),
         guardian_device_epoch: branch.device_epoch,
-        guardian_device_public_key_base64url: ramflux_protocol::encode_base64url(
-            branch.signing_key.verifying_key().to_bytes(),
-        ),
+        guardian_device_public_key_base64url: branch.public_key_base64url(),
         recovery_quorum_id: invite.recovery_quorum_id.clone(),
         accepted_at: crate::time::now_unix_timestamp(),
         signed: signed_fields(&branch.device_id),

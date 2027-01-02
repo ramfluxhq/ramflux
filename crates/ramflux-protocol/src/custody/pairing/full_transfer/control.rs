@@ -95,7 +95,7 @@ impl PairingWire for FullControlPayload {
             Self::ArtifactChunk { object_kind, object_id, index, count, total_bytes, bytes } => {
                 require(object_kind == "candidate", "object_kind")?;
                 b32(object_id, "object_id")?;
-                require(*total_bytes > 0 && *total_bytes <= 524_288, "total_bytes")?;
+                require(*total_bytes > 0 && *total_bytes <= 1_048_576, "total_bytes")?;
                 require(*count == total_bytes.div_ceil(8192) && *index < *count, "count")?;
                 let raw = bytes.decode(8192)?;
                 require(

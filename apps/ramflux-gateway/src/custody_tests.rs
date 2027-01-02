@@ -88,7 +88,7 @@ fn authority(now: u64) -> Result<AuthorityFixture> {
     )?;
     let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[1; 32])?)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([2; 32]));
-    let branch = ramflux_crypto::create_device_branch("alice", "primary", 1, [3; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch("alice", "primary", 1, [3; 32]);
     let agreement = ramflux_crypto::X25519KeyPair::from_seed([4; 32]);
     let publication = Publication {
         record: create_genesis(
@@ -482,9 +482,7 @@ fn native_handoff_is_one_use_and_requires_the_exact_live_registered_authority() 
         principal_id: "alice".into(),
         device_id: "primary".into(),
         device_epoch: 1,
-        branch_public_key: ramflux_protocol::encode_base64url(
-            branch.signing_key.verifying_key().to_bytes(),
-        ),
+        branch_public_key: branch.public_key_base64url(),
         target_delivery_id: session.target_delivery_id.clone(),
         revoked: false,
         root_public_key: None,

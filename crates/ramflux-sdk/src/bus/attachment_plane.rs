@@ -19,7 +19,8 @@ use crate::attachment_send::{
     UploadQuery,
 };
 
-const CALL_BUDGET: Duration = Duration::from_secs(60);
+const CALL_BUDGET: Duration = Duration::from_secs(15);
+const PROBE_HEAD_BUDGET: Duration = Duration::from_millis(1_500);
 
 /// Captures enable's admitted session with the command deadline for the Authority call.
 pub(crate) async fn authority(
@@ -49,7 +50,7 @@ impl GatewayPlane {
         Self { handle, runtime }
     }
 
-    fn session(&self) -> Result<SessionClient, SdkError> {
+    fn session_with_budget(&self, budget: Duration) -> Result<SessionClient, SdkError> {
         let snapshot = self.handle.snapshot();
         if snapshot.state != NetworkingState::Live {
             return Err(self.handle.pending());
@@ -58,17 +59,17 @@ impl GatewayPlane {
         if metadata.generation != snapshot.generation {
             return Err(self.handle.pending());
         }
-        Ok(SessionClient::new(
-            self.handle.clone(),
-            metadata,
-            tokio::time::Instant::now() + CALL_BUDGET,
-        ))
+        Ok(SessionClient::new(self.handle.clone(), metadata, tokio::time::Instant::now() + budget))
     }
 
     /// Runs one call and returns the reply body, or the stable code the relay answered with.
     fn call(&self, call: AttachmentCall) -> Result<Vec<u8>, Refusal> {
+        self.call_with_budget(call, CALL_BUDGET)
+    }
+
+    fn call_with_budget(&self, call: AttachmentCall, budget: Duration) -> Result<Vec<u8>, Refusal> {
         let request_id = request_id()?;
-        let mut session = self.session().map_err(|error| {
+        let mut session = self.session_with_budget(budget).map_err(|error| {
             tracing::warn!(%error, "attachment plane has no live gateway session");
             Refusal::new(CODE_AUTHORITY_UNAVAILABLE)
         })?;
@@ -83,6 +84,51 @@ impl GatewayPlane {
             None => Ok(reply.body.0),
             Some(code) => Err(crate::attachment_send::refusal_for(&code)),
         }
+    }
+
+    fn build_read_call(call: &ReadCall<'_>) -> Result<AttachmentCall, Refusal> {
+        let reader_proof = call
+            .reader
+            .as_ref()
+            .map(|reader| {
+                let operation = ramflux_protocol::large_attachment::ReaderOperation {
+                    capability: call.capability,
+                    object_id: call.object_id,
+                    manifest_hash: call.manifest_hash,
+                    right: call.operation.right(),
+                    index: call.index,
+                    offset: call.offset,
+                    length: call.length,
+                };
+                let now = crate::attachment_send::unix_now()
+                    .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?;
+                let signed = crate::attachment_renewal::sign_opaque_reader(
+                    reader.key,
+                    &operation,
+                    reader.expires_at,
+                    now,
+                )
+                .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?;
+                Ok::<_, Refusal>(ramflux_protocol::attachment_wire::AttachmentReaderProof {
+                    proof: signed
+                        .proof
+                        .canonical_bytes()
+                        .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?
+                        .into(),
+                    signature: signed.signature.to_vec().into(),
+                })
+            })
+            .transpose()?;
+        Ok(AttachmentCall::Read {
+            operation: call.operation,
+            reader_proof,
+            capability: WireBytes(call.capability.to_vec()),
+            object_id: WireBytes(call.object_id.to_vec()),
+            manifest_hash: WireBytes(call.manifest_hash.to_vec()),
+            index: call.index,
+            offset: call.offset,
+            length: call.length,
+        })
     }
 }
 
@@ -134,48 +180,11 @@ impl Plane for GatewayPlane {
     }
 
     fn read(&self, call: &ReadCall<'_>) -> Result<Vec<u8>, Refusal> {
-        let reader_proof = call
-            .reader
-            .as_ref()
-            .map(|reader| {
-                let operation = ramflux_protocol::large_attachment::ReaderOperation {
-                    capability: call.capability,
-                    object_id: call.object_id,
-                    manifest_hash: call.manifest_hash,
-                    right: call.operation.right(),
-                    index: call.index,
-                    offset: call.offset,
-                    length: call.length,
-                };
-                let now = crate::attachment_send::unix_now()
-                    .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?;
-                let signed = crate::attachment_renewal::sign_opaque_reader(
-                    reader.key,
-                    &operation,
-                    reader.expires_at,
-                    now,
-                )
-                .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?;
-                Ok::<_, Refusal>(ramflux_protocol::attachment_wire::AttachmentReaderProof {
-                    proof: signed
-                        .proof
-                        .canonical_bytes()
-                        .map_err(|_| Refusal::new(crate::attachment_send::CODE_LAYOUT_INVALID))?
-                        .into(),
-                    signature: signed.signature.to_vec().into(),
-                })
-            })
-            .transpose()?;
-        self.call(AttachmentCall::Read {
-            operation: call.operation,
-            reader_proof,
-            capability: WireBytes(call.capability.to_vec()),
-            object_id: WireBytes(call.object_id.to_vec()),
-            manifest_hash: WireBytes(call.manifest_hash.to_vec()),
-            index: call.index,
-            offset: call.offset,
-            length: call.length,
-        })
+        self.call(Self::build_read_call(call)?)
+    }
+
+    fn probe_head(&self, call: &ReadCall<'_>) -> Result<Vec<u8>, Refusal> {
+        self.call_with_budget(Self::build_read_call(call)?, PROBE_HEAD_BUDGET)
     }
 
     fn retire(&self, call: &RetireCall<'_>) -> Result<Vec<u8>, Refusal> {

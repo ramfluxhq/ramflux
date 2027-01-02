@@ -22,7 +22,7 @@ pub(super) fn prefix_budget_env(global: u64) -> Result<Option<u64>, NodeCoreErro
 fn prefix_budget_value(value: Option<&str>, global: u64) -> Result<Option<u64>, NodeCoreError> {
     value
         .map(|value| {
-            super::custody_budget_value(PREFIX_ENV, Some(value), 8, 1, 4096)
+            super::custody_budget_value(PREFIX_ENV, Some(value), 65_536, 1, 65_536)
                 .map(|configured| configured.min(global))
         })
         .transpose()
@@ -33,8 +33,7 @@ pub(super) fn prefix_daily_limit(global: u64, configured: Option<u64>, wider: bo
         let limit = if wider { configured.saturating_mul(4).max(32) } else { configured };
         limit.min(global)
     } else {
-        let fair_daily = global.div_ceil(32).max(1);
-        (if wider { 32 } else { 8 }).min(fair_daily)
+        global
     }
 }
 
@@ -43,12 +42,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unset_retains_narrow_and_wide_fair_share() -> Result<(), NodeCoreError> {
-        assert_eq!(prefix_budget_value(None, 256)?, None);
-        assert_eq!(prefix_daily_limit(256, None, false), 8);
-        assert_eq!(prefix_daily_limit(256, None, true), 8);
-        assert_eq!(prefix_daily_limit(32, None, false), 1);
-        assert_eq!(prefix_daily_limit(1024, None, true), 32);
+    fn unset_uses_full_global_daily_budget() -> Result<(), NodeCoreError> {
+        assert_eq!(prefix_budget_value(None, 65_536)?, None);
+        assert_eq!(prefix_daily_limit(65_536, None, false), 65_536);
+        assert_eq!(prefix_daily_limit(65_536, None, true), 65_536);
+        assert_eq!(prefix_daily_limit(256, None, false), 256);
+        assert_eq!(prefix_daily_limit(1024, None, true), 1024);
         Ok(())
     }
 
@@ -80,7 +79,7 @@ mod tests {
             std::fs::remove_file(path)?;
             return Ok(());
         }
-        for invalid in ["0", "4097", "many", ""] {
+        for invalid in ["0", "65537", "many", ""] {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "router_store::custody_budget_policy::tests::invalid_prefix_environment_prevents_store_startup"])
                 .env(CHILD, "1").env(PREFIX_ENV, invalid).output()?;
@@ -91,7 +90,7 @@ mod tests {
 
     #[test]
     fn invalid_prefix_values_fail_the_startup_parser() {
-        for invalid in ["", "0", "4097", "-1", "many", " 16", "18446744073709551616"] {
+        for invalid in ["", "0", "65537", "-1", "many", " 16", "18446744073709551616"] {
             assert!(prefix_budget_value(Some(invalid), 1024).is_err(), "accepted {invalid}");
         }
     }

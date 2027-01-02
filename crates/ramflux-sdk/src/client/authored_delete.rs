@@ -104,12 +104,17 @@ impl RamfluxClient {
             {
                 return Err(refused("target author or conversation differs from original"));
             }
-            if target.author_anchor != own.root_commitment() {
+            if target.author_anchor != own.root_commitment()
+                && !self.is_verified_direct_participant_pair(
+                    conversation,
+                    own.root_commitment(),
+                    &target.author_anchor,
+                )?
+            {
                 return Err(SdkError::GeneratedRefused {
                     code: crate::GeneratedRefusalCode::Authority,
-                    reason:
-                        "only the authenticated author may delete a direct message for everyone"
-                            .into(),
+                    reason: "only a bound participant may delete a direct message for everyone"
+                        .into(),
                 });
             }
         }

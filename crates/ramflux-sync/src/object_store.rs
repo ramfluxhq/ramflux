@@ -373,8 +373,7 @@ impl ObjectStore {
         device_branch: &DeviceBranch,
     ) -> Result<BackupManifest, SyncError> {
         let mut manifest = self.backup_manifest_unsigned(request);
-        manifest.signer_public_key =
-            encode_base64url(device_branch.signing_key.verifying_key().to_bytes());
+        manifest.signer_public_key = device_branch.public_key_base64url();
         manifest.signature = backup_manifest_device_signature(&manifest, device_branch)?;
         Ok(manifest)
     }
@@ -687,8 +686,7 @@ impl ObjectSyncSession {
         &self,
         device_branch: &DeviceBranch,
     ) -> Result<ResumeToken, SyncError> {
-        let signer_public_key =
-            encode_base64url(device_branch.signing_key.verifying_key().to_bytes());
+        let signer_public_key = device_branch.public_key_base64url();
         let mut token = self.resume_token_with_signer_public_key(signer_public_key);
         token.signature = sign_resume_token_with_device_branch(&token, device_branch)?;
         Ok(token)
@@ -1071,8 +1069,7 @@ pub fn sign_lan_announce(
     mut announce: LanAnnounce,
     device_branch: &DeviceBranch,
 ) -> Result<LanAnnounce, SyncError> {
-    announce.signer_public_key =
-        encode_base64url(device_branch.signing_key.verifying_key().to_bytes());
+    announce.signer_public_key = device_branch.public_key_base64url();
     announce.signature = ramflux_crypto::sign_with_device_branch(
         device_branch,
         &lan_announce_signing_body(&announce),
@@ -1116,7 +1113,7 @@ pub fn sign_peer_proof(
         target_device_id: target_device_id.to_owned(),
         principal_commitment: principal_commitment.to_owned(),
         nonce: nonce.to_owned(),
-        signer_public_key: encode_base64url(device_branch.signing_key.verifying_key().to_bytes()),
+        signer_public_key: device_branch.public_key_base64url(),
         signature: String::new(),
     };
     proof.signature =
@@ -1158,8 +1155,7 @@ pub fn sign_object_tombstone(
     mut tombstone: ObjectTombstone,
     device_branch: &DeviceBranch,
 ) -> Result<ObjectTombstone, SyncError> {
-    tombstone.signer_public_key =
-        encode_base64url(device_branch.signing_key.verifying_key().to_bytes());
+    tombstone.signer_public_key = device_branch.public_key_base64url();
     tombstone.signature = ramflux_crypto::sign_with_device_branch(
         device_branch,
         &object_tombstone_signing_body(&tombstone),

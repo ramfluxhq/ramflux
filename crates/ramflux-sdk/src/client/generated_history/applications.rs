@@ -68,7 +68,7 @@ impl RamfluxClient {
         conversation: &str,
         history: g::SurfaceHistoryExport,
     ) -> Result<(), SdkError> {
-        const BUDGET: usize = crate::client::own_device_copy::MAX_PACKET_BYTES - 16 * 1024;
+        const BUDGET: usize = crate::client::task::MAX_DELIVERY_BYTES - 16 * 1024;
         let mut page = g::SurfaceHistoryExport {
             controls: Vec::new(),
             checkpoints: Vec::new(),
@@ -160,5 +160,68 @@ impl RamfluxClient {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::native_test_support::{Fixture, TestResult, watchdog};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn surface_history_pages_above_448_kib_split_within_scanner_surface_cap() -> TestResult {
+        watchdog::within(async {
+            let mut primary = Fixture::with_device("surf-hist-acc", "primary").await?;
+            let sibling = primary.enroll_sibling("surf-hist-sib", "sibling").await?;
+            let target = sibling.client.owned_device_identity()?;
+            let make_checkpoint = |idx: usize| g::OwnedSurfaceCheckpoint {
+                record: Some(g::StoredSurface {
+                    surface_id: format!("surface-{idx}"),
+                    conversation_id: "thread".into(),
+                    author_principal_id: primary.manifest.principal_id.clone(),
+                    author_device_id: "primary".into(),
+                    checkpoint: Some(g::SurfaceCheckpoint {
+                        conversation_id: "thread".into(),
+                        surface_version: 1,
+                        closed: false,
+                        surface_id: format!("surface-{idx}"),
+                        catalog_id: "catalog".into(),
+                        fallback_text: "x".repeat(240 * 1024),
+                        metadata: None,
+                        components: Vec::new(),
+                        data_model: Some(g::JsonObject { members: Vec::new() }),
+                        r#final: Vec::new(),
+                    }),
+                    created_at: Some(1),
+                    updated_at: Some(1),
+                }),
+                snapshot_event: None,
+                version: 1,
+                surface_hash: format!("hash-{idx}"),
+                conversation: None,
+                group_epoch: None,
+            };
+            let export = g::SurfaceHistoryExport {
+                controls: Vec::new(),
+                checkpoints: vec![make_checkpoint(1), make_checkpoint(2)],
+                metadata: Some(g::SurfaceExportMetadata {
+                    truncated: false,
+                    next_before: None,
+                    skipped: std::collections::BTreeMap::new(),
+                }),
+            };
+            assert!(
+                export.encoded_len() > crate::client::task::MAX_DELIVERY_BYTES,
+                "combined SurfaceHistoryExport must exceed 448 KiB"
+            );
+            primary.client.stage_surface_history_pages(&target, "own-history:test", export)?;
+            let staged = primary
+                .client
+                .account_db()?
+                .list_actor_states::<serde_json::Value>("own-device/send/")?;
+            assert_eq!(staged.len(), 2, "must split into 2 bounded Surface OwnHistory packets");
+            Ok(())
+        })
+        .await?
     }
 }

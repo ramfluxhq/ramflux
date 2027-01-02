@@ -71,11 +71,11 @@ impl FullTransferStage<'_> {
             return Err(wrong());
         }
         let old: Vec<u8> = self.connection.query_row(
-            "SELECT base_record FROM full_preservation WHERE singleton=1 AND length(base_record)<=524288",
+            "SELECT base_record FROM full_preservation WHERE singleton=1 AND length(base_record)<=1048576",
             [],
             |row| row.get(0),
         )?;
-        if old.len() > 524_288 {
+        if old.len() > 1_048_576 {
             return Err(wrong());
         }
         let previous: Envelope<DeviceSet> = parse_i_json(&old)?;

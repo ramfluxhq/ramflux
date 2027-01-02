@@ -103,14 +103,22 @@ impl RamfluxClient {
         value: &g::OwnContactSync,
     ) -> Result<(), SdkError> {
         let contact = self.generated_own_contact(value)?;
-        self.account_db()?.join_write(|| {
+        let established = self.account_db()?.join_write(|| -> Result<bool, SdkError> {
             self.apply_own_contact(&contact)?;
-            self.ensure_direct_conversation(
+            let conversation = self.ensure_direct_conversation(
                 &contact.manifest.principal_commitment,
                 &contact.manifest.principal_id,
-            )
-            .map(drop)
-        })
+            )?;
+            if conversation.is_some() {
+                let _ =
+                    self.account_db()?.nudge_inbox_retries(crate::prelude::now_unix_timestamp())?;
+            }
+            Ok(conversation.is_some())
+        })?;
+        if established {
+            self.note_inbox_prerequisite_ready();
+        }
+        Ok(())
     }
 
     pub(crate) fn receive_generated_own_contact_with_origin(
@@ -226,6 +234,76 @@ mod tests {
         let mut invalid = tombstone;
         invalid.link.as_mut().ok_or("link")?.remove_scope = Some("local".into());
         assert!(own.client.authorize_generated_contact_tombstone(&invalid).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn receiving_own_contact_nudges_waiting_inbox_retries_only_when_accepted() -> TestResult {
+        let own = Box::pin(Fixture::new("own-contact-nudge")).await?;
+        let peer = Box::pin(Fixture::new("own-contact-nudge-peer")).await?;
+        let now = crate::prelude::now_unix_timestamp();
+        let _clock = crate::time::FixedClock::set(now);
+        let db = own.client.account_db()?;
+
+        let waiting_key = "waiting-history-page";
+        assert_eq!(db.defer_inbox_entry(waiting_key, b"{}", now)?, 1);
+        assert_eq!(
+            db.due_inbox_retry_keys(now)?,
+            Vec::<String>::new(),
+            "deferred retry must start in future"
+        );
+        assert!(!own.client.take_inbox_prerequisite_ready());
+
+        // Negative control 1: rejected OwnContactSync must neither nudge retries nor signal redrive.
+        let invalid = g::OwnContactSync {
+            manifest: Some(manifest(&peer)?),
+            link: Some(g::FriendLinkRecord {
+                link_id: String::new(),
+                requester_id: own.client.own_account_anchor()?,
+                target_id: peer.client.own_account_anchor()?,
+                state: "accepted".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(own.client.receive_generated_own_contact(&invalid).is_err());
+        assert_eq!(db.due_inbox_retry_keys(now)?, Vec::<String>::new());
+        assert!(!own.client.take_inbox_prerequisite_ready());
+
+        // Positive control: accepted OwnContactSync creates the direct conversation, nudges
+        // waiting retries immediately, and signals runtime redrive once.
+        let link = g::FriendLinkRecord {
+            link_id: "nudge-contact-link".into(),
+            requester_id: own.client.own_account_anchor()?,
+            target_id: peer.client.own_account_anchor()?,
+            state: "accepted".into(),
+            ..Default::default()
+        };
+        let valid = g::OwnContactSync {
+            manifest: Some(manifest(&peer)?),
+            link: Some(link.clone()),
+            ..Default::default()
+        };
+        own.client.receive_generated_own_contact(&valid)?;
+        assert_eq!(db.due_inbox_retry_keys(now)?, vec![waiting_key.to_owned()]);
+        assert!(own.client.take_inbox_prerequisite_ready());
+        assert!(!own.client.take_inbox_prerequisite_ready());
+
+        // Negative control 2: a delayed OwnContactSync after a tombstone must not nudge retries.
+        let tombstone = g::OwnContactTombstone {
+            decided_at: Some(now.saturating_mul(1000)),
+            link: Some(g::FriendLinkRecord {
+                state: "removed".into(),
+                remove_scope: Some("own_devices".into()),
+                ..link
+            }),
+        };
+        own.client.receive_generated_contact_tombstone(&tombstone)?;
+        let blocked_key = "waiting-after-tombstone";
+        assert_eq!(db.defer_inbox_entry(blocked_key, b"{}", now)?, 1);
+        own.client.receive_generated_own_contact(&valid)?;
+        assert_eq!(db.due_inbox_retry_keys(now)?, vec![waiting_key.to_owned()]);
+        assert!(!own.client.take_inbox_prerequisite_ready());
         Ok(())
     }
 }

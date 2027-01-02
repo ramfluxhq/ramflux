@@ -54,6 +54,7 @@ async fn dispatch_task_inner(
     let mut body = request.body.clone();
     let object = body.as_object_mut().ok_or_else(|| invalid("task request must be an object"))?;
     object.remove("message_id");
+    object.remove("presence_proof");
     if object.contains_key("proposal_id") {
         return Err(invalid("proposal acceptance uses task.accept {task_id,version}"));
     }
@@ -62,16 +63,26 @@ async fn dispatch_task_inner(
         .as_str()
         .map_or_else(crate::new_surface_message_id, |id| Ok(id.to_owned()))?;
     object.insert("task_id".into(), json!(task_id));
+    if request.method == "task.cancel" {
+        normalize_cancel_revision(&account.client, &conversation, &task_id, &mut body);
+    }
     if request.method == "task.resolve" {
+        let step_id = required(&body, "step_id")?.to_owned();
         let decision = account.client.canonical_task_approval_decision(
             required(&body, "decision_id")?,
             &conversation,
             &task_id,
-            required(&body, "step_id")?,
+            &step_id,
         )?;
         body["decision_id"] = json!(decision);
     }
     let event = build_event(request, &principal, body)?;
+    if let TaskEventBody::Resolve(ref resolve) = event
+        && let Some(existing) =
+            account.client.existing_task_resolution(&principal, &conversation, resolve)?
+    {
+        return Ok(local_bus_ok(existing));
+    }
     let event =
         TaskEvent::new(conversation, event, sdk_device_signed_fields(&device.device_id, ""))
             .map_err(|error| crate::task_refusal::protocol(&error))?;
@@ -88,7 +99,31 @@ async fn dispatch_task_inner(
         }
     }
     let response = super::task_transport::send(account, &carrier).await?;
+    super::task_approval::prepare_queue(account);
     Ok(local_bus_ok(response))
+}
+
+fn normalize_cancel_revision(
+    client: &RamfluxClient,
+    conversation: &str,
+    task_id: &str,
+    body: &mut Value,
+) {
+    let observed =
+        client.task_get(Some(conversation), task_id).ok().and_then(|view| view["version"].as_u64());
+    if let Some(object) = body.as_object_mut() {
+        if !object.contains_key("base_revision") && !object.contains_key("version") {
+            if let Some(version) = observed {
+                object.insert("base_revision".into(), json!(version));
+            }
+        } else if !object.contains_key("base_revision")
+            && let Some(passed) = object.get("version").and_then(Value::as_u64)
+            && let Some(version) = observed
+            && passed == version.saturating_add(1)
+        {
+            object.insert("version".into(), json!(version));
+        }
+    }
 }
 pub(crate) fn read_task(
     client: &RamfluxClient,

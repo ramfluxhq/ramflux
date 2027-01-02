@@ -24,7 +24,8 @@ const HOUR: u64 = 3600;
 const MINUTE: u64 = 60;
 const MAX_ID_LEN: usize = 256;
 const MAX_TUPLE_LEN: usize = 2048;
-const MAX_KEYS: usize = 8192;
+const MAX_KEYS: usize = 131_072;
+const MAX_RESERVATIONS: usize = 262_144;
 
 #[derive(Default)]
 struct Window {
@@ -45,10 +46,7 @@ struct Tables {
 }
 
 pub(crate) fn is_permanent_outcome(outcome: &str) -> bool {
-    matches!(
-        outcome,
-        "rejected_authority" | "rejected_limit" | "rejected_blocked" | "rejected_malformed"
-    )
+    matches!(outcome, "rejected_authority" | "rejected_blocked" | "rejected_malformed")
 }
 
 /// Classify a destination failure the sender must not spool or retry.
@@ -72,9 +70,6 @@ pub(crate) fn permanent_outcome(error: &ramflux_node_core::NodeCoreError) -> Opt
     let text = error.to_string();
     if text.contains("rejected_blocked") {
         return Some("rejected_blocked");
-    }
-    if text.contains("rejected_limit") {
-        return Some("rejected_limit");
     }
     if text.contains("rejected_malformed")
         || text.contains("HTTP 400:")
@@ -170,10 +165,12 @@ pub(crate) fn reserve_delivery(
     if tables.reservations.get(tuple).copied() == Some(hour) {
         return Ok(());
     }
-    if key_count(&tables) >= MAX_KEYS {
+    if key_count(&tables) >= MAX_KEYS || tables.reservations.len() >= MAX_RESERVATIONS {
         sweep(&mut tables, now);
     }
-    if key_count(&tables) >= MAX_KEYS && !tables.reservations.contains_key(tuple) {
+    if (key_count(&tables) >= MAX_KEYS || tables.reservations.len() >= MAX_RESERVATIONS)
+        && !tables.reservations.contains_key(tuple)
+    {
         return Err("rejected_limit");
     }
     if delivery_exceeds(&tables, peer, recipient, now, bytes) {
@@ -199,7 +196,6 @@ fn key_count(tables: &Tables) -> usize {
         + tables.recipient.len()
         + tables.peer_minute.len()
         + tables.peer_hour.len()
-        + tables.reservations.len()
 }
 
 fn delivery_exceeds(tables: &Tables, peer: &str, recipient: &str, now: u64, bytes: u64) -> bool {

@@ -6,7 +6,6 @@ use super::super::{
     FullResumeProofSigningRequest, FullSourceManifestSigningRequest, LocalPairingParticipant,
 };
 use crate::{SdkError, custody};
-use ed25519_dalek::Signer as _;
 use ramflux_protocol::{custody::DeviceRef, encode_base64url};
 use ramflux_storage::{AccountDb, AccountIndex, FullSourcePreparationCancel, PreparedFullSource};
 
@@ -60,22 +59,14 @@ impl LocalPairingParticipant {
                 &destination_ref.account_anchor,
                 destination_ref,
             )?;
-            if encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-                != expected_key
-            {
+            if branch.signing.hybrid_public_key()? != expected_key {
                 return Err(wrong());
             }
-            Ok(encode_base64url(
-                branch
-                    .signing
-                    .signing_key
-                    .sign(
-                        &packet
-                            .data_verified_signing_bytes()
-                            .map_err(|e| super::super::transport::wire(&e))?,
-                    )
-                    .to_bytes(),
-            ))
+            Ok(branch.signing.sign_hybrid(
+                &packet
+                    .data_verified_signing_bytes()
+                    .map_err(|e| super::super::transport::wire(&e))?,
+            )?)
         })
     }
     /// Sign only the opaque new recipient's actual empty reverse-cut draft.
@@ -93,22 +84,12 @@ impl LocalPairingParticipant {
                 &manifest.account_anchor,
                 &manifest.source_ref,
             )?;
-            if encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-                != expected_key
-            {
+            if branch.signing.hybrid_public_key()? != expected_key {
                 return Err(wrong());
             }
-            Ok(encode_base64url(
-                branch
-                    .signing
-                    .signing_key
-                    .sign(
-                        &manifest
-                            .signing_bytes()
-                            .map_err(|error| super::super::transport::wire(&error))?,
-                    )
-                    .to_bytes(),
-            ))
+            Ok(branch.signing.sign_hybrid(
+                &manifest.signing_bytes().map_err(|error| super::super::transport::wire(&error))?,
+            )?)
         })
     }
     /// Compatibility entry for the already scoped locally prepared reverse manifest.
@@ -139,20 +120,12 @@ impl LocalPairingParticipant {
         let vault_ref = self.full_branch_vault_ref(&manifest.source_ref)?;
         let branch =
             self.vault.load_branch(&vault_ref, &manifest.account_anchor, &manifest.source_ref)?;
-        if encode_base64url(branch.signing.signing_key.verifying_key().to_bytes()) != expected_key {
+        if branch.signing.hybrid_public_key()? != expected_key {
             return Err(wrong());
         }
-        Ok(encode_base64url(
-            branch
-                .signing
-                .signing_key
-                .sign(
-                    &manifest
-                        .signing_bytes()
-                        .map_err(|error| super::super::transport::wire(&error))?,
-                )
-                .to_bytes(),
-        ))
+        Ok(branch.signing.sign_hybrid(
+            &manifest.signing_bytes().map_err(|error| super::super::transport::wire(&error))?,
+        )?)
     }
     pub(in crate::custody::pairing) fn full_selected_db(
         &self,
@@ -359,7 +332,7 @@ impl LocalPairingParticipant {
     ) -> Result<R, SdkError> {
         let vault_ref = self.full_branch_vault_ref(reference)?;
         let branch = self.vault.load_branch(&vault_ref, &reference.account_anchor, reference)?;
-        if encode_base64url(branch.signing.signing_key.verifying_key().to_bytes()) != expected_key {
+        if branch.signing.hybrid_public_key()? != expected_key {
             return Err(wrong());
         }
         use_branch(&branch)
@@ -402,9 +375,7 @@ impl LocalPairingParticipant {
         }
         let bytes =
             manifest.signing_bytes().map_err(|error| super::super::transport::wire(&error))?;
-        let sign = |branch: &custody::BranchCredentials| {
-            Ok(encode_base64url(branch.signing.signing_key.sign(&bytes).to_bytes()))
-        };
+        let sign = |branch: &custody::BranchCredentials| Ok(branch.signing.sign_hybrid(&bytes)?);
         if let Some(unlocked) = unlocked {
             unlocked.require_unlocked()?;
             self.with_full_branch_vault(&source.device_ref, &source.branch_key, sign)
@@ -425,7 +396,7 @@ impl LocalPairingParticipant {
             .signing_bytes()
             .map_err(|error| super::super::transport::wire(&error))?;
         self.with_full_branch(request.own_ref(), request.own_branch_key(), |branch| {
-            Ok(encode_base64url(branch.signing.signing_key.sign(&bytes).to_bytes()))
+            Ok(branch.signing.sign_hybrid(&bytes)?)
         })
     }
 }

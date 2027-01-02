@@ -31,6 +31,7 @@ struct Loop {
     path: PathBuf,
     flags: OpenFlags,
     checkpoints: Arc<BackgroundCheckpoint>,
+    mutation_epoch: Arc<std::sync::atomic::AtomicU64>,
     writer: Option<Arc<crate::account_writer::AccountWriter>>,
     generation: u64,
     statement_cache: usize,
@@ -49,6 +50,7 @@ pub(super) fn start(
     writer: Option<Arc<crate::account_writer::AccountWriter>>,
     generation: u64,
     statement_cache: usize,
+    mutation_epoch: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<Started, Error> {
     let (sender, receiver) = mpsc::sync_channel(64);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -66,6 +68,7 @@ pub(super) fn start(
                             path,
                             flags,
                             checkpoints,
+                            mutation_epoch,
                             writer,
                             generation,
                             statement_cache,
@@ -99,10 +102,14 @@ fn serve(mut worker: Loop) {
     loop {
         match recv_next(&worker.receiver, &worker.checkpoints) {
             Next::Message(WorkerMsg::Job(job)) => {
-                run_job(worker.db.as_mut(), job, &worker.checkpoints);
+                run_job(worker.db.as_mut(), job, &worker.checkpoints, &worker.mutation_epoch);
             }
-            Next::Message(WorkerMsg::Park(reply)) => park_db(&mut worker.db, &reply),
+            Next::Message(WorkerMsg::Park(reply)) => {
+                worker.mutation_epoch.fetch_add(1, Ordering::Release);
+                park_db(&mut worker.db, &reply);
+            }
             Next::Message(WorkerMsg::Unpark { setup_sql, reply }) => {
+                worker.mutation_epoch.fetch_add(1, Ordering::Release);
                 unpark_db(&mut worker, setup_sql.as_ref(), &reply);
             }
             Next::Timeout => {}
@@ -136,7 +143,12 @@ fn recv_next(receiver: &Receiver<WorkerMsg>, checkpoints: &BackgroundCheckpoint)
     }
 }
 
-fn run_job(db: Option<&mut rusqlite::Connection>, job: Job, checkpoints: &BackgroundCheckpoint) {
+fn run_job(
+    db: Option<&mut rusqlite::Connection>,
+    job: Job,
+    checkpoints: &BackgroundCheckpoint,
+    mutation_epoch: &std::sync::atomic::AtomicU64,
+) {
     let Some(db) = db else {
         job(None);
         return;
@@ -144,8 +156,12 @@ fn run_job(db: Option<&mut rusqlite::Connection>, job: Job, checkpoints: &Backgr
     let changes = db.total_changes();
     let transaction = !db.is_autocommit();
     job(Some(db));
+    let after_transaction = !db.is_autocommit();
+    if db.total_changes() != changes || transaction != after_transaction {
+        mutation_epoch.fetch_add(1, Ordering::Release);
+    }
     if checkpoints.enabled()
-        && (db.total_changes() != changes || transaction && db.is_autocommit())
+        && (db.total_changes() != changes || transaction && !after_transaction)
         && crate::database_checkpoint::durable_erasure_pending(db).unwrap_or(true)
     {
         checkpoints.request();

@@ -267,12 +267,12 @@ const REVIEW_RULES: &[(&str, &str)] = &[
     ("review_required_v2_DirectoryReceiptBody", "profile"),
     ("review_profile_v2_epoch_zero", "epoch"),
     ("review_resolve_epoch_zero", "epoch"),
-    ("review_width_UsernameBinding_signature_63", "signature"),
-    ("review_width_UsernameBinding_signature_65", "signature"),
-    ("review_width_SignedIdentityProfileV2_signature_63", "signature"),
-    ("review_width_SignedIdentityProfileV2_signature_65", "signature"),
-    ("review_width_UsernameOperation_signature_63", "signature"),
-    ("review_width_UsernameOperation_signature_65", "signature"),
+    ("review_width_UsernameBinding_signature_3372", "signature"),
+    ("review_width_UsernameBinding_signature_3374", "signature"),
+    ("review_width_SignedIdentityProfileV2_signature_3372", "signature"),
+    ("review_width_SignedIdentityProfileV2_signature_3374", "signature"),
+    ("review_width_UsernameOperation_signature_3372", "signature"),
+    ("review_width_UsernameOperation_signature_3374", "signature"),
     ("review_width_DirectoryReceipt_signature_63", "signature"),
     ("review_width_DirectoryReceipt_signature_65", "signature"),
     ("review_width_DirectoryResolve_signature_63", "signature"),
@@ -555,7 +555,11 @@ fn batch_closed_grammar(cases: &[Case]) -> Result<(), Box<dyn std::error::Error>
             matches!(roundtrip(kind, &noncanonical), Err(CodecError::Noncanonical)),
             "{kind} byte identity"
         );
-        let limit = if kind == "ExpectedHead" { 128 } else { 2048 };
+        let limit = match kind {
+            "ExpectedHead" => 128,
+            "DeletePreemptingPending" => 32768,
+            _ => 2048,
+        };
         assert!(
             matches!(roundtrip(kind, &vec![b' '; limit + 1]), Err(CodecError::Field("frame_size"))),
             "{kind} frame bound"

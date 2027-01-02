@@ -57,6 +57,8 @@ policies! {
     "account.custody.confirm" => ("account", true, true, false, false),
     "account.custody.hidden_challenge" => ("account", false, true, false, false),
     "account.custody.show_once" => ("account", false, true, true, true),
+    "account.delete" => ("account", true, true, false, false),
+    "account.delete_with_recovery" => ("account", true, true, false, false),
     "account.export_agent_credentials" => ("account", true, true, false, true),
     "account.list" => ("account", false, true, false, false),
     "account.lock" => ("account", true, true, false, false),
@@ -91,6 +93,7 @@ policies! {
     "agent.group.leave" => ("agent", true, true, false, false),
     "agent.get" => ("agent", false, false, false, false),
     "agent.host.manage" => ("agent", false, false, false, false),
+    "aura.host.manage" => ("aura", false, false, false, false),
     "agent.list" => ("agent", false, false, false, false),
     "agent.operation.get" => ("agent", false, false, false, false),
     "agent.pause" => ("agent", false, false, false, false),
@@ -132,6 +135,7 @@ policies! {
     "call.media.close" => ("call", true, true, false, false),
     "call.media.open" => ("call", true, true, false, false),
     "call.media.set_muted" => ("call", true, true, false, false),
+    "call.media.set_translation" => ("call", true, true, false, false),
     "call.media.set_video" => ("call", true, true, false, false),
     "call.media.status" => ("call", true, true, false, false),
 
@@ -178,12 +182,19 @@ policies! {
     "contact.verification.status" => ("contact", false, true, false, false),
     "conversation.security" => ("conversation", false, true, false, false),
     "contact.verify" => ("contact.verify.cas", true, true, false, false),
+    "conversation.archive" => ("conversation", true, true, false, false),
     "conversation.directory" => ("conversation", false, true, false, false),
     "conversation.disappearing.expire" => ("conversation", true, true, false, false),
     "conversation.disappearing.set" => ("conversation", true, true, false, false),
     "conversation.dm.id" => ("conversation", false, true, false, false),
+    "conversation.hide" => ("conversation", true, true, false, false),
     "conversation.list" => ("conversation", false, true, false, false),
     "conversation.mute" => ("conversation", true, true, false, false),
+    "conversation.notepad.get" => ("conversation", false, true, false, false),
+    "conversation.pin" => ("conversation", true, true, false, false),
+    "conversation.purge" => ("conversation", true, true, false, false),
+    "conversation.save_to_notepad" => ("conversation", true, true, false, false),
+    "conversation.transcribe_voice" => ("conversation", true, true, false, false),
     "daemon.status" => ("daemon", false, false, false, false),
     "daemon.stop" => ("daemon", true, false, false, false),
     "diag.residue" => ("diag", true, false, false, false),
@@ -198,6 +209,10 @@ policies! {
     "device.pair.compare" => ("device", false, true, false, false),
     "device.pair.confirm" => ("device", true, true, false, false),
     "device.pair.join" => ("device", true, true, false, false),
+    "device.pair.join_qr" => ("device", true, true, false, false),
+    "device.pair.join_qr.accept" => ("device", true, true, false, false),
+    "device.pair.join_qr.cancel" => ("device", true, true, false, false),
+    "device.pair.join_qr.status" => ("device", false, true, false, false),
     "device.pair.status" => ("device", false, true, false, false),
     "device.push_policy.set" => ("device", true, true, false, false),
     "device.push_route.set" => ("device", true, true, false, false),
@@ -215,6 +230,7 @@ policies! {
     "device.transfer.prepare" => ("device", true, true, false, false),
     "device.transfer.status" => ("device", false, true, false, false),
     "device.transfer.tail_abandon" => ("device", true, true, false, false),
+    "device.unlink_self" => ("device", true, true, false, false),
     "grant.approve" => ("grant", true, true, false, false),
     "grant.create_standing_approval" => ("grant", true, true, false, false),
     "grant.deny" => ("grant", true, true, false, false),
@@ -223,9 +239,11 @@ policies! {
     "grant.request" => ("grant", true, true, false, false),
     "grant.revoke" => ("grant", true, true, false, false),
     "grant.revoke_standing_approval" => ("grant", true, true, false, false),
+    "group.archive" => ("group", true, true, false, false),
     "group.bans.list" => ("group", false, true, false, false),
     "group.catch_up" => ("group", true, true, false, false),
     "group.create" => ("group", true, true, false, false),
+    "group.hide" => ("group", true, true, false, false),
     "group.history" => ("group", false, true, false, false),
     "group.avatar.get" => ("group", false, true, false, false),
     "group.avatar.set" => ("group", true, true, false, false),
@@ -240,6 +258,7 @@ policies! {
     "group.leave" => ("group", true, true, false, false),
     "group.list" => ("group", false, true, false, false),
     "group.mark_read" => ("group", true, true, false, false),
+    "group.voice_played" => ("group", true, true, false, false),
     "group.member.ban" => ("group", true, true, false, false),
     "group.member.remove" => ("group", true, true, false, false),
     "group.member.unban" => ("group", true, true, false, false),
@@ -247,6 +266,8 @@ policies! {
     "group.message.delete" => ("group", true, true, false, false),
     "group.message.edit" => ("group", true, true, false, false),
     "group.message.react" => ("group", true, true, false, false),
+    "group.pin" => ("group", true, true, false, false),
+    "group.purge" => ("group", true, true, false, false),
     "group.refresh" => ("group", false, true, false, false),
     "group.requests.approve" => ("group", true, true, false, false),
     "group.requests.decline" => ("group", true, true, false, false),
@@ -274,6 +295,7 @@ policies! {
     "message.read" => ("message", false, true, false, false),
     "message.receipt.delivered" => ("message", true, true, false, false),
     "message.receipt.read" => ("message", true, true, false, false),
+    "message.voice_played" => ("message", true, true, false, false),
     "message.receive" => ("message", true, true, false, false),
     "message.submit" => ("raw_message", true, true, false, false),
     "conversation.send" => ("conversation", true, true, false, false),
@@ -285,6 +307,7 @@ policies! {
     "conversation.react" => ("conversation", true, true, false, false),
     "conversation.reply" => ("conversation", true, true, false, false),
     "conversation.delete" => ("conversation", true, true, false, false),
+    "network.changed" => ("bus", false, false, false, false),
     "node.add" => ("node", false, false, false, false),
     "node.confirm" => ("node", false, false, false, false),
     "node.list" => ("node", false, false, false, false),
@@ -342,6 +365,8 @@ policies! {
     "username.status" => ("username", false, true, false, false),
     "username.resolve" => ("username", false, true, false, false),
     "username.contact.add" => ("username", true, true, false, false),
+    "voice.asr_models.clear" => ("voice", false, false, false, false),
+    "voice.asr_models.status" => ("voice", false, false, false, false),
     "profile.update" => ("profile", true, true, false, false),
     "profile.avatar.set" => ("profile", true, false, false, false),
     "profile.avatar.remove" => ("profile", false, false, false, false),
@@ -349,17 +374,9 @@ policies! {
     "contact.avatar.get" => ("contact", false, true, false, false),
 }
 
-// Search and daemon shutdown stay unavailable. Username methods and the
-// profile alias are executable. The master phrase is not a bus field.
-pub(super) const DENIED_METHODS: &[&str] = &[
-    "daemon.stop",
-    "search.cancel",
-    "search.cursor.close",
-    "search.index.rebuild",
-    "search.index.rebuild.cancel",
-    "search.index.status",
-    "search.query",
-];
+// Daemon shutdown stays unavailable over C-ABI. Local search, username methods,
+// and the profile alias are executable. The master phrase is not a bus field.
+pub(super) const DENIED_METHODS: &[&str] = &["daemon.stop"];
 
 pub(super) fn requires_key_export(name: &str) -> bool {
     METHOD_POLICIES
@@ -383,9 +400,9 @@ pub(super) const CONTACT_VERIFY_CAS_RESPONSE_TYPE: &str =
     "ramflux.message.v1.ContactSafetyVerifyResult";
 /// blake3 of the generated message descriptor set.
 pub(super) const CONTACT_VERIFY_CAS_DESCRIPTOR: &str =
-    "4aefdd7925ec36548184d3533c2225b2858831ae90a183a18dd016f4feff1e7b";
+    "259d7ae9b7a927f3d4ca1c200a23b275cdc8eb913ba7f17e5fff6bf3cfefe622";
 /// Immutable product commit whose tree contains this CAS policy and descriptor.
-pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "e5341cd53cfbfa05763519154444cd8666270e7d";
+pub(super) const CONTACT_VERIFY_CAS_PRODUCT_PIN: &str = "6ad6dc634d80910de62657e0d9a160b8782e2af8";
 
 pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
     let mut rows = METHOD_POLICIES.iter().filter(|row| row.name == "contact.verify");
@@ -401,7 +418,7 @@ pub(super) fn loaded_cas_descriptor_matches(descriptor_hex: &str) -> bool {
         && CONTACT_VERIFY_CAS_CONTRACT == "CONTACT-VERIFY-CAS-01"
         && CONTACT_VERIFY_CAS_REQUEST_TYPE == "ramflux.message.v1.ContactSafetyVerifyRequest"
         && CONTACT_VERIFY_CAS_RESPONSE_TYPE == "ramflux.message.v1.ContactSafetyVerifyResult"
-        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "e5341cd53cfbfa05763519154444cd8666270e7d"
+        && CONTACT_VERIFY_CAS_PRODUCT_PIN == "6ad6dc634d80910de62657e0d9a160b8782e2af8"
 }
 
 #[cfg(test)]

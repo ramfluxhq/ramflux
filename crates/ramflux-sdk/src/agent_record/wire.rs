@@ -25,6 +25,7 @@ pub(crate) fn to_wire(record: &StoredAgentRecord) -> g::AgentRecord {
         base: Some(record.identity.clone()),
         parent: None,
         children: Vec::new(),
+        voice_call_capable: Some(record.voice_call_capable()),
     }
 }
 
@@ -39,7 +40,8 @@ pub(crate) fn to_wire_listed(record: &StoredAgentRecord) -> g::AgentRecord {
 
 fn config_of(record: &StoredAgentRecord) -> Option<g::AgentConfigData> {
     let bounded = record.max_concurrent_turns.is_some() || record.max_cost_per_day_cents.is_some();
-    if record.provider.is_none() && record.model.is_none() && !bounded {
+    let has_voice = record.voice_enabled.is_some() || record.voice_preset.is_some();
+    if record.provider.is_none() && record.model.is_none() && !bounded && !has_voice {
         return None;
     }
     Some(g::AgentConfigData {
@@ -53,5 +55,7 @@ fn config_of(record: &StoredAgentRecord) -> Option<g::AgentConfigData> {
             max_concurrent_turns: record.max_concurrent_turns,
             max_cost_per_day_cents: record.max_cost_per_day_cents,
         }),
+        voice_enabled: record.voice_enabled,
+        voice_preset: record.voice_preset.clone(),
     })
 }

@@ -8,7 +8,6 @@ use crate::client::identity_authority::VerifiedLayerRoster;
 use crate::prekey::SdkDeviceManifestResponse;
 use crate::{RamfluxClient, SdkError};
 use ramflux_crypto::custody::VerifiedRecord;
-use ramflux_protocol::custody::SignedLayerDeclaration;
 use ramflux_protocol::message::KindId;
 use ramflux_protocol::message::registry::{COMPILED_LAYER, PROFILE_FLOOR, kind_binding};
 use serde_json::json;
@@ -31,23 +30,21 @@ pub(crate) enum FanoutScope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LayerView {
     max_layer: u32,
-    issued_at: u64,
-    expires_at: u64,
+    valid_from: u64,
+    valid_until: u64,
 }
 
 impl LayerView {
-    fn from_verified(signed: &SignedLayerDeclaration) -> Self {
-        Self {
-            max_layer: signed.declaration.max_layer,
-            issued_at: signed.declaration.issued_at,
-            expires_at: signed.declaration.expires_at,
-        }
+    fn from_window((max_layer, valid_from, valid_until): (u32, u64, u64)) -> Self {
+        Self { max_layer, valid_from, valid_until }
     }
 
-    /// Inclusive selection window; P04 already enforced layer bounds and the 24 h cap.
+    /// Inclusive selection window across the active `"message"` branch certificate lease once
+    /// `declaration.issued_at <= now`; P04 already enforced layer bounds and the 24 h declaration
+    /// signature window at custody verification time.
     #[must_use]
     fn is_fresh(self, now: u64) -> bool {
-        self.issued_at <= now && now <= self.expires_at
+        self.valid_from <= now && now <= self.valid_until
     }
 }
 
@@ -68,23 +65,32 @@ impl TargetDevice {
         Self { account_anchor, device_id, device_epoch, declaration: None }
     }
 
-    /// Layer and epoch come only from a P04-verified roster. Unverified bytes never enter.
+    /// Layer and epoch come only from a P04-verified roster (plus optional verified own-sibling
+    /// branch renewal when the primary is offline). Unverified bytes never enter.
     fn from_verified_roster(
         root: &str,
         device_id: &str,
         roster: Option<&VerifiedLayerRoster>,
+        now: u64,
+        observed_sibling: Option<(u32, u64, u64)>,
     ) -> Self {
         let Some(roster) = roster else {
             return Self::without_declaration(root.to_owned(), device_id.to_owned(), 0);
         };
         let device = roster.device(device_id);
+        let endorsed =
+            roster.authorize_message_device(device_id, now).and_then(|auth| auth.endorsed_layer);
+        let merged = match (endorsed, observed_sibling) {
+            (Some(end), Some(obs)) if obs.0 >= end.0 => Some(obs),
+            (Some(end), _) => Some(end),
+            (None, Some(obs)) => Some(obs),
+            (None, None) => None,
+        };
         Self {
             account_anchor: root.to_owned(),
             device_id: device_id.to_owned(),
             device_epoch: device.map_or(0, |row| row.device_epoch),
-            declaration: device
-                .and_then(|row| row.message_layer.as_ref())
-                .map(LayerView::from_verified),
+            declaration: merged.map(LayerView::from_window),
         }
     }
 
@@ -387,6 +393,54 @@ impl RamfluxClient {
         result
     }
 
+    /// Checks whether one same-root sibling has a fresh verified message-layer declaration at or
+    /// above `required_layer`, matching the per-target gate enforced during own-copy sealing.
+    pub(crate) fn own_sibling_supports_layer(
+        &self,
+        root: &str,
+        source_device_id: &str,
+        sibling_device_id: &str,
+        kind: KindId,
+        required_layer: u32,
+    ) -> Result<bool, SdkError> {
+        if required_layer <= PROFILE_FLOOR {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        if Self::allows_invalid_header_fixture() {
+            return Ok(true);
+        }
+        let plan = Self::candidate_target_plan(|| {
+            self.pair_selection_request(
+                FanoutScope::Dm,
+                kind,
+                "own-copy-layer-probe",
+                (root, source_device_id),
+                (root, sibling_device_id),
+            )
+        })?;
+        match require_layer(plan, required_layer) {
+            Ok(()) => Ok(true),
+            Err(SdkError::LocalBusRefused { ref code, .. }) if code == "PeerUpgradeRequired" => {
+                self.manifest_demand.request(root);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Returns `true` when `sibling_device_id` is explicitly revoked in the current custody record.
+    pub(crate) fn own_sibling_is_revoked(
+        &self,
+        root: &str,
+        sibling_device_id: &str,
+    ) -> Result<bool, SdkError> {
+        let now = unix_now()?;
+        Ok(self
+            .current_custody_authority(root, now)?
+            .is_some_and(|verified| verified.revoked_ids().contains(sibling_device_id)))
+    }
+
     pub(crate) fn dm_selection_request(
         &self,
         message: &crate::GatewayDirectMessage,
@@ -407,7 +461,40 @@ impl RamfluxClient {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn own_copy_selection_request(
+        logical_event_id: &str,
+        source_device_id: &str,
+        manifest: &SdkDeviceManifestResponse,
+        kind: KindId,
+    ) -> Result<SelectionRequest, SdkError> {
+        Self::build_own_copy_selection_request(
+            None,
+            logical_event_id,
+            source_device_id,
+            manifest,
+            kind,
+        )
+    }
+
+    pub(crate) fn own_copy_selection_request_for_client(
+        &self,
+        logical_event_id: &str,
+        source_device_id: &str,
+        manifest: &SdkDeviceManifestResponse,
+        kind: KindId,
+    ) -> Result<SelectionRequest, SdkError> {
+        Self::build_own_copy_selection_request(
+            Some(self),
+            logical_event_id,
+            source_device_id,
+            manifest,
+            kind,
+        )
+    }
+
+    fn build_own_copy_selection_request(
+        client: Option<&Self>,
         logical_event_id: &str,
         source_device_id: &str,
         manifest: &SdkDeviceManifestResponse,
@@ -416,13 +503,30 @@ impl RamfluxClient {
         let now = unix_now()?;
         let roster = VerifiedLayerRoster::verify(manifest, now).ok();
         let root = manifest.principal_commitment.as_str();
-        let source = TargetDevice::from_verified_roster(root, source_device_id, roster.as_ref());
+        let observed_for = |device_id: &str| {
+            client.zip(roster.as_ref()).and_then(|(c, verified)| {
+                c.observed_own_sibling_layer_window(verified, device_id, now)
+            })
+        };
+        let source = TargetDevice::from_verified_roster(
+            root,
+            source_device_id,
+            roster.as_ref(),
+            now,
+            observed_for(source_device_id),
+        );
         let targets = manifest
             .devices
             .iter()
             .filter(|device| device.device_id != source_device_id)
             .map(|device| {
-                TargetDevice::from_verified_roster(root, &device.device_id, roster.as_ref())
+                TargetDevice::from_verified_roster(
+                    root,
+                    &device.device_id,
+                    roster.as_ref(),
+                    now,
+                    observed_for(&device.device_id),
+                )
             })
             .collect::<Vec<_>>();
         let mut devices = BTreeSet::from([source.key()]);
@@ -449,8 +553,8 @@ impl RamfluxClient {
         target: (&str, &str),
     ) -> Result<SelectionRequest, SdkError> {
         let now = unix_now()?;
-        let source = self.cached_target(source.0, source.1)?;
-        let target = self.cached_target(target.0, target.1)?;
+        let source = self.cached_target(source.0, source.1, now)?;
+        let target = self.cached_target(target.0, target.1, now)?;
         let membership =
             MembershipSnapshot { epoch: 0, devices: BTreeSet::from([source.key(), target.key()]) };
         Ok(SelectionRequest {
@@ -466,8 +570,17 @@ impl RamfluxClient {
         })
     }
 
-    fn cached_target(&self, root: &str, device_id: &str) -> Result<TargetDevice, SdkError> {
-        Ok(TargetDevice::from_verified_roster(root, device_id, self.cached_roster(root)?.as_ref()))
+    fn cached_target(
+        &self,
+        root: &str,
+        device_id: &str,
+        now: u64,
+    ) -> Result<TargetDevice, SdkError> {
+        let roster = self.cached_roster(root)?;
+        let observed = roster
+            .as_ref()
+            .and_then(|verified| self.observed_own_sibling_layer_window(verified, device_id, now));
+        Ok(TargetDevice::from_verified_roster(root, device_id, roster.as_ref(), now, observed))
     }
 
     /// A refused cache is stale for that member's layer plan.
@@ -475,7 +588,27 @@ impl RamfluxClient {
         &self,
         root: &str,
     ) -> Result<Option<VerifiedLayerRoster>, SdkError> {
-        roster_from_authority_result(self.current_custody_authority(root, unix_now()?))
+        let now = unix_now()?;
+        match self.current_custody_authority(root, now) {
+            Ok(Some(verified)) => Ok(Some(VerifiedLayerRoster::from_verified(verified))),
+            Err(error) => roster_from_authority_result(Err(error)),
+            Ok(None) => {
+                if let Some(born) = self
+                    .born_v3_account
+                    .as_deref()
+                    .filter(|born| born.record().body.account_anchor == root)
+                    && !born.authority_blocked()
+                    && !born.branch_pending()
+                    && born.record().body.master_certificate.body.custody_kind
+                        == ramflux_protocol::custody::CustodyKind::LocalHuman
+                    && let Ok(verified) =
+                        ramflux_crypto::custody::verify_record(born.record(), now, None, None)
+                {
+                    return Ok(Some(VerifiedLayerRoster::from_verified(verified)));
+                }
+                Ok(None)
+            }
+        }
     }
 }
 

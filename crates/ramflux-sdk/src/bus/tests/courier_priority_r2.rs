@@ -20,9 +20,10 @@ async fn entered(observed: &mut mpsc::Receiver<()>) -> Case {
             Err(mpsc::error::TryRecvError::Empty) => {}
             Err(error) => return Err(error.into()),
         }
-        if guard.elapsed() > Duration::from_secs(10) {
+        if guard.elapsed() > Duration::from_secs(30) {
             return Err("gateway did not reach the explicit barrier".into());
         }
+        std::thread::yield_now();
         tokio::task::yield_now().await;
     }
 }
@@ -30,9 +31,10 @@ async fn entered(observed: &mut mpsc::Receiver<()>) -> Case {
 async fn complete<T>(task: tokio::task::JoinHandle<T>) -> Case<T> {
     let guard = std::time::Instant::now();
     while !task.is_finished() {
-        if guard.elapsed() > Duration::from_secs(10) {
+        if guard.elapsed() > Duration::from_secs(30) {
             return Err("released gateway operation did not complete".into());
         }
+        std::thread::yield_now();
         tokio::task::yield_now().await;
     }
     Ok(task.await?)

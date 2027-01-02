@@ -103,13 +103,12 @@ async fn contact02_r2_short_expiry_and_chosen_request_ids_are_not_valid_wire_con
             control.body.request_id = ramflux_protocol::encode_base64url([9; 32]);
         }
         // A genuine management signer signs invalid semantics deliberately.
-        control.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-            &ramflux_protocol::custody::signing_bytes(
-                ramflux_protocol::domain::CONTACT_REQUEST_V2,
-                &control.body,
-            )?,
-            *primary.vault_seed(),
-        );
+        control.signature =
+            ramflux_crypto::custody::HybridSigningKey::from_seed(&primary.vault_seed())?
+                .try_sign_base64url(&ramflux_protocol::custody::signing_bytes(
+                    ramflux_protocol::domain::CONTACT_REQUEST_V2,
+                    &control.body,
+                )?)?;
         let payload = crate::client::generated_control::control_from_payload(
             ramflux_protocol::message::control::Payload::ContactControl(
                 ramflux_protocol::message::ContactControl {

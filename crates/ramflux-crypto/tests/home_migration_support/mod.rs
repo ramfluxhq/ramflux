@@ -22,7 +22,7 @@ pub fn authority() -> TestResult<(SelfSigningKey, DeviceBranch, VerifiedRecord)>
     let record: Envelope<DeviceSet> = serde_json::from_value(vector["record"].clone())?;
     Ok((
         SelfSigningKey::from_vault_seed(&Zeroizing::new([2; 32])),
-        ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]),
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]),
         verify_record(&record, NOW, None, None)?,
     ))
 }

@@ -49,15 +49,82 @@ struct SignedControl {
     bytes: zeroize::Zeroizing<Vec<u8>>,
     intent_created_at: Option<i64>,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlFailure {
+    /// The session's gateway granted no call-resolution generation: no control can be submitted.
+    NotNegotiated,
+    AlreadyTerminal,
+    ResolutionRefused,
+    ResolutionTimedOut,
+    FreshHeadRequired,
+}
+
 struct ControlOutcome {
     success: bool,
-    /// The session's gateway granted no call-resolution generation: no control can be submitted.
-    not_negotiated: bool,
+    failure: Option<ControlFailure>,
     sent: bool,
     acknowledged: Option<String>,
     resolutions: Vec<crate::gateway::call_resolution::CallSubmitOutcome>,
     #[cfg(feature = "test-support")]
     error: Option<String>,
+}
+
+const fn control_defer_tag(error: &SdkError) -> &'static str {
+    match error {
+        SdkError::FreshHeadRequired { .. } => "fresh_head_required",
+        SdkError::SenderManifestRequired { .. } => "sender_manifest_required",
+        SdkError::InboundPending(_) => "inbound_pending",
+        SdkError::LocalBusRefused { .. } => "local_bus_refused",
+        SdkError::GatewaySessionRejected(_) => "gateway_session_rejected",
+        SdkError::NetworkingPending | SdkError::NetworkingPendingContext { .. } => {
+            "networking_pending"
+        }
+        SdkError::NodeTimeout { .. } => "node_timeout",
+        SdkError::Transport(_) => "transport",
+        _ => "other",
+    }
+}
+
+fn outcome_of_control_send(
+    result: &Result<
+        (bool, Option<String>, Vec<crate::gateway::call_resolution::CallSubmitOutcome>),
+        SdkError,
+    >,
+) -> ControlOutcome {
+    let failure = match result {
+        Err(SdkError::GatewaySessionRejected(reason))
+            if reason == CALL_RESOLUTION_NOT_NEGOTIATED =>
+        {
+            Some(ControlFailure::NotNegotiated)
+        }
+        Err(SdkError::GatewaySessionRejected(reason)) if reason == "call_already_terminal" => {
+            Some(ControlFailure::AlreadyTerminal)
+        }
+        Err(SdkError::GatewaySessionRejected(reason))
+            if matches!(
+                reason.as_str(),
+                "call resolution refused" | "call_resolution_conflict"
+            ) =>
+        {
+            Some(ControlFailure::ResolutionRefused)
+        }
+        Err(SdkError::GatewaySessionRejected(reason)) if reason == "call_resolution_timeout" => {
+            Some(ControlFailure::ResolutionTimedOut)
+        }
+        Err(SdkError::FreshHeadRequired { .. } | SdkError::SenderManifestRequired { .. }) => {
+            Some(ControlFailure::FreshHeadRequired)
+        }
+        _ => None,
+    };
+    ControlOutcome {
+        #[cfg(feature = "test-support")]
+        error: result.as_ref().err().map(ToString::to_string),
+        success: result.is_ok(),
+        failure,
+        sent: result.as_ref().is_ok_and(|(sent, _, _)| *sent),
+        acknowledged: result.as_ref().ok().and_then(|(_, call_ref, _)| call_ref.clone()),
+        resolutions: result.as_ref().map_or_default(|(_, _, resolutions)| resolutions.clone()),
+    }
 }
 
 pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool, SdkError> {
@@ -114,10 +181,27 @@ pub(crate) async fn pass(context: SessionContext, writer: Writer) -> Result<bool
         // Completion of the delivery attempt, including failure, always precedes release.
         let sent = Box::pin(send_controls(&context, &writer, &id)).await;
         release(&context, &writer, &id);
-        if let Err(error) = sent {
-            tracing::debug!(%error,"call control delivery deferred");
-        } else {
-            active |= sent?;
+        match sent {
+            Ok(did_send) => active |= did_send,
+            Err(error) => {
+                if let SdkError::FreshHeadRequired { ref root }
+                | SdkError::SenderManifestRequired { ref root } = error
+                {
+                    let root = root.clone();
+                    let _ = writer
+                        .apply(move |account| {
+                            account.client.manifest_demand.request(&root);
+                            Ok(())
+                        })
+                        .await;
+                }
+                tracing::warn!(
+                    call_id = %id,
+                    reason_tag = control_defer_tag(&error),
+                    "call control delivery deferred"
+                );
+                tracing::debug!(call_id = %id, %error, "call control delivery deferred detail");
+            }
         }
     }
     writer
@@ -294,20 +378,12 @@ async fn send_controls(
         Ok((true, acknowledged, resolutions))
     })
     .await;
-    let outcome = ControlOutcome {
-        #[cfg(feature = "test-support")]
-        error: result.as_ref().err().map(ToString::to_string),
-        success: result.is_ok(),
-        not_negotiated: matches!(
-            &result,
-            Err(SdkError::GatewaySessionRejected(reason))
-                if reason == CALL_RESOLUTION_NOT_NEGOTIATED
-        ),
-        sent: result.as_ref().is_ok_and(|(sent, _, _)| *sent),
-        acknowledged: result.as_ref().ok().and_then(|(_, call_ref, _)| call_ref.clone()),
-        resolutions: result.as_ref().map_or_default(|(_, _, resolutions)| resolutions.clone()),
-    };
+    let outcome = outcome_of_control_send(&result);
+    let already_terminal = outcome.failure == Some(ControlFailure::AlreadyTerminal);
     writer.apply(move |account| note_control_result(account, &plan, &outcome)).await?;
+    if already_terminal {
+        return Ok(false);
+    }
     result.map(|(sent, _, _)| sent)
 }
 
@@ -359,7 +435,7 @@ async fn deliver_control(
     .await?;
     call::signal_trace::envelope("material_done", &control.message.envelope_id);
     let route = control.target.federation.clone();
-    let extras = std::mem::replace(
+    let mut extras = std::mem::replace(
         &mut control.extras,
         crate::gateway::engine::CallSubmitExtras::from_intent(None),
     );
@@ -374,8 +450,8 @@ async fn deliver_control(
     );
     if route.is_some() {
         let route = federation::pinned_submit_route(writer, input_root, route).await?;
-        federation::submit_until(context, envelope, route, context.call_deadline(), true).await?;
-        return Ok(Delivered::Posted(None));
+        extras.target_node =
+            route.and_then(|r| (!r.target_node_id.is_empty()).then_some(r.target_node_id));
     }
     submit_home_control(context, envelope, deadline, extras).await
 }
@@ -432,6 +508,9 @@ fn note_control_result(
     {
         next.last_control_error.clone_from(&outcome.error);
     }
+    let now_u64 = u64::try_from(now).unwrap_or(0);
+    let start_expired = !next.gateway_answered
+        && next.call_start.as_ref().is_some_and(|start| start.body.expires_at <= now_u64);
     if outcome.success && outcome.sent {
         note_startup_delivery(account, plan);
         // Receiving Ringing or Answer may advance the caller while this submit
@@ -444,10 +523,51 @@ fn note_control_result(
         }
     } else if outcome.success {
         // The control was not posted. Keep it pending so a hangup is retried.
-    } else if outcome.not_negotiated && next.row.state != "ended" {
-        // Retrying cannot help within a ring window; report the real cause, not a timeout.
-        tracing::warn!("call failed: the home node did not negotiate call resolution");
-        next.fail(VoiceCallFailureReason::SignalingUnavailable, now)?;
+    } else if outcome.failure == Some(ControlFailure::AlreadyTerminal) {
+        next.pending.retain(|c| {
+            !plan.original.pending.contains(c) || call::resolution_terminal(c).is_some()
+        });
+        if next.row.state != "ended" {
+            if next.local == next.caller
+                && next.row.answered_at.is_some()
+                && !plan.original.pending.is_empty()
+                && !plan.original.pending.iter().any(|c| c.callee == next.callee)
+            {
+                for control in &plan.original.pending {
+                    next.hold_media_for(&control.callee);
+                }
+            } else {
+                let reason = if next.row.answered_at.is_some() {
+                    "completed"
+                } else if next.local == next.caller {
+                    "cancelled"
+                } else {
+                    "missed"
+                };
+                next.finish(reason, now)?;
+            }
+        }
+    } else if matches!(
+        outcome.failure,
+        Some(ControlFailure::NotNegotiated | ControlFailure::ResolutionRefused)
+    ) || (outcome.failure == Some(ControlFailure::ResolutionTimedOut) && start_expired)
+    {
+        if next.row.state != "ended" {
+            // Retrying cannot help within a ring window; report the real cause, not a timeout.
+            tracing::warn!(
+                call_id = %next.row.call_id,
+                not_negotiated = outcome.failure == Some(ControlFailure::NotNegotiated),
+                refused = outcome.failure == Some(ControlFailure::ResolutionRefused),
+                expired = start_expired,
+                "call failed: terminal call resolution refusal"
+            );
+            next.fail(VoiceCallFailureReason::SignalingUnavailable, now)?;
+        }
+    } else if outcome.failure == Some(ControlFailure::FreshHeadRequired) {
+        next.retry_at = 0;
+        if next.row.state == "ended" && now.saturating_sub(next.row.ended_at.unwrap_or(now)) >= 60 {
+            next.pending.clear();
+        }
     } else {
         next.retry_attempts = next.retry_attempts.saturating_add(1);
         next.retry_at = now.saturating_add(1_i64 << next.retry_attempts.saturating_sub(1).min(4));
@@ -685,9 +805,7 @@ fn bind_pending_control(
     let epoch = pinned_epoch.or_else(|| {
         device_epochs.iter().find(|(id, _)| id == &target.device).map(|(_, epoch)| *epoch)
     });
-    let prepared = if target.federation.is_none()
-        && let Some(epoch) = epoch
-    {
+    let prepared = if let Some(epoch) = epoch {
         call::intent::bind_call_intent(
             account,
             &control,
@@ -916,6 +1034,283 @@ mod tests {
             SdkError::ContactUnavailable(_)
         ));
         handle.stop().await;
+        drop(state);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    fn expired_start_intent(now: u64) -> ramflux_protocol::SignedCallIntentV1 {
+        let body = ramflux_protocol::CallIntentV1 {
+            version: 1,
+            signing_key_id: ramflux_protocol::encode_base64url([5_u8; 32]),
+            signature_alg: ramflux_protocol::WakeSignatureAlg::Ed25519,
+            audience: ramflux_protocol::GATEWAY_CALL_INTENT_AUDIENCE.to_owned(),
+            sender_device: "root-a:phone".to_owned(),
+            sender_epoch: 1,
+            target_device: "root-b:handset".to_owned(),
+            target_epoch: 1,
+            target_delivery_id: "root-b:handset".to_owned(),
+            call_ref: ramflux_protocol::encode_base64url([8_u8; 16]),
+            source_event_id: "env-1".to_owned(),
+            kind: ramflux_protocol::CallIntentKind::OneToOne,
+            action: ramflux_protocol::CallIntentAction::Start,
+            seq: 0,
+            created_at: now.saturating_sub(61),
+            issued_at: now.saturating_sub(61),
+            expires_at: now.saturating_sub(1),
+            start_digest: None,
+        };
+        ramflux_protocol::SignedCallIntentV1 {
+            body,
+            signature: ramflux_protocol::encode_base64url([3_u8; 64]),
+        }
+    }
+
+    #[tokio::test]
+    async fn call_resolution_refusal_timeout_and_fresh_head_outcomes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            control_defer_tag(&SdkError::FreshHeadRequired { root: "secret-root".into() }),
+            "fresh_head_required"
+        );
+        assert_eq!(
+            control_defer_tag(&SdkError::SenderManifestRequired { root: "secret-root".into() }),
+            "sender_manifest_required"
+        );
+        assert_eq!(
+            control_defer_tag(&SdkError::GatewaySessionRejected("call resolution refused".into())),
+            "gateway_session_rejected"
+        );
+        assert_eq!(control_defer_tag(&SdkError::NetworkingPending), "networking_pending");
+        assert_eq!(
+            control_defer_tag(&SdkError::NodeTimeout { retry_after_ms: 100 }),
+            "node_timeout"
+        );
+
+        let (root, mut state, id) =
+            crate::bus::dispatch::call::tests::fixture("call-outcome-branches").await?;
+        let account = state.accounts.get_mut("alice").ok_or("account")?;
+        account.client.account_db()?.persist_client_record(
+            "conversation",
+            "thread",
+            &serde_json::json!({"id":"thread"}),
+        )?;
+        let base = prepare(account, &id)?.ok_or("prepared")?.plan;
+
+        // FreshHeadRequired keeps retry_at at 0 without inflating retry_attempts.
+        let fresh_outcome =
+            outcome_of_control_send(&Err(SdkError::FreshHeadRequired { root: "r".into() }));
+        assert_eq!(fresh_outcome.failure, Some(ControlFailure::FreshHeadRequired));
+        note_control_result(account, &base, &fresh_outcome)?;
+        let after_fresh = account.client.voice_calls.get(&id).ok_or("call")?;
+        assert_eq!(after_fresh.retry_at, 0);
+        assert_eq!(after_fresh.retry_attempts, 0);
+        assert_eq!(after_fresh.row.state, "active");
+
+        // Unexpired timeout backs off without terminating the call.
+        let timeout_outcome = outcome_of_control_send(&Err(SdkError::GatewaySessionRejected(
+            "call_resolution_timeout".into(),
+        )));
+        assert_eq!(timeout_outcome.failure, Some(ControlFailure::ResolutionTimedOut));
+        let plan_unexpired = prepare(account, &id)?.ok_or("prepared")?.plan;
+        note_control_result(account, &plan_unexpired, &timeout_outcome)?;
+        let after_timeout = account.client.voice_calls.get(&id).ok_or("call")?;
+        assert_eq!(after_timeout.row.state, "active");
+        assert_eq!(after_timeout.retry_attempts, 1);
+        assert!(after_timeout.retry_at > 0);
+
+        // Expired start + call_resolution_timeout before gateway answer fails terminally.
+        let now_u64 = u64::try_from(now_unix_timestamp()).unwrap_or(0);
+        if let Some(call) = account.client.voice_calls.get_mut(&id) {
+            call.gateway_answered = false;
+            call.retry_at = 0;
+            call.call_start = Some(expired_start_intent(now_u64));
+        }
+        let plan_expired = prepare(account, &id)?.ok_or("prepared")?.plan;
+        note_control_result(account, &plan_expired, &timeout_outcome)?;
+        let failed_timeout = account.client.voice_calls.get(&id).ok_or("call")?;
+        assert_eq!(failed_timeout.row.state, "ended");
+        assert_eq!(failed_timeout.row.end_reason.as_deref(), Some("failed"));
+        assert_eq!(
+            failed_timeout.row.failure_reason,
+            Some(VoiceCallFailureReason::SignalingUnavailable)
+        );
+
+        // Refusal ("call resolution refused" / "call_resolution_conflict") fails terminally.
+        for reason in ["call resolution refused", "call_resolution_conflict"] {
+            let (sub_root, mut sub_state, sub_id) =
+                crate::bus::dispatch::call::tests::fixture("call-outcome-refused").await?;
+            let sub_account = sub_state.accounts.get_mut("alice").ok_or("account")?;
+            sub_account.client.account_db()?.persist_client_record(
+                "conversation",
+                "thread",
+                &serde_json::json!({"id":"thread"}),
+            )?;
+            let plan = prepare(sub_account, &sub_id)?.ok_or("prepared")?.plan;
+            let outcome =
+                outcome_of_control_send(&Err(SdkError::GatewaySessionRejected(reason.into())));
+            assert_eq!(outcome.failure, Some(ControlFailure::ResolutionRefused));
+            note_control_result(sub_account, &plan, &outcome)?;
+            let ended = sub_account.client.voice_calls.get(&sub_id).ok_or("call")?;
+            assert_eq!(ended.row.state, "ended");
+            assert_eq!(ended.row.end_reason.as_deref(), Some("failed"));
+            assert_eq!(
+                ended.row.failure_reason,
+                Some(VoiceCallFailureReason::SignalingUnavailable)
+            );
+            drop(sub_state);
+            std::fs::remove_dir_all(sub_root)?;
+        }
+
+        drop(state);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bind_pending_control_binds_signed_call_intent_for_remote_federation_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut state, id) =
+            crate::bus::dispatch::call::tests::fixture("call-remote-bind").await?;
+        let account = state.accounts.get_mut("alice").ok_or("account")?;
+        account.client.account_db()?.persist_client_record(
+            "conversation",
+            "thread",
+            &serde_json::json!({"id": "thread"}),
+        )?;
+
+        let bob = crate::client::native_test_support::Fixture::new("call-remote-bind-bob").await?;
+        account.client.persist_observed_identity_directory_now(&bob.manifest)?;
+        let peer_endpoint = bob.client.call_local_endpoint()?;
+        let peer_epoch = bob.manifest.devices.first().ok_or("bob device")?.device_epoch;
+        let local = account.client.call_local_endpoint()?;
+        let now = now_unix_timestamp();
+        let outgoing_id = ramflux_protocol::encode_base64url([19; 16]);
+        let outgoing = LiveCall::outgoing(
+            outgoing_id.clone(),
+            "thread".into(),
+            local,
+            vec![peer_endpoint.clone()],
+            false,
+            now,
+        )?;
+        let invite = outgoing.pending.first().cloned().ok_or("missing outgoing invite")?;
+        account.client.voice_calls.insert(outgoing_id.clone(), outgoing);
+
+        let plan = prepare(account, &outgoing_id)?.ok_or("prepared")?.plan;
+        let peer_identity = account.client.call_device_identity(&peer_endpoint)?;
+        let remote_target = Target {
+            device: peer_endpoint.device_id.clone(),
+            identity: peer_identity,
+            delivery: bob.config.target_delivery_id.clone(),
+            federation: Some(crate::bus::protocol::LocalBusFederationRoute {
+                source_node_id: "node-a.example".into(),
+                target_node_id: "node-b.example".into(),
+                required_capability: "opaque_delivery".into(),
+            }),
+            own: false,
+        };
+        let now_u64 = u64::try_from(now).unwrap_or(0);
+        let bound = bind_pending_control(
+            account,
+            &plan,
+            &[remote_target],
+            &[(peer_endpoint.device_id.clone(), peer_epoch)],
+            invite,
+            now_u64,
+        )?;
+
+        let intent = bound
+            .extras
+            .call_intent
+            .as_ref()
+            .ok_or("remote federation target must still bind SignedCallIntentV1")?;
+        assert_eq!(intent.body.action, ramflux_protocol::CallIntentAction::Start);
+        assert_eq!(intent.body.target_epoch, peer_epoch);
+        assert_eq!(bound.extras.call_ref.as_deref(), Some(intent.body.call_ref.as_str()));
+        assert!(bound.extras.start_digest.is_some(), "start_digest must be populated");
+
+        let _ = id;
+        drop(state);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn call_already_terminal_finishes_cleanly_without_signaling_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut state, id) =
+            crate::bus::dispatch::call::tests::fixture("call-already-terminal").await?;
+        let account = state.accounts.get_mut("alice").ok_or("account")?;
+        account.client.account_db()?.persist_client_record(
+            "conversation",
+            "thread",
+            &serde_json::json!({"id": "thread"}),
+        )?;
+
+        // Active call receiving "call_already_terminal" finishes as "completed" (never "failed").
+        let plan = prepare(account, &id)?.ok_or("prepared")?.plan;
+        let outcome = outcome_of_control_send(&Err(SdkError::GatewaySessionRejected(
+            "call_already_terminal".into(),
+        )));
+        assert_eq!(outcome.failure, Some(ControlFailure::AlreadyTerminal));
+        note_control_result(account, &plan, &outcome)?;
+        let ended = account.client.voice_calls.get(&id).ok_or("call")?;
+        assert_eq!(ended.row.state, "ended");
+        assert_eq!(ended.row.end_reason.as_deref(), Some("completed"));
+        assert_eq!(ended.row.failure_reason, None);
+
+        // Losing-sibling batch on an answered caller holds sibling media without ending selected call.
+        let (sib_root, mut sib_state, _sib_id) =
+            crate::bus::dispatch::call::tests::fixture("call-already-terminal-sibling").await?;
+        let sib_account = sib_state.accounts.get_mut("alice").ok_or("account")?;
+        sib_account.client.account_db()?.persist_client_record(
+            "conversation",
+            "thread",
+            &serde_json::json!({"id": "thread"}),
+        )?;
+        let local = sib_account.client.call_local_endpoint()?;
+        let winner = ramflux_protocol::CallEndpoint {
+            principal_id: "bob".into(),
+            device_id: "bob-1".into(),
+            root_public_key: ramflux_crypto::public_key_base64url_from_seed(&[9; 32]),
+        };
+        let loser = ramflux_protocol::CallEndpoint {
+            principal_id: "bob".into(),
+            device_id: "bob-2".into(),
+            root_public_key: ramflux_crypto::public_key_base64url_from_seed(&[9; 32]),
+        };
+        let now = now_unix_timestamp();
+        let multi_id = ramflux_protocol::encode_base64url([29; 16]);
+        let mut multi = LiveCall::outgoing(
+            multi_id.clone(),
+            "thread".into(),
+            local,
+            vec![winner.clone(), loser.clone()],
+            false,
+            now,
+        )?;
+        multi.allow_media();
+        multi.pending.clear();
+        multi.row.state = "active".into();
+        multi.row.answered_at = Some(now);
+        multi.callee = winner;
+        let mut sibling_ctrl =
+            multi.control(ramflux_protocol::CallAction::AnsweredElsewhere, now)?;
+        sibling_ctrl.callee = loser.clone();
+        multi.pending.push(sibling_ctrl);
+        sib_account.client.voice_calls.insert(multi_id.clone(), multi);
+        let sib_plan = prepare(sib_account, &multi_id)?.ok_or("sib prepared")?.plan;
+        note_control_result(sib_account, &sib_plan, &outcome)?;
+        let kept = sib_account.client.voice_calls.get(&multi_id).ok_or("multi call")?;
+        assert_eq!(
+            kept.row.state, "active",
+            "losing sibling AlreadyTerminal must not end the selected peer's active call"
+        );
+        assert!(kept.pending.is_empty(), "non-terminal sibling controls must be cleared");
+
+        drop(sib_state);
+        std::fs::remove_dir_all(sib_root)?;
         drop(state);
         std::fs::remove_dir_all(root)?;
         Ok(())

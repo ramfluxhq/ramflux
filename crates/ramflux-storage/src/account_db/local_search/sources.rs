@@ -46,7 +46,7 @@ impl AccountDb {
             if kind==SearchKind::Conversation {
                 let mut ids=std::collections::BTreeSet::<String>::new();
                 for table in ["conversation_projection","conversation_list_state"] {
-                    let mut statement=db.prepare(&format!("SELECT CASE WHEN length(CAST(conversation_id AS BLOB))<=256 THEN conversation_id END FROM {table} WHERE conversation_id>?1 ORDER BY conversation_id LIMIT 128"))?;
+                    let mut statement=db.prepare(&format!("SELECT CASE WHEN length(CAST(conversation_id AS BLOB))<=256 THEN conversation_id END FROM {table} WHERE conversation_id>?1 AND conversation_id NOT GLOB 'mls:*' ORDER BY conversation_id LIMIT 128"))?;
                     for id in statement.query_map([&after],|r|r.get::<_,String>(0))? {ids.insert(id?);}
                 }
                 let mut statement=db.prepare("SELECT CASE WHEN length(CAST(state_kind AS BLOB))<=279 THEN substr(state_kind,24) END FROM runtime_actor_state WHERE state_kind>?1 AND state_kind<'directory/conversation0' ORDER BY state_kind LIMIT 128")?;
@@ -97,7 +97,7 @@ impl AccountDb {
         let message = message.to_owned();
         let now = self.now_unix();
         self.search_call(control,move |db| {
-            let header:Option<(String,String,i64,Option<i64>)>=db.query_row("SELECT CASE WHEN length(CAST(d.conversation_id AS BLOB))<=256 THEN d.conversation_id END,CASE WHEN length(CAST(d.sender_id AS BLOB))<=256 THEN d.sender_id END,d.created_at,(SELECT d.created_at+p.timer_seconds FROM conversation_disappearing_policy p WHERE p.conversation_id=d.conversation_id AND p.timer_seconds>0 AND p.countdown_mode='on_send') FROM direct_message_projection d WHERE d.message_id=?1 AND d.deleted=0 AND NOT EXISTS(SELECT 1 FROM conversation_list_state c WHERE c.conversation_id=d.conversation_id AND (c.hidden_at IS NOT NULL OR d.created_at<=c.cleared_at)) AND NOT EXISTS(SELECT 1 FROM conversation_projection c WHERE c.conversation_id=d.conversation_id AND (c.hidden_at IS NOT NULL OR d.created_at<=c.cleared_at)) AND NOT EXISTS(SELECT 1 FROM conversation_disappearing_policy p WHERE p.conversation_id=d.conversation_id AND p.timer_seconds>0 AND p.countdown_mode='on_send' AND d.created_at+p.timer_seconds<=?2)",params![message,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            let header:Option<(String,String,i64,Option<i64>)>=db.query_row("SELECT CASE WHEN length(CAST(d.conversation_id AS BLOB))<=256 THEN d.conversation_id END,CASE WHEN length(CAST(d.sender_id AS BLOB))<=256 THEN d.sender_id END,d.created_at,(SELECT d.created_at+p.timer_seconds FROM conversation_disappearing_policy p WHERE p.conversation_id=d.conversation_id AND p.timer_seconds>0 AND p.countdown_mode='on_send') FROM direct_message_projection d WHERE d.message_id=?1 AND d.deleted=0 AND NOT EXISTS(SELECT 1 FROM conversation_list_state c WHERE c.conversation_id=d.conversation_id AND ((c.hidden_at IS NOT NULL AND d.conversation_id NOT GLOB 'notepad:*') OR d.created_at<=c.cleared_at)) AND NOT EXISTS(SELECT 1 FROM conversation_projection c WHERE c.conversation_id=d.conversation_id AND ((c.hidden_at IS NOT NULL AND d.conversation_id NOT GLOB 'notepad:*') OR d.created_at<=c.cleared_at)) AND NOT EXISTS(SELECT 1 FROM conversation_disappearing_policy p WHERE p.conversation_id=d.conversation_id AND p.timer_seconds>0 AND p.countdown_mode='on_send' AND d.created_at+p.timer_seconds<=?2)",params![message,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             let Some((conversation_id,sender_id,created_at,expires_at))=header else {return Ok(None)};
             let actor=|key:String|->SearchResult<Option<Vec<u8>>> {
                 let value:Option<Option<Vec<u8>>>=db.query_row("SELECT CASE WHEN length(CAST(state_json AS BLOB))<=131072 THEN CAST(state_json AS BLOB) END FROM runtime_actor_state WHERE state_kind=?1",[key],|r|r.get(0)).optional()?;
@@ -126,6 +126,9 @@ impl AccountDb {
     ) -> SearchResult<bool> {
         if conversation.is_empty() || conversation.len() > 256 {
             return Err(SearchError::InvalidQuery);
+        }
+        if conversation.starts_with("notepad:") {
+            return Ok(true);
         }
         let conversation = conversation.to_owned();
         self.search_call(control,move |db| Ok(db.query_row("SELECT NOT EXISTS(SELECT 1 FROM conversation_list_state WHERE conversation_id=?1 AND hidden_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM conversation_projection WHERE conversation_id=?1 AND hidden_at IS NOT NULL)",[conversation],|r|r.get(0))?))

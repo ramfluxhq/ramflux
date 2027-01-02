@@ -4,7 +4,6 @@
 //! Original-source-only Rebind drafts and independently observed durable head bindings.
 use super::{FullLocalAction, FullLocalIoPort, FullLocalIoScope, FullLocalResult, SdkError, wrong};
 use crate::custody::pairing::LocalPairingParticipant;
-use ed25519_dalek::Signer as _;
 use ramflux_crypto::custody::{VerifiedRecord, pairing::PairingRole};
 use ramflux_protocol::custody::{DeviceRef, pairing::full_transfer::DataPacket};
 pub(super) enum Action {
@@ -38,13 +37,9 @@ impl Draft {
         let mut packet = self.packet.clone();
         let signature =
             participant.with_full_branch_vault(&self.source, &self.scope.source_key, |branch| {
-                Ok(ramflux_protocol::encode_base64url(
-                    branch
-                        .signing
-                        .signing_key
-                        .sign(&packet.rebind_signing_bytes().map_err(|error| super::wire(&error))?)
-                        .to_bytes(),
-                ))
+                Ok(branch.signing.sign_hybrid(
+                    &packet.rebind_signing_bytes().map_err(|error| super::wire(&error))?,
+                )?)
             })?;
         let DataPacket::Rebind { source_signature, .. } = &mut packet else {
             return Err(wrong());
@@ -96,7 +91,7 @@ impl FullLocalIoPort {
         {
             return Err(wrong());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &packet.rebind_signing_bytes().map_err(|error| super::wire(&error))?,
             source_signature,
             &self.scope.source_key,

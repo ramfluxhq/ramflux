@@ -172,9 +172,9 @@ impl Account {
         .len();
         anyhow::ensure!(base <= 30_000, "presealed frame exceeds padding target");
         envelope.ext.ext.insert("padding".into(), Value::String("x".repeat(30_000 - base)));
-        envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+        envelope.signed.signature = crate::ephemeral::handler_tests::sign_for_runtime(
+            runtime,
             &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?,
-            crate::ephemeral::handler_tests::signing_seed(runtime),
         );
         Ok(self.host.submit(envelope).await?)
     }
@@ -241,12 +241,9 @@ pub(super) fn nativize(
         .ok_or_else(|| anyhow::anyhow!("native account branch"))?;
     runtime.source_identity = account.identity.clone();
     runtime.target_delivery_id = account.config.target_delivery_id.clone();
-    runtime.branch_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes());
-    crate::ephemeral::handler_tests::register_signing_seed(
-        &runtime.branch_public_key,
-        branch.signing_key.to_bytes(),
-    );
+    runtime.branch_public_key = branch.public_key_base64url();
+    let seed = branch.authority_seed().map_or_else(|_| branch.signing_key.to_bytes(), |seed| *seed);
+    crate::ephemeral::handler_tests::register_signing_seed(&runtime.branch_public_key, seed);
     Ok(())
 }
 

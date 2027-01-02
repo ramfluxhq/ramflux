@@ -16,13 +16,13 @@ pub(super) fn deadline(request: &LocalBusFrame) -> Result<Option<tokio::time::In
         .map_or(0, |time| time.as_millis());
     let remaining = u128::from(deadline).saturating_sub(now);
     if remaining == 0 {
-        return Err(expired());
+        return Err(expired_for(&request.method));
     }
-    let millis = u64::try_from(remaining).map_err(|_| expired())?;
+    let millis = u64::try_from(remaining).map_err(|_| expired_for(&request.method))?;
     tokio::time::Instant::now()
         .checked_add(std::time::Duration::from_millis(millis))
         .map(Some)
-        .ok_or_else(expired)
+        .ok_or_else(|| expired_for(&request.method))
 }
 
 pub(super) async fn respond(
@@ -90,10 +90,16 @@ async fn dispatch(
     if let Some(deadline) = deadline(request)? {
         tokio::time::timeout_at(deadline, supervisor.request(request.clone(), context))
             .await
-            .map_err(|_| expired())?
+            .map_err(|_| expired_for(&request.method))?
     } else {
         supervisor.request(request.clone(), context).await
     }
+}
+fn expired_for(method: &str) -> SdkError {
+    if matches!(method, "account.delete" | "account.delete_with_recovery" | "device.unlink_self") {
+        return super::supervisor::home_node_timeout();
+    }
+    expired()
 }
 fn expired() -> SdkError {
     SdkError::LocalBus("request deadline exceeded or outside supported clock range".to_owned())

@@ -17,39 +17,30 @@ async fn local_search_generation_zero_ingress_is_inert() -> Result<(), Box<dyn s
             ))?;
             let (outbound, _receive) = tokio::sync::mpsc::channel(1);
             let connection = LocalBusConnectionState::new(42, outbound);
-            for method in ["search.query", "search.index.rebuild"] {
+            for (method, body) in [
+                ("search.query", serde_json::json!({"request_id":"r1","query":"secretcanary"})),
+                ("search.index.rebuild", serde_json::json!({"job_id":"j1"})),
+                ("search.index.status", serde_json::json!({})),
+            ] {
                 let mut request = LocalBusFrame::request(
                     "request",
                     Some("account-that-must-not-be-opened".into()),
                     "ramflux.sdk.v1",
                     method,
-                    serde_json::json!({"query":"secretcanary"}),
+                    body,
                 );
                 request.operation_id = Some("must-not-create-receipt".into());
                 assert!(
                     matches!(
                         supervisor.request(request, &connection).await,
-                        Err(SdkError::Search(SearchError::NotActivated))
+                        Err(SdkError::Search(SearchError::AccountLocked))
                     ),
-                    "disabled search must refuse before account lookup or receipt admission"
+                    "unopened account search must fail closed with AccountLocked before creating any db tree"
                 );
             }
-            let request = LocalBusFrame::request(
-                "status",
-                Some("account-that-must-not-be-opened".into()),
-                "ramflux.sdk.v1",
-                "search.index.status",
-                serde_json::json!({}),
-            );
-            let response = supervisor.request(request, &connection).await?;
-            assert_eq!(
-                response.body.get("coverage").and_then(serde_json::Value::as_str),
-                Some("disabled"),
-                "disabled status must come from capability state"
-            );
             assert!(
                 !directory.path().join("accounts").exists(),
-                "disabled ingress must not create an account database tree"
+                "unopened search ingress must not create an account database tree"
             );
             Ok::<_, Box<dyn std::error::Error>>(())
         }))

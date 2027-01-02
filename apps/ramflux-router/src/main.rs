@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Sylvode LLC
 
+mod account_delete;
 mod attachment_reader;
 mod attachment_renew_home;
 mod attachment_source;
@@ -120,6 +121,7 @@ fn run_service(service: &'static str) -> anyhow::Result<()> {
         router.enable_custody(&config)?;
         custody_listener::start(&config, Arc::clone(&router))?;
         retention::start(Arc::clone(&router));
+        account_delete::start(Arc::clone(&router));
         group_routes::start(&config, Arc::clone(&router))?;
         serve_router_mesh_from_env(&config, &router)?;
         #[cfg(feature = "itest-http")]

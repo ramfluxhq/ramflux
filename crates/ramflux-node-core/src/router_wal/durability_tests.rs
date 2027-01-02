@@ -141,12 +141,13 @@ fn segment_directory_before_ack() -> TestResult {
             accepted_at: Some(router_wal_now()),
             local_delivery: None,
         };
+        let batch_item = (payload, true);
         for _ in 0..2 {
             if pipeline {
-                let group = writer.append_batch_no_sync(std::slice::from_ref(&payload))?;
+                let group = writer.append_batch_no_sync(std::slice::from_ref(&batch_item))?;
                 sync_router_wal_files(&group.sync_files)?;
             } else {
-                writer.append_batch(std::slice::from_ref(&payload))?;
+                writer.append_batch(std::slice::from_ref(&batch_item))?;
             }
             let segment = router_wal_segment_path(&writer.root, writer.segment_id);
             let events = events.lock().expect("events");
@@ -343,15 +344,20 @@ fn record_k_child(root: PathBuf) -> TestResult {
         }),
     );
     let payloads: Vec<_> = (0..3)
-        .map(|index| RouterWalPayload::Submission {
-            replay_key: crate::tests::request_replay_fixture(&format!("crash-{index}")),
-            replay_expires_at: i64::MAX,
-            entry: Some(Box::new(super::tests::router_wal_inbox_entry(
-                &format!("crash-{index}"),
-                "recovery-target",
-            ))),
-            accepted_at: Some(router_wal_now()),
-            local_delivery: None,
+        .map(|index| {
+            (
+                RouterWalPayload::Submission {
+                    replay_key: crate::tests::request_replay_fixture(&format!("crash-{index}")),
+                    replay_expires_at: i64::MAX,
+                    entry: Some(Box::new(super::tests::router_wal_inbox_entry(
+                        &format!("crash-{index}"),
+                        "recovery-target",
+                    ))),
+                    accepted_at: Some(router_wal_now()),
+                    local_delivery: None,
+                },
+                true,
+            )
         })
         .collect();
     let failed = if std::env::var("RAMFLUX_RECORD_K_PIPELINE").as_deref() == Ok("1") {

@@ -112,10 +112,10 @@ fn pairing_full_linked_reverse_source_is_own_frozen_cut_and_never_recuts_after_w
         "test: unsigned reverse source work granted a retained signature or DV"
     );
     let signed = SourceManifest {
-        source_signature: ramflux_crypto::sign_canonical_bytes_with_seed(
+        source_signature: crate::account_db::full_transfer::stage_tests::hybrid_sign(
             &first.signing_bytes()?,
-            [8; 32],
-        ),
+            8,
+        )?,
         manifest: first,
     };
     let hash = ramflux_protocol::encode_base64url(

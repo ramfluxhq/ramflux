@@ -33,7 +33,7 @@ pub(crate) async fn dispatch(
         return call_transport::dispatch(account, request).await;
     }
     if request.method.starts_with("call.media.") {
-        return call_media::dispatch(account, request);
+        return call_media::dispatch(account, request).await;
     }
     let now = now_unix_timestamp();
     if request.method == "call.list" {
@@ -51,7 +51,9 @@ pub(crate) async fn dispatch(
         false
     };
     if request.method == "call.answer" {
-        account.client.reserve_call_audio(id)?;
+        require_call_agent_operable(account).await?;
+        let carrier = crate::bus::media::account_carrier(account);
+        account.client.reserve_call_audio_with_carrier(id, carrier)?;
     }
     let mut next =
         account.client.voice_calls.get(id).cloned().ok_or_else(|| invalid("call not live"))?;
@@ -91,22 +93,55 @@ async fn require_call_agent_operable(account: &LocalBusAccountState) -> Result<(
     crate::bus::couriers::primary::call_agent_fence(account).await
 }
 
+fn reject_notepad_or_self_call_target(
+    account: &LocalBusAccountState,
+    conversation: &str,
+) -> Result<(), SdkError> {
+    let own_anchor = account.client.own_account_anchor().unwrap_or_default();
+    let is_self_or_notepad = ramflux_protocol::message::dm_scope::is_notepad_id(conversation)
+        || conversation == account.gateway_config.principal_id
+        || (!account.principal_commitment.is_empty()
+            && conversation == account.principal_commitment)
+        || (!own_anchor.is_empty() && conversation == own_anchor);
+    let record_is_self_or_notepad = !is_self_or_notepad
+        && account.client.account_db()?.client_record("conversation", conversation)?.is_some_and(
+            |existing| {
+                existing.get("kind").and_then(Value::as_str) == Some("notepad")
+                    || existing["participants"].as_array().is_some_and(|p| {
+                        !p.is_empty()
+                            && p.iter()
+                                .all(|v| v.as_str() == Some(&account.gateway_config.principal_id))
+                    })
+            },
+        );
+    if is_self_or_notepad || record_is_self_or_notepad {
+        return Err(SdkError::LocalBusRefused {
+            code: "InvalidTarget".to_owned(),
+            message: "voice or video calls are not supported for personal notepad or self"
+                .to_owned(),
+            body: Box::new(serde_json::json!({ "conversation_id": conversation })),
+        });
+    }
+    Ok(())
+}
+
 async fn invite(
     account: &mut LocalBusAccountState,
     request: &LocalBusFrame,
     now: i64,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    let invite_request: LocalBusCallInviteRequest = serde_json::from_value(request.body.clone())?;
+    let conversation = required(&request.body, "conversation_id")?.trim();
+    reject_notepad_or_self_call_target(account, conversation)?;
     require_call_agent_operable(account).await?;
     if account.client.voice_calls.values().any(|c| c.row.state != "ended") {
         return Err(invalid("account busy"));
     }
-    let invite_request: LocalBusCallInviteRequest = serde_json::from_value(request.body.clone())?;
     if live_session_lacks_call_resolution(account) {
         return Err(SdkError::CapabilityDenied(
             "voice calls are unavailable: the home node did not negotiate call resolution".into(),
         ));
     }
-    let conversation = required(&request.body, "conversation_id")?;
     let thread = account
         .client
         .account_db()?
@@ -150,7 +185,8 @@ async fn invite(
         crate::client::trust_pins::store_terminal(&account.client, operation, root, now)?;
         return Err(crate::client::trust_pins::identity_pending(root));
     }
-    account.client.reserve_call_audio(&id)?;
+    let carrier = crate::bus::media::account_carrier(account);
+    account.client.reserve_call_audio_with_carrier(&id, carrier)?;
     let mut call = LiveCall::outgoing(
         id.clone(),
         conversation.into(),

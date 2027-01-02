@@ -194,13 +194,24 @@ pub fn normalize_bio(value: &str) -> Result<String, CodecError> {
     )?;
     Ok(result)
 }
-impl<T: Wire> Wire for Signed<T> {
-    const LIMIT: usize = T::LIMIT;
+/// Signature width and complete signed-envelope byte budget for [`Signed<T>`].
+pub trait SignedWire: Wire {
+    const SIGNATURE_BYTES: usize;
+    const SIGNED_LIMIT: usize;
+}
+
+impl<T: SignedWire> Wire for Signed<T> {
+    const LIMIT: usize = T::SIGNED_LIMIT;
     fn validate(&self) -> Result<(), CodecError> {
         self.body.validate()?;
-        fixed(&self.signature, 64, "signature")?;
+        fixed(&self.signature, T::SIGNATURE_BYTES, "signature")?;
         within(self, Self::LIMIT)
     }
+}
+
+impl SignedWire for UsernameBindingBody {
+    const SIGNATURE_BYTES: usize = crate::custody::HYBRID_SIGNATURE_BYTES;
+    const SIGNED_LIMIT: usize = 8192;
 }
 
 impl Wire for UsernameBindingBody {
@@ -277,6 +288,11 @@ impl Wire for AvatarRef {
     }
 }
 
+impl SignedWire for IdentityProfileV2Body {
+    const SIGNATURE_BYTES: usize = crate::custody::HYBRID_SIGNATURE_BYTES;
+    const SIGNED_LIMIT: usize = 16384;
+}
+
 impl Wire for IdentityProfileV2Body {
     const LIMIT: usize = 4096;
     fn validate(&self) -> Result<(), CodecError> {
@@ -315,8 +331,13 @@ impl Wire for IdentityProfileV2Body {
     }
 }
 
+impl SignedWire for UsernameOperationBody {
+    const SIGNATURE_BYTES: usize = crate::custody::HYBRID_SIGNATURE_BYTES;
+    const SIGNED_LIMIT: usize = 24576;
+}
+
 impl Wire for UsernameOperationBody {
-    const LIMIT: usize = 4096;
+    const LIMIT: usize = 16384;
     fn validate(&self) -> Result<(), CodecError> {
         {
             let v = &self.operation_id;
@@ -365,6 +386,11 @@ impl Wire for UsernameOperationBody {
         operation(self)?;
         within(self, Self::LIMIT)
     }
+}
+
+impl SignedWire for DirectoryReceiptBody {
+    const SIGNATURE_BYTES: usize = 64;
+    const SIGNED_LIMIT: usize = 2048;
 }
 
 impl Wire for DirectoryReceiptBody {
@@ -416,6 +442,11 @@ impl Wire for DirectoryReceiptBody {
         }
         within(self, Self::LIMIT)
     }
+}
+
+impl SignedWire for DirectoryResolveBody {
+    const SIGNATURE_BYTES: usize = 64;
+    const SIGNED_LIMIT: usize = 2048;
 }
 
 impl Wire for DirectoryResolveBody {
@@ -481,7 +512,7 @@ impl Wire for ReceiptDecision {
 }
 
 impl Wire for RootRow {
-    const LIMIT: usize = 2048;
+    const LIMIT: usize = 16384;
     fn validate(&self) -> Result<(), CodecError> {
         {
             let v = &self.epoch;
@@ -646,7 +677,7 @@ impl Wire for OperationKey {
 }
 
 impl Wire for OperationRow {
-    const LIMIT: usize = 8192;
+    const LIMIT: usize = 32768;
     fn validate(&self) -> Result<(), CodecError> {
         {
             let v = &self.operation;
@@ -748,7 +779,7 @@ impl Wire for ExpectedHead {
     }
 }
 impl Wire for DeletePreemptingPending {
-    const LIMIT: usize = 2048;
+    const LIMIT: usize = 32768;
     fn validate(&self) -> Result<(), CodecError> {
         fixed(&self.tx_id, 32, "tx_id")?;
         self.operation.validate()?;
@@ -792,7 +823,7 @@ impl Wire for BatchRow {
 }
 
 impl Wire for CheckpointDelta {
-    const LIMIT: usize = 65536;
+    const LIMIT: usize = 340 * 1024;
     fn validate(&self) -> Result<(), CodecError> {
         {
             let v = &self.tx_id;
@@ -848,7 +879,7 @@ impl Wire for CheckpointDelta {
 }
 
 impl Wire for Checkpoint {
-    const LIMIT: usize = 67584;
+    const LIMIT: usize = CheckpointDelta::LIMIT + 2048;
     fn validate(&self) -> Result<(), CodecError> {
         {
             let v = &self.center_id;
@@ -879,7 +910,7 @@ impl Wire for Checkpoint {
                 "lsn",
             )?;
         }
-        need(crate::canonical_json_bytes(&self.delta)?.len() <= 65536, "delta")?;
+        need(crate::canonical_json_bytes(&self.delta)?.len() <= CheckpointDelta::LIMIT, "delta")?;
         within(self, Self::LIMIT)
     }
 }
@@ -911,7 +942,7 @@ impl Wire for HomeRevalidateRequest {
 }
 
 impl Wire for HomeRevalidateResult {
-    const LIMIT: usize = 8192;
+    const LIMIT: usize = 16384;
     fn validate(&self) -> Result<(), CodecError> {
         {
             let v = &self.root;
@@ -1460,7 +1491,13 @@ fn strings(v: &serde_json::Value) -> Result<(), CodecError> {
         serde_json::Value::Object(m) => {
             for (k, x) in m {
                 need(k.len() <= 2048, "string")?;
-                strings(x)?;
+                if k == "signature"
+                    && let Some(s) = x.as_str()
+                {
+                    need(s.len() <= 8192, "string")?;
+                } else {
+                    strings(x)?;
+                }
             }
             Ok(())
         }

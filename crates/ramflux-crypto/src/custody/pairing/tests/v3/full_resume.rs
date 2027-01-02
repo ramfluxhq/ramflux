@@ -16,6 +16,12 @@ type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn b(value: u8) -> String {
     encode_base64url([value; 32])
 }
+fn hpk(seed: u8) -> String {
+    crate::custody::HybridSigningKey::from_seed_infallible(&[seed; 32]).public_key_base64url()
+}
+fn hsig(bytes: &[u8], seed: u8) -> Result<String> {
+    crate::custody::HybridSigningKey::from_seed_infallible(&[seed; 32]).try_sign_base64url(bytes)
+}
 fn secret(value: u8) -> HpkeSecrets {
     HpkeSecrets::from_seed(&mut [value; 32])
 }
@@ -30,8 +36,8 @@ struct Fixture {
 }
 fn fixture() -> TestResult<Fixture> {
     let mut context = full_transcript()?;
-    context.initiator.branch_key = crate::public_key_base64url_from_seed(&[70; 32]);
-    context.responder.branch_key = crate::public_key_base64url_from_seed(&[71; 32]);
+    context.initiator.branch_key = hpk(70);
+    context.responder.branch_key = hpk(71);
     context.initiator.hpke_key = Some(encode_base64url(public(21)));
     context.responder.hpke_key = Some(encode_base64url(public(22)));
     let start = context.initiator.common.lease_not_before;
@@ -128,7 +134,7 @@ fn token(own: &ResumeProof, peer: &ResumeProof, signer: u8) -> TestResult<Resume
         token: SecretBase64::from_bytes(&[14; 32]),
         peer_proof: Envelope {
             body: peer.clone(),
-            signature: crate::sign_canonical_bytes_with_seed(&peer.signing_bytes()?, [signer; 32]),
+            signature: hsig(&peer.signing_bytes()?, signer)?,
         },
     })
 }
@@ -149,11 +155,10 @@ fn pairing_full_resume_node_forged_lease_branch_keys_refused() -> TestResult {
         let f = fixture()?;
         let mut forged = f.lease.clone();
         if as_key {
-            forged.body.grant.branch_keys.source = crate::public_key_base64url_from_seed(&[81; 32]);
+            forged.body.grant.branch_keys.source = hpk(81);
         }
         if bs_key {
-            forged.body.grant.branch_keys.destination =
-                crate::public_key_base64url_from_seed(&[82; 32]);
+            forged.body.grant.branch_keys.destination = hpk(82);
         }
         forged.signature =
             crate::sign_canonical_bytes_with_seed(&forged.body.signing_bytes()?, [80; 32]);
@@ -534,8 +539,7 @@ fn pairing_full_saved_resume_record_restores_only_local_scope_with_fresh_keys() 
             0 => record.th[0] ^= 1,
             1 => record.base_record_hash = b(91),
             2 => {
-                record.grant.branch_keys.destination =
-                    crate::public_key_base64url_from_seed(&[92; 32]);
+                record.grant.branch_keys.destination = hpk(92);
             }
             3 => record.transfer_id = b(93),
             _ => record.role = PairingRole::Responder,

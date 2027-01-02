@@ -201,7 +201,7 @@ fn boundary_with_reason() -> Result {
         .expect("rows")
         .get_mut(&2)
         .expect("row")
-        .envelope
+        .envelope_mut()?
         .encrypted_payload
         .clear();
     let base = actual_worst_size(&source.resume_page("target", 0, 1, 1)?);
@@ -213,7 +213,7 @@ fn boundary_with_reason() -> Result {
             .expect("rows")
             .get_mut(&2)
             .expect("row")
-            .envelope
+            .envelope_mut()?
             .encrypted_payload = "x".repeat(len);
         let page = source.resume_page("target", 0, 1, 1)?;
         check(&page);
@@ -236,8 +236,8 @@ fn page_exact_serialized_boundary() -> Result {
     // Escaped metadata/payload defeats a raw-string-length estimate.
     let mut source = inbox([1], i64::MAX);
     let row = source.pending.get_mut("target").expect("rows").get_mut(&1).expect("entry");
-    row.envelope.ext.ext.insert("escaped".into(), serde_json::json!("\"\\\n".repeat(80)));
-    row.envelope.encrypted_payload.clear();
+    row.envelope_mut()?.ext.ext.insert("escaped".into(), serde_json::json!("\"\\\n".repeat(80)));
+    row.envelope_mut()?.encrypted_payload.clear();
     let base = actual_worst_size(&source.resume_page("target", 0, 1, 0)?);
     for delta in [-1_i64, 0, 1] {
         let len = usize::try_from(i64::try_from(PAGE_BYTE_CAP - base)? + delta)?;
@@ -247,7 +247,7 @@ fn page_exact_serialized_boundary() -> Result {
             .expect("rows")
             .get_mut(&1)
             .expect("row")
-            .envelope
+            .envelope_mut()?
             .encrypted_payload = "x".repeat(len);
         let page = source.resume_page("target", 0, 1, 0)?;
         check(&page);
@@ -265,7 +265,7 @@ fn page_exact_serialized_boundary() -> Result {
         .expect("rows")
         .get_mut(&1)
         .expect("row")
-        .envelope
+        .envelope_mut()?
         .encrypted_payload = "\"".repeat(PAGE_BYTE_CAP / 2);
     let page = source.resume_page("target", 0, 1, 0)?;
     check(&page);
@@ -394,7 +394,7 @@ fn page_walk_releases_publication_lock_and_clones_each_entry_once() -> Result {
     source.publication = Some(core.clone());
     for row in source.pending.get_mut("target").expect("rows").values_mut() {
         // The generation-1 fixture envelope carries more fields; keep 245 records under the page cap.
-        row.envelope.encrypted_payload = "x".repeat(3200);
+        row.envelope_mut()?.encrypted_payload = "x".repeat(3200);
     }
     let observed = std::rc::Rc::new(std::cell::Cell::new(0));
     let seen = observed.clone();

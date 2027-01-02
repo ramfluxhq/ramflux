@@ -152,7 +152,7 @@ fn large_account_quota_includes_concurrent_reservations() {
 #[test]
 fn large_retention_defaults_and_operator_override_survive_restart() {
     let policy = AttachmentPolicy::default();
-    assert_eq!(policy.quota_bytes, 20 * 1024 * 1024 * 1024);
+    assert_eq!(policy.quota_bytes, u64::MAX);
     assert_eq!(policy.retention_seconds, 604_800);
     assert_eq!(policy.pending_lease_seconds, 3600);
     assert_eq!(policy.pending_max_seconds, 86_400);

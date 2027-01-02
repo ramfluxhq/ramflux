@@ -61,6 +61,14 @@ impl AccountDb {
         let last = bytes.pop().filter(|b| *b < 127).ok_or(StorageError::AuthorizationRejected)?;
         bytes.push(last + 1);
         let end = String::from_utf8(bytes).map_err(|_| StorageError::AuthorizationRejected)?;
+        let has_any: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_actor_state WHERE state_kind>=?1 AND state_kind<?2 LIMIT 1)",
+            params![prefix, end],
+            |row| row.get(0),
+        )?;
+        if !has_any {
+            return Ok(());
+        }
         self.write_transaction(|| {
             self.connection.execute(
                 "DELETE FROM runtime_actor_state WHERE state_kind>=?1 AND state_kind<?2 AND CASE WHEN json_valid(CAST(state_json AS TEXT)) THEN COALESCE(CAST(json_extract(CAST(state_json AS TEXT),'$.expires_at') AS INTEGER),0) ELSE 0 END<=?3",
@@ -177,6 +185,54 @@ mod tests {
         assert!(db.retain_expiring_actor_states("", 0, 1).is_err());
         drop(db);
         drop(index);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_prefix_expire_actor_states_skips_write_transaction_while_populated_deletes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let (_root, db) = crate::tests::test_db("empty-prefix-no-write-tx")?;
+        let commits = Arc::new(AtomicUsize::new(0));
+        let commits_hook = Arc::clone(&commits);
+        db.connection.call(move |conn| {
+            conn.commit_hook(Some(move || {
+                commits_hook.fetch_add(1, Ordering::SeqCst);
+                false
+            }))?;
+            Ok(())
+        })?;
+
+        // Neighboring namespace is populated, target namespace is empty.
+        db.persist_actor_state("mls-scope/keep", &serde_json::json!({"expires_at": 1}))?;
+        commits.store(0, Ordering::SeqCst);
+
+        for _ in 0..10 {
+            db.expire_actor_states("mls-welcome-outbox/", 100)?;
+        }
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            0,
+            "expiring an empty prefix must not open or commit any write transaction"
+        );
+        assert!(db.actor_state_exists("mls-scope/keep")?);
+
+        // Negative sensitivity control: inserting an expired row under the prefix commits a write delete.
+        db.persist_actor_state(
+            "mls-welcome-outbox/expired-1",
+            &serde_json::json!({"expires_at": 50}),
+        )?;
+        let before = commits.load(Ordering::SeqCst);
+        db.expire_actor_states("mls-welcome-outbox/", 100)?;
+        assert!(
+            commits.load(Ordering::SeqCst) > before,
+            "negative control: populated expired prefix must commit a delete transaction"
+        );
+        assert!(!db.actor_state_exists("mls-welcome-outbox/expired-1")?);
         Ok(())
     }
 }

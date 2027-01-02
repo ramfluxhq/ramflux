@@ -20,11 +20,13 @@ mod forwarded;
 #[serde(deny_unknown_fields)]
 pub(crate) struct CustodyRegistry {
     pins: AuthorityPins,
-    records: BTreeMap<String, CustodyPublication>,
+    pub(crate) records: BTreeMap<String, CustodyPublication>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    account_pins: BTreeMap<String, AuthorityPins>,
+    pub(crate) account_pins: BTreeMap<String, AuthorityPins>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) principals: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) deleted_anchors: BTreeMap<String, crate::DeletedAccountTombstoneV1>,
 }
 impl CustodyRegistry {
     fn pins_for(&self, anchor: &str) -> AuthorityPins {
@@ -37,11 +39,13 @@ impl CustodyRegistry {
             .require_current(record)
     }
     pub(crate) fn permits_legacy(&self, anchor: &str) -> bool {
-        !self.account_pins.contains_key(anchor) && self.pins.permits_legacy(anchor)
+        !self.deleted_anchors.contains_key(anchor)
+            && !self.account_pins.contains_key(anchor)
+            && self.pins.permits_legacy(anchor)
     }
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.records.is_empty() && self.principals.is_empty()
+        self.records.is_empty() && self.principals.is_empty() && self.deleted_anchors.is_empty()
     }
     fn conflict_evidence(&self, anchor: &str, range: u64) -> Option<&CustodyConflictEvidence> {
         self.account_pins.get(anchor).unwrap_or(&self.pins).conflict_evidence(anchor, range)
@@ -103,8 +107,18 @@ impl IdentityRegistry {
         now: u64,
     ) -> Result<VerifiedRecord, NodeCoreError> {
         let certificate = &publication.record.body.master_certificate.body;
+        if self.custody.deleted_anchors.contains_key(&publication.record.body.account_anchor) {
+            return Err(NodeCoreError::AccountDeleted);
+        }
         let human =
             if certificate.custody_kind == ramflux_protocol::custody::CustodyKind::ExternalHuman {
+                if self
+                    .custody
+                    .deleted_anchors
+                    .contains_key(&certificate.primary_device_ref.account_anchor)
+                {
+                    return Err(NodeCoreError::AccountDeleted);
+                }
                 let custodian = self
                     .custody
                     .records
@@ -133,6 +147,9 @@ impl IdentityRegistry {
         now: u64,
     ) -> Result<PinOutcome, NodeCoreError> {
         let anchor = &publication.record.body.account_anchor;
+        if self.custody.deleted_anchors.contains_key(anchor) {
+            return Err(NodeCoreError::AccountDeleted);
+        }
         if self.signed_device_sets.contains_key(anchor)
             || self.root_public_keys_by_commitment.contains_key(anchor)
         {
@@ -210,13 +227,97 @@ impl RouterCore {
     }
 
     pub(crate) fn custody_anchor_known(&self, anchor: &str) -> bool {
+        let control = self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let custody = &control.mvp1_identities.custody;
+        custody.records.contains_key(anchor) || custody.deleted_anchors.contains_key(anchor)
+    }
+
+    #[must_use]
+    pub fn is_custody_anchor_deleted(&self, anchor: &str) -> bool {
         self.control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mvp1_identities
             .custody
-            .records
+            .deleted_anchors
             .contains_key(anchor)
+    }
+
+    #[must_use]
+    pub fn deleted_account_tombstone(
+        &self,
+        anchor: &str,
+    ) -> Option<crate::DeletedAccountTombstoneV1> {
+        self.control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mvp1_identities
+            .custody
+            .deleted_anchors
+            .get(anchor)
+            .cloned()
+    }
+
+    pub(crate) fn check_account_delete_continuity(
+        &self,
+        anchor: &str,
+        authorization: &ramflux_protocol::custody::AccountDeleteAuthorizationV1,
+        verified: &VerifiedRecord,
+    ) -> Result<bool, ramflux_protocol::custody::CustodyRefusal> {
+        use ramflux_protocol::custody::CustodyRefusal;
+        let control = self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = &control.mvp1_identities;
+        if registry.signed_device_sets.contains_key(anchor)
+            || registry.root_public_keys_by_commitment.contains_key(anchor)
+        {
+            return Err(CustodyRefusal::InvalidInput);
+        }
+        let body = &verified.envelope().body;
+        registry
+            .check_principal_root_ownership(
+                &body.principal_id,
+                &body.master_certificate.body.master_public_key,
+            )
+            .map_err(|_| CustodyRefusal::PrincipalIdTaken)?;
+        let Some(stored) = registry.custody.records.get(anchor) else {
+            return Ok(false);
+        };
+        if stored.record.body.principal_id != body.principal_id {
+            return Err(CustodyRefusal::BindingRefused);
+        }
+        if authorization.body.device_set_epoch < stored.record.body.device_set_epoch {
+            return Err(CustodyRefusal::StaleAuthorityEpoch);
+        }
+        if authorization.body.device_set_epoch == stored.record.body.device_set_epoch {
+            let stored_hash = ramflux_protocol::custody::object_hash(&stored.record)
+                .map_err(|_| CustodyRefusal::InvalidInput)?;
+            if stored_hash != authorization.body.custody_record_hash {
+                return Err(CustodyRefusal::StaleAuthorityEpoch);
+            }
+        }
+        let mut pins = registry.custody.pins_for(anchor);
+        match pins.observe_with_previous(verified, Some(&stored.record)) {
+            Ok(PinOutcome::Advanced | PinOutcome::Unchanged) => Ok(true),
+            Ok(PinOutcome::Fenced(_)) | Err(_) => Err(CustodyRefusal::StaleAuthorityEpoch),
+        }
+    }
+
+    pub(crate) fn stored_custody_epoch_and_targets(
+        &self,
+        anchor: &str,
+    ) -> (Option<u64>, Vec<String>) {
+        let control = self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(stored) = control.mvp1_identities.custody.records.get(anchor) else {
+            return (None, Vec::new());
+        };
+        let targets = stored
+            .record
+            .body
+            .devices
+            .iter()
+            .filter_map(|d| ramflux_protocol::qualified_device_id(anchor, &d.device_id).ok())
+            .collect();
+        (Some(stored.record.body.device_set_epoch), targets)
     }
 
     /// Return the first complete authenticated conflict pair retained for a fenced range.
@@ -302,6 +403,7 @@ impl RouterCore {
         }
         Err(NodeCoreError::Capacity { resource: "custody publication changed" })
     }
+    #[allow(clippy::too_many_lines, reason = "serialized custody publication and pin observation")]
     fn publish_custody_once(
         &self,
         publication: &CustodyPublication,
@@ -312,6 +414,9 @@ impl RouterCore {
         let mut control = self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let registry = &mut control.mvp1_identities;
         let anchor = &publication.record.body.account_anchor;
+        if registry.custody.deleted_anchors.contains_key(anchor) {
+            return Err(NodeCoreError::AccountDeleted);
+        }
         if registry.signed_device_sets.contains_key(anchor)
             || registry.root_public_keys_by_commitment.contains_key(anchor)
         {
@@ -471,6 +576,20 @@ impl IdentityRegistry {
         custody.records.insert(anchor, state.publication);
         Ok(())
     }
+
+    pub(crate) fn apply_deleted_account_tombstone(
+        &mut self,
+        anchor: String,
+        tombstone: crate::DeletedAccountTombstoneV1,
+    ) -> Result<(), NodeCoreError> {
+        if anchor != tombstone.account_anchor {
+            return Err(reject("custody durable tombstone key mismatch"));
+        }
+        let custody = Arc::make_mut(&mut self.custody);
+        custody.records.remove(&anchor);
+        custody.deleted_anchors.insert(anchor, tombstone);
+        Ok(())
+    }
 }
 
 impl RouterCore {
@@ -535,6 +654,7 @@ impl RouterCore {
     /// The caller must verify the admitted A pin and attestation before entering this boundary.
     /// # Errors
     /// Rejects stale/forked/mixed-mode authority, ownership conflicts and failed reservations.
+    #[allow(clippy::too_many_lines, reason = "serialized destination home migration admission")]
     pub fn admit_home_migration(
         &self,
         store: &RouterRedbStore,

@@ -316,7 +316,7 @@ impl AuthorityRecord {
     pub fn record_hash(&self) -> Result<String, SendAuthorityError> {
         self.scope()?;
         let bytes = ramflux_protocol::canonical_json_bytes(self).map_err(storage)?;
-        if bytes.len() > 64 * 1024 {
+        if bytes.len() > 2 * 1024 * 1024 + 65536 {
             return Err(SendAuthorityError::Capacity);
         }
         Ok(ramflux_crypto::blake3_256_base64url(
@@ -327,16 +327,22 @@ impl AuthorityRecord {
 }
 
 fn verify_intent(signed: &ramflux_protocol::SignedCallIntentV1) -> Result<(), SendAuthorityError> {
-    signed.body.validate_shape().map_err(storage)?;
-    if ramflux_protocol::canonical_json_bytes(signed).map_err(storage)?.len() > 8192 {
+    let raw = ramflux_protocol::canonical_json_bytes(signed).map_err(storage)?;
+    if raw.len() > 12288 {
         return Err(SendAuthorityError::Capacity);
     }
-    ramflux_crypto::verify_canonical_signature(
-        &ramflux_protocol::call_intent_signing_bytes(&signed.body).map_err(storage)?,
-        &signed.signature,
-        &signed.body.signing_key_id,
-    )
-    .map_err(storage)
+    ramflux_protocol::parse_signed_call_intent_v1(&raw).map_err(storage)?;
+    match signed.body.signature_alg {
+        ramflux_protocol::WakeSignatureAlg::Ed25519 => ramflux_crypto::verify_canonical_signature(
+            &ramflux_protocol::call_intent_signing_bytes(&signed.body).map_err(storage)?,
+            &signed.signature,
+            &signed.body.signing_key_id,
+        )
+        .map_err(storage),
+        ramflux_protocol::WakeSignatureAlg::Ed25519MlDsa65 => {
+            validate_digest(&signed.body.signing_key_id)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

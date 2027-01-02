@@ -393,3 +393,146 @@ async fn fetched_client_capabilities() -> Result<(), SdkError> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn probe_persists_refreshed_expires_at_and_preserves_pin_source()
+-> Result<(), Box<dyn std::error::Error>> {
+    let capabilities =
+        vec!["opaque_delivery".to_owned(), "key_package".to_owned(), "object_relay".to_owned()];
+    let discovered = signed_record(capabilities)?;
+    let served = serve_record(&serde_json::to_vec(&discovered)?)?;
+    let root = TestRoot::new()?;
+    let mut stale_profile = NodeProfile::from_record(discovered.clone(), 1);
+    stale_profile.discovery_url = served.origin.clone();
+    stale_profile.expires_at = 1;
+    stale_profile.pin_source = NodePinSource::Operator;
+    stale_profile.safety_warnings.clear();
+    let mut nodes = NodeStore::default();
+    nodes.profiles.insert(stale_profile.node_id.clone(), stale_profile);
+    nodes.save(&root.0)?;
+
+    let mut state = LocalBusDaemonState {
+        config: LocalBusConfig::new(root.0.join("bus.sock"), &root.0),
+        account_index: None,
+        nodes,
+        accounts: std::collections::BTreeMap::new(),
+        active_account_id: None,
+        attended_accounts: std::collections::BTreeSet::new(),
+        subscribers: std::collections::BTreeMap::new(),
+    };
+    let request = LocalBusFrame::request(
+        "probe-renew",
+        None,
+        "rf",
+        "node.probe",
+        serde_json::json!({"node_id": "node.example.com"}),
+    );
+    let probed = super::probe::dispatch_probe(&request, &mut state).await;
+    let served_result = served.finish();
+    let _ = probed?;
+    served_result?;
+
+    let persisted = NodeStore::load(&root.0, &[])?;
+    let reloaded = persisted.profiles.get("node.example.com").ok_or("reloaded profile")?;
+    assert_eq!(reloaded.expires_at, discovered.expires_at);
+    assert!(reloaded.expires_at > crate::time::now_unix_timestamp().unsigned_abs());
+    assert_eq!(reloaded.pin_source, NodePinSource::Operator);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_home_profile_auto_renews_on_export_and_refuses_key_changed_or_disabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    let discovered = signed_record(vec!["opaque_delivery".into()])?;
+    let native = crate::client::native_test_support::Fixture::new("home-renew-acc")
+        .await
+        .map_err(|e| SdkError::LocalBus(e.to_string()))?;
+    let acc_root = native.root.0.clone();
+    let anchor = native.manifest.principal_commitment.clone();
+    native.client.account_db()?.persist_actor_state("account/node-id", &"node.example.com")?;
+    let served_export = serve_record(&serde_json::to_vec(&discovered)?)?;
+    let mut expired_home = NodeProfile::from_record(discovered.clone(), 1);
+    expired_home.discovery_url = served_export.origin.clone();
+    expired_home.expires_at = 1;
+    expired_home.safety_warnings.clear();
+    let mut acc_nodes = NodeStore::default();
+    acc_nodes.profiles.insert("node.example.com".into(), expired_home);
+    acc_nodes.save(&acc_root)?;
+
+    let mut acc_config = LocalBusConfig::new(acc_root.join("bus.sock"), &acc_root);
+    acc_config.custody_vault = Some(native.vault.clone());
+    let mut acc_state = LocalBusDaemonState {
+        config: acc_config,
+        account_index: None,
+        nodes: acc_nodes,
+        accounts: std::collections::BTreeMap::from([(
+            "home-renew-acc".into(),
+            crate::prelude::LocalBusAccountState::disconnected(
+                native.client,
+                native.config,
+                anchor,
+            ),
+        )]),
+        active_account_id: Some("home-renew-acc".into()),
+        attended_accounts: std::collections::BTreeSet::new(),
+        subscribers: std::collections::BTreeMap::new(),
+    };
+    let export_req = |id: &str| {
+        LocalBusFrame::request(
+            id,
+            Some("home-renew-acc".into()),
+            "contact",
+            "contact.card.export",
+            serde_json::json!({}),
+        )
+    };
+    let exported = crate::bus::dispatch::contact::dispatch_contact_bus_request(
+        &export_req("exp-1"),
+        &mut acc_state,
+    )
+    .await?;
+    served_export.finish()?;
+    assert!(
+        exported.response_body["card"].as_str().is_some_and(|c| c.starts_with("ramflux-card:"))
+    );
+    assert_eq!(
+        NodeStore::load(&acc_root, &[])?.profiles["node.example.com"].expires_at,
+        discovered.expires_at
+    );
+
+    acc_state
+        .nodes
+        .profiles
+        .get_mut("node.example.com")
+        .ok_or("home profile")?
+        .safety_warnings
+        .insert("key_changed".into());
+    acc_state.nodes.save(&acc_root)?;
+    let Err(key_changed_err) = crate::bus::dispatch::contact::dispatch_contact_bus_request(
+        &export_req("exp-key-changed"),
+        &mut acc_state,
+    )
+    .await
+    else {
+        return Err("key_changed profile must fail closed".into());
+    };
+    assert!(matches!(
+        key_changed_err,
+        SdkError::ContactInput(crate::ContactReason::HomeProfileStale)
+    ));
+
+    let stored_mut = acc_state.nodes.profiles.get_mut("node.example.com").ok_or("home profile")?;
+    stored_mut.safety_warnings.clear();
+    stored_mut.enabled = false;
+    acc_state.nodes.save(&acc_root)?;
+    let Err(disabled_err) = crate::bus::dispatch::contact::dispatch_contact_bus_request(
+        &export_req("exp-disabled"),
+        &mut acc_state,
+    )
+    .await
+    else {
+        return Err("disabled home profile must fail closed".into());
+    };
+    assert!(matches!(disabled_err, SdkError::ContactInput(crate::ContactReason::HomeProfileStale)));
+    Ok(())
+}

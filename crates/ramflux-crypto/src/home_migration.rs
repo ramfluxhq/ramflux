@@ -6,7 +6,10 @@ mod declaration;
 pub use declaration::*;
 mod history;
 mod time;
-use crate::{CryptoError, DeviceBranch, custody::VerifiedRecord};
+use crate::{
+    CryptoError, DeviceBranch,
+    custody::{HybridSigningKey, VerifiedRecord, verify_hybrid_signature},
+};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 pub use history::*;
 use ramflux_protocol::{
@@ -42,9 +45,19 @@ fn binary(text: &str, length: usize) -> Result<Vec<u8>, CryptoError> {
 fn structure(value: &Value) -> Result<(), CryptoError> {
     match value {
         Value::Object(map) => {
+            let signer_kind = map.get("kind").and_then(Value::as_str);
             for (name, value) in map {
                 if let Value::String(text) = value {
-                    if name.ends_with("_hash")
+                    if name == "public_key"
+                        && matches!(
+                            signer_kind,
+                            Some(
+                                "master_certified_home" | "master_certified_custody" | "branch_v3"
+                            )
+                        )
+                    {
+                        binary(text, ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES)?;
+                    } else if name.ends_with("_hash")
                         || name.ends_with("_key")
                         || name == "account_anchor"
                         || name == "migration_id"
@@ -96,21 +109,23 @@ pub fn verify_signatures<T: Message>(message: &Signed<T>) -> Result<(), CryptoEr
         &serde_json::to_value(&message.body).map_err(ramflux_protocol::ProtocolError::from)?,
     )?;
     for (signer, sig) in message.signers.iter().zip(&message.signatures) {
-        if !matches!(
-            (&signer.role, &signer.key),
+        match (&signer.role, &signer.key) {
             (
                 Role::Management,
-                SignerKey::MasterCertifiedCustody { .. } | SignerKey::MasterCertifiedHome { .. }
-            ) | (Role::Actor, SignerKey::BranchV3 { .. })
-                | (Role::Node, SignerKey::Node { .. })
-        ) {
-            return Err(reject("migration signer key kind mismatch"));
+                SignerKey::MasterCertifiedCustody { .. } | SignerKey::MasterCertifiedHome { .. },
+            )
+            | (Role::Actor, SignerKey::BranchV3 { .. }) => {
+                verify_hybrid_signature(&bytes, sig, signer.key.public_key())?;
+            }
+            (Role::Node, SignerKey::Node { .. }) => {
+                let signature = Signature::from_slice(&binary(sig, 64)?)
+                    .map_err(|_| reject("migration signature length"))?;
+                key(signer.key.public_key())?
+                    .verify_strict(&bytes, &signature)
+                    .map_err(|_| CryptoError::VerifyFailed)?;
+            }
+            _ => return Err(reject("migration signer key kind mismatch")),
         }
-        let signature = Signature::from_slice(&binary(sig, 64)?)
-            .map_err(|_| reject("migration signature length"))?;
-        key(signer.key.public_key())?
-            .verify_strict(&bytes, &signature)
-            .map_err(|_| CryptoError::VerifyFailed)?;
     }
     Ok(())
 }
@@ -137,6 +152,36 @@ pub(crate) fn sign_with_keys<T: Message>(
     }
     let bytes = signing_bytes(&message)?;
     message.signatures = keys.iter().map(|k| encode_base64url(k.sign(&bytes).to_bytes())).collect();
+    verify_signatures(&message)?;
+    Ok(message)
+}
+pub(crate) fn sign_with_hybrid_keys<T: Message>(
+    body: T,
+    signers: Vec<Signer>,
+    keys: &[&HybridSigningKey],
+) -> Result<Signed<T>, CryptoError> {
+    let mut message = Signed {
+        schema: T::DOMAIN.into(),
+        domain: T::DOMAIN.into(),
+        body,
+        signers,
+        signatures: Vec::new(),
+    };
+    if message.signers.len() != keys.len()
+        || message
+            .signers
+            .iter()
+            .zip(keys)
+            .any(|(s, k)| s.key.public_key() != k.public_key_base64url())
+    {
+        return Err(reject("migration signing key mismatch"));
+    }
+    let bytes = signing_bytes(&message)?;
+    let mut signatures = Vec::with_capacity(keys.len());
+    for k in keys {
+        signatures.push(k.try_sign_base64url(&bytes)?);
+    }
+    message.signatures = signatures;
     verify_signatures(&message)?;
     Ok(message)
 }
@@ -293,7 +338,8 @@ pub fn sign_actor<T: Message>(
     {
         return Err(reject("migration actor ownership mismatch"));
     }
-    sign_with_keys(body, vec![signer], &[&branch.signing_key])
+    let branch_key = branch.hybrid_signing_key()?;
+    sign_with_hybrid_keys(body, vec![signer], &[&branch_key])
 }
 /// Verify Prepare/Control actor identity against current local authority.
 /// # Errors

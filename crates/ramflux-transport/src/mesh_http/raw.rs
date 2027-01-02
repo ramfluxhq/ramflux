@@ -9,7 +9,13 @@ use super::{
 };
 use zeroize::Zeroizing;
 const HEADER_BYTES: usize = 4096;
-const MAX_BODY: usize = ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES;
+/// Upper bound for internal mTLS raw mesh exchanges (`MAX_CUSTODY_FRAME_BYTES` 5 MiB pairing
+/// frames and `MAX_FEDERATION_ACCOUNT_DELETE_BYTES` ~10.31 MiB router-to-federation delete sync).
+pub const MAX_RAW_MESH_BODY_BYTES: usize = ramflux_protocol::home_migration::MAX_RESOLVE_BYTES
+    + ramflux_protocol::custody::MAX_RECORD_BYTES
+    + ramflux_protocol::custody::MAX_ACCOUNT_DELETE_AUTHORIZATION_BYTES
+    + 512 * 1024;
+const MAX_BODY: usize = MAX_RAW_MESH_BODY_BYTES;
 
 /// Headers borrow their erasing secret owner. No Debug/serde, including on errors.
 pub struct RawMeshPost<'a> {
@@ -188,6 +194,29 @@ mod tests {
         let bytes = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\nsecret-marker";
         let denied = read_reply(&mut bytes.as_slice(), 32)?;
         assert_eq!(denied.status, 403);
+
+        // Regression + negative control for >5 MiB router->federation account-delete snapshots.
+        let tls = MeshTlsConfig {
+            ca_cert: std::path::PathBuf::new(),
+            service_cert: std::path::PathBuf::new(),
+            service_key: std::path::PathBuf::new(),
+        };
+        let within_bound = RawMeshPost {
+            endpoint: "127.0.0.1:18443",
+            path: "/internal/federation/account-delete",
+            tls: &tls,
+            server_name: "ramflux-federation",
+            headers: &[],
+            body: b"{}",
+            max_response_bytes: MAX_RAW_MESH_BODY_BYTES,
+            deadline: Instant::now(),
+        };
+        let encoded = encode_header(&within_bound)?;
+        assert!(encoded.starts_with(b"POST /internal/federation/account-delete HTTP/1.1\r\n"));
+
+        let over_bound =
+            RawMeshPost { max_response_bytes: MAX_RAW_MESH_BODY_BYTES + 1, ..within_bound };
+        assert!(encode_header(&over_bound).is_err());
         Ok(())
     }
 }

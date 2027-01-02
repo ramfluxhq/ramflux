@@ -25,16 +25,17 @@ fn master_recovery_skips_observed_ranges_revokes_old_devices_and_keeps_checkpoin
         compacted_before: now - 7_776_000,
         issued_at: now,
     };
-    let signature = crate::sign_canonical_bytes_with_seed(
-        &signing_bytes(ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT, &checkpoint)?,
-        *old.vault_seed(),
-    );
+    let signature = old.sign_bytes(&signing_bytes(
+        ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT,
+        &checkpoint,
+    )?)?;
     prior.revoked_device_checkpoint = Some(Envelope { body: checkpoint, signature });
     let prior = old.sign_record(prior)?;
     let verified = super::super::verify_record(&prior, now, Some(&names), None)?;
     let master = MasterKey::from_phrase(&super::super::RecoveryPhrase::from_entropy(&[0; 32])?)?;
     let primary = SelfSigningKey::generate()?;
-    let branch = crate::create_device_branch(&prior.body.principal_id, "replacement", 1, [19; 32]);
+    let branch =
+        crate::create_custody_device_branch(&prior.body.principal_id, "replacement", 1, [19; 32]);
     let next = recover_primary(
         &master,
         &primary,
@@ -86,7 +87,8 @@ fn different_master_cannot_recover_the_same_anchor() -> TestResult {
     let now = record.body.issued_at;
     let verified = super::super::verify_record(&record, now, None, None)?;
     let wrong = MasterKey::from_phrase(&super::super::RecoveryPhrase::from_entropy(&[1; 32])?)?;
-    let branch = crate::create_device_branch(&record.body.principal_id, "replacement", 1, [19; 32]);
+    let branch =
+        crate::create_custody_device_branch(&record.body.principal_id, "replacement", 1, [19; 32]);
     assert!(
         recover_primary(
             &wrong,

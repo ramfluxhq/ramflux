@@ -104,6 +104,8 @@ struct Inner {
     not_pushed: AtomicU64,
     hint_watermark: AtomicU64,
     retirement_requested: AtomicBool,
+    closing_with_frame: AtomicBool,
+    writing_close_frame: AtomicBool,
     retired: Arc<AtomicBool>,
     wake: tokio::sync::Notify,
     changed: tokio::sync::Notify,
@@ -147,6 +149,8 @@ impl PushQueue {
                 not_pushed: AtomicU64::new(EMPTY),
                 hint_watermark: AtomicU64::new(0),
                 retirement_requested: AtomicBool::new(false),
+                closing_with_frame: AtomicBool::new(false),
+                writing_close_frame: AtomicBool::new(false),
                 retired: Arc::new(AtomicBool::new(false)),
                 wake: tokio::sync::Notify::new(),
                 changed: tokio::sync::Notify::new(),
@@ -170,6 +174,10 @@ impl PushQueue {
         self.inner.changed.notify_waiters();
     }
     pub(crate) fn prevent_admission(&self) {
+        self.inner.retirement_requested.store(true, Ordering::Release);
+    }
+    pub(crate) fn begin_close_with_frame(&self) {
+        self.inner.closing_with_frame.store(true, Ordering::Release);
         self.inner.retirement_requested.store(true, Ordering::Release);
     }
     #[cfg(test)]
@@ -196,8 +204,23 @@ impl PushQueue {
     pub(crate) async fn retire_with_sink(&self, send: &GatewaySendHandle) {
         self.inner.retirement_requested.store(true, Ordering::Release);
         if let Ok(mut sink) = tokio::time::timeout(SINK_ADMISSION_DEADLINE, send.lock()).await {
-            self.retire();
             let _ = sink.finish();
+            drop(sink);
+            self.retire();
+        } else {
+            self.retire();
+        }
+    }
+    pub(crate) async fn close_with_frame(&self, send: &GatewaySendHandle, frame_bytes: &[u8]) {
+        self.begin_close_with_frame();
+        if let Ok(mut sink) = tokio::time::timeout(Duration::from_secs(2), send.lock()).await {
+            let permit = CloseFrameWriteGuard::enter(&self.inner);
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), sink.send_frame(frame_bytes)).await;
+            let _ = sink.finish();
+            drop(permit);
+            drop(sink);
+            self.retire();
         } else {
             self.retire();
         }
@@ -526,7 +549,9 @@ impl PushQueue {
                 }
             }
         }
-        self.retire_with_sink(&send).await;
+        if !self.inner.closing_with_frame.load(Ordering::Acquire) {
+            self.retire_with_sink(&send).await;
+        }
         self.inner.slot.store(EMPTY, Ordering::Release);
         self.inner.not_pushed.store(EMPTY, Ordering::Release);
         let abandoned = self.inner.state.lock().ok().map(|mut state| {
@@ -656,8 +681,10 @@ impl GatewaySessionFrameSink for GuardedSink {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let closing_permitted = self.queue.inner.writing_close_frame.load(Ordering::Acquire);
             if self.queue.is_closed()
-                || self.queue.inner.retirement_requested.load(Ordering::Acquire)
+                || (self.queue.inner.retirement_requested.load(Ordering::Acquire)
+                    && !closing_permitted)
                 || self.finished
             {
                 return Err(TransportError::Quic("registration retired".into()));
@@ -676,6 +703,19 @@ impl GatewaySessionFrameSink for GuardedSink {
         })
     }
 }
+struct CloseFrameWriteGuard<'a>(&'a Inner);
+impl<'a> CloseFrameWriteGuard<'a> {
+    fn enter(inner: &'a Inner) -> Self {
+        inner.writing_close_frame.store(true, Ordering::Release);
+        Self(inner)
+    }
+}
+impl Drop for CloseFrameWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.writing_close_frame.store(false, Ordering::Release);
+    }
+}
+
 struct CancelledWrite {
     queue: PushQueue,
     completed: bool,

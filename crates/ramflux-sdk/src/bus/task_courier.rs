@@ -15,7 +15,7 @@ use crate::prelude::*;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub(super) enum ManifestSource {
+pub(crate) enum ManifestSource {
     Gateway(Box<GatewaySessionConfig>),
     /// Pinned home and the card node-key fingerprint that must match its signed record.
     Home {
@@ -25,13 +25,13 @@ pub(super) enum ManifestSource {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct ManifestRequest {
+pub(crate) struct ManifestRequest {
     pub source: ManifestSource,
     pub commitment: String,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Item {
+pub(crate) struct Item {
     pub key: String,
     pub revision: String,
     pub requests: Vec<ManifestRequest>,
@@ -40,7 +40,7 @@ pub(super) struct Item {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Failure {
+pub(crate) enum Failure {
     UndecodableRow,
     UndecodableCarrier,
     Preparation,
@@ -51,7 +51,7 @@ pub(super) enum Failure {
 }
 
 #[derive(Debug)]
-pub(super) enum Preparation {
+pub(crate) enum Preparation {
     Ready { manifests: Vec<SdkDeviceManifestResponse>, fetched_after: std::time::Instant },
     Charged(Failure),
     Deferred,

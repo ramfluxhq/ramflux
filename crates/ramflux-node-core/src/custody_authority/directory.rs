@@ -15,10 +15,11 @@ impl IdentityRegistry {
     }
 
     pub(crate) fn custody_anchor_for_principal(&self, principal: &str) -> Option<&str> {
-        let public =
-            ramflux_crypto::verifying_key_from_base64url(self.bound_principal_root(principal)?)
-                .ok()?;
-        let anchor = ramflux_crypto::identity_root_commitment(&public);
+        let public = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(
+            self.bound_principal_root(principal)?,
+        )
+        .ok()?;
+        let anchor = ramflux_crypto::custody::root_commitment(&public);
         let (anchor, publication) = self.custody.records.get_key_value(&anchor)?;
         (publication.record.body.principal_id == principal).then_some(anchor.as_str())
     }
@@ -105,7 +106,16 @@ impl IdentityRegistry {
         anchor: &str,
         name: &str,
     ) -> Option<RootQualifiedDeviceRef> {
-        let (_, verified) = self.custody_authority(anchor, crate::now_unix_seconds()).ok()??;
+        self.custody_device_identity_at(anchor, name, crate::now_unix_seconds())
+    }
+
+    pub(crate) fn custody_device_identity_at(
+        &self,
+        anchor: &str,
+        name: &str,
+        now: u64,
+    ) -> Option<RootQualifiedDeviceRef> {
+        let (_, verified) = self.custody_authority(anchor, now).ok()??;
         RootQualifiedDeviceRef::from_custody_record(&verified, name).ok()
     }
 }
@@ -213,6 +223,9 @@ impl super::RouterCore {
         now: u64,
         store: &super::RouterRedbStore,
     ) -> Result<Option<crate::DeviceManifestResponse>, NodeCoreError> {
+        if self.is_custody_anchor_deleted(anchor) {
+            return Ok(None);
+        }
         let agent_lifecycle = store.agent_lifecycle_label(anchor)?;
         let hosted_agents = hosted_directory(store, anchor)?;
         if agent_lifecycle.as_deref() == Some("retired") {
@@ -320,9 +333,8 @@ fn verify_bundle(
     {
         return Err(super::reject("custody directory prekey binding mismatch"));
     }
-    let key = ramflux_crypto::verifying_key_from_base64url(&certificate.branch_signing_public_key)
-        .map_err(|error| crypto(&error))?;
-    ramflux_crypto::verify_prekey_bundle(&key, &bundle).map_err(|error| crypto(&error))
+    ramflux_crypto::verify_custody_prekey_bundle(&certificate.branch_signing_public_key, &bundle)
+        .map_err(|error| crypto(&error))
 }
 
 impl super::RouterCore {

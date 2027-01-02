@@ -108,7 +108,8 @@ fn cancellation_requires_fresh_owner_control_bound_to_exact_authorization() -> T
         },
     ] {
         let authority = verify_record(&publication()?.record, NOW, None, None)?;
-        let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+        let branch =
+            ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
         let bad = crypto::sign_actor(bad, &branch, &authority, NOW)?;
         assert!(
             s.a.core
@@ -269,7 +270,8 @@ fn indexed_barrier_counts_each_delivery_once_and_preserves_settled_replay_receip
 fn source_rechecks_commit_deadline_after_waiting_for_the_database_writer() -> TestResult {
     let mut s = Scenario::prepared()?;
     let authority = verify_record(&publication()?.record, NOW + 1, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let mut auth = s.authorization.body.clone();
     auth.max_commit_delay = 1;
     s.authorization = SelfSigningKey::from_vault_seed(&Zeroizing::new([2; 32]))

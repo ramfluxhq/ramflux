@@ -90,7 +90,7 @@ pub fn accept(
     let source = socket.peer_addr()?.ip();
     socket.set_nonblocking(true)?;
     let mut connection = rustls::ServerConnection::new(config)?;
-    connection.set_buffer_limit(Some(16384));
+    connection.set_buffer_limit(Some(65_536));
     let mut stream = rustls::StreamOwned::new(connection, socket);
     while stream.conn.is_handshaking() {
         match stream.conn.complete_io(&mut stream.sock) {

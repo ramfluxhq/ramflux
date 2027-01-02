@@ -20,6 +20,9 @@ const CATALOG: &str = "https://a2ui.org/specification/v1_0/catalog.json";
 const VALIDATION: &str = "https://a2ui.org/specification/v1_0/validation.json";
 const COMMON: &str = "https://a2ui.org/specification/v1_0/common_types.json";
 const BASIC_COMMON: &str = "https://a2ui.org/specification/v1_0/catalogs/basic/common_types.json";
+const TINYASR_MANIFEST_FILE: &str = "crates/ramflux-sdk/src/voice_asr/manifest.rs";
+const TINYASR_PINNED_COMMIT: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
+const TINYASR_PINNED_BASE_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models";
 
 pub fn read(path: &Path) -> Result<String, String> {
     let mut text = String::new();
@@ -620,9 +623,55 @@ pub fn embedded_resources(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate that the on-demand `TinyASR` model registry pins an immutable 40-hex commit URL and
+/// carries all 41 SHA-256-verified asset definitions before allowing that single constant.
+pub fn tinyasr_manifest_contract(root: &Path) -> Result<(), String> {
+    if TINYASR_PINNED_COMMIT.len() != 40
+        || !TINYASR_PINNED_COMMIT.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        || !TINYASR_PINNED_BASE_URL.starts_with("https://")
+        || !TINYASR_PINNED_BASE_URL.contains(TINYASR_PINNED_COMMIT)
+    {
+        return Err("TinyASR base URL is not pinned to an immutable 40-hex commit".into());
+    }
+    let source = read(&root.join(TINYASR_MANIFEST_FILE))?;
+    let tree = syn::parse_file(&source).map_err(|error| error.to_string())?;
+    let base = tree
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Const(item) if item.ident == "DEFAULT_MODEL_BASE_URL" => Some(item),
+            _ => None,
+        })
+        .ok_or_else(|| "missing DEFAULT_MODEL_BASE_URL".to_owned())?;
+    if literal(&base.expr).is_none_or(|lit| lit.value() != TINYASR_PINNED_BASE_URL) {
+        return Err("DEFAULT_MODEL_BASE_URL drifted from pinned commit URL".into());
+    }
+    let has_base_bundle = tree.items.iter().any(|item| {
+        matches!(
+            item,
+            Item::Const(c)
+                if c.ident == "BASE_BUNDLE_ASSETS"
+                    && matches!(c.expr.as_ref(), Expr::Array(arr) if arr.elems.len() == 3)
+        )
+    });
+    let has_language_packs = tree.items.iter().any(|item| {
+        matches!(
+            item,
+            Item::Const(c)
+                if c.ident == "LANGUAGE_PACKS"
+                    && matches!(c.expr.as_ref(), Expr::Array(arr) if arr.elems.len() == 38)
+        )
+    });
+    if !has_base_bundle || !has_language_packs {
+        return Err("TinyASR SHA-256 asset registry counts drifted from 3 + 38".into());
+    }
+    Ok(())
+}
+
 struct Scan<'a> {
     source: &'a str,
     schema: bool,
+    tinyasr_manifest: bool,
     errors: Vec<String>,
     depth: usize,
     item_depth: usize,
@@ -807,6 +856,18 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             self.visit_type(&item.ty);
             return;
         }
+        if self.tinyasr_manifest
+            && self.item_depth == 0
+            && let Item::Const(item) = item
+            && item.ident == "DEFAULT_MODEL_BASE_URL"
+            && literal(&item.expr).is_some_and(|value| value.value() == TINYASR_PINNED_BASE_URL)
+        {
+            for attr in &item.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_type(&item.ty);
+            return;
+        }
         self.item_depth += 1;
         visit::visit_item(self, item);
         self.item_depth -= 1;
@@ -903,6 +964,7 @@ pub fn scan(file: &Path, source: &str) -> Result<Vec<String>, String> {
     let mut scanner = Scan {
         source,
         schema: file == Path::new(SCHEMA_FILE),
+        tinyasr_manifest: file == Path::new(TINYASR_MANIFEST_FILE),
         errors: Vec::new(),
         depth: 0,
         item_depth: 0,

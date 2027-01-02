@@ -309,6 +309,7 @@ fn page_probe_is_scoped_to_the_calling_thread_and_core() -> Result {
         Arc::new(PublicationCore {
             shared: Arc::new(Shared {
                 entry_cleanup: OnceLock::new(),
+                entry_demote: OnceLock::new(),
                 replay_cleanup: OnceLock::new(),
                 registry: Mutex::new(Registry::default()),
                 worker: OnceLock::new(),

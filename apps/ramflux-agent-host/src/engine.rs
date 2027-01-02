@@ -231,6 +231,14 @@ pub enum EngineApprovalOutcome {
     Cancelled,
 }
 
+/// Verified human custodian identity and direct conversation scope for group tool approvals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustodianApprovalScope {
+    pub owner_principal_id: String,
+    pub owner_anchor: String,
+    pub dm_conversation_id: String,
+}
+
 /// Identity copied from an SDK-admitted human decision, never from a peer outcome.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -278,6 +286,16 @@ pub struct RunApprovalPost {
     pub decision: String,
     pub code: Option<String>,
     pub cause: Option<String>,
+}
+
+/// Real-time text delta emitted by a streaming provider (`reply.text`) for live TTS playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechDelta {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub message_id: String,
+    pub text_delta: String,
+    pub is_final: bool,
 }
 
 pub trait EngineProvider {
@@ -487,6 +505,12 @@ pub trait EngineProvider {
     ) -> Result<()> {
         Ok(())
     }
+    /// Bind the verified human custodian and 1:1 owner-agent DM scope for group tool approvals.
+    /// # Errors
+    /// Rejects empty or malformed custodian identifiers.
+    fn configure_custodian_scope(&mut self, _scope: CustodianApprovalScope) -> Result<()> {
+        Ok(())
+    }
     /// Cancel detached work after conversation access is removed.
     ///
     /// # Errors
@@ -528,6 +552,13 @@ pub trait EngineProvider {
     /// # Errors
     /// Rejects corrupt provider state.
     fn take_stop_notices(&mut self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    /// Real-time streaming speech deltas emitted by the provider since the last drain.
+    ///
+    /// # Errors
+    /// Rejects corrupt provider state.
+    fn take_speech_deltas(&mut self) -> Result<Vec<SpeechDelta>> {
         Ok(Vec::new())
     }
     /// Forward one accepted surface action to the bridge. The default provider keeps it local.

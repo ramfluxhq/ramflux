@@ -7,7 +7,7 @@
 //! Vault implementations call these functions after their own presence and item checks. The
 //! functions take no clock: every time is an explicit input.
 use super::{MasterKey, validate};
-use crate::{CryptoError, DeviceBranch, identity_root_commitment};
+use crate::{CryptoError, DeviceBranch};
 use ramflux_protocol::{
     PrincipalKind,
     custody::{
@@ -54,7 +54,7 @@ pub struct AgentMasterItem {
 /// # Errors
 /// Refuses a master whose public key is not canonical.
 pub fn master_anchor(master: &MasterKey) -> Result<String, CryptoError> {
-    Ok(identity_root_commitment(&validate::key(&master.public_key())?))
+    Ok(super::root_commitment(&validate::key(&master.public_key())?))
 }
 
 /// Issue the master certificate for `request` from the stored item.
@@ -137,7 +137,7 @@ pub fn sign_register_decision(
     body: RegisterDecisionBody,
 ) -> Result<RegisterDecision, CryptoError> {
     let bytes = decision_signing_bytes(&body)?;
-    let signature = crate::sign_canonical_bytes_with_device_branch(&bytes, primary_branch);
+    let signature = primary_branch.sign_hybrid(&bytes)?;
     Ok(Envelope { body, signature })
 }
 

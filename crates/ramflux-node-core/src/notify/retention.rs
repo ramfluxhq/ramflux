@@ -117,6 +117,7 @@ impl NotifyRedbStore {
         } else {
             txn.abort().map_err(error)?;
         }
+        removed += self.reconcile_pending_wakes_and_work_charges(now)?;
         removed += self.prune_expired_routes(now)?;
         self.prune_route_owners()?;
         removed += self.prune_route_fences(now)?;

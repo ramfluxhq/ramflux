@@ -40,6 +40,7 @@ mod task_action_read;
 mod task_decision;
 pub(crate) use carrier::{Carrier, Payload, PayloadKind, invalid};
 pub(crate) use read::surface_metadata;
+pub(crate) use scope::surface_reference;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub(crate) use snapshot::SnapshotProof;

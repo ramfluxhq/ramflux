@@ -160,7 +160,24 @@ impl MlsKvStore {
         })?)
     }
 
+    /// Check whether one `(label, key)` row exists using the primary-key index without reading
+    /// or decrypting its `value` payload or overflow pages.
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn exists(&self, label: &str, key: &[u8]) -> Result<bool, StorageError> {
+        let (label, key) = (label.to_owned(), key.to_vec());
+        Ok(self.connection.call(move |db| {
+            let mut statement =
+                db.prepare_cached("SELECT 1 FROM mls_kv WHERE label=?1 AND key=?2 LIMIT 1")?;
+            statement.exists(rusqlite::params![label, key])
+        })?)
+    }
+
     /// Row count and largest value size of the whole table.
+    ///
+    /// Performs a full-table scan across `mls_kv`; reserved strictly for explicit debug
+    /// observation and must never be called from production status queries or periodic ticks.
     ///
     /// # Errors
     /// SQLite errors.
@@ -277,5 +294,95 @@ enum FlushError<E> {
 impl<E> From<rusqlite::Error> for FlushError<E> {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exists_uses_primary_key_seek_and_constant_page_reads_vs_full_table_stats()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_root, db) = crate::tests::test_db("mls-kv-exists-complexity")?;
+        let store = db.mls_kv();
+
+        let mut writes = Vec::with_capacity(2049);
+        writes.push(MlsKvWrite::Put {
+            label: "GroupState".to_owned(),
+            key: b"target-group".to_vec(),
+            value: Zeroizing::new(vec![0xAB; 16_384]),
+        });
+        for idx in 0..2048_u32 {
+            writes.push(MlsKvWrite::Put {
+                label: "MessageSecrets".to_owned(),
+                key: format!("filler-ratchet-{idx:05}").into_bytes(),
+                value: Zeroizing::new(vec![u8::try_from(idx % 251).unwrap_or(1); 8192]),
+            });
+        }
+        store
+            .commit_batch(writes, false, |_| Ok::<_, StorageError>(()))
+            .map_err(|err| format!("seed mls_kv failed: {err:?}"))?;
+
+        let plan: String = store.connection.call(|conn| {
+            let mut stmt = conn.prepare(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM mls_kv WHERE label=?1 AND key=?2 LIMIT 1",
+            )?;
+            let mut rows =
+                stmt.query(rusqlite::params!["GroupState", b"target-group".as_slice()])?;
+            let mut lines = Vec::new();
+            while let Some(row) = rows.next()? {
+                lines.push(row.get::<_, String>(3)?);
+            }
+            Ok(lines.join("\n"))
+        })?;
+        assert!(
+            plan.contains("SEARCH mls_kv USING PRIMARY KEY") && !plan.contains("SCAN mls_kv"),
+            "exists query plan must use PRIMARY KEY B-tree seek without table scan, got: {plan}"
+        );
+
+        // Measure exact SQLite B-tree scan steps (FullscanStep = sqlite3BtreeNext) and VM steps
+        // using safe rusqlite::Statement::get_status at N=64 vs N=2049 (>16 MiB).
+        let (exists_fullscan, exists_vm_steps) = store.connection.call(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT 1 FROM mls_kv WHERE label=?1 AND key=?2 LIMIT 1")?;
+            let hit = stmt.exists(rusqlite::params!["GroupState", b"target-group".as_slice()])?;
+            assert!(hit);
+            let fullscan = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+            let vm = stmt.get_status(rusqlite::StatementStatus::VmStep);
+            Ok((fullscan, vm))
+        })?;
+        assert_eq!(
+            exists_fullscan, 0,
+            "O(1) PK exists lookup must execute 0 sqlite3BtreeNext fullscan steps"
+        );
+        assert!(
+            exists_vm_steps <= 32,
+            "O(1) PK exists lookup must execute <= 32 SQLite VM steps on >16 MiB mls_kv, got {exists_vm_steps}"
+        );
+        assert!(store.exists("GroupState", b"target-group")?);
+        assert!(
+            !store.exists("GroupState", b"missing-group")?,
+            "negative control: absent key must return false"
+        );
+
+        // Negative sensitivity control: debug-only stats() executes O(N) sqlite3BtreeNext steps.
+        let (stats_rows, stats_max, stats_fullscan, stats_vm_steps) =
+            store.connection.call(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT COUNT(*), COALESCE(MAX(length(value)),0) FROM mls_kv")?;
+                let (rows, largest): (i64, i64) =
+                    stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let fullscan = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+                let vm = stmt.get_status(rusqlite::StatementStatus::VmStep);
+                Ok((rows, largest, fullscan, vm))
+            })?;
+        assert_eq!(stats_rows, 2049);
+        assert_eq!(stats_max, 16_384);
+        assert!(
+            stats_fullscan >= 2048 && stats_vm_steps >= 4096,
+            "negative control: full-table stats() must execute >= 2,048 sqlite3BtreeNext steps (got fullscan={stats_fullscan}, vm={stats_vm_steps})"
+        );
+        Ok(())
     }
 }

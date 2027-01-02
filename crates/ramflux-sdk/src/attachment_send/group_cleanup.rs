@@ -26,8 +26,9 @@ pub(crate) async fn sweep(account: &LocalBusAccountState) -> Result<(), SdkError
             continue;
         }
         // A lost host receipt can describe an already published post. Keep its
-        // grants and encrypted intent until reconciliation or signed grant expiry.
-        if record.submitted && record.log_seq.is_none() && !record.delete_requested {
+        // grants and encrypted intent until reconciliation or signed grant expiry,
+        // even if a concurrent cancel/delete request set `delete_requested`.
+        if record.submitted && record.log_seq.is_none() {
             continue;
         }
         let rows = record.rows(&job.store)?;
@@ -160,4 +161,98 @@ async fn blocking<T: Send + 'static>(
 }
 fn layout() -> Refusal {
     Refusal::new(CODE_LAYOUT_INVALID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::native_test_support::{TestResult, activation_send::tests::media_pair};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn submitted_uncertain_group_record_waits_for_reconciliation_even_when_delete_requested()
+    -> TestResult {
+        let (mut source, target, _) = Box::pin(media_pair()).await?;
+        let (engine, _) = crate::client::native_test_support::peer_control_send::engine_capture(
+            &source, &target, false,
+        )?;
+        let own = source.client.own_account_anchor()?;
+        let mut account =
+            LocalBusAccountState::new(std::mem::take(&mut source.client), engine, own);
+        let root = tempfile::tempdir()?;
+        let branch = account.client.device_branch.as_ref().ok_or("test: source branch")?;
+        let owner = ramflux_protocol::large_attachment::QualifiedOwner {
+            account_anchor: account.client.own_account_anchor()?,
+            device_id: branch.device_id.clone(),
+            device_epoch: branch.device_epoch,
+            signing_public_key: branch.signing_key.verifying_key().to_bytes(),
+            home_node_id: "node-a".into(),
+        };
+        let plane = Arc::new(crate::attachment_send::listener::Listener::open_at(
+            root.path(),
+            owner,
+            crate::attachment_send::unix_now()?,
+        )?);
+        account.client.attachment_plane = Some(plane);
+        let db = account.client.account_db()?;
+        db.persist_client_record(
+            crate::attachment_send::CONFIG_DIRECTORY,
+            crate::attachment_send::CONFIG_ID,
+            &serde_json::json!({
+                "enabled": true,
+                "source": "node-a",
+                "authority_generation": 4,
+                "authority_public_key": "11".repeat(32),
+                "home_node_id": "node-a",
+            }),
+        )?;
+
+        let mut in_flight = PostRecord::existing(db, "none")?.unwrap_or_else(|| {
+            serde_json::from_value(serde_json::json!({
+                "group_id": ramflux_protocol::encode_base64url([9_u8; 32]),
+                "operation_id": "op-inflight-group-del",
+                "fingerprint": ([1_u8; 32]),
+                "post_id": ([2_u8; 16]),
+                "post_epoch": 1,
+                "base_seq": 0,
+                "read_seed": ([7_u8; 32]),
+                "prepares": [],
+                "grants": [],
+                "metadata_prepare": null,
+                "metadata_grant": null,
+                "locator": null,
+                "attempt": 1,
+                "submitted": true,
+                "log_seq": null,
+                "cleanup": "pending",
+                "delete_requested": true,
+                "failure": null,
+            }))
+            .expect("test: valid PostRecord")
+        });
+        in_flight.fence();
+        in_flight.save(db)?;
+
+        let mut unsubmitted = in_flight.clone();
+        unsubmitted.operation_id = "op-unsubmitted-group-del".to_owned();
+        unsubmitted.post_id = [3_u8; 16];
+        unsubmitted.submitted = false;
+        unsubmitted.fence();
+        unsubmitted.save(db)?;
+
+        sweep(&account).await?;
+
+        let kept = PostRecord::existing(db, "op-inflight-group-del")?
+            .ok_or("test: in-flight record missing")?;
+        assert_eq!(
+            kept.read_seed, [7_u8; 32],
+            "submitted record without log_seq must retain read_seed/intent even when delete_requested"
+        );
+        let settled = PostRecord::existing(db, "op-unsubmitted-group-del")?
+            .ok_or("test: unsubmitted record missing")?;
+        assert_eq!(
+            settled.read_seed, [0_u8; 32],
+            "negative control: unsubmitted fenced record must settle and zero read_seed"
+        );
+        Ok(())
+    }
 }

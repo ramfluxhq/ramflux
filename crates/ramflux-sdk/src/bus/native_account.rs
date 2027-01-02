@@ -79,9 +79,14 @@ pub(super) fn unlock(
         }
         NativeUnlockSecret::Device => client.unlock_account_with_device(id)?,
     }
-    if let Some(node_id) = home_node_id {
+    let resolved_home_node = match home_node_id {
+        Some(node_id) => Some(node_id),
+        None => super::pairing::home_node::load_pending_home_node(&root, id)?,
+    };
+    if let Some(node_id) = resolved_home_node {
         client.account_db()?.persist_actor_state("account/node-id", &node_id)?;
         client.account_db()?.persist_actor_state("sync/node-id", &Some(&node_id))?;
+        super::pairing::home_node::clear_pending_home_node(&root, id);
     }
     drop(secret);
     // A crash inside a layer head's local installation is repaired before admission, so the
@@ -299,6 +304,7 @@ fn admit_native_account(
         id,
     )?;
     account.client.bind_process_media_ownership(state.config.media_ownership())?;
+    account.client.bind_process_pcm_carrier(state.config.pcm_carrier());
     state.accounts.insert(id.into(), account);
     state.active_account_id = Some(id.into());
     Ok(result)
@@ -314,12 +320,23 @@ pub(super) fn response(account: &LocalBusAccountState) -> Result<LocalBusCreated
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn locked_status(
     root: &std::path::Path,
     id: &str,
 ) -> Result<serde_json::Value, SdkError> {
+    locked_status_with_mobile(root, id, crate::custody::mobile_primary_build_allowed())
+}
+
+pub(super) fn locked_status_with_mobile(
+    root: &std::path::Path,
+    id: &str,
+    mobile_allowed: bool,
+) -> Result<serde_json::Value, SdkError> {
     let native = crate::custody::load_data_account(root, id, crate::custody::network_now()?)?;
     let mut status = native.summary();
+    crate::custody::AccountDeleteCapabilities::for_account(&native, mobile_allowed)
+        .write_into(&mut status);
     status["account_id"] = id.into();
     status["state"] = "locked".into();
     status["networking"] = serde_json::to_value(native.state())?;
@@ -380,6 +397,12 @@ pub(super) fn status_at(
         "active_transport_kind":account.engine.as_ref().map(|engine|engine.active_transport_kind().wire_name()),
         "pending_deliveries":account.pending_deliveries.len(),
     });
+    let mobile_allowed = account.native_setup.as_ref().map_or_else(
+        crate::custody::mobile_primary_build_allowed,
+        crate::custody::mobile_primary_allowed,
+    );
+    crate::custody::AccountDeleteCapabilities::for_account(&current, mobile_allowed)
+        .write_into(&mut status);
     if let Some(custodian) = native.custodian_account_id() {
         status["custodian_account_id"] = serde_json::Value::from(custodian);
     }
@@ -407,7 +430,10 @@ pub(super) fn unlock_request(
     unlock(state, id, NativeUnlockSecret::Code(Zeroizing::new(passphrase.to_owned())), None)
 }
 
-pub(super) async fn finish_connection(account: &mut LocalBusAccountState) -> Result<(), SdkError> {
+pub(super) async fn finish_connection(
+    account: &mut LocalBusAccountState,
+    established_manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
+) -> Result<(), SdkError> {
     if let Some(engine) = &account.engine {
         account.gateway_config = engine.config.clone();
         engine.target_delivery_id().clone_into(&mut account.target_delivery_id);
@@ -417,17 +443,32 @@ pub(super) async fn finish_connection(account: &mut LocalBusAccountState) -> Res
         &account.client.account_db()?.local_account_id,
         crate::custody::network_now()?,
     )?));
-    let native = account.client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
-    if account
-        .client
-        .require_fresh_custody_head(
-            HeadUse::NewAuthorization,
-            &native.record().body.account_anchor,
-            native.record(),
+    let (anchor, local_record_hash) = {
+        let native =
+            account.client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
+        (
+            native.record().body.account_anchor.clone(),
+            ramflux_protocol::custody::object_hash(native.record())?,
         )
-        .is_err()
-    {
-        let anchor = native.record().body.account_anchor.clone();
+    };
+    let mut reload_born_account = false;
+    if let Some(manifest) = established_manifest {
+        let adopted_hash = adopt_established_manifest(&account.client, &anchor, *manifest)?;
+        reload_born_account = adopted_hash.as_deref() != Some(local_record_hash.as_str());
+    }
+    let needs_network_fetch = {
+        let native =
+            account.client.born_v3_account.as_ref().ok_or(SdkError::CustodySetupInvalid)?;
+        account
+            .client
+            .require_fresh_custody_head(
+                HeadUse::NewAuthorization,
+                &native.record().body.account_anchor,
+                native.record(),
+            )
+            .is_err()
+    };
+    if needs_network_fetch {
         account
             .client
             .cache_verified_device_manifest(
@@ -436,12 +477,15 @@ pub(super) async fn finish_connection(account: &mut LocalBusAccountState) -> Res
                 "native_session_current_head",
             )
             .await?;
+        reload_born_account = true;
     }
-    account.client.born_v3_account = Some(Box::new(crate::custody::load_account(
-        account.client.account_index()?.root(),
-        &account.client.account_db()?.local_account_id,
-        crate::custody::network_now()?,
-    )?));
+    if reload_born_account {
+        account.client.born_v3_account = Some(Box::new(crate::custody::load_account(
+            account.client.account_index()?.root(),
+            &account.client.account_db()?.local_account_id,
+            crate::custody::network_now()?,
+        )?));
+    }
     account.activation_pending = false;
     if let Some(custody) = &account.gateway_config.custody {
         crate::custody::finish_recovery(
@@ -452,6 +496,34 @@ pub(super) async fn finish_connection(account: &mut LocalBusAccountState) -> Res
         )?;
     }
     Ok(())
+}
+
+fn adopt_established_manifest(
+    client: &RamfluxClient,
+    anchor: &str,
+    manifest: crate::prekey::SdkDeviceManifestResponse,
+) -> Result<Option<String>, SdkError> {
+    if manifest.principal_commitment != anchor {
+        return Err(SdkError::CustodySetupInvalid);
+    }
+    crate::client::contact::verify_device_manifest(&manifest, anchor)?;
+    let ready = crate::client::identity_authority::ready_manifest(
+        manifest,
+        crate::time::now_unix_timestamp(),
+    );
+    let record_hash = ready
+        .custody
+        .as_ref()
+        .map(|custody| ramflux_protocol::custody::object_hash(&custody.publication.record))
+        .transpose()?;
+    let accepted =
+        client.accept_fetched_device_manifest(ready, anchor, "native_session_current_head")?;
+    client.keep_verified_manifest(
+        anchor,
+        crate::client::foreign_manifest::SenderManifestOrigin::Local,
+        &accepted,
+    );
+    Ok(record_hash)
 }
 
 fn fetched_directory_revokes(
@@ -532,7 +604,11 @@ pub(super) async fn configure_pending(account: &mut LocalBusAccountState) -> Res
     }
     let setup = account.native_setup.as_ref().ok_or(SdkError::NetworkingPending)?;
     let root = &setup.data_root;
-    let saved = account.client.account_db()?.load_actor_state::<String>("account/node-id")?;
+    let account_id = account.client.account_db()?.local_account_id.clone();
+    let saved = match account.client.account_db()?.load_actor_state::<String>("account/node-id")? {
+        Some(id) => Some(id),
+        None => super::pairing::home_node::load_pending_home_node(root, &account_id)?,
+    };
     let nodes = crate::node::NodeStore::load(root, &setup.builtin_nodes)?;
     let profile = if let Some(id) = saved.as_deref() {
         nodes.profiles.get(id).cloned().ok_or(SdkError::NoNodeSelected)?
@@ -566,8 +642,18 @@ pub(super) async fn configure_pending(account: &mut LocalBusAccountState) -> Res
     gateway.push.set_node_public_key(profile.node_public_key.clone());
     crate::push_keyset::restore_keyset(&account.client, &gateway)?;
     let relay = profile.relay_options(root, &gateway.principal_id).await?;
+    let own_url =
+        profile.discovery_origin().unwrap_or_else(|_| format!("https://{}", profile.node_id));
+    let own_fingerprint = crate::contact_node_fingerprint(&profile.node_public_key)?;
     account.client.account_db()?.persist_actor_state("account/node-id", &profile.node_id)?;
+    account.client.account_db()?.persist_actor_state("account/node-url", &own_url)?;
+    account
+        .client
+        .account_db()?
+        .persist_actor_state("account/node-fingerprint", &own_fingerprint)?;
     account.client.account_db()?.persist_actor_state("sync/node-id", &Some(&profile.node_id))?;
+    account.client.heal_same_node_contact_pins(&profile.node_id, &own_url, &own_fingerprint)?;
+    super::pairing::home_node::clear_pending_home_node(root, &account_id);
     account.client.node_relay_options = Some(relay);
     account.gateway_config = gateway;
     Ok(())
@@ -731,5 +817,27 @@ mod pairing_provider_unlock {
         };
         assert!(matches!(error, SdkError::PairingCode("credential_input_refused")));
         Ok(())
+    }
+
+    #[test]
+    fn adopt_established_manifest_rejects_mismatched_anchor_fail_closed() {
+        let client = RamfluxClient::new();
+        let mismatched = crate::prekey::SdkDeviceManifestResponse {
+            custody: None,
+            signed_device_set: None,
+            principal_id: "pr_other".to_owned(),
+            principal_commitment: encode_base64url([0x11_u8; 32]),
+            root_public_key: String::new(),
+            devices: Vec::new(),
+            fetched_after: crate::prekey::FetchStamp(Some(std::time::Instant::now())),
+            send_cost: None,
+            reach: None,
+        };
+        let expected_anchor = encode_base64url([0x22_u8; 32]);
+        let result = super::adopt_established_manifest(&client, &expected_anchor, mismatched);
+        assert!(
+            matches!(result, Err(SdkError::CustodySetupInvalid)),
+            "mismatched established_manifest anchor must fail closed with CustodySetupInvalid"
+        );
     }
 }

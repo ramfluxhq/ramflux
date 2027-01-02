@@ -691,3 +691,96 @@ fn local_search_page_quota_counts_owned_implicit_indexes() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn purge_direct_conversation_wipes_fts5_hits_while_hide_and_other_threads_survive() -> TestResult {
+    let f = Fixture::new()?;
+    f.insert("msg-purge-1", "purgecanaryalpha")?;
+    f.insert("msg-purge-2", "purgecanarybeta")?;
+
+    // Insert a second conversation's message + FTS5 document as negative/sensitivity control.
+    f.db.import_direct_message_projection(DirectMessageWrite {
+        conversation_id: "other-thread",
+        message_id: "msg-keep-1",
+        sender_id: "sender",
+        encrypted_body: b"encrypted",
+        metadata: &MessageMetadata::default(),
+        created_at: 2,
+    })?;
+    f.db.store_message_content("other-thread", "msg-keep-1", b"local-content")?;
+    let rev = f.db.search_revision(&f.activation, &SearchControl::new())?;
+    let mut keep_source = Fixture::source("msg-keep-1", "survivorcanaryomega");
+    keep_source.conversation_id = "other-thread".into();
+    f.db.search_replace(&f.activation, keep_source, rev, &SearchControl::new())?;
+
+    for id in ["msg-purge-1", "msg-purge-2", "msg-keep-1"] {
+        f.db.persist_message_actor_state(
+            id,
+            &format!("routed/generated-identity/{id}"),
+            &serde_json::json!({"id": id}),
+        )?;
+    }
+
+    // 1. Hiding a conversation hides it from active FTS5 search while preserving 100% of underlying
+    //    history & content, so unhiding immediately restores full message & search visibility!
+    f.db.hide_conversation_at("thread", 100)?;
+    assert_eq!(f.db.direct_messages("thread")?.len(), 2, "hidden thread keeps 100% of messages");
+    assert!(f.db.message_content("msg-purge-1")?.is_some());
+    assert!(f.db.unhide_conversation("thread")?);
+    assert!(
+        f.db.search_message_input(&f.activation, "msg-purge-1", &SearchControl::new())?.is_some(),
+        "unhidden conversation must immediately expose full historical message to search hydration"
+    );
+    let rev_rehydrate = f.db.search_revision(&f.activation, &SearchControl::new())?;
+    f.db.search_replace(
+        &f.activation,
+        Fixture::source("msg-purge-1", "purgecanaryalpha"),
+        rev_rehydrate,
+        &SearchControl::new(),
+    )?;
+    let rev_rehydrate2 = f.db.search_revision(&f.activation, &SearchControl::new())?;
+    f.db.search_replace(
+        &f.activation,
+        Fixture::source("msg-purge-2", "purgecanarybeta"),
+        rev_rehydrate2,
+        &SearchControl::new(),
+    )?;
+    assert_eq!(f.hits("purgecanaryalpha")?.len(), 1);
+    assert_eq!(f.hits("purgecanarybeta")?.len(), 1);
+    assert_eq!(f.hits("survivorcanaryomega")?.len(), 1);
+
+    // 2. Purging "thread" MUST wipe all FTS5 hits & message rows permanently — even after unhiding!
+    let erased = f.db.purge_direct_conversation_history("thread", 200)?;
+    assert_eq!(erased, 2);
+    let _ = f.db.unhide_conversation("thread")?;
+    assert_eq!(f.db.direct_messages("thread")?.len(), 0);
+    assert!(
+        f.db.search_message_input(&f.activation, "msg-purge-1", &SearchControl::new())?.is_none()
+    );
+    assert_eq!(f.hits("purgecanaryalpha")?.len(), 0, "purged conversation FTS5 hits must be 0");
+    assert_eq!(f.hits("purgecanarybeta")?.len(), 0);
+    assert_eq!(
+        f.hits("survivorcanaryomega")?.len(),
+        1,
+        "sensitivity control: unpurged sibling conversation FTS5 hit must survive"
+    );
+
+    // MLS group list_state keys ("mls:<group_id>") MUST never appear in 1:1 DM Conversation rebuild sources.
+    let _ = f.db.conversation_list_state("other-thread")?;
+    f.db.set_conversation_archived("mls:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true)?;
+    let conv_keys = f.db.search_source_keys(
+        &f.activation,
+        SearchKind::Conversation,
+        "",
+        &SearchControl::new(),
+    )?;
+    assert!(
+        conv_keys.iter().all(|k| !k.starts_with("mls:")),
+        "mls:<group_id> list_state rows must never pollute DM SearchKind::Conversation index"
+    );
+    assert!(
+        conv_keys.iter().any(|k| k == "other-thread"),
+        "sensitivity control: real 1:1 DM conversation must remain in SearchKind::Conversation keys"
+    );
+    Ok(())
+}

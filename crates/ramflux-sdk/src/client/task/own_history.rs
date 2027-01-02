@@ -64,7 +64,7 @@ impl TaskOwnPacket {
             manifests: self
                 .manifests
                 .iter()
-                .map(g::NativeDeviceManifest::try_from)
+                .map(super::generated::manifest::compact_generated_manifest)
                 .collect::<Result<_, _>>()?,
             base: u64::try_from(self.base).map_err(|_| invalid("task page base overflow"))?,
             prefix_hash: self.prefix_hash.clone(),
@@ -207,6 +207,7 @@ impl RamfluxClient {
             .events
             .iter()
             .map(|e| e.carrier.principal_id.clone())
+            .filter(|principal| principal != &local.principal_id)
             .collect::<std::collections::BTreeSet<_>>();
         let mut manifests = Vec::new();
         for principal in principals {
@@ -256,7 +257,7 @@ impl RamfluxClient {
         }
         self.import_task_own_packet(&packet).map(|()| true)
     }
-    fn import_task_own_packet(&self, packet: &TaskOwnPacket) -> Result<(), SdkError> {
+    pub(super) fn import_task_own_packet(&self, packet: &TaskOwnPacket) -> Result<(), SdkError> {
         self.validate_own_context_namespace(&packet.context)?;
         let conversation = &packet.context.conversation_id;
         self.account_db()?.write_transaction(|| {
@@ -314,10 +315,58 @@ impl RamfluxClient {
                 {
                     return Err(invalid("own task event context mismatch"));
                 }
+                if packet.base > 0
+                    && packet.manifests.is_empty()
+                    && carrier.principal_id != own_principal
+                    && self.foreign_task_signer_awaits_manifest_page(
+                        &carrier.principal_id,
+                        &carrier.device_id,
+                        &accepted.public_key,
+                    )?
+                {
+                    return Err(SdkError::InboundPending(
+                        "task history continuation awaits peer manifest page".into(),
+                    ));
+                }
                 self.project_historical_task_event(accepted, &packet.context)?;
             }
             Ok::<_, SdkError>(())
         })
+    }
+
+    fn foreign_task_signer_awaits_manifest_page(
+        &self,
+        principal: &str,
+        device: &str,
+        expected_public_key: &str,
+    ) -> Result<bool, SdkError> {
+        if let Ok(existing_key) =
+            self.task_signer_key_for(HeadUse::HistoricalRead, principal, device)
+        {
+            return Ok(existing_key != expected_public_key);
+        }
+        let db = self.account_db()?;
+        let Some(identity_row) = db.client_record("identity", principal)? else {
+            return Ok(true);
+        };
+        let Some(anchor) = identity_row["contact_identity_commitment"].as_str() else {
+            return Ok(true);
+        };
+        if let Ok(qualified) = self.device_identity_for_root(anchor, device)
+            && db.load_actor_state::<bool>(&Self::device_revocation_key(&qualified))? == Some(true)
+        {
+            return Ok(false);
+        }
+        let now = u64::try_from(crate::time::now_unix_timestamp()).unwrap_or_default();
+        if let Some(authority) = self.current_custody_authority(anchor, now)?
+            && authority.envelope().body.devices.iter().any(|entry| {
+                entry.device_id == device
+                    && entry.status == ramflux_protocol::DeviceSetStatus::Revoked
+            })
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -368,7 +417,7 @@ impl RamfluxClient {
                         }
                     };
                     let bytes: usize = bodies.iter().map(Vec::len).sum();
-                    if size.saturating_add(bytes) > 4 * 1024 * 1024
+                    if size.saturating_add(bytes) > 8 * 1024 * 1024
                         || packets.len().saturating_add(bodies.len()) > 100
                     {
                         self.record_task_history_skip(&cursor, "task_export_page_budget")?;
@@ -430,7 +479,7 @@ impl RamfluxClient {
         &self,
         packets: &[TaskOwnPacket],
     ) -> Result<(), SdkError> {
-        if packets.len() > 100 || serde_json::to_vec(packets)?.len() > 4 * 1024 * 1024 {
+        if packets.len() > 100 || serde_json::to_vec(packets)?.len() > 12 * 1024 * 1024 {
             self.record_task_history_skip("task_import", "task_snapshot_budget_exceeded")?;
             return Ok(());
         }
@@ -463,20 +512,24 @@ fn task_prefix_hash(events: &[AcceptedEvent]) -> Result<String, SdkError> {
     ))
 }
 fn task_packet_pages(mut packet: TaskOwnPacket) -> Result<Vec<Vec<u8>>, SdkError> {
+    // Reserve 1 KiB inside MAX_DELIVERY_BYTES so `stage_native_application_history` can attach
+    // non-default `TaskExportMetadata` without pushing `Task` past `scanner.rs`'s 448 KiB cap.
+    const PAGE_BUDGET: usize = super::MAX_DELIVERY_BYTES - 1024;
     let events = std::mem::take(&mut packet.history.events);
     let mut pages = Vec::new();
     for event in &events {
         packet.history.events.push(event.clone());
-        if packet.bytes()?.len() > super::MAX_DELIVERY_BYTES {
+        if packet.bytes()?.len() > PAGE_BUDGET {
             packet.history.events.pop();
             if packet.history.events.is_empty() {
                 return Err(invalid("task snapshot item exceeds the transport byte budget"));
             }
             pages.push(packet.bytes()?);
+            packet.manifests.clear();
             packet.base += packet.history.events.len();
             packet.prefix_hash = task_prefix_hash(&events[..packet.base])?;
             packet.history.events = vec![event.clone()];
-            if packet.bytes()?.len() > super::MAX_DELIVERY_BYTES {
+            if packet.bytes()?.len() > PAGE_BUDGET {
                 return Err(invalid("task snapshot item exceeds the transport byte budget"));
             }
         }

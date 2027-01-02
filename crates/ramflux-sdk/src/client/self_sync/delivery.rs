@@ -52,6 +52,26 @@ pub(crate) struct Plan {
 }
 
 impl RamfluxClient {
+    fn pending_self_sync_repair_keys(
+        &self,
+        generation: Option<&Generation>,
+    ) -> Result<Vec<String>, SdkError> {
+        let db = self.account_db()?;
+        let generation = generation.cloned();
+        if let Some(stamp) = db.exclusive_writer_stamp()
+            && self.steady_backfill_stamps.borrow().self_sync_empty_repairs.as_ref()
+                == Some(&(stamp, generation.clone()))
+        {
+            return Ok(Vec::new());
+        }
+        let keys = db.actor_state_keys("self-sync/repair/")?;
+        if keys.is_empty() {
+            self.steady_backfill_stamps.borrow_mut().self_sync_empty_repairs =
+                db.exclusive_writer_stamp().map(|stamp| (stamp, generation));
+        }
+        Ok(keys)
+    }
+
     pub(crate) fn prepare_self_sync_repair(
         &self,
         config: &GatewaySessionConfig,
@@ -68,8 +88,12 @@ impl RamfluxClient {
             Err(error) => return Err(error),
         };
         self.stage_native_self_sync_publications()?;
+        let repair_keys = self.pending_self_sync_repair_keys(generation.as_ref())?;
+        if repair_keys.is_empty() {
+            return Ok(None);
+        }
         let db = self.account_db()?;
-        for key in db.actor_state_keys("self-sync/repair/")? {
+        for key in repair_keys {
             let encoded = db
                 .load_actor_state::<serde_json::Value>(&key)?
                 .ok_or_else(|| refused("repair disappeared"))?;
@@ -153,6 +177,10 @@ impl RamfluxClient {
                 }));
             }
             self.retire_self_sync_repair(&key)?;
+        }
+        if db.actor_state_keys("self-sync/repair/")?.is_empty() {
+            self.steady_backfill_stamps.borrow_mut().self_sync_empty_repairs =
+                db.exclusive_writer_stamp().map(|stamp| (stamp, generation));
         }
         Ok(None)
     }

@@ -334,16 +334,60 @@ fn apply(
             record_failure(account, root);
             Ok(false)
         }
-        Err(error) => {
-            record_failure(account, root);
-            if matches!(
-                plan.origins.get(root),
-                Some(crate::client::foreign_manifest::SenderManifestOrigin::Remote { .. })
-            ) {
-                Err(SdkError::LifecycleShared(account.head_refresh.note_foreign(root, error)))
-            } else {
-                Err(error)
-            }
+        Err(error) => record_apply_error(account, plan, root, error),
+    }
+}
+
+fn record_apply_error(
+    account: &mut LocalBusAccountState,
+    plan: &Plan,
+    root: &str,
+    error: SdkError,
+) -> Result<bool, SdkError> {
+    record_failure(account, root);
+    if matches!(
+        plan.origins.get(root),
+        Some(crate::client::foreign_manifest::SenderManifestOrigin::Remote { .. })
+    ) {
+        Err(SdkError::LifecycleShared(account.head_refresh.note_foreign(root, error)))
+    } else {
+        Err(error)
+    }
+}
+
+fn apply_failed_work(
+    account: &mut LocalBusAccountState,
+    plan: Arc<Plan>,
+    root: String,
+    fetched_after: Instant,
+    error: SdkError,
+    reply: oneshot::Sender<Result<bool, SdkError>>,
+) -> Result<(), SdkError> {
+    if !pass_current(account, &plan, &root) {
+        let _ = reply.send(Ok(false));
+        return Ok(());
+    }
+    match eligible_roots(account) {
+        Err(SdkError::WriterPause) => {
+            super::directory::stash_paused(super::directory::DirectoryWork::HeadRefresh(
+                Work::Apply { plan, root, fetched_after, outcome: Box::new(Err(error)), reply },
+            ));
+            Err(SdkError::WriterPause)
+        }
+        Err(elig_error) => {
+            record_failure(account, &root);
+            let _ = reply.send(Err(elig_error));
+            Ok(())
+        }
+        Ok(eligible) if !eligible.contains(&root) => {
+            record_failure(account, &root);
+            let _ = reply.send(Ok(false));
+            Ok(())
+        }
+        Ok(_) => {
+            let result = record_apply_error(account, &plan, &root, error);
+            let _ = reply.send(result);
+            Ok(())
         }
     }
 }
@@ -367,16 +411,24 @@ fn apply_verified(
     }
     let manifest = outcome?;
     crate::client::identity_authority::verify_manifest_authority(&manifest, root)?;
-    account.client.persist_fetched_identity_directory_at(&manifest, fetched_after)?;
+    let persisted_hash =
+        account.client.persist_fetched_identity_directory_at_with_hash(&manifest, fetched_after)?;
     let ready = if let Some(native) = &manifest.custody {
-        account
-            .client
-            .require_fresh_custody_head(
-                crate::client::identity_authority::HeadUse::NewAuthorization,
-                root,
-                &native.publication.record,
-            )
-            .is_ok()
+        use crate::client::identity_authority::HeadUse;
+        match persisted_hash.as_deref() {
+            Some(hash) => account
+                .client
+                .require_fresh_custody_head_hash(HeadUse::NewAuthorization, root, hash)
+                .is_ok(),
+            None => account
+                .client
+                .require_fresh_custody_head(
+                    HeadUse::NewAuthorization,
+                    root,
+                    &native.publication.record,
+                )
+                .is_ok(),
+        }
     } else {
         // Verified legacy authority has no native observation clock to satisfy.
         true
@@ -432,6 +484,15 @@ fn adopt_own_authority(
     let id = account.client.account_db()?.local_account_id.clone();
     let root = account.client.account_index()?.root().to_path_buf();
     let now = crate::custody::network_now()?;
+    if let Some(own) = account.client.born_v3_account.as_deref()
+        && !own.branch_pending()
+        && !own.authority_blocked()
+        && own.record() == &authority.publication.record
+        && own.custodian_publication(&root, now)?.as_ref()
+            == authority.custodian_publication.as_ref()
+    {
+        return Ok(());
+    }
     crate::custody::accept_publication(&root, &id, &authority, now)?;
     let current = crate::custody::load_data_account(&root, &id, now)?;
     account.client.born_v3_account = Some(Box::new(current));
@@ -469,8 +530,7 @@ pub(crate) fn apply_work(account: &mut LocalBusAccountState, work: Work) -> Resu
             }
             let manifest = match *outcome {
                 Err(error) => {
-                    let _ = reply.send(Err(error));
-                    return Ok(());
+                    return apply_failed_work(account, plan, root, fetched_after, error, reply);
                 }
                 Ok(manifest) => manifest,
             };

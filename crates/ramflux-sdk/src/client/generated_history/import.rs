@@ -72,6 +72,22 @@ impl RamfluxClient {
         let author = identity.author.as_ref().ok_or_else(|| scope_bad("scope_author_missing"))?;
         let own = self.own_account_anchor()?;
         let thread = self.account_db()?.client_record("conversation", &identity.conversation_id)?;
+        if g::dm_scope::is_notepad_id(&identity.conversation_id) {
+            if author.account_anchor != own
+                || g::dm_scope::validate_notepad(&identity.conversation_id, &own) != Ok(true)
+            {
+                return Err(scope_bad("scope_notepad_id_invalid").into());
+            }
+            if let Some(thread) = thread {
+                let valid_roots = thread["participant_roots"].as_array().is_some_and(|r| {
+                    r.len() == 1 && r.first().and_then(Value::as_str) == Some(own.as_str())
+                });
+                if thread["kind"] != "notepad" || !thread["group_id"].is_null() || !valid_roots {
+                    return Err(scope_bad("scope_notepad_thread_shape").into());
+                }
+            }
+            return Ok(());
+        }
         let roots = thread
             .as_ref()
             .and_then(|thread| thread["participant_roots"].as_array())
@@ -130,6 +146,13 @@ impl RamfluxClient {
         origin: &RetainedOrigin,
         verified: &VerifiedOrigin,
     ) -> Result<bool, SdkError> {
+        if g::dm_scope::is_notepad_id(&identity.conversation_id)
+            && self
+                .notepad_cleared_hlc(&identity.conversation_id)?
+                .is_some_and(|cutoff| identity.hlc <= cutoff)
+        {
+            return Ok(false);
+        }
         let db = self.account_db()?;
         let id = ramflux_protocol::encode_base64url(&identity.id);
         let scanned = g::validation::scan_inner(&item.exact_inner)
@@ -256,6 +279,10 @@ impl RamfluxClient {
             created_at: summary.created_at,
         })?;
         db.persist_actor_state(&format!("routed/generated-identity/{id}"), identity)?;
+        if sender.account_anchor == self.own_account_anchor()? {
+            let owner = self.owned_device_identity()?;
+            self.mark_projection_owned_by_own_author(&id, &owner)?;
+        }
         db.replace_call_summary_body(&identity.conversation_id, &id, &item.exact_inner)?;
         crate::client::call::history::persist_summary_identity(self, &summary.call_id, identity)?;
         let row = self.direct_message_by_id(&id)?.ok_or(EvidenceError::OriginCommitmentMismatch)?;
@@ -309,6 +336,10 @@ impl RamfluxClient {
         identity: &g::EventIdentity,
         verified: &VerifiedOrigin,
     ) -> Result<(), SdkError> {
+        if g::dm_scope::is_notepad_id(&identity.conversation_id) {
+            let _ = self.ensure_notepad_conversation_record()?;
+            return Ok(());
+        }
         let db = self.account_db()?;
         if db.client_record("conversation", &identity.conversation_id)?.is_none() {
             let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;

@@ -44,11 +44,17 @@ impl TaskHistory {
         let mut controls = 0;
         for accepted in &self.events {
             let event = accepted.carrier.verify(&accepted.public_key)?;
-            if matches!(event.event(), TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_))
-                && state
-                    .task()
-                    .is_some_and(|t| t.requester.as_deref() == Some(&accepted.carrier.principal_id))
-            {
+            let requester_control =
+                matches!(event.event(), TaskEventBody::Cancel(_) | TaskEventBody::Resolve(_))
+                    && state.task().is_some_and(|t| {
+                        t.requester.as_deref() == Some(&accepted.carrier.principal_id)
+                            || (matches!(event.event(), TaskEventBody::Cancel(_))
+                                && t.state == ramflux_protocol::TaskStatus::Proposed
+                                && t.requester.is_none()
+                                && t.proposer.as_deref() != Some(&accepted.carrier.principal_id)
+                                && t.assignee != accepted.carrier.principal_id)
+                    });
+            if requester_control {
                 controls += 1;
             } else {
                 regular += 1;
@@ -182,6 +188,25 @@ impl RamfluxClient {
         Ok(self.evaluate_task(carrier)?.task)
     }
     pub(crate) fn project_task_message(
+        &self,
+        delivery: &Delivery<'_>,
+        body: &[u8],
+    ) -> Result<Option<Outcome>, SdkError> {
+        let Some(outcome) = self.project_task_message_without_replay(delivery, body)? else {
+            return Ok(None);
+        };
+        if outcome.accepted
+            && let Some(ref task_id) = outcome.task_id
+        {
+            let _ = self.retry_pending_tasks_for(
+                delivery.conversation,
+                task_id,
+                crate::time::now_unix_timestamp(),
+            )?;
+        }
+        Ok(Some(outcome))
+    }
+    pub(super) fn project_task_message_without_replay(
         &self,
         delivery: &Delivery<'_>,
         body: &[u8],
@@ -373,7 +398,7 @@ impl RamfluxClient {
         } else {
             0
         };
-        let maximum = 2 * 1024 * 1024 + reserve;
+        let maximum = 4 * 1024 * 1024 + reserve;
         if serde_json::to_vec(&history)?.len() > maximum {
             return Err(crate::task_refusal::refused(
                 crate::TaskRefusalCode::TaskQuotaExhausted,

@@ -53,6 +53,10 @@ impl PcmGate {
         Self { hub: Some(Arc::clone(&client.voice)), open: Arc::new(open), authorized }
     }
 
+    fn hub(&self) -> Result<&VoiceHub, SdkError> {
+        self.hub.as_deref().ok_or_else(|| invalid("call not live"))
+    }
+
     fn transport(&self, call_id: &str) -> Result<VoiceTransport, SdkError> {
         if !self.open.contains(call_id) {
             return Err(invalid("call is not active"));
@@ -60,7 +64,7 @@ impl PcmGate {
         if !self.authorized {
             return Err(SdkError::InboundPending("native operation authority unavailable".into()));
         }
-        self.hub.as_ref().ok_or_else(|| invalid("call not live"))?.transport(call_id)
+        self.hub()?.transport(call_id)
     }
 }
 
@@ -106,7 +110,11 @@ async fn push_pcm(gate: &PcmGate, call_id: &str, body: &Value) -> Result<Value, 
     let pcm = decode_exact(required_str(body, "pcm_b64")?, FRAME_BYTES, "pcm")?;
     let frame = pcm_from_bytes(&pcm).map_err(transport_error)?;
     let transport = gate.transport(call_id)?;
-    let _ = transport.push_pcm(&frame).await.map_err(transport_error)?;
+    if let Some(routed) = gate.hub()?.translations.try_push_near_pcm(call_id, &pcm).await {
+        routed?;
+    } else {
+        let _ = transport.push_pcm(&frame).await.map_err(transport_error)?;
+    }
     status_of(&transport, call_id)
 }
 
@@ -122,7 +130,11 @@ async fn push_frame(gate: &PcmGate, call_id: &str, body: &Value) -> Result<Value
 
 fn take_pcm(gate: &PcmGate, call_id: &str) -> Result<Value, SdkError> {
     let transport = gate.transport(call_id)?;
-    let frame = transport.take_pcm().map_err(transport_error)?;
+    let frame = if let Some(translated) = gate.hub()?.translations.try_take_near_pcm(call_id) {
+        translated
+    } else {
+        transport.take_pcm().map_err(transport_error)?
+    };
     let mut value = status_of(&transport, call_id)?;
     let pcm = frame.as_ref().map(pcm_to_bytes);
     value["pcm_b64"] = pcm.map_or(Value::Null, |bytes| Value::String(encode_base64url(bytes)));
@@ -137,10 +149,12 @@ async fn status(account: &LocalBusAccountState, call_id: &str) -> Result<Value, 
     if call.media_held || call.row.state != "active" {
         return Err(not_ready());
     }
+    let _ = account.client.reconcile_in_process_media();
     let transport = account.client.voice.transport(call_id).map_err(|_| not_ready())?;
     transport.refresh_meters().await.map_err(transport_error)?;
     let mut value = status_of(&transport, call_id)?;
     value["pcm"] = account.client.voice_pcm_diagnostics(call_id);
+    value["translation_active"] = json!(account.client.voice.translations.is_active(call_id));
     Ok(value)
 }
 
@@ -153,6 +167,8 @@ fn not_ready() -> SdkError {
 }
 
 async fn close(account: &LocalBusAccountState, call_id: &str) -> Result<Value, SdkError> {
+    let _ = account.client.voice.translations.detach(call_id);
+    let _ = account.client.reconcile_in_process_media();
     let transport = account.client.voice.take_transport(call_id)?;
     transport.close().await.map_err(transport_error)?;
     Ok(json!({"call_id": call_id, "closed": true}))

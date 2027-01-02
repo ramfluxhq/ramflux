@@ -134,6 +134,7 @@ fn host_is_not_a_service(host: &str) -> bool {
 fn client_sources_name_no_central_or_vendor_endpoint() {
     let root = workspace_root().canonicalize().expect("test: workspace root must exist");
     endpoint_guard::embedded_resources(&root).expect("test: embedded resource contract");
+    endpoint_guard::tinyasr_manifest_contract(&root).expect("test: pinned TinyASR model contract");
     let sources =
         endpoint_guard::sources(&root).expect("test: all sources must be readable and parseable");
     assert!(sources.len() > 50, "the scan found too few client sources: {}", sources.len());
@@ -453,6 +454,64 @@ fn embedded_resource_contract_rejects_data_registration_and_resolver_drift() {
         assert!(
             endpoint_guard::embedded_resources(dir.path()).is_err(),
             "embedded contract drift accepted: {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn tinyasr_manifest_url_is_commit_pinned_and_owner_scoped() {
+    let manifest_owner = Path::new("crates/ramflux-sdk/src/voice_asr/manifest.rs");
+    let pinned = r#"pub(crate) const DEFAULT_MODEL_BASE_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models";"#;
+    assert!(
+        endpoint_guard::scan(manifest_owner, pinned).expect("test: pinned manifest url").is_empty(),
+        "commit-pinned TinyASR model base URL rejected in exact owner"
+    );
+    for unauthorized_owner in [
+        Path::new("src/other.rs"),
+        Path::new("apps/rf/src/crates/ramflux-sdk/src/voice_asr/manifest.rs"),
+    ] {
+        assert!(
+            !endpoint_guard::scan(unauthorized_owner, pinned)
+                .expect("test: unauthorized owner scan")
+                .is_empty(),
+            "TinyASR model URL escaped outside exact manifest owner: {}",
+            unauthorized_owner.display()
+        );
+    }
+    for unpinned_or_extra in [
+        r#"pub(crate) const DEFAULT_MODEL_BASE_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models";"#,
+        r#"pub(crate) const OTHER_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models";"#,
+        r#"#[endpoint("https://updates.vendor.com/v1")] pub(crate) const DEFAULT_MODEL_BASE_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models";"#,
+        r#"fn fetch_unpinned() { let _ = "https://huggingface.co/telemetry"; }"#,
+    ] {
+        assert!(
+            !endpoint_guard::scan(manifest_owner, unpinned_or_extra)
+                .expect("test: negative TinyASR manifest syntax")
+                .is_empty(),
+            "unpinned or unauthorized endpoint escaped inside manifest.rs: {unpinned_or_extra}"
+        );
+    }
+
+    let root = workspace_root();
+    let relative = "crates/ramflux-sdk/src/voice_asr/manifest.rs";
+    for (from, to) in [
+        ("0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models", "main/models"),
+        (
+            "[ModelAsset; 3] =\n    [SILERO_VAD_ASSET, TINYLID_ASSET, TINYPAR_ASSET];",
+            "[ModelAsset; 2] =\n    [SILERO_VAD_ASSET, TINYLID_ASSET];",
+        ),
+    ] {
+        let dir = tempfile::TempDir::new().expect("test: isolated TinyASR contract");
+        let mut text = endpoint_guard::read(&root.join(relative)).expect("test: manifest source");
+        assert!(text.contains(from), "contract mutation does not match: {from}");
+        text = text.replace(from, to);
+        let destination = dir.path().join(relative);
+        std::fs::create_dir_all(destination.parent().expect("test: parent"))
+            .expect("test: directories");
+        std::fs::write(destination, text).expect("test: mutated manifest");
+        assert!(
+            endpoint_guard::tinyasr_manifest_contract(dir.path()).is_err(),
+            "TinyASR manifest contract drift accepted: {from} -> {to}"
         );
     }
 }

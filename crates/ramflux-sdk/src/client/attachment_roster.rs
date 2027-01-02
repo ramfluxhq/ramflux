@@ -16,6 +16,7 @@ use crate::attachment_send::{CODE_AUTHORITY_UNAVAILABLE, MediaDevice, MediaScope
 /// What the roster is for.
 pub(crate) enum RosterScope<'a> {
     Dm { peer_root: &'a str },
+    Notepad,
 }
 
 /// A frozen set of media targets plus the membership generation it was read at.
@@ -66,16 +67,20 @@ impl RamfluxClient {
         let mut devices = Vec::new();
         let media_scope = match scope {
             RosterScope::Dm { peer_root } => {
-                self.collect((peer_root, false), homes, now, &mut devices)?;
-                self.collect((&own_root, true), homes, now, &mut devices)?;
+                self.collect((peer_root, false), &sender, homes, now, &mut devices)?;
+                self.collect((&own_root, true), &sender, homes, now, &mut devices)?;
+                devices.retain(|device| {
+                    !(device.account_anchor == own_root
+                        && device.device_id == sender.0
+                        && device.device_epoch == sender.1)
+                });
                 MediaScope::Dm
             }
+            RosterScope::Notepad => {
+                self.collect((&own_root, true), &sender, homes, now, &mut devices)?;
+                MediaScope::Notepad
+            }
         };
-        devices.retain(|device| {
-            !(device.account_anchor == own_root
-                && device.device_id == sender.0
-                && device.device_epoch == sender.1)
-        });
         let targets = choose_targets(media_scope, &devices)?;
         Ok(MediaRoster { targets, epoch: group_epoch })
     }
@@ -83,6 +88,7 @@ impl RamfluxClient {
     fn collect(
         &self,
         (root, own): (&str, bool),
+        sender: &(String, u64),
         homes: &BTreeMap<String, String>,
         now: u64,
         out: &mut Vec<MediaDevice>,
@@ -97,6 +103,17 @@ impl RamfluxClient {
             crate::attachment_send::home_unpinned("no home node is pinned for a recipient root")
         })?;
         for device in roster.media_devices(now) {
+            let observed = own
+                .then(|| self.observed_own_sibling_layer_window(&roster, &device.device_id, now))
+                .flatten()
+                .filter(|(_, valid_from, valid_until)| *valid_from <= now && now <= *valid_until)
+                .map_or(0, |(max_layer, _, _)| max_layer);
+            let local_compiled =
+                if own && device.device_id == sender.0 && device.device_epoch == sender.1 {
+                    ramflux_protocol::message::registry::COMPILED_LAYER
+                } else {
+                    0
+                };
             out.push(MediaDevice {
                 account_anchor: device.account_anchor,
                 device_id: device.device_id,
@@ -104,7 +121,7 @@ impl RamfluxClient {
                 signing_public: device.signing_public,
                 home_node_id: home.clone(),
                 hpke_public: device.agreement_public,
-                layer: device.layer,
+                layer: device.layer.max(observed).max(local_compiled),
                 own,
             });
         }

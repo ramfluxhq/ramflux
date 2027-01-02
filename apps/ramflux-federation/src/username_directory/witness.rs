@@ -67,7 +67,8 @@ pub fn run(
     if node.node_id != config.center.id || signer.public_key() != config.center.public_key {
         return refuse("witness signing pin mismatch");
     }
-    let authority = directory::DirectoryAuthority::new(witness)?;
+    let mut authority = directory::DirectoryAuthority::new(witness)?;
+    authority.set_delete_hold_seconds(config.delete_hold_seconds)?;
     let status = Status::start(config);
     let (sender, receiver) = mpsc::sync_channel(64);
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
@@ -433,16 +434,28 @@ fn admit(
         }
     };
     let before = authority.head();
-    let refusal = if let directory::DirectoryRequest::Mutate { phase, operation, profile } =
-        &report.request
-    {
-        match authority.mutate(writer, &reporter, *phase, operation, profile.as_deref()) {
+    let refusal = match &report.request {
+        directory::DirectoryRequest::Mutate { phase, operation, profile } => {
+            match authority.mutate(writer, &reporter, *phase, operation, profile.as_deref()) {
+                Ok(_) => None,
+                Err(directory::CheckpointError::Directory(code)) => Some(code),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        directory::DirectoryRequest::DeleteAccount {
+            authorization,
+            node_tombstone_committed_at,
+        } => match authority.delete_account(
+            writer,
+            &reporter,
+            authorization,
+            *node_tombstone_committed_at,
+        ) {
             Ok(_) => None,
             Err(directory::CheckpointError::Directory(code)) => Some(code),
             Err(error) => return Err(error.into()),
-        }
-    } else {
-        None
+        },
+        _ => None,
     };
     let call = directory::ServingCall {
         root: reporter.root().into(),

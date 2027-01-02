@@ -260,8 +260,15 @@ fn correlate(
         serde_json::from_value(std::mem::take(&mut frame.body)).map_err(|_| invalid())?;
     metadata.validate().map_err(|_| invalid())?;
     let parent = bridge.begin(id)?;
+    let account_matches = if parent.method == "account.delete_with_recovery" {
+        parent.account_id.is_none()
+            && metadata.local_account_id
+                == crate::custody::pairing::private_credential::RECOVERY_DELETE_CREDENTIAL_ACCOUNT
+    } else {
+        parent.account_id.as_ref() == Some(&metadata.local_account_id)
+    };
     if frame.account_id != parent.account_id
-        || parent.account_id.as_ref() != Some(&metadata.local_account_id)
+        || !account_matches
         || !allowed(&parent.method, &metadata.action)
     {
         return Err(invalid());
@@ -292,8 +299,11 @@ fn allowed(method: &str, action: &str) -> bool {
         return false;
     }
     match method {
-        "device.pair.join" | "device.transfer.join" => matches!(action, "setup" | "unlock"),
-        "device.transfer.prepare" => action == "phrase",
+        "device.pair.join" | "device.pair.join_qr.accept" | "device.transfer.join" => {
+            matches!(action, "setup" | "unlock")
+        }
+        "device.transfer.prepare" | "account.delete_with_recovery" => action == "phrase",
+        "account.delete" => matches!(action, "unlock" | "phrase"),
         // Weakening the app lock (`account.app_lock.configure`) re-asks the account code.
         "device.transfer.status" | "account.unlock" | "account.app_lock.configure" => {
             action == "unlock"

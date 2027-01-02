@@ -45,7 +45,7 @@ async fn exchange(
     response_size: usize,
     budget: Duration,
 ) -> TestResult<(bool, bool)> {
-    const MAX_RESPONSE: usize = 66_000;
+    const MAX_RESPONSE: usize = 2_300_000;
     if response_size > MAX_RESPONSE {
         return Err("test: response fixture exceeds its bound".into());
     }
@@ -149,13 +149,131 @@ async fn real_mtls_authority_pins_instance_and_enforces_control_and_read_caps() 
             "read response incorrectly used the smaller control cap"
         );
         assert!(
-            !exchange(read, identity, 66_000, Duration::from_secs(3)).await?.0,
-            "read response exceeded its original-byte 64 KiB cap"
+            !exchange(read, identity, 2_230_000, Duration::from_secs(3)).await?.0,
+            "read response exceeded its original-byte authority read cap"
         );
         assert!(
             !exchange(read, identity, 0, Duration::from_millis(150)).await?.0,
             "stalled authority read escaped the caller's absolute deadline"
         );
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), run).await?
+}
+
+fn spawn_control_cap_test_server(
+    server: MeshQuicServer,
+) -> (tokio::task::JoinHandle<()>, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rejected_count = Arc::new(AtomicUsize::new(0));
+    let server_rejected = Arc::clone(&rejected_count);
+    let handle = tokio::spawn(async move {
+        let mut next_conn = 0_usize;
+        while let Ok(connection) = server.accept_connection().await {
+            next_conn += 1;
+            let conn_no = next_conn;
+            let conn_rejected = Arc::clone(&server_rejected);
+            tokio::spawn(async move {
+                while let Ok(stream) = MeshQuicServer::accept_bi_on_connection(&connection).await {
+                    let stream_rejected = Arc::clone(&conn_rejected);
+                    tokio::spawn(async move {
+                        let Ok(accepted) =
+                            MeshQuicServer::read_control_request_from_bi(stream).await
+                        else {
+                            stream_rejected.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        };
+                        match accepted.request.path.as_str() {
+                            "/notify/v1/push-route" => {
+                                let len = accepted.raw_body.as_ref().map_or(0, Vec::len);
+                                let body = serde_json::json!({
+                                    "ok": len > 24 * 1024,
+                                    "bytes": len,
+                                    "conn": conn_no,
+                                });
+                                let _ = accepted.write_json_response(200, &body).await;
+                            }
+                            "/internal/notify/account-delete" => {
+                                let body = serde_json::json!({"purged": true, "conn": conn_no});
+                                let _ = accepted.write_json_response(200, &body).await;
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            });
+        }
+    });
+    (handle, rejected_count)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn born_pq_notify_push_route_control_frame_above_8kib_succeeds() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    let run = async {
+        let temp = tempfile::TempDir::new()?;
+        let (server_tls, client_tls) = certificates(temp.path())?;
+        let ca_pem = std::fs::read_to_string(&server_tls.ca_cert)?;
+        let server_roots = ca_pem.clone();
+        let server = MeshQuicServer::bind_with_pem_roots_provider(
+            "127.0.0.1:0",
+            &server_tls,
+            Arc::new(move || Ok(vec![server_roots.clone()])),
+        )?;
+        let endpoint = server.local_addr()?.to_string();
+        let (server_task, rejected_count) = spawn_control_cap_test_server(server);
+        let oversized_authority = serde_json::json!({ "blob": "A".repeat(12 * 1024) });
+        let bad_res = crate::mesh_quic_post_json_with_peer_ca_pems_async::<_, serde_json::Value>(
+            &endpoint,
+            "/internal/notify/send-authority",
+            &client_tls,
+            "localhost",
+            std::slice::from_ref(&ca_pem),
+            &oversized_authority,
+        )
+        .await;
+        assert!(bad_res.is_err(), "oversized internal authority RPC must fail at 8 KiB cap");
+        assert!(
+            rejected_count.load(Ordering::SeqCst) >= 1,
+            "server must reject >8 KiB /internal/notify/send-authority frame"
+        );
+
+        let born_pq_payload = serde_json::json!({
+            "custody_authority_blob": "Q".repeat(32 * 1024),
+            "issued_at": 1_760_000_000_u64,
+        });
+        let reply: serde_json::Value = crate::mesh_quic_post_json_with_peer_ca_pems_async(
+            &endpoint,
+            "/notify/v1/push-route",
+            &client_tls,
+            "localhost",
+            std::slice::from_ref(&ca_pem),
+            &born_pq_payload,
+        )
+        .await?;
+        assert_eq!(reply["ok"], true);
+
+        let delete_payload = serde_json::json!({
+            "anchors": (0..200).map(|i| format!("anchor_{i:040}")).collect::<Vec<_>>(),
+        });
+        let del_reply: serde_json::Value = crate::mesh_quic_post_json_with_peer_ca_pems_async(
+            &endpoint,
+            "/internal/notify/account-delete",
+            &client_tls,
+            "localhost",
+            std::slice::from_ref(&ca_pem),
+            &delete_payload,
+        )
+        .await?;
+        assert_eq!(del_reply["purged"], true);
+        assert!(
+            del_reply["conn"].as_u64().unwrap_or(0) >= 2,
+            "expected valid control response from test server"
+        );
+        server_task.abort();
+        let _ = server_task.await;
         Ok(())
     };
     tokio::time::timeout(Duration::from_secs(20), run).await?

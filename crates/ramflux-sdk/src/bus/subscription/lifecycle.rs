@@ -27,6 +27,10 @@ impl StreamReaders {
         self
     }
 
+    pub(super) fn subscribe_journal(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.actor.subscribe_journal()
+    }
+
     pub(super) async fn request(
         &self,
         mut request: LocalBusFrame,
@@ -36,10 +40,16 @@ impl StreamReaders {
         if let Some(fields) = request.body.as_object_mut() {
             fields.insert("backup_jobs_authorized".into(), serde_json::json!(self.backup_access));
         }
+        let mut wake = self.actor.subscribe_journal();
         loop {
+            let _ = wake.borrow_and_update();
             if self.background.load(Ordering::Acquire) {
-                // Use the existing tail cadence without touching any parked descriptor.
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                // Park until resume or journal wakeup (with a 2s safety check) without touching
+                // any parked descriptor.
+                tokio::select! {
+                    _ = wake.changed() => {},
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {},
+                }
                 continue;
             }
             let readers = self.actor.reader_pool()?;

@@ -91,7 +91,7 @@ pub(crate) async fn read(
     match result {
         Ok(reply) => {
             let bytes = ramflux_protocol::canonical_json_bytes(&reply)?;
-            if bytes.len() > 65536 {
+            if bytes.len() > 2 * 1024 * 1024 + 131_072 {
                 accepted.write_text_response(413, "authority reply too large").await?;
             } else {
                 accepted.write_json_response(200, &reply).await?;

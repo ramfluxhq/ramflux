@@ -32,7 +32,11 @@ pub(crate) fn pin_choice(
     {
         return Err(SdkError::LocalBus("caller target_node disagrees with the pinned home".into()));
     }
-    Ok(home)
+    let Some(home) = home else {
+        return Ok(None);
+    };
+    let own = client.account_db()?.load_actor_state::<String>("account/node-id")?;
+    if own.as_deref() == Some(home.as_str()) { Ok(None) } else { Ok(Some(home)) }
 }
 
 /// Public prekey base for `home`, or `None` when the session directory is the origin.
@@ -104,10 +108,11 @@ pub(crate) fn pinned_node_fingerprint(
     client: &RamfluxClient,
     commitment: &str,
 ) -> Result<String, SdkError> {
-    let card = match principal_for_commitment(client, commitment)? {
+    let principal = principal_for_commitment(client, commitment)?;
+    let card = match principal.as_deref() {
         Some(principal) => client
             .account_db()?
-            .client_record("identity", &principal)?
+            .client_record("identity", principal)?
             .as_ref()
             .and_then(|identity| identity.get("node"))
             .and_then(|node| node.get("key_fingerprint"))
@@ -124,7 +129,20 @@ pub(crate) fn pinned_node_fingerprint(
         }
         (Some(card), _) => Ok(card),
         (None, Some(stored)) => Ok(stored),
-        (None, None) => Err(fingerprint_required()),
+        (None, None) => {
+            if let Some(principal) = principal.as_deref()
+                && let Some(home) = pinned_home(client, principal)?
+                && let Some(own) =
+                    client.account_db()?.load_actor_state::<String>("account/node-id")?
+                && own == home
+                && let Some(own_fp) =
+                    client.account_db()?.load_actor_state::<String>("account/node-fingerprint")?
+                && let Ok(valid) = require_card_fingerprint(&own_fp)
+            {
+                return Ok(valid);
+            }
+            Err(fingerprint_required())
+        }
     }
 }
 

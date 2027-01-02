@@ -78,9 +78,9 @@ pub(super) fn validate(packet: &g::OwnGroupDeviceExchange) -> Result<(), SdkErro
         || packet.join_pk.is_empty()
         || packet.join_pk.len() > ramflux_crypto::large_group::MAX_JOIN_PK_BYTES
         || packet.expires_at_ms == 0
-        || packet.key_package.len() > 16 * 1024
-        || packet.roster.len() > 12 * 1024
-        || packet.join_request.len() > 40 * 1024
+        || packet.key_package.len() > 64 * 1024
+        || packet.roster.len() > 64 * 1024
+        || packet.join_request.len() > 64 * 1024
     {
         return Err(refused("device exchange bounds"));
     }
@@ -158,8 +158,8 @@ fn local_device(client: &RamfluxClient) -> Result<g::QualifiedDevice, SdkError> 
         now,
     )?;
     if branch.device_id != local.device_id
-        || host::b64_fixed::<32>(&cert.branch_signing_public_key)?
-            != branch.signing_key.verifying_key().to_bytes()
+        || branch.hybrid_public_key().ok().as_deref()
+            != Some(cert.branch_signing_public_key.as_str())
     {
         return Err(refused("device exchange local branch differs from current authority"));
     }
@@ -414,7 +414,9 @@ fn target_roster(
     let device = host::read_var(&mut reader, 256)?;
     let epoch = reader.u64().map_err(|_| refused("roster epoch"))?;
     let _set_epoch = reader.u64().map_err(|_| refused("roster set epoch"))?;
-    let key = host::read_fixed::<32>(&mut reader)?;
+    let key = Box::new(host::read_fixed::<{ ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES }>(
+        &mut reader,
+    )?);
     let now = crate::custody::network_now()?;
     let current = client
         .current_custody_authority(&target.account_anchor, now)?
@@ -432,7 +434,7 @@ fn target_roster(
         || anchor != target.account_anchor.as_bytes()
         || device != target.device_id.as_bytes()
         || epoch != target.device_epoch
-        || key != host::b64_fixed::<32>(&cert.branch_signing_public_key)?
+        || host::b64(key.as_slice()) != cert.branch_signing_public_key
     {
         return Err(refused("device exchange roster authority binding"));
     }

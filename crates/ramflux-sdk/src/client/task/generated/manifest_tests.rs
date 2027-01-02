@@ -13,7 +13,7 @@ pub(super) fn generated_task_native_custody_manifest_round_trips_without_install
     let account = create(&root.0, "peer", &vault, now)?;
     let (reference, credentials) = account.credentials(&vault, "primary", now)?;
     let signed = ramflux_crypto::X25519KeyPair::random()?;
-    let bundle = ramflux_crypto::create_prekey_bundle(
+    let bundle = ramflux_crypto::create_custody_prekey_bundle(
         &credentials.signing,
         &credentials.agreement,
         "native-signed",

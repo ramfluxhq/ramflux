@@ -56,11 +56,12 @@ fn stage_prepared(account: &mut LocalBusAccountState) -> TestResult<ramflux_stor
 
 fn local_declaration(account: &LocalBusAccountState) -> Option<SignedLayerDeclaration> {
     let born = account.client.born_v3_account.as_deref()?;
+    let local = born.local_device_id().ok()?;
     born.record()
         .body
         .devices
         .iter()
-        .find(|device| device.device_id == "primary")?
+        .find(|device| device.device_id == local)?
         .message_layer
         .clone()
 }
@@ -700,4 +701,192 @@ async fn failed_publish_keeps_publish_failed_and_logs_the_underlying_code() -> T
         Ok(())
     }))
     .await
+}
+
+fn agent_media_devices(
+    born: &custody::BornAccount,
+    at: u64,
+) -> Vec<crate::attachment_send::MediaDevice> {
+    crate::client::identity_authority::VerifiedLayerRoster::from_verified(born.verified().clone())
+        .media_devices(at)
+        .into_iter()
+        .map(|d| crate::attachment_send::MediaDevice {
+            account_anchor: d.account_anchor,
+            device_id: d.device_id,
+            device_epoch: d.device_epoch,
+            signing_public: d.signing_public,
+            home_node_id: "home".into(),
+            hpke_public: d.agreement_public,
+            layer: d.layer,
+            own: false,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn hosted_headless_ai_agent_publishes_and_renews_layer_4_declaration_for_media_roster()
+-> TestResult {
+    within(async {
+        let mut human = Fixture::new("layer-agent-owner").await?;
+        let now = custody::network_now()?;
+        let human_id = human.client.account_db()?.local_account_id.clone();
+        crate::custody::tests::mark_live(&human.root.0, &human_id, now)?;
+        human.client.initialize_born_v3_branch("primary", human.vault.clone()).await?;
+
+        let created = crate::custody::tests::create_agent(
+            &human.root.0,
+            &human_id,
+            human.vault.as_ref(),
+            "qa-bot-r4",
+            now,
+        )?;
+        let agent_now = now + 4;
+        let clock_birth = FixedClock::set(i64::try_from(agent_now)?);
+
+        let mut agent_client = crate::RamfluxClient::new();
+        agent_client.open_account_index(&human.root.0)?;
+        agent_client.unlock_account(&created.account_id, created.passphrase.as_bytes())?;
+        agent_client.initialize_born_v3_branch(&created.device_id, human.vault.clone()).await?;
+        let agent_born =
+            agent_client.born_v3_account.as_deref().ok_or("test: agent born_v3_account")?;
+        assert_eq!(
+            agent_born.record().body.principal_kind,
+            ramflux_protocol::PrincipalKind::HeadlessAi
+        );
+        assert_ne!(
+            agent_born.record().body.master_certificate.body.primary_device_ref.device_id,
+            created.device_id
+        );
+
+        let before_media = agent_media_devices(agent_born, agent_now);
+        assert_eq!(before_media[0].layer, 0);
+        let refused = crate::attachment_send::choose_targets(
+            crate::attachment_send::MediaScope::Dm,
+            &before_media,
+        )
+        .expect_err("negative control: undeclared agent must fail peer_upgrade_required");
+        assert_eq!(refused.code, "peer_upgrade_required");
+
+        let mut gateway = human.config.clone();
+        gateway.principal_id.clone_from(&created.record.body.principal_id);
+        gateway.device_id.clone_from(&created.device_id);
+        gateway.custody = Some(crate::gateway::GatewayCustodyConfig {
+            account_root: human.root.0.to_path_buf(),
+            account_id: created.account_id.clone(),
+            node_id: "home".into(),
+            node_public_key: String::new(),
+            vault: human.vault.clone(),
+        });
+        let agent_anchor = created.record.body.account_anchor.clone();
+        let mut agent_state =
+            LocalBusAccountState::disconnected(agent_client, gateway, agent_anchor);
+
+        let plan = prepare(&mut agent_state)?.ok_or("test: HeadlessAi layer plan")?;
+        apply(&mut agent_state, &plan, plan.expected.clone())?;
+        assert_eq!(head_state(&agent_state)?, None);
+
+        let installed = local_declaration(&agent_state).ok_or("test: agent layer declaration")?;
+        assert_eq!(installed.declaration.max_layer, MAX_MESSAGE_LAYER);
+        assert_eq!(installed.declaration.declaration_sequence, 1);
+
+        let after_born = agent_state
+            .client
+            .born_v3_account
+            .as_deref()
+            .ok_or("test: reloaded agent born_v3_account")?;
+        let after_media = agent_media_devices(after_born, installed.declaration.issued_at);
+        assert_eq!(after_media[0].layer, MAX_MESSAGE_LAYER);
+        let chosen = crate::attachment_send::choose_targets(
+            crate::attachment_send::MediaScope::Dm,
+            &after_media,
+        )
+        .map_err(|r| format!("choose_targets failed: {}", r.code))?;
+        assert_eq!(chosen[0].device_id, created.device_id);
+
+        drop(clock_birth);
+        let half = installed.declaration.issued_at
+            + (installed.declaration.expires_at - installed.declaration.issued_at) / 2;
+        let _clock = FixedClock::set(i64::try_from(half)?);
+        let renewal = prepare(&mut agent_state)?.ok_or("test: HeadlessAi renewal plan")?;
+        apply(&mut agent_state, &renewal, renewal.expected.clone())?;
+        let renewed = local_declaration(&agent_state).ok_or("test: renewed agent declaration")?;
+        assert_eq!(renewed.declaration.max_layer, MAX_MESSAGE_LAYER);
+        assert_eq!(renewed.declaration.declaration_sequence, 2);
+
+        // Simulate `close_agent_before_delete` locking the agent session and clearing its device wrap.
+        agent_state.client.active_account_db = None;
+        agent_state.client.account_index()?.clear_device_wrapped_db_key(&created.account_id)?;
+        drop(agent_state);
+
+        verify_agent_retirement_admission(
+            &human,
+            &human_id,
+            &created.account_id,
+            &created.device_id,
+            half,
+        )
+    })
+    .await
+}
+
+fn verify_agent_retirement_admission(
+    human: &Fixture,
+    human_id: &str,
+    agent_account_id: &str,
+    agent_device_id: &str,
+    at: u64,
+) -> TestResult {
+    let loaded = custody::load_account(&human.root.0, agent_account_id, at)?;
+    let mut retire_cfg = custody::CustodyNetworkConfig {
+        pairing_admission: None,
+        account_root: human.root.0.to_path_buf(),
+        account_id: agent_account_id.to_owned(),
+        device_id: agent_device_id.to_owned(),
+        gateway_address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        server_name: "home".into(),
+        ca_certificate: human.root.0.join("ca.pem"),
+        node_id: "home".into(),
+        node_public_key: String::new(),
+        audience: "home".into(),
+        binding_mode: ramflux_protocol::custody::BindingMode::HomeRelayReceipt,
+        allow_no_channel_binding: false,
+        timeout: std::time::Duration::from_secs(5),
+    };
+    let without_reader = custody::pairing::admission::require_network_admission(
+        &retire_cfg,
+        &loaded,
+        human.vault.as_ref(),
+        at,
+    );
+    assert!(
+        matches!(without_reader, Err(SdkError::PairingCode("PublicationPending"))),
+        "negative control: layer-published HeadlessAi retirement without reader must fail closed: {without_reader:?}"
+    );
+
+    let mut bus_cfg = crate::LocalBusConfig::new(human.root.0.join("retire.sock"), &human.root.0);
+    bus_cfg.custody_vault = Some(human.vault.clone());
+    let supervisor = crate::bus::supervisor::Supervisor::new(bus_cfg)?;
+    let (guard, reader) = crate::bus::agent_retire::open_agent_admission(
+        &supervisor,
+        &human.root.0,
+        human_id,
+        agent_account_id,
+        human.vault.as_ref(),
+    )?;
+    let reader_check = reader.clone().ok_or("test: agent pairing admission reader")?;
+    assert!(reader_check.is_open());
+    retire_cfg.pairing_admission = reader;
+    custody::pairing::admission::require_network_admission(
+        &retire_cfg,
+        &loaded,
+        human.vault.as_ref(),
+        at,
+    )?;
+    drop(guard);
+    assert!(!reader_check.is_open(), "dropping guard must release agent AccountDb handle");
+    assert!(
+        supervisor.index.load_device_wrapped_db_key(agent_account_id)?.is_none(),
+        "dropping guard must preserve locked device-wrap absence"
+    );
+    Ok(())
 }

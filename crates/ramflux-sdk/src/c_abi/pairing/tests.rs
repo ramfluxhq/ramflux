@@ -263,3 +263,13 @@ pub(super) fn registered_state(config: &[u8], body: &[u8]) -> Result<serde_json:
         LocalResult::from_wire_bytes(&output.bytes()?).map_err(|error| error.to_string())?;
     serde_json::to_value(result).map_err(|error| error.to_string())
 }
+
+#[test]
+fn pairing_abi_refusal_preserves_device_limit_reached_code() -> Result<(), String> {
+    let refused = super::request::refusal("DeviceLimitReached")
+        .map_err(|_| "test: refusal rejected DeviceLimitReached".to_owned())?;
+    match refused.outcome {
+        Outcome::Error { error } if error.code == "DeviceLimitReached" => Ok(()),
+        _ => Err("test: expected DeviceLimitReached outcome".to_owned()),
+    }
+}

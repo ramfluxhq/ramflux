@@ -7,7 +7,7 @@ use super::actor::{AccountCommand, AccountInitializer};
 use super::events::EventBatch;
 use super::readers::AccountReaders;
 use crate::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as RoutingMutex};
 
 mod background;
@@ -27,7 +27,7 @@ mod connection;
 mod open_cost_calls;
 mod pairing_calls;
 mod pairing_data;
-mod pairing_own_sync;
+pub(crate) mod pairing_own_sync;
 mod send_flights;
 mod username_calls;
 #[cfg(test)]
@@ -42,7 +42,7 @@ pub(crate) mod head_refresh;
 pub(crate) mod lifecycle_fence;
 mod publication_complete;
 mod readers;
-mod ready_commands;
+pub(in crate::bus) mod ready_commands;
 pub(crate) mod session_thread;
 pub(super) mod uploads;
 pub(super) mod writer_slice;
@@ -59,9 +59,9 @@ const CONNECTION_WORK_QUEUE: usize = 2;
 const HEAD_COMPLETION_QUEUE: usize = 1;
 
 /// Welcome outbox flush on a graceful stop, including the wait for an exchange that was in flight
-/// at the stop. The daemon stop gives all actors 1.5 s together; this leaves 0.5 s of it for the
-/// rest of the actor teardown.
-const STOP_WELCOME_FLUSH: std::time::Duration = std::time::Duration::from_millis(1000);
+/// at the stop. The daemon stop gives all actors 1.5 s together; capping this flush at 0.5 s leaves
+/// a full 1.0 s for parallel connection teardown and database checkpointing.
+const STOP_WELCOME_FLUSH: std::time::Duration = std::time::Duration::from_millis(500);
 
 // Two five-second directory attempts plus local backfill staging.
 
@@ -76,8 +76,10 @@ pub(super) struct Bootstrap {
     pub receiver: mpsc::Receiver<AccountCommand>,
     pub lifecycle: mpsc::Receiver<AccountCommand>,
     pub preempt: watch::Receiver<u64>,
+    pub journal_wake: watch::Sender<u64>,
     pub readers: ReaderSlot,
     pub command_waiting: Arc<AtomicUsize>,
+    pub media_active: Arc<AtomicBool>,
     pub shutdown: watch::Receiver<bool>,
     pub ready: std::sync::mpsc::SyncSender<()>,
 }
@@ -89,6 +91,7 @@ struct AccountRuntime {
     receiver: mpsc::Receiver<AccountCommand>,
     lifecycle: mpsc::Receiver<AccountCommand>,
     preempt: watch::Receiver<u64>,
+    journal_wake: watch::Sender<u64>,
     readers: ReaderSlot,
     command_waiting: Arc<AtomicUsize>,
     events: mpsc::Sender<EventBatch>,
@@ -150,8 +153,10 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         receiver,
         lifecycle,
         preempt,
+        journal_wake,
         readers,
         command_waiting,
+        media_active,
         shutdown,
         ready,
     } = bootstrap;
@@ -180,7 +185,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         subscribers: BTreeMap::new(),
     };
     let (connection_sender, connection_work) =
-        crate::bus::connection_manager::WorkSender::channel(CONNECTION_WORK_QUEUE);
+        crate::bus::connection_manager::WorkSender::channel_with_urgent(CONNECTION_WORK_QUEUE);
     let (head_completion_sender, head_rx) =
         crate::bus::connection_manager::WorkSender::channel(HEAD_COMPLETION_QUEUE);
     let mut account = AccountRuntime {
@@ -190,6 +195,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         receiver,
         lifecycle,
         preempt,
+        journal_wake,
         readers,
         command_waiting,
         events,
@@ -207,7 +213,7 @@ pub(super) async fn run_async(bootstrap: Bootstrap) -> Result<(), SdkError> {
         deferred: std::collections::VecDeque::new(),
         ledger: None,
         publications: std::collections::VecDeque::new(),
-        ready_commands: ready_commands::Queue::default(),
+        ready_commands: ready_commands::Queue::with_media_active(media_active),
         resume_receive_until: None,
         transient: TransientHost::default(),
         attachment_sends: attachment_sends::AttachmentSends::default(),
@@ -238,6 +244,11 @@ impl AccountRuntime {
                 .stop_in_process_media(crate::client::call::media_gate::GateReason::Terminal);
         }
         self.flush_welcomes_before_stop().await;
+        if let Some(handle) =
+            self.state.accounts.get(&self.id).and_then(|account| account.connection.as_ref())
+        {
+            handle.signal_stop();
+        }
         self.username.stop().await;
         self.open_cost.stop().await;
         self.pairing.stop().await;
@@ -417,12 +428,15 @@ impl AccountRuntime {
         Ok(())
     }
 
+    pub(super) fn has_waiting_foreground_command(&self) -> bool {
+        self.command_waiting.load(Ordering::Acquire) > 0 || !self.ready_commands.is_empty()
+    }
+
     fn queued_command(&mut self, checkpoints: &mut u8) -> Option<AccountCommand> {
         // A mailbox command is claimed before a parked publication wait. The
         // parked command is not in this mailbox, and it must not delay one that is.
         // A claimed entry must run without requiring another mailbox arrival.
-        let waiting =
-            self.command_waiting.load(Ordering::Acquire) > 0 || !self.ready_commands.is_empty();
+        let waiting = self.has_waiting_foreground_command();
         if waiting && let Some(command) = self.try_mailbox() {
             return Some(command);
         }
@@ -498,6 +512,11 @@ impl AccountRuntime {
     ) -> Result<(), SdkError> {
         if let Some(outcome) = outcome {
             self.apply_courier_outcome(outcome)?;
+            if let Err(error) =
+                super::dispatch::agent_approval::settle_preapproved(&mut self.state, &self.id).await
+            {
+                tracing::debug!(account_id = %self.id, %error, "preapproved bridge settlement deferred");
+            }
         } else {
             tracing::warn!(account_id = %self.id, "task preparation courier stopped; restarting");
             self.stop_courier().await;
@@ -560,7 +579,8 @@ impl AccountRuntime {
                 crate::client::call::signal_trace::Work::start("prepare_media_reconcile", None);
             super::media::reconcile(account);
         }
-        {
+        self.refresh_media_active();
+        if !self.has_waiting_foreground_command() {
             let _work =
                 crate::client::call::signal_trace::Work::start("prepare_transient_host", None);
             self.refresh_transient_host().await;
@@ -620,6 +640,19 @@ impl AccountRuntime {
         let (_writer_budget, mut schedule, mut next) = self.serve_setup();
         let mut checkpoints = 0_u8;
         loop {
+            if !background::files_released()
+                && self.lifecycle.is_empty()
+                && !self.preempt.has_changed().unwrap_or(false)
+                && self.has_waiting_foreground_command()
+            {
+                self.adopt_send_flights();
+                if let Some(command) = self.queued_command(&mut checkpoints) {
+                    if Box::pin(self.apply(command)).await? {
+                        break;
+                    }
+                    continue;
+                }
+            }
             let prepared = Box::pin(self.prepare_until_command()).await?;
             let Some((transient_deadline, username_deadline)) = prepared else { break };
             self.adopt_send_flights();
@@ -713,7 +746,7 @@ impl AccountRuntime {
             () = std::future::ready(()), if !self.publications.is_empty() => { self.advance_publications()?; tokio::task::yield_now().await; return Ok(false); },
             () = send_flights::wait_until(intent_at), if intent_at.is_some() => return Box::pin(self.seal_next_intent()).await,
             checkpoint=self.transfers.receive.recv()=>{*checkpoints = checkpoints.saturating_add(1);if let Some(checkpoint)=checkpoint {self.apply_transfer_checkpoint(checkpoint);}return Ok(false);},
-            work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work) => {
+            work = recv(&mut self.deferred, &mut self.head_rx, &mut self.connection_work, self.connection_sender.urgent_waiting()) => {
                 *checkpoints = checkpoints.saturating_add(1);
                 if let Some(work)=work {
                     return Box::pin(self.drive_connection_work(work, checkpoints)).await;
@@ -826,6 +859,18 @@ impl AccountRuntime {
 
     async fn sync_pass(&mut self) -> Result<bool, SdkError> {
         let _work = crate::client::call::signal_trace::Work::start("sync_pass", None);
+        if self
+            .state
+            .accounts
+            .get(&self.id)
+            .is_some_and(|account| account.connection.is_some() || account.engine.is_some())
+        {
+            let _ = crate::bus::dispatch::contact_resolution::ensure_fresh_account_home(
+                &mut self.state,
+                &self.id,
+            )
+            .await;
+        }
         self.refresh_networking_expiry().await;
         self.service_waiting_commands().await?;
         {
@@ -840,6 +885,8 @@ impl AccountRuntime {
             self.maintain_agent_owner_contact().await;
         }
         self.service_waiting_commands().await?;
+        let _ =
+            super::dispatch::agent_approval::settle_preapproved(&mut self.state, &self.id).await;
         let activity = {
             let _work = crate::client::call::signal_trace::Work::start("maintenance_local", None);
             self.record_local_maintenance().await?
@@ -874,7 +921,9 @@ impl AccountRuntime {
         Ok(activity || fetched)
     }
 
-    async fn record_local_maintenance(&mut self) -> Result<bool, SdkError> {
+    pub(in crate::bus::account_runtime) async fn record_local_maintenance(
+        &mut self,
+    ) -> Result<bool, SdkError> {
         loop {
             ramflux_storage::writer_budget::begin_attempt();
             let activity = {
@@ -935,8 +984,9 @@ async fn recv(
     deferred: &mut std::collections::VecDeque<super::connection_manager::AccountWork>,
     completion: &mut mpsc::Receiver<super::connection_manager::AccountWork>,
     incoming: &mut mpsc::Receiver<super::connection_manager::AccountWork>,
+    urgent_waiting: &AtomicUsize,
 ) -> Option<super::connection_manager::AccountWork> {
-    head_demand::recv(deferred, completion, incoming).await
+    head_demand::recv(deferred, completion, incoming, urgent_waiting).await
 }
 
 #[cfg(test)]

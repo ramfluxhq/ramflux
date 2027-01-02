@@ -66,7 +66,13 @@ pub(crate) fn revise_person_row(row: &mut CallRow, control: &CallControl) -> boo
     if row.end_reason.as_deref() == Some("identity_change_pending") {
         return false;
     }
-    let reason = person_reason(row.end_reason.as_deref(), row.answered_at.is_some(), &control.body);
+    let reason = person_reason(
+        row.end_reason.as_deref(),
+        row.failure_reason,
+        row.answered_at.is_some(),
+        row.direction == "outgoing",
+        control,
+    );
     if row.end_reason.as_deref() == Some(reason) && row.ended_at == Some(control.created_at) {
         return false;
     }
@@ -80,7 +86,13 @@ pub(crate) fn revise_person_row(row: &mut CallRow, control: &CallControl) -> boo
     true
 }
 
-fn person_reason(current: Option<&str>, answered: bool, body: &CallAction) -> &'static str {
+fn person_reason(
+    current: Option<&str>,
+    failure_reason: Option<VoiceCallFailureReason>,
+    answered: bool,
+    outgoing: bool,
+    control: &CallControl,
+) -> &'static str {
     if answered || matches!(current, Some("answered_elsewhere" | "completed")) {
         return "completed";
     }
@@ -90,9 +102,20 @@ fn person_reason(current: Option<&str>, answered: bool, body: &CallAction) -> &'
         Some("cancelled") => "cancelled",
         Some("missed") => "missed",
         Some("timeout") => "timeout",
+        Some("failed")
+            if failure_reason == Some(VoiceCallFailureReason::SignalingUnavailable)
+                && control.sender == control.caller
+                && matches!(control.body, CallAction::Hangup | CallAction::Timeout) =>
+        {
+            if outgoing {
+                "cancelled"
+            } else {
+                "missed"
+            }
+        }
         Some("failed") => "failed",
         _ => {
-            if matches!(body, CallAction::Timeout) {
+            if matches!(control.body, CallAction::Timeout) {
                 "missed"
             } else {
                 "cancelled"
@@ -106,8 +129,9 @@ pub(super) fn invalid(message: &str) -> SdkError {
 }
 impl LiveCall {
     pub(crate) fn pin_peer(&mut self, peer: CallEndpoint, key: String) -> Result<(), SdkError> {
-        if !ramflux_protocol::decode_base64url(&key).is_ok_and(|k| k.len() == 32)
-            || self.peer_keys.get(&peer).is_some_and(|old| *old != key)
+        if !ramflux_protocol::decode_base64url(&key).is_ok_and(|k| {
+            matches!(k.len(), 32 | ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES)
+        }) || self.peer_keys.get(&peer).is_some_and(|old| *old != key)
         {
             return Err(invalid("call device key changed; start a fresh call"));
         }
@@ -141,6 +165,8 @@ impl LiveCall {
         if let Some(offer) = &call.video_offer {
             call.video.offered(offer, true);
             call.row.video = call.video.state.clone();
+        } else {
+            call.video.allow_mid_call_upgrade();
         }
         for peer in call.invited.clone() {
             let body = CallAction::Invite { video_offer: call.video_offer.clone() };
@@ -178,6 +204,8 @@ impl LiveCall {
         if let Some(offer) = &call.video_offer {
             call.video.offered(offer, false);
             call.row.video = call.video.state.clone();
+        } else {
+            call.video.allow_mid_call_upgrade();
         }
         call.seen.insert(control.sender.clone(), control.seq);
         call.call_ref.clone_from(&control.call_ref);
@@ -285,6 +313,19 @@ impl LiveCall {
         }
         self.callee = peer;
         self.refresh_media();
+    }
+
+    fn retire_invited_callee(&mut self, callee: &CallEndpoint) -> bool {
+        self.invited.retain(|peer| peer != callee);
+        if self.invited.is_empty() {
+            return true;
+        }
+        if !self.invited.contains(&self.callee)
+            && let Some(next) = self.invited.first().cloned()
+        {
+            self.select_callee(next);
+        }
+        false
     }
 
     /// Retain only a verified operation's exact peer and immutable Start binding.
@@ -600,8 +641,7 @@ impl LiveCall {
             }
             CallAction::Reject | CallAction::Busy if self.row.state == "outgoing_ringing" => {
                 // One device refusing does not suppress another ringing sibling.
-                self.invited.retain(|peer| peer != &c.callee);
-                if self.invited.is_empty() {
+                if self.retire_invited_callee(&c.callee) {
                     self.finish(
                         if matches!(c.body, CallAction::Busy) { "busy" } else { "declined" },
                         c.created_at,
@@ -609,36 +649,36 @@ impl LiveCall {
                 }
             }
             CallAction::Failed => {
+                if self.local == self.caller
+                    && self.row.state != "outgoing_ringing"
+                    && c.callee != self.callee
+                {
+                    return Ok(false);
+                }
                 self.finish_peer_failure(
                     VoiceCallFailureReason::SignalingUnavailable,
                     c.created_at,
                 )?;
             }
-            CallAction::Hangup | CallAction::Timeout => {
-                if self.local == self.caller && c.callee != self.callee {
-                    return Ok(false);
+            CallAction::Timeout
+                if self.local == self.caller && self.row.state == "outgoing_ringing" =>
+            {
+                if self.retire_invited_callee(&c.callee) {
+                    self.finish("timeout", c.created_at)?;
                 }
-                // The selected device's terminal is the clock every other device stores.
-                if self.local == self.caller {
-                    self.relay_terminal(c)?;
-                }
-                let reason = if matches!(c.body, CallAction::Timeout) {
-                    if self.local == self.caller { "timeout" } else { "missed" }
-                } else if self.row.answered_at.is_some() {
-                    "completed"
-                } else if self.local == self.callee {
-                    "missed"
-                } else {
-                    "declined"
-                };
-                self.finish(reason, c.created_at)?;
             }
+            CallAction::Hangup | CallAction::Timeout => self.apply_terminal_control(c)?,
             CallAction::VideoTrack { .. }
                 if matches!(self.row.state.as_str(), "connecting" | "active") =>
             {
                 self.admit_video_control(c)?;
             }
-            CallAction::Sdp { .. } | CallAction::Ice { .. } => {}
+            CallAction::Sdp { sdp, .. } => {
+                if sdp.lines().any(|line| line.trim().starts_with("m=video ")) {
+                    self.video.note_peer_video_sdp();
+                }
+            }
+            CallAction::Ice { .. } => {}
             CallAction::Restart { generation } => {
                 self.signaling_generation = *generation;
                 self.row.media_generation = self.row.media_generation.saturating_add(1);
@@ -646,6 +686,26 @@ impl LiveCall {
             _ => return Err(invalid("control invalid for current state")),
         }
         Ok(false)
+    }
+
+    fn apply_terminal_control(&mut self, c: &CallControl) -> Result<(), SdkError> {
+        if self.local == self.caller && c.callee != self.callee {
+            return Ok(());
+        }
+        // The selected device's terminal is the clock every other device stores.
+        if self.local == self.caller {
+            self.relay_terminal(c)?;
+        }
+        let reason = if matches!(c.body, CallAction::Timeout) {
+            if self.local == self.caller { "timeout" } else { "missed" }
+        } else if self.row.answered_at.is_some() {
+            "completed"
+        } else if self.local == self.callee {
+            "missed"
+        } else {
+            "declined"
+        };
+        self.finish(reason, c.created_at)
     }
 
     fn admit_video_control(&mut self, control: &CallControl) -> Result<(), SdkError> {
@@ -785,12 +845,18 @@ impl LiveCall {
         }
         Ok(())
     }
-    /// A caller Hangup or Timeout is the person's end, including after this device already stopped.
+    /// A caller Hangup or Timeout (or a selected callee Hangup after answer) is the person's end,
+    /// including after this device already stopped.
     pub(crate) fn accepts_authoritative_end(&self, control: &CallControl) -> bool {
         self.row.state == "ended"
-            && control.sender == self.caller
-            && control.callee == self.local
-            && matches!(control.body, CallAction::Hangup | CallAction::Timeout)
+            && ((control.sender == self.caller
+                && control.callee == self.local
+                && matches!(control.body, CallAction::Hangup | CallAction::Timeout))
+                || (self.local == self.caller
+                    && control.sender == self.callee
+                    && control.callee == self.callee
+                    && self.row.answered_at.is_some()
+                    && matches!(control.body, CallAction::Hangup)))
     }
 
     /// Copy the terminal clock to every invited device except the one that produced it.

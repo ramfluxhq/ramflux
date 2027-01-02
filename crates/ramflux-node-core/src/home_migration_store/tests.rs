@@ -151,7 +151,8 @@ impl Scenario {
         prepare.nonce = nonce;
         prepare.issued_at = NOW;
         prepare.expires_at = NOW + 300;
-        let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+        let branch =
+            ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
         let prepare = crypto::sign_actor(prepare, &branch, &authority, NOW)?;
         let offer = b.core.prepare_home_migration(
             b.store()?,
@@ -471,7 +472,8 @@ fn competitor(s: &Scenario) -> TestResult<(TestNode, MigrationOperation)> {
     prepare.nonce = nonce;
     prepare.issued_at = NOW + 1;
     prepare.expires_at = NOW + 301;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let prepare = crypto::sign_actor(prepare, &branch, &authority, NOW + 1)?;
     let offer = c.core.prepare_home_migration(
         c.store()?,
@@ -552,7 +554,8 @@ fn source_rejects_a_validly_signed_far_future_offer_without_mutating_the_head() 
     let record = publication()?.record;
     let authority = verify_record(&record, NOW + 1, None, None)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([2; 32]));
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let auth = primary.sign_home_authorization(auth, &branch, &authority, NOW + 1)?;
     let mut seal = op.seal.take().ok_or("seal")?.body;
     seal.authorization_hash = Some(message_hash(&auth)?);
@@ -611,7 +614,8 @@ fn attest_request(
         nonce: nonce.into(),
     };
     let authority = verify_record(&publication()?.record, now, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let control = crypto::sign_actor(
         Control {
             version: 1,
@@ -652,7 +656,8 @@ fn cancel_request(
     control.migration_id = s.authorization.body.migration_id.clone();
     control.authority_record_hash = object_hash(authority.envelope())?;
     control.payload_hash = message_hash(&s.authorization)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     Ok(crypto::sign_actor(control, &branch, &authority, now)?)
 }
 

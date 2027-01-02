@@ -12,9 +12,7 @@ fn header(schema: &str, version: u32, name: &str) -> Result<()> {
     require(schema == format!("ramflux.pairing.full_transfer.{name}.v1") && version == 1, "schema")
 }
 fn signature(value: &str) -> Result<()> {
-    require(value.len() == 86, "signature")?;
-    let bytes = crate::decode_base64url(value).map_err(|_| WireError::Field("signature"))?;
-    require(bytes.len() == 64 && crate::encode_base64url(bytes) == value, "signature")
+    super::super::hybrid_sig(value, "signature")
 }
 fn role(value: &str) -> Result<()> {
     require(matches!(value, "initiator" | "responder"), "role")
@@ -27,10 +25,18 @@ pub struct BranchKeys {
     pub destination: String,
 }
 impl BranchKeys {
-    /// Validate two distinct canonical public keys without granting possession or authority.
+    /// Validate two distinct canonical composite hybrid branch keys without granting possession or authority.
     /// # Errors
     /// Refuses malformed or reflected source/destination keys.
     pub fn validate(&self) -> Result<()> {
+        super::super::hybrid_pk(&self.source, "branch_key")?;
+        super::super::hybrid_pk(&self.destination, "branch_key")?;
+        require(self.source != self.destination, "distinct_branch_keys")
+    }
+    /// Validate two distinct canonical 32-byte HPKE X25519 public keys.
+    /// # Errors
+    /// Refuses malformed or reflected source/destination HPKE keys.
+    pub fn validate_hpke(&self) -> Result<()> {
         b32(&self.source, "branch_key")?;
         b32(&self.destination, "branch_key")?;
         require(self.source != self.destination, "distinct_branch_keys")
@@ -50,7 +56,7 @@ pub struct DataGrant {
     pub expires_at: u64,
 }
 impl PairingWire for DataGrant {
-    const LIMIT: usize = 4096;
+    const LIMIT: usize = 8192;
     fn validate(&self) -> Result<()> {
         header(&self.schema, self.version, "data_grant")?;
         b32(&self.transfer_id, "transfer_id")?;
@@ -81,7 +87,7 @@ pub struct LeaseRequest {
     pub destination_signature: String,
 }
 impl PairingWire for LeaseRequest {
-    const LIMIT: usize = 8192;
+    const LIMIT: usize = 24_576;
     fn validate(&self) -> Result<()> {
         header(&self.schema, self.version, "lease_request")?;
         b32(&self.invitation_id, "invitation_id")?;
@@ -210,7 +216,7 @@ impl PairingWire for ResumeProof {
             b32(value, "resume_context")?;
         }
         role(&self.role)?;
-        self.hpke_keys.validate()?;
+        self.hpke_keys.validate_hpke()?;
         budget(self, Self::LIMIT)
     }
 }

@@ -17,7 +17,7 @@ impl RamfluxClient {
     /// replace a previously verified cache and is not returned as image bytes.
     pub(crate) fn apply_avatar_author(
         &self,
-        _entry: &crate::gateway::GatewayInboxEntry,
+        entry: &crate::gateway::GatewayInboxEntry,
         author: &ramflux_protocol::message::AvatarAuthor,
     ) -> Result<(), SdkError> {
         if author.signed_record_json.len() > ramflux_protocol::avatar::MAX_SIGNED_RECORD_BYTES {
@@ -25,6 +25,11 @@ impl RamfluxClient {
         }
         let value: Value = ramflux_protocol::parse_i_json(&author.signed_record_json)
             .map_err(|_| SdkError::InboundRejected("avatar record is not strict json".into()))?;
+        if value.get("body").and_then(|body| body.get("schema")).and_then(Value::as_str)
+            == Some(ramflux_protocol::domain::AGENT_PROFILE)
+        {
+            return self.apply_signed_agent_profile(entry, &author.signed_record_json);
+        }
         let Some(owner) =
             value.get("body").and_then(|body| body.get("owner")).and_then(Value::as_str)
         else {
@@ -44,6 +49,71 @@ impl RamfluxClient {
             return Ok(());
         }
         state::save_peer(self, owner, &next)
+    }
+
+    fn apply_signed_agent_profile(
+        &self,
+        entry: &crate::gateway::GatewayInboxEntry,
+        bytes: &[u8],
+    ) -> Result<(), SdkError> {
+        let source = self.authenticated_device_identity(
+            crate::client::identity_authority::HeadUse::NewAuthorization,
+            entry,
+        )?;
+        self.apply_signed_agent_profile_from(&source, bytes)
+    }
+
+    pub(crate) fn apply_signed_agent_profile_from(
+        &self,
+        source: &ramflux_crypto::RootQualifiedDeviceRef,
+        bytes: &[u8],
+    ) -> Result<(), SdkError> {
+        if bytes.len() > ramflux_protocol::agent_profile::MAX_AGENT_PROFILE_BYTES {
+            return Err(SdkError::InboundRejected("agent profile exceeds its byte cap".into()));
+        }
+        let envelope = ramflux_protocol::agent_profile::decode_agent_profile(bytes)
+            .map_err(|_| SdkError::InboundRejected("agent profile is not canonical".into()))?;
+        let own_anchor = self.own_account_anchor()?;
+        let sender_anchor = source.root_commitment();
+        let authorized_sender = if sender_anchor == envelope.body.agent_anchor {
+            envelope.body.custodian_anchor == own_anchor
+                || state::accepted_contact(self, &envelope.body.agent_anchor)?
+        } else if sender_anchor == envelope.body.custodian_anchor
+            && envelope.body.custodian_anchor == own_anchor
+        {
+            self.require_native_operation(
+                source,
+                crate::client::identity_authority::NativeOperation::Sync,
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        if !authorized_sender {
+            return Ok(());
+        }
+        let now = crate::custody::network_now()?;
+        let Some(agent_authority) =
+            self.current_custody_authority(&envelope.body.agent_anchor, now)?
+        else {
+            return Err(SdkError::InboundPending("agent profile authority pending".into()));
+        };
+        let Some(human_authority) =
+            self.current_custody_authority(&envelope.body.custodian_anchor, now)?
+        else {
+            return Err(SdkError::InboundPending(
+                "agent profile custodian authority pending".into(),
+            ));
+        };
+        let _ = self
+            .observe_verified_agent_profile(bytes, &agent_authority, &human_authority, now)
+            .map_err(|error| match error {
+                SdkError::CustodySetupInvalid => SdkError::InboundRejected(
+                    "agent profile failed verification or monotonic epoch".into(),
+                ),
+                other => other,
+            })?;
+        Ok(())
     }
 }
 

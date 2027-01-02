@@ -115,6 +115,7 @@ impl RamfluxClient {
         };
         ack.signature =
             ramflux_crypto::sign_canonical_bytes_with_device_branch(&ack.signing_bytes()?, local);
+        let _ = self.fit_task_ack_delivery_budget(&mut ack)?;
         let (count, bytes) = self.account_db()?.task_state_usage("task/ack/")?;
         if count >= 64
             || bytes
@@ -128,6 +129,47 @@ impl RamfluxClient {
             &AckJob { ack, attempts: 0, next_at: 0, created_at: crate::time::now_unix_timestamp() },
         )?;
         Ok(())
+    }
+    /// Ensures a locally signed [`Ack`] fits within [`super::MAX_DELIVERY_BYTES`].
+    ///
+    /// When an 8+ device Born-PQ requester manifest combined with a large `NeedsMe::Approval`
+    /// `decision_proof_base64` carrier pushes `Control::Ack` past 448 KiB, omitting the
+    /// opportunistic requester manifest bundle and re-signing with the local executor branch
+    /// keeps wire bytes within [`super::MAX_DELIVERY_BYTES`] while preserving bit-identical
+    /// `TaskAck` signature parity across rolling-upgrade receivers.
+    pub(crate) fn fit_task_ack_delivery_budget(&self, ack: &mut Ack) -> Result<bool, SdkError> {
+        let encoded_len = g::Task {
+            payload: Some(g::task::Payload::Control(
+                Control::Ack(Box::new(ack.clone())).to_generated()?,
+            )),
+        }
+        .encoded_len();
+        if encoded_len <= super::MAX_DELIVERY_BYTES || ack.manifests.is_empty() {
+            super::check_delivery_size(encoded_len)?;
+            return Ok(false);
+        }
+        let local = self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
+        if ack.signer_principal != local.principal_id || ack.signer_device != local.device_id {
+            return Err(SdkError::TaskDeliveryTooLarge {
+                bytes: encoded_len,
+                limit: super::MAX_DELIVERY_BYTES,
+            });
+        }
+        let mut compacted = ack.clone();
+        compacted.manifests.clear();
+        compacted.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
+            &compacted.signing_bytes()?,
+            local,
+        );
+        let compacted_len = g::Task {
+            payload: Some(g::task::Payload::Control(
+                Control::Ack(Box::new(compacted.clone())).to_generated()?,
+            )),
+        }
+        .encoded_len();
+        super::check_delivery_size(compacted_len)?;
+        *ack = compacted;
+        Ok(true)
     }
     pub(crate) fn receive_task_control(
         &self,
@@ -171,7 +213,7 @@ impl RamfluxClient {
                         return Err(invalid("task acknowledgement source mismatch"));
                     }
                     let public = self.task_signer_key(&ack.signer_principal, &ack.signer_device)?;
-                    ramflux_crypto::verify_canonical_signature(
+                    ramflux_crypto::verify_device_transport_signature(
                         &ack.signing_bytes()?,
                         &ack.signature,
                         &public,
@@ -241,7 +283,7 @@ impl RamfluxClient {
             .or_else(|| status.as_ref().map(|s| s.at))
             .unwrap_or_else(crate::time::now_unix_timestamp);
         let outcome = self
-            .project_task_message(
+            .project_task_message_without_replay(
                 &Delivery {
                     conversation: &c.conversation_id,
                     message: &timeline,
@@ -262,6 +304,12 @@ impl RamfluxClient {
         )?;
         if !outcome.accepted && !outcome.pending {
             self.account_db()?.append_journal(&format!("task-decision-rejected:{}",super::certificate::carrier_hash(c)?),"task.changed",&json!({"conversation_id":c.conversation_id,"task_id":c.event()?.event().task_id(),"decision_rejected":true,"actor_kind":super::carrier_actor_kind(self, c),"actor_kind_verified":super::carrier_kind_verified(self, c)}),crate::time::now_unix_timestamp(),None)?;
+        } else if outcome.accepted {
+            let _ = self.retry_pending_tasks_for(
+                &c.conversation_id,
+                c.event()?.event().task_id(),
+                crate::time::now_unix_timestamp(),
+            )?;
         }
         Ok(())
     }
@@ -274,6 +322,21 @@ pub(crate) struct ForwardJob {
     pub attempts: u32,
     pub next_at: i64,
     pub created_at: i64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EventForwardJob {
+    pub carrier_base64: String,
+    pub attempts: u32,
+    pub next_at: i64,
+    pub created_at: i64,
+}
+impl EventForwardJob {
+    pub(crate) fn original(&self) -> Result<Carrier, SdkError> {
+        let bytes = ramflux_protocol::decode_base64url(&self.carrier_base64)
+            .map_err(|_| invalid("invalid task event forward carrier"))?;
+        Carrier::decode(&bytes)?.ok_or_else(|| invalid("task event forward carrier missing"))
+    }
 }
 impl RamfluxClient {
     pub(super) fn queue_task_owned_forward(

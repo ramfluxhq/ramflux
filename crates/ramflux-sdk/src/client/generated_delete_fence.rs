@@ -107,10 +107,20 @@ impl RamfluxClient {
             )?;
             return Ok(true);
         }
-        Ok(identity
-            .author
-            .as_ref()
-            .is_some_and(|author| author.account_anchor == fence.source_root))
+        let Some(author) = identity.author.as_ref() else {
+            return Ok(false);
+        };
+        if author.account_anchor == fence.source_root {
+            return Ok(true);
+        }
+        if fence.scope == g::DeleteScope::Everyone as i32 {
+            return self.is_verified_direct_participant_pair(
+                &fence.conversation,
+                &fence.source_root,
+                &author.account_anchor,
+            );
+        }
+        Ok(false)
     }
 
     pub(crate) fn apply_generated_delete_fence(
@@ -167,6 +177,7 @@ impl RamfluxClient {
                 if fence.scope == g::DeleteScope::Local as i32 { "local" } else { "everyone" },
                 &ramflux_protocol::encode_base64url(&fence.tombstone_id),
             )?;
+            crate::client::voice_played::clear_dm_played(db, &identity.conversation_id, &id)?;
         }
         fence.matched = true;
         fence.identity = Some(identity.clone());
@@ -210,7 +221,12 @@ impl RamfluxClient {
                 && fence.conversation == target.conversation_id
                 && fence.moderator.is_none()
                 && ((fence.scope == g::DeleteScope::Everyone as i32
-                    && fence.source_root == target.author_anchor)
+                    && (fence.source_root == target.author_anchor
+                        || self.is_verified_direct_participant_pair(
+                            &fence.conversation,
+                            &fence.source_root,
+                            &target.author_anchor,
+                        )?))
                     || (fence.scope == g::DeleteScope::Local as i32
                         && fence.source_root == self.own_account_anchor()?))
             {

@@ -115,6 +115,13 @@ impl MlsKv for SqlMlsKv {
         Ok(value)
     }
 
+    fn exists(&self, label: &str, key: &[u8]) -> Result<bool, MlsKvError> {
+        if self.capture.is_some() {
+            return Ok(self.get(label, key)?.is_some());
+        }
+        self.store.exists(label, key).map_err(|error| backend(&error))
+    }
+
     fn row_stats(&self) -> Result<RowStats, MlsKvError> {
         let stats = self.store.stats().map_err(|error| backend(&error))?;
         Ok(RowStats { rows: stats.rows, largest_value_bytes: stats.largest_value_bytes })

@@ -274,6 +274,24 @@
     {
       "bridge_allowed": true,
       "capability": "account",
+      "key_export": false,
+      "name": "account.delete",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
+      "key_export": false,
+      "name": "account.delete_with_recovery",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "account",
       "key_export": true,
       "name": "account.export_agent_credentials",
       "secret_input": true,
@@ -573,6 +591,15 @@
       "capability": "agent",
       "key_export": false,
       "name": "agent.host.manage",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "aura",
+      "key_export": false,
+      "name": "aura.host.manage",
       "secret_input": false,
       "secret_output": false,
       "show_once": false
@@ -942,6 +969,15 @@
       "capability": "call",
       "key_export": false,
       "name": "call.media.set_muted",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "call",
+      "key_export": false,
+      "name": "call.media.set_translation",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -1320,11 +1356,20 @@
       "capability": "contact.verify.cas",
       "contract": "CONTACT-VERIFY-CAS-01",
       "key_export": false,
-      "message_descriptor_blake3": "4aefdd7925ec36548184d3533c2225b2858831ae90a183a18dd016f4feff1e7b",
+      "message_descriptor_blake3": "259d7ae9b7a927f3d4ca1c200a23b275cdc8eb913ba7f17e5fff6bf3cfefe622",
       "name": "contact.verify",
-      "product_pin": "e5341cd53cfbfa05763519154444cd8666270e7d",
+      "product_pin": "6ad6dc634d80910de62657e0d9a160b8782e2af8",
       "request_type": "ramflux.message.v1.ContactSafetyVerifyRequest",
       "response_type": "ramflux.message.v1.ContactSafetyVerifyResult",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.archive",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -1369,6 +1414,15 @@
       "bridge_allowed": true,
       "capability": "conversation",
       "key_export": false,
+      "name": "conversation.hide",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
       "name": "conversation.list",
       "secret_input": false,
       "secret_output": true,
@@ -1379,6 +1433,51 @@
       "capability": "conversation",
       "key_export": false,
       "name": "conversation.mute",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.notepad.get",
+      "secret_input": false,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.pin",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.purge",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.save_to_notepad",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "conversation",
+      "key_export": false,
+      "name": "conversation.transcribe_voice",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -1506,6 +1605,42 @@
       "key_export": false,
       "name": "device.pair.join",
       "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.pair.join_qr",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.pair.join_qr.accept",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.pair.join_qr.cancel",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.pair.join_qr.status",
+      "secret_input": false,
       "secret_output": true,
       "show_once": false
     },
@@ -1664,6 +1799,15 @@
     },
     {
       "bridge_allowed": true,
+      "capability": "device",
+      "key_export": false,
+      "name": "device.unlink_self",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
       "capability": "grant",
       "key_export": false,
       "name": "grant.approve",
@@ -1738,6 +1882,15 @@
       "bridge_allowed": true,
       "capability": "group",
       "key_export": false,
+      "name": "group.archive",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
       "name": "group.bans.list",
       "secret_input": false,
       "secret_output": true,
@@ -1757,6 +1910,15 @@
       "capability": "group",
       "key_export": false,
       "name": "group.create",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
+      "name": "group.hide",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -1891,6 +2053,15 @@
       "bridge_allowed": true,
       "capability": "group",
       "key_export": false,
+      "name": "group.voice_played",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
       "name": "group.member.ban",
       "secret_input": true,
       "secret_output": true,
@@ -1946,6 +2117,24 @@
       "capability": "group",
       "key_export": false,
       "name": "group.message.react",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
+      "name": "group.pin",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "group",
+      "key_export": false,
+      "name": "group.purge",
       "secret_input": true,
       "secret_output": true,
       "show_once": false
@@ -2197,6 +2386,15 @@
       "bridge_allowed": true,
       "capability": "message",
       "key_export": false,
+      "name": "message.voice_played",
+      "secret_input": true,
+      "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "message",
+      "key_export": false,
       "name": "message.receive",
       "secret_input": true,
       "secret_output": true,
@@ -2281,6 +2479,15 @@
       "name": "conversation.delete",
       "secret_input": true,
       "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "bus",
+      "key_export": false,
+      "name": "network.changed",
+      "secret_input": false,
+      "secret_output": false,
       "show_once": false
     },
     {
@@ -2527,7 +2734,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.cancel",
@@ -2536,7 +2743,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.cursor.close",
@@ -2545,7 +2752,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.index.rebuild",
@@ -2554,7 +2761,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.index.rebuild.cancel",
@@ -2563,7 +2770,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.index.status",
@@ -2572,7 +2779,7 @@
       "show_once": false
     },
     {
-      "bridge_allowed": false,
+      "bridge_allowed": true,
       "capability": "search",
       "key_export": false,
       "name": "search.query",
@@ -2794,6 +3001,24 @@
       "name": "username.contact.add",
       "secret_input": true,
       "secret_output": true,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "voice",
+      "key_export": false,
+      "name": "voice.asr_models.clear",
+      "secret_input": false,
+      "secret_output": false,
+      "show_once": false
+    },
+    {
+      "bridge_allowed": true,
+      "capability": "voice",
+      "key_export": false,
+      "name": "voice.asr_models.status",
+      "secret_input": false,
+      "secret_output": false,
       "show_once": false
     },
     {

@@ -131,13 +131,16 @@ async fn serve(
         let bytes =
             tokio::time::timeout_at(deadline, read_custody_tcp_frame(&mut stream)).await??;
         let frame: CustodyClientFrame = decode(&bytes, MAX_CUSTODY_FRAME_BYTES)?;
-        let exporter = if let CustodyClientFrame::Prove { proof, .. } = &frame {
-            let nonce: [u8; 32] = ramflux_protocol::decode_base64url(&proof.body.challenge_nonce)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid exporter context"))?;
-            Some(ramflux_transport::custody_tcp_exporter(&stream, &nonce)?)
-        } else {
-            None
+        let exporter = match &frame {
+            CustodyClientFrame::Prove { proof, .. }
+            | CustodyClientFrame::DeleteAccount { proof, .. } => {
+                let nonce: [u8; 32] =
+                    ramflux_protocol::decode_base64url(&proof.body.challenge_nonce)?
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid exporter context"))?;
+                Some(ramflux_transport::custody_tcp_exporter(&stream, &nonce)?)
+            }
+            _ => None,
         };
         let shared = Arc::clone(&router);
         let connection = connection.clone();
@@ -168,6 +171,8 @@ async fn serve(
             response,
             ramflux_protocol::custody::CustodyServerFrame::Published { .. }
                 | ramflux_protocol::custody::CustodyServerFrame::Registered { .. }
+                | ramflux_protocol::custody::CustodyServerFrame::AccountDeleted { .. }
+                | ramflux_protocol::custody::CustodyServerFrame::BranchSelfRevoked { .. }
         ) {
             authenticated = true;
         }

@@ -113,13 +113,19 @@ impl Store {
         if dir.exists() { sync_path(&dir) } else { Ok(()) }
     }
 
-    /// Startup sweep: completes the wipe of every prepare that was cancelled or fenced.
+    /// Startup sweep: completes the wipe of every prepare that was cancelled or fenced, and
+    /// removes terminal tombstones whose hard deadline has passed.
     /// # Errors
-    /// Returns `seal_failed` when the directory or a prepare cannot be read.
+    /// Returns `seal_failed` when the directory or a prepare cannot be read or removed.
     #[cfg_attr(not(test), allow(dead_code, reason = "called by retire::sweep at account unlock"))]
-    pub(crate) fn cleanup_cancelled(&self) -> Result<usize, Refusal> {
-        let entries = fs::read_dir(&self.root).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
+    pub(crate) fn cleanup_cancelled(&self, now: u64) -> Result<usize, Refusal> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(_) => return Err(Refusal::new(CODE_SEAL_FAILED)),
+        };
         let mut done = 0_usize;
+        let mut pruned = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
             let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
@@ -132,6 +138,22 @@ impl Store {
                 self.wipe_fenced(&row)?;
                 done = done.saturating_add(1);
             }
+            if matches!(row.phase, Phase::Fenced | Phase::Cleaning) && now >= row.hard_deadline {
+                self.wipe_grant_material(&row.prepare_id)?;
+                match fs::remove_dir_all(self.dir(&row.prepare_id)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(Refusal::new(CODE_SEAL_FAILED)),
+                }
+                pruned.push(row.prepare_id);
+                if matches!(row.phase, Phase::Fenced) {
+                    done = done.saturating_add(1);
+                }
+            }
+        }
+        if !pruned.is_empty() {
+            super::store::sync_dir(&self.root)?;
+            self.prune_index(&pruned)?;
         }
         Ok(done)
     }

@@ -122,7 +122,7 @@ impl RamfluxClient {
         }
         let public = self.task_signer_key(&packet.principal, &packet.device)?;
         if verify_outer {
-            ramflux_crypto::verify_canonical_signature(
+            ramflux_crypto::verify_device_transport_signature(
                 &transcript(packet)?,
                 &packet.signature,
                 &public,

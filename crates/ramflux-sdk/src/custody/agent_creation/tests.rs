@@ -17,7 +17,7 @@ use crate::custody::store::GenesisMaterial;
 use crate::custody::vault::agent_master_item::AgentMasterCells;
 use crate::custody::{CreateInput, PrimaryVault, memory_vault::MemoryPrimaryVault};
 use ramflux_crypto::X25519KeyPair;
-use ramflux_crypto::create_device_branch_from_seed;
+use ramflux_crypto::create_custody_device_branch_from_seed;
 use ramflux_crypto::custody::{
     AgentMasterPurpose, AgentMasterRequest, GenesisInput, MasterKey, SelfSigningKey,
     create_genesis, master_anchor, verify_register_decision,
@@ -82,13 +82,14 @@ pub(crate) fn phone(owner: &str) -> Result<Phone, Box<dyn std::error::Error>> {
         device_id: PRIMARY_DEVICE.into(),
         device_epoch: 1,
     };
-    let branch = create_device_branch_from_seed(PRINCIPAL, PRIMARY_DEVICE, 1, &signing_seed);
+    let branch =
+        create_custody_device_branch_from_seed(PRINCIPAL, PRIMARY_DEVICE, 1, &signing_seed);
     Ok(Phone {
         vault,
         primary_ref,
         branch_ref,
         primary_public: primary.public_key(),
-        branch_public: encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+        branch_public: branch.hybrid_public_key()?,
         primary_device,
     })
 }
@@ -808,13 +809,13 @@ fn with_desktop_device(
     base: &Envelope<DeviceSet>,
     now: u64,
 ) -> Result<Envelope<DeviceSet>, Box<dyn std::error::Error>> {
-    let branch = create_device_branch_from_seed(
+    let branch = create_custody_device_branch_from_seed(
         HUMAN_PRINCIPAL,
         DESKTOP_DEVICE,
         1,
         &Zeroizing::new([27_u8; 32]),
     );
-    let signing = encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    let signing = branch.hybrid_public_key()?;
     let agreement = encode_base64url(X25519KeyPair::from_seed([28_u8; 32]).public);
     let (signing_commitment, agreement_commitment) =
         ramflux_crypto::device_key_commitments(&signing, &agreement)?;
@@ -870,13 +871,13 @@ fn with_sibling_device(
     base: &Envelope<DeviceSet>,
     now: u64,
 ) -> Result<Envelope<DeviceSet>, Box<dyn std::error::Error>> {
-    let branch = create_device_branch_from_seed(
+    let branch = create_custody_device_branch_from_seed(
         HUMAN_PRINCIPAL,
         SIBLING_DEVICE,
         1,
         &Zeroizing::new(SIBLING_SIGNING_SEED),
     );
-    let signing = encode_base64url(branch.signing_key.verifying_key().to_bytes());
+    let signing = branch.hybrid_public_key()?;
     let agreement = encode_base64url(X25519KeyPair::from_seed(SIBLING_AGREEMENT_SEED).public);
     let (signing_commitment, agreement_commitment) =
         ramflux_crypto::device_key_commitments(&signing, &agreement)?;
@@ -940,8 +941,12 @@ fn build_human(
     let master = MasterKey::from_vault_seed(&Zeroizing::new([21_u8; 32]));
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([22_u8; 32]));
     let signing_seed = Zeroizing::new([23_u8; 32]);
-    let branch =
-        create_device_branch_from_seed(HUMAN_PRINCIPAL, HUMAN_PRIMARY_DEVICE, 1, &signing_seed);
+    let branch = create_custody_device_branch_from_seed(
+        HUMAN_PRINCIPAL,
+        HUMAN_PRIMARY_DEVICE,
+        1,
+        &signing_seed,
+    );
     let agreement = X25519KeyPair::from_seed([24_u8; 32]);
     let base = create_genesis(
         &master,
@@ -1627,7 +1632,7 @@ pub(crate) fn fixture_phone() -> Result<Phone, Box<dyn std::error::Error>> {
     seeds[..32].copy_from_slice(&[23_u8; 32]);
     seeds[32..].copy_from_slice(&[24_u8; 32]);
     vault.store_branch(&branch_ref, &seeds)?;
-    let branch = create_device_branch_from_seed(
+    let branch = create_custody_device_branch_from_seed(
         HUMAN_PRINCIPAL,
         HUMAN_PRIMARY_DEVICE,
         1,
@@ -1638,7 +1643,7 @@ pub(crate) fn fixture_phone() -> Result<Phone, Box<dyn std::error::Error>> {
         primary_ref,
         branch_ref,
         primary_public: primary.public_key(),
-        branch_public: encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+        branch_public: branch.hybrid_public_key()?,
         primary_device: DeviceRef {
             account_anchor: owner_anchor(),
             device_id: HUMAN_PRIMARY_DEVICE.into(),

@@ -37,32 +37,27 @@ pub(super) async fn execute(
     let intent = super::mutation_intent::MutationIntent::new(&command.request)?;
     let key = intent.key;
     let _live = intent.enter(account_id)?;
-    if let Some(account) = state.accounts.get_mut(account_id)
-        && let Some(body) = intent.lookup(account.client.account_db()?)?
+    if let Some(body) = state
+        .accounts
+        .get(account_id)
+        .map(|account| account.client.account_db().and_then(|db| intent.lookup(db)))
+        .transpose()?
+        .flatten()
     {
-        account.last_command_replay = super::state::CommandReplay::Replayed;
-        return Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None });
+        return replay_response(state, account_id, &command.request, body);
     }
-    // Fetch owns a durable retryable failure receipt, including admission failures.
-    // The account runtime uses its fetch worker; direct dispatch preserves that contract.
-    if needs_network && command.request.method != "object.fetch" {
-        let account = local_bus_account_mut(state, account_id)?;
-        account.ensure_gateway_live().await?;
-    }
-    if super::method_table::classify(&command.request.method)
-        .is_some_and(|entry| entry.class == super::method_table::MethodClass::LocalFirst)
-    {
-        let account = local_bus_account(state, account_id)?;
-        super::dispatch::object::prepare_local_first_network(account, &command.request)?;
-    }
+    prepare_execution_network(state, account_id, &command.request, needs_network).await?;
     if let Some(response) = accept_send(state, account_id, command, &intent)? {
         return Ok(response);
     }
-    if let Some(account) = state.accounts.get_mut(account_id)
-        && let Some(body) = intent.reserve(account.client.account_db()?)?
+    if let Some(body) = state
+        .accounts
+        .get(account_id)
+        .map(|account| account.client.account_db().and_then(|db| intent.reserve(db)))
+        .transpose()?
+        .flatten()
     {
-        account.last_command_replay = super::state::CommandReplay::Replayed;
-        return Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy: None });
+        return replay_response(state, account_id, &command.request, body);
     }
     note_command_scope(state, account_id, command);
     bind_operation_objects(state, account_id, key, &command.request.body)?;
@@ -89,7 +84,10 @@ pub(super) async fn execute(
             }
             return Err(SdkError::ObjectErased);
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            release_on_pre_effect_refusal(state, account_id, key, intent.resumes, &error);
+            return Err(error);
+        }
     };
     if let Some(account) = state.accounts.get(account_id) {
         super::read_model::capture(account, &command.request, &result.response_body)?;
@@ -108,9 +106,20 @@ pub(super) async fn execute(
     Ok(ActorResponse {
         body: result.response_body,
         events,
-        nodes: command.request.method.starts_with("node.").then(|| state.nodes.clone()),
+        nodes: response_nodes(state, command),
         owner_copy: result.owner_copy,
     })
+}
+
+fn response_nodes(
+    state: &LocalBusDaemonState,
+    command: &AccountCommand,
+) -> Option<crate::node::NodeStore> {
+    let changed = command.nodes.as_ref().is_none_or(|before| {
+        before.profiles != state.nodes.profiles
+            || before.default_node_id != state.nodes.default_node_id
+    });
+    (command.request.method.starts_with("node.") || changed).then(|| state.nodes.clone())
 }
 
 /// The command's node view and attention, as every executed command records them.
@@ -161,7 +170,7 @@ fn accept_send(
     let Some(account) = state.accounts.get(account_id) else { return Ok(None) };
     let Some(journal) = account.send_flight.journal.clone() else { return Ok(None) };
     let mut clock = super::dispatch::conversation_send::Clock::start();
-    let Some(send) = super::dispatch::conversation_send::acceptable(request, account) else {
+    let Some(send) = super::dispatch::conversation_send::acceptable(request, account)? else {
         return Ok(None);
     };
     clock.mark("checks");
@@ -247,13 +256,90 @@ fn complete_operation(
                 body.get("state").and_then(serde_json::Value::as_str),
                 Some("sent" | "failed")
             );
+        let pending_group_send = request.method == "group.send"
+            && matches!(
+                body.get("state").and_then(serde_json::Value::as_str),
+                Some("queued" | "delayed_privacy")
+            );
         let pending_delete = request.method == "group.message.delete"
             && body.get("state").and_then(serde_json::Value::as_str) != Some("deleted");
-        if !pending_media && !pending_delete {
+        let pending_dm_prepare = request.method == "conversation.send"
+            && matches!(
+                body.get("delivery_state").and_then(serde_json::Value::as_str),
+                Some("pending" | "failed")
+            )
+            && !body.get("deliveries").and_then(serde_json::Value::as_array).is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.get("state").and_then(serde_json::Value::as_str) == Some("submitted")
+                })
+            });
+        if !pending_media && !pending_group_send && !pending_delete && !pending_dm_prepare {
             account.client.account_db()?.complete_operation(key, body)?;
         }
     }
     Ok(())
+}
+
+async fn prepare_execution_network(
+    state: &mut LocalBusDaemonState,
+    account_id: &str,
+    request: &LocalBusFrame,
+    needs_network: bool,
+) -> Result<(), SdkError> {
+    if needs_network && request.method != "object.fetch" {
+        let account = local_bus_account_mut(state, account_id)?;
+        account.ensure_gateway_live().await?;
+    }
+    if super::method_table::classify(&request.method)
+        .is_some_and(|entry| entry.class == super::method_table::MethodClass::LocalFirst)
+    {
+        let account = local_bus_account(state, account_id)?;
+        super::dispatch::object::prepare_local_first_network(account, request)?;
+    }
+    Ok(())
+}
+
+fn replay_response(
+    state: &mut LocalBusDaemonState,
+    account_id: &str,
+    request: &LocalBusFrame,
+    body: serde_json::Value,
+) -> Result<ActorResponse, SdkError> {
+    if let Some(account) = state.accounts.get_mut(account_id) {
+        account.last_command_replay = super::state::CommandReplay::Replayed;
+    }
+    let owner_copy =
+        super::dispatch::agent_activity::replayed_owner_copy(state, account_id, request)?;
+    Ok(ActorResponse { body, events: Vec::new(), nodes: None, owner_copy })
+}
+
+fn release_on_pre_effect_refusal(
+    state: &LocalBusDaemonState,
+    account_id: &str,
+    key: Option<&str>,
+    resumes: bool,
+    error: &SdkError,
+) {
+    if !resumes
+        && is_pre_effect_refusal(error)
+        && let (Some(key), Some(account)) = (key, state.accounts.get(account_id))
+        && let Ok(db) = account.client.account_db()
+    {
+        let _ = db.release_pending_operation(key);
+    }
+}
+
+fn is_pre_effect_refusal(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::LocalBusRefused { .. }
+            | SdkError::GeneratedApi(_)
+            | SdkError::GeneratedRefused { .. }
+            | SdkError::LocalBus(_)
+            | SdkError::AccountNotOpen(_)
+            | SdkError::AccountDbNotUnlocked
+            | SdkError::AccountCommandBackpressure
+    )
 }
 
 fn bind_operation_objects(

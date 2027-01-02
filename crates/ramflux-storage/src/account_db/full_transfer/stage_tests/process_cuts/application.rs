@@ -23,10 +23,7 @@ pub(super) fn write(root: &Path, cut: u8) -> TestResult {
 }
 fn commit(copy: &mut crate::FullReceiverBaseCopy, stage: &mut FullTransferStage<'_>) -> TestResult {
     let proof = copy.commit_application(stage, 604_801)?;
-    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &proof.packet().data_verified_signing_bytes()?,
-        [8; 32],
-    );
+    let signature = super::super::hybrid_sign(&proof.packet().data_verified_signing_bytes()?, 8)?;
     let packet = proof.signed_packet(signature)?;
     copy.record_data_verified(stage, &proof, &packet, 604_801)?;
     Ok(())

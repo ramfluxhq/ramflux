@@ -14,10 +14,10 @@ pub use records::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MAX_MESSAGE_BYTES: usize = 8192;
-pub const MAX_RESOLVE_BYTES: usize = 1024 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 24 * 1024;
+pub const MAX_RESOLVE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CHAIN_RECORDS: usize = 64;
-pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
+pub const MAX_CONTROL_BYTES: usize = 128 * 1024;
 pub const MAX_FRAME_BYTES: usize = custody::MAX_CUSTODY_FRAME_BYTES;
 pub const SKEW_SECONDS: u64 = 300;
 pub const MAX_SEAL_DELAY: u64 = 600;
@@ -51,11 +51,14 @@ fn safe_numbers(value: &Value) -> Result<(), ProtocolError> {
         Value::Object(values) => {
             for (name, value) in values {
                 if let Value::String(text) = value {
-                    let max = if matches!(name.as_str(), "gateway_tcp_addr" | "federation_endpoint")
-                    {
-                        2048
-                    } else {
-                        256
+                    let max = match name.as_str() {
+                        "gateway_tcp_addr" | "federation_endpoint" => 2048,
+                        "public_key"
+                        | "master_public_key"
+                        | "self_signing_public_key"
+                        | "branch_signing_public_key" => custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN,
+                        "signature" | "branch_signature" => custody::HYBRID_SIGNATURE_BASE64URL_LEN,
+                        _ => 256,
                     };
                     if text.len() > max {
                         return Err(invalid("migration identifier exceeds budget"));

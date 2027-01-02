@@ -29,6 +29,8 @@ fn manifests(case: &Value) -> (MediaRef, VerifiedContentManifest) {
         height: None,
         duration_ms: None,
         animated: None,
+        voice_note: None,
+        waveform: None,
         mime_type: "application/octet-stream".into(),
         size: inner.plaintext_length,
         key_slots: inner.key_slots.clone(),

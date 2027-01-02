@@ -204,7 +204,7 @@ fn new_grant(
         key: input.owner_key,
         object: object_id,
         manifest: input.relay_hash,
-        audience: grantee(target).into(),
+        audience: grantee(target)?.into(),
         now: input.now,
         expires_at: input.row.hard_deadline,
     })?;
@@ -331,6 +331,8 @@ fn media_ref(
         height: input.row.metadata.height,
         duration_ms: input.row.metadata.duration_ms,
         animated: input.row.metadata.animated,
+        voice_note: input.row.metadata.voice_note,
+        waveform: input.row.metadata.waveform.clone(),
         inline_thumbnail: input.row.thumbnail.as_ref().map(super::thumbnail::to_canonical),
         object_id: ramflux_protocol::encode_base64url(
             input.row.object_id.ok_or(Refusal::new(CODE_SEAL_FAILED))?,
@@ -344,12 +346,16 @@ fn media_ref(
     Ok(reference)
 }
 
-fn grantee(target: &MediaDevice) -> QualifiedOwner {
-    QualifiedOwner {
+fn grantee(target: &MediaDevice) -> Result<QualifiedOwner, Refusal> {
+    let signing_public_key =
+        ramflux_crypto::custody::HybridVerifyingKey::from_bytes(&target.signing_public)
+            .map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?
+            .ed25519_bytes();
+    Ok(QualifiedOwner {
         account_anchor: target.account_anchor.clone(),
         device_id: target.device_id.clone(),
         device_epoch: target.device_epoch,
-        signing_public_key: target.signing_public,
+        signing_public_key,
         home_node_id: target.home_node_id.clone(),
-    }
+    })
 }

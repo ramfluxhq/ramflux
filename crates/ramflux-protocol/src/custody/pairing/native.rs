@@ -40,7 +40,7 @@ impl CreateSpec {
             invitation_id,
             issuer_seq,
             account_anchor: self.account_anchor.clone(),
-            master_public_key: encode_base64url([0; 32]),
+            master_public_key: encode_base64url([0; super::super::HYBRID_PUBLIC_KEY_BYTES]),
             record_hash: self.base_record_hash.clone(),
             device_set_epoch: self.base_epoch,
             principal_kind: "human".into(),
@@ -424,6 +424,8 @@ impl PairingWire for Failure {
                     | "UpdateRequired"
                     | "VaultUnavailable"
                     | "NotFound"
+                    | "NodeMismatch"
+                    | "DeviceLimitReached"
             ),
             "code",
         )?;

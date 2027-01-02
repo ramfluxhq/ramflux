@@ -43,7 +43,7 @@ impl BranchProofError {
     }
 }
 
-pub const MAX_BRANCH_PROOF_BYTES: usize = 8192;
+pub const MAX_BRANCH_PROOF_BYTES: usize = 16 * 1024;
 
 /// Evidence independently obtained by the receiving verifier, never a forwarded header.
 #[derive(Clone, Copy)]
@@ -96,9 +96,7 @@ pub fn sign_branch_proof_v3(
     {
         return Err(reject("branch proof signer device mismatch"));
     }
-    let signature = encode_base64url(
-        branch.signing_key.sign(&signing_bytes(domain::BRANCH_PROOF_V3, &body)?).to_bytes(),
-    );
+    let signature = branch.sign_hybrid(&signing_bytes(domain::BRANCH_PROOF_V3, &body)?)?;
     let envelope = Envelope { body, signature };
     if ramflux_protocol::canonical_json_bytes(&envelope)?.len() > MAX_BRANCH_PROOF_BYTES {
         return Err(reject("branch proof byte limit"));

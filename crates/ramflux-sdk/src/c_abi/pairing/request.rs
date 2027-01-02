@@ -6,8 +6,8 @@ use super::super::{CAbiError, CAbiResult, RamfluxErrorCode};
 use ramflux_protocol::custody::pairing::{
     PairingWire,
     local_dto::{
-        Approve, Begin, Cancel, Confirm, FullTransferBegin, Join, LocalResult, Outcome, Prepare,
-        StatusRequest, TransferAffirm,
+        Approve, Begin, Cancel, Confirm, FullTransferBegin, Join, JoinQr, JoinQrAccept,
+        JoinQrCancel, JoinQrStatus, LocalResult, Outcome, Prepare, StatusRequest, TransferAffirm,
     },
 };
 use serde::Serialize;
@@ -26,6 +26,10 @@ pub(super) fn body(method: &str, bytes: &[u8]) -> CAbiResult<serde_json::Value> 
         "device.pair.begin" => decode::<Begin>(bytes),
         "device.transfer.begin" => decode::<FullTransferBegin>(bytes),
         "device.pair.join" | "device.transfer.join" => decode::<Join>(bytes),
+        "device.pair.join_qr" => decode::<JoinQr>(bytes),
+        "device.pair.join_qr.status" => decode::<JoinQrStatus>(bytes),
+        "device.pair.join_qr.accept" => decode::<JoinQrAccept>(bytes),
+        "device.pair.join_qr.cancel" => decode::<JoinQrCancel>(bytes),
         "device.pair.confirm" | "device.transfer.confirm" => decode::<Confirm>(bytes),
         "device.pair.approve" => decode::<Approve>(bytes),
         "device.pair.cancel" | "device.transfer.cancel" | "device.transfer.tail_abandon" => {

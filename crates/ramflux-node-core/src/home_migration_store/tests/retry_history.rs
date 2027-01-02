@@ -28,7 +28,8 @@ fn next_attempt(s: &Scenario, previous: &MigrationOperation) -> TestResult<Signe
     prepare.issued_at = NOW + 3;
     prepare.expires_at = NOW + 303;
     let authority = verify_record(&publication()?.record, NOW + 3, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let prepare = crypto::sign_actor(prepare, &branch, &authority, NOW + 3)?;
     let attested = s.a.core.attest_home_migration(
         s.a.store()?,
@@ -104,7 +105,8 @@ fn terminal_fence_allows_fresh_same_epoch_attempt_without_reopening_the_old_one(
 fn preparation_rejects_mismatching_discovery_and_branch_certificate_fields() -> TestResult {
     let s = Scenario::prepared()?;
     let authority = verify_record(&publication()?.record, NOW, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let attested = s.a.core.attest_home_migration(
         s.a.store()?,
         &s.a.node,

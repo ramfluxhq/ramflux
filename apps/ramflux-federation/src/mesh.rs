@@ -378,6 +378,8 @@ pub(crate) fn mesh_body_cap(_method: &str, path: &str) -> usize {
         ramflux_node_core::ATTACHMENT_READER_REQUEST_MAX
     } else if path == ramflux_node_core::HOME_SUBMIT_FORWARD_PATH {
         ramflux_node_core::HOME_SUBMIT_FORWARD_MAX_BYTES
+    } else if path == ramflux_node_core::FEDERATION_ACCOUNT_DELETE_PATH {
+        ramflux_node_core::MAX_FEDERATION_ACCOUNT_DELETE_BYTES
     } else if path == ramflux_node_core::DM_ORDER_FORWARD_PATH
         || path == ramflux_node_core::DM_ORDER_PEER_PATH
     {
@@ -436,6 +438,7 @@ fn read_mesh_request(
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "central TCP mesh route dispatch table")]
 pub(crate) fn handle_mesh_request(
     stream: &mut ramflux_transport::MeshTlsServerStream,
     context: &MeshServerContext,
@@ -517,6 +520,11 @@ pub(crate) fn handle_mesh_request(
         }
         ("POST", ramflux_node_core::HOME_SUBMIT_FORWARD_PATH) => {
             handle_home_submit_forward(stream, &request.body, peer_spiffe_uri, context)?;
+        }
+        ("POST", ramflux_node_core::FEDERATION_ACCOUNT_DELETE_PATH) => {
+            let response = crate::account_delete::decode_and_execute(&request.body)?;
+            ramflux_transport::write_mesh_json_response(stream, "200 OK", &response)
+                .map_err(|error| mesh_transport_error(&error))?;
         }
         ("POST", ramflux_node_core::DM_ORDER_FORWARD_PATH) => {
             handle_dm_order_forward(stream, &request.body, context)?;
@@ -603,6 +611,7 @@ fn handle_home_submit_forward(
         required_capability: "opaque_delivery".into(),
         envelope: request.envelope,
         send_cost: request.send_cost,
+        call: request.call.filter(|c| !c.is_empty()),
     };
     let response = crate::flow::handle_s8_forward_envelope(
         &forward,
@@ -783,6 +792,82 @@ fn handle_s8_inbound_envelope_request(
     Ok(())
 }
 
+fn handle_mesh_accept_error(
+    served: usize,
+    error: &ramflux_transport::TransportError,
+) -> Result<(), ramflux_node_core::NodeCoreError> {
+    if served > 0
+        && matches!(
+            error,
+            ramflux_transport::TransportError::Quic(msg)
+                if msg.contains("federation ingress deadline exceeded")
+                    || msg.contains("connection lost")
+                    || msg.contains("closed")
+        )
+    {
+        tracing::debug!(%error, served, "federation mesh QUIC idle connection closed");
+        return Ok(());
+    }
+    Err(mesh_transport_error(error))
+}
+
+async fn finish_mesh_quic_request(
+    accepted: ramflux_transport::MeshQuicAcceptedRequest,
+    receiver: tokio::sync::oneshot::Receiver<
+        Result<ramflux_transport::GatewayQuicResponse, ramflux_node_core::NodeCoreError>,
+    >,
+    remote_address: std::net::SocketAddr,
+    request_path: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, ramflux_node_core::NodeCoreError> {
+    let response =
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver).await {
+            Ok(Ok(Ok(response))) => response,
+            Ok(Ok(Err(error))) => return Err(error),
+            Ok(Err(_)) => {
+                reply_mesh_stream_failure(
+                    accepted,
+                    remote_address,
+                    request_path,
+                    503,
+                    "federation_request_unavailable",
+                    "federation mesh request worker dropped",
+                )
+                .await;
+                return Ok(false);
+            }
+            Err(_) => {
+                reply_mesh_stream_failure(
+                    accepted,
+                    remote_address,
+                    request_path,
+                    504,
+                    "federation_request_deadline",
+                    "federation mesh request deadline exceeded",
+                )
+                .await;
+                return Ok(false);
+            }
+        };
+    match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        accepted.write_json_response(response.status, &response.body),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(error)) => Err(mesh_transport_error(&error)),
+        Err(_) => {
+            tracing::warn!(
+                %remote_address,
+                path = %request_path,
+                "federation mesh response write deadline exceeded"
+            );
+            Ok(false)
+        }
+    }
+}
+
 async fn handle_mesh_quic_connection(
     connection: ramflux_transport::MeshQuicConnection,
     context: MeshServerContext,
@@ -798,6 +883,7 @@ async fn handle_mesh_quic_connection(
     let auth = AuthLevel::from_uri(connection.peer_spiffe_uri());
     let _anonymous = AnonymousPermit::acquire(&auth, remote_address.ip(), true)?;
     let mut remaining = 4_usize;
+    let mut served = 0_usize;
     tracing::debug!(
         %remote_address,
         peer_service_id = auth.service().unwrap_or("<anonymous>"),
@@ -816,14 +902,20 @@ async fn handle_mesh_quic_connection(
         let admission = |method: &str, path: &str| {
             crate::mesh_auth::admit(&auth, method, path, &context.discovery.node_id)
         };
-        let accepted = ramflux_transport::MeshQuicServer::accept_admitted_request(
+        let accepted = match ramflux_transport::MeshQuicServer::accept_admitted_request(
             &connection,
             &mesh_body_cap,
             &admission,
             deadline,
         )
         .await
-        .map_err(|error| mesh_transport_error(&error))?;
+        {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                handle_mesh_accept_error(served, &error)?;
+                return Ok(());
+            }
+        };
         let receiver = dispatch_mesh_request(
             accepted.request.clone(),
             auth.clone(),
@@ -833,51 +925,10 @@ async fn handle_mesh_quic_connection(
             permit,
         )?;
         let request_path = accepted.request.path.clone();
-        let response =
-            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver).await
-            {
-                Ok(Ok(Ok(response))) => response,
-                Ok(Ok(Err(error))) => return Err(error),
-                Ok(Err(_)) => {
-                    reply_mesh_stream_failure(
-                        accepted,
-                        remote_address,
-                        &request_path,
-                        503,
-                        "federation_request_unavailable",
-                        "federation mesh request worker dropped",
-                    )
-                    .await;
-                    continue;
-                }
-                Err(_) => {
-                    reply_mesh_stream_failure(
-                        accepted,
-                        remote_address,
-                        &request_path,
-                        504,
-                        "federation_request_deadline",
-                        "federation mesh request deadline exceeded",
-                    )
-                    .await;
-                    continue;
-                }
-            };
-        match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            accepted.write_json_response(response.status, &response.body),
-        )
-        .await
+        if finish_mesh_quic_request(accepted, receiver, remote_address, &request_path, deadline)
+            .await?
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(mesh_transport_error(&error)),
-            Err(_) => {
-                tracing::warn!(
-                    %remote_address,
-                    path = %request_path,
-                    "federation mesh response write deadline exceeded"
-                );
-            }
+            served = served.saturating_add(1);
         }
     }
 }
@@ -899,6 +950,68 @@ async fn reply_mesh_stream_failure(
 }
 
 #[cfg(all(target_os = "linux", feature = "compio-mesh"))]
+async fn finish_compio_mesh_quic_request(
+    accepted: ramflux_transport::CompioMeshQuicAcceptedRequest,
+    receiver: tokio::sync::oneshot::Receiver<
+        Result<ramflux_transport::GatewayQuicResponse, ramflux_node_core::NodeCoreError>,
+    >,
+    ip: std::net::IpAddr,
+    request_path: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, ramflux_node_core::NodeCoreError> {
+    let response = match compio::time::timeout(
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        receiver,
+    )
+    .await
+    {
+        Ok(Ok(Ok(response))) => response,
+        Ok(Ok(Err(error))) => return Err(error),
+        Ok(Err(_)) => {
+            reply_compio_mesh_stream_failure(
+                accepted,
+                ip,
+                request_path,
+                503,
+                "federation_request_unavailable",
+                "federation mesh request worker dropped",
+            )
+            .await;
+            return Ok(false);
+        }
+        Err(_) => {
+            reply_compio_mesh_stream_failure(
+                accepted,
+                ip,
+                request_path,
+                504,
+                "federation_request_deadline",
+                "federation mesh request deadline exceeded",
+            )
+            .await;
+            return Ok(false);
+        }
+    };
+    match compio::time::timeout(
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        accepted.write_json_response(response.status, &response.body),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(error)) => Err(mesh_transport_error(&error)),
+        Err(_) => {
+            tracing::warn!(
+                %ip,
+                path = %request_path,
+                "federation mesh response write deadline exceeded"
+            );
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "compio-mesh"))]
 async fn handle_mesh_compio_quic_connection(
     connection: ramflux_transport::CompioMeshQuicConnection,
     context: &MeshServerContext,
@@ -914,6 +1027,7 @@ async fn handle_mesh_compio_quic_connection(
     let auth = AuthLevel::from_uri(connection.peer_spiffe_uri());
     let _anonymous = AnonymousPermit::acquire(&auth, ip, true)?;
     let mut remaining = 4_usize;
+    let mut served = 0_usize;
     loop {
         if auth.anonymous() {
             if remaining == 0 {
@@ -927,14 +1041,20 @@ async fn handle_mesh_compio_quic_connection(
         let admission = |method: &str, path: &str| {
             crate::mesh_auth::admit(&auth, method, path, &context.discovery.node_id)
         };
-        let accepted = ramflux_transport::CompioMeshQuicServer::accept_admitted_request(
+        let accepted = match ramflux_transport::CompioMeshQuicServer::accept_admitted_request(
             &connection,
             &mesh_body_cap,
             &admission,
             deadline,
         )
         .await
-        .map_err(|error| mesh_transport_error(&error))?;
+        {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                handle_mesh_accept_error(served, &error)?;
+                return Ok(());
+            }
+        };
         let receiver = dispatch_mesh_request(
             accepted.request.clone(),
             auth.clone(),
@@ -944,54 +1064,8 @@ async fn handle_mesh_compio_quic_connection(
             permit,
         )?;
         let request_path = accepted.request.path.clone();
-        let response = match compio::time::timeout(
-            deadline.saturating_duration_since(std::time::Instant::now()),
-            receiver,
-        )
-        .await
-        {
-            Ok(Ok(Ok(response))) => response,
-            Ok(Ok(Err(error))) => return Err(error),
-            Ok(Err(_)) => {
-                reply_compio_mesh_stream_failure(
-                    accepted,
-                    ip,
-                    &request_path,
-                    503,
-                    "federation_request_unavailable",
-                    "federation mesh request worker dropped",
-                )
-                .await;
-                continue;
-            }
-            Err(_) => {
-                reply_compio_mesh_stream_failure(
-                    accepted,
-                    ip,
-                    &request_path,
-                    504,
-                    "federation_request_deadline",
-                    "federation mesh request deadline exceeded",
-                )
-                .await;
-                continue;
-            }
-        };
-        match compio::time::timeout(
-            deadline.saturating_duration_since(std::time::Instant::now()),
-            accepted.write_json_response(response.status, &response.body),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(mesh_transport_error(&error)),
-            Err(_) => {
-                tracing::warn!(
-                    %ip,
-                    path = %request_path,
-                    "federation mesh response write deadline exceeded"
-                );
-            }
+        if finish_compio_mesh_quic_request(accepted, receiver, ip, &request_path, deadline).await? {
+            served = served.saturating_add(1);
         }
     }
 }
@@ -1053,6 +1127,7 @@ fn dispatch_mesh_request(
     Ok(receiver)
 }
 
+#[allow(clippy::too_many_lines, reason = "central QUIC mesh route dispatch table")]
 fn handle_federation_mesh_quic_request(
     request: &ramflux_transport::GatewayQuicRequest,
     auth: &AuthLevel,
@@ -1109,6 +1184,24 @@ fn handle_federation_mesh_quic_request(
                 }),
                 Err(error) => Ok(inbound_failure_response(&error)),
             }
+        }
+        ("POST", ramflux_node_core::FEDERATION_ACCOUNT_DELETE_PATH) => {
+            if peer_service_id != Some("ramflux-router") {
+                return Ok(text_quic_response(
+                    403,
+                    "account-delete requires same-node ramflux-router peer",
+                ));
+            }
+            let raw = serde_json::to_vec(&request.body).map_err(|source| {
+                ramflux_node_core::NodeCoreError::ItestJson(source.to_string())
+            })?;
+            let response = crate::account_delete::decode_and_execute(&raw)?;
+            Ok(ramflux_transport::GatewayQuicResponse {
+                status: 200,
+                body: serde_json::to_value(response).map_err(|source| {
+                    ramflux_node_core::NodeCoreError::ItestJson(source.to_string())
+                })?,
+            })
         }
         ("POST", RETENTION_GC_SWEEP_PATH) => {
             if peer_service_id != Some("ramflux-retention") {
@@ -1582,6 +1675,7 @@ pub(crate) mod tests {
                 tls: server_tls.clone(),
                 client: ramflux_transport::MeshHttpClient::new(),
                 async_mesh: None,
+                gateway_endpoint: None,
             });
             let store = Arc::clone(&context.store);
             let pending_before = store.list_pending_outbound(100)?;
@@ -1746,6 +1840,7 @@ pub(crate) mod tests {
                 tls: server_tls.clone(),
                 client: ramflux_transport::MeshHttpClient::new(),
                 async_mesh: None,
+                gateway_endpoint: None,
             });
             let store = Arc::clone(&context.store);
             let pending_before = store.list_pending_outbound(100)?;
@@ -2114,6 +2209,7 @@ pub(crate) mod tests {
                     tls,
                     client: ramflux_transport::MeshHttpClient::new(),
                     async_mesh: None,
+                    gateway_endpoint: None,
                 },
                 discovery: FederationDiscoverySurface {
                     node_id: "node-a".to_owned(),
@@ -2222,6 +2318,7 @@ pub(crate) mod tests {
                 tls,
                 client: ramflux_transport::MeshHttpClient::new(),
                 async_mesh: None,
+                gateway_endpoint: None,
             }),
             observability: Arc::new(crate::FederationMeshObservability::default()),
             discovery: FederationDiscoverySurface {

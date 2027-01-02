@@ -94,20 +94,28 @@ impl AccountDb {
             .collect()
     }
 
+    /// Reads raw persisted actor-state JSON bytes without deserializing them.
+    ///
     /// # Errors
-    /// Returns an error when the account-owned control state cannot be reconstructed.
-    pub fn load_actor_state<T: serde::de::DeserializeOwned>(
-        &self,
-        kind: &str,
-    ) -> Result<Option<T>, StorageError> {
-        let body: Option<Vec<u8>> = self
+    /// Returns SQLite errors when reading `runtime_actor_state`.
+    pub fn actor_state_raw(&self, kind: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(self
             .connection
             .query_row(
                 "SELECT state_json FROM runtime_actor_state WHERE state_kind=?1",
                 params![kind],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional()?)
+    }
+
+    /// # Errors
+    /// Returns an error when the account-owned control state cannot be reconstructed.
+    pub fn load_actor_state<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+    ) -> Result<Option<T>, StorageError> {
+        let body = self.actor_state_raw(kind)?;
         body.map(|body| serde_json::from_slice(&body).map_err(StorageError::from)).transpose()
     }
 }

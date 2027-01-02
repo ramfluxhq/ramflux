@@ -141,6 +141,9 @@ impl Supervisor {
         // Resume can be a background wake on a locked device. Only an explicit
         // foreground lifecycle signal may cancel a deadline that has not expired.
         self.config.background.store(false, Ordering::Release);
+        for actor in &accounts {
+            actor.wake_journal();
+        }
         Ok(())
     }
 

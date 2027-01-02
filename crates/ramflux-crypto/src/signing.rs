@@ -50,7 +50,7 @@ pub fn sign_canonical_bytes_with_seed(bytes: &[u8], seed: [u8; 32]) -> String {
 
 #[must_use]
 pub fn sign_canonical_bytes_with_device_branch(bytes: &[u8], branch: &DeviceBranch) -> String {
-    encode_base64url(branch.signing_key.sign(bytes).to_bytes())
+    branch.sign_infallible_base64url(bytes)
 }
 
 fn protocol_signing_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, CryptoError> {
@@ -86,12 +86,15 @@ pub fn sign_protocol_object_with_seed<T: Serialize>(
 }
 
 /// # Errors
-/// Returns an error when the signed fields cannot be canonicalized.
+/// Returns an error when the signed fields cannot be canonicalized or hybrid signing fails.
 pub fn sign_protocol_object_with_device_branch<T: Serialize>(
     device_branch: &DeviceBranch,
     value: &T,
 ) -> Result<String, CryptoError> {
     let canonical = protocol_signing_bytes(value)?;
+    if device_branch.is_custody() {
+        return device_branch.sign_hybrid(&canonical);
+    }
     let signature = device_branch.signing_key.sign(&canonical);
     Ok(encode_base64url(signature.to_bytes()))
 }
@@ -214,14 +217,44 @@ pub fn verify_canonical_signatures_batch_single_key(
 }
 
 /// # Errors
-/// Returns an error when the value cannot be canonicalized.
+/// Returns an error when the value cannot be canonicalized or hybrid signing fails.
 pub fn sign_with_device_branch<T: Serialize>(
     device_branch: &DeviceBranch,
     value: &T,
 ) -> Result<String, CryptoError> {
     let canonical = ramflux_protocol::canonical_json_bytes(value)?;
+    if device_branch.is_custody() {
+        return device_branch.sign_hybrid(&canonical);
+    }
     let signature = device_branch.signing_key.sign(&canonical);
     Ok(encode_base64url(signature.to_bytes()))
+}
+
+/// Verify a branch signature over `canonical` against a certified branch public key.
+///
+/// When `branch_public_key_base64url` is a 1,984-byte (2,646-char) born-v3 composite hybrid key,
+/// strictly verifies a full 3,373-byte (4,498-char) `Ed25519 + ML-DSA-65` composite signature
+/// (rejecting any 64-byte classical signature). Legacy 32-byte `Ed25519` keys verify strict 64-byte
+/// `Ed25519` signatures.
+///
+/// # Errors
+/// Returns an error when key decoding/validation, signature decoding, or signature verification
+/// fails.
+pub fn verify_device_transport_signature(
+    canonical: &[u8],
+    signature_base64url: &str,
+    branch_public_key_base64url: &str,
+) -> Result<(), CryptoError> {
+    if branch_public_key_base64url.len()
+        == ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BASE64URL_LEN
+    {
+        return crate::custody::verify_hybrid_signature(
+            canonical,
+            signature_base64url,
+            branch_public_key_base64url,
+        );
+    }
+    verify_canonical_signature(canonical, signature_base64url, branch_public_key_base64url)
 }
 
 /// # Errors
@@ -232,7 +265,7 @@ pub fn verify_device_branch_signature<T: Serialize>(
     signature_base64url: &str,
 ) -> Result<(), CryptoError> {
     let canonical = ramflux_protocol::canonical_json_bytes(value)?;
-    verify_canonical_signature(&canonical, signature_base64url, device_public_key_base64url)
+    verify_device_transport_signature(&canonical, signature_base64url, device_public_key_base64url)
 }
 
 /// # Errors

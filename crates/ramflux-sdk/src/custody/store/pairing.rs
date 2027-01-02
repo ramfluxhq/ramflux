@@ -59,15 +59,17 @@ fn verify_keys_and_record(
     let cert = verified.authorize(&install.recipient_ref, "register", now)?;
     let branch =
         vault.load_branch(&install.branch_vault_ref, &body.principal_id, &install.recipient_ref)?;
-    if ramflux_protocol::encode_base64url(branch.signing.signing_key.verifying_key().to_bytes())
-        != cert.branch_signing_public_key
+    if branch.signing.hybrid_public_key()? != cert.branch_signing_public_key
         || ramflux_protocol::encode_base64url(branch.agreement.public)
             != cert.agreement_identity_public_key
     {
         return Err(SdkError::PairingCode("VaultUnavailable"));
     }
+    let hosted_agent = body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+        && authority.custodian_publication.is_some();
     if let Some(reference) = &install.primary_vault_ref {
-        if body.master_certificate.body.primary_device_ref != install.recipient_ref
+        if (!hosted_agent
+            && body.master_certificate.body.primary_device_ref != install.recipient_ref)
             || vault.load_primary(reference)?.public_key()
                 != body.master_certificate.body.self_signing_public_key
         {
@@ -265,4 +267,47 @@ pub(super) fn require_installed_marker(root: &Path, account: &BornAccount) -> Re
         _ => {}
     }
     Ok(())
+}
+
+/// Remove an unpublished pairing reservation and its owned data/file-vault directory when no
+/// `authority.json` has been published.
+pub(crate) fn discard_unpublished_pairing_account(
+    root: &Path,
+    id: &str,
+    anchor: &str,
+) -> Result<(), SdkError> {
+    let dir = directory(root, id)?;
+    if super::authority_exists(root, id)? || dir.join("authority.json").try_exists()? {
+        return Ok(());
+    }
+    let index = ramflux_storage::AccountIndex::open(root)?;
+    match index.account(id) {
+        Ok(row) if row.principal_commitment == anchor => {
+            index.clear_device_wrapped_db_key(id)?;
+            index.reset_code_attempts(id)?;
+        }
+        Ok(_) => return Ok(()),
+        Err(ramflux_storage::StorageError::AccountNotFound(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    drop(index);
+    let vault_key = ramflux_storage::FileVaultSecretSource::new(root).vault_secret_path(id);
+    if let Some(vault_parent) = vault_key.parent() {
+        for candidate in [vault_parent, vault_key.as_path()] {
+            match fs::symlink_metadata(candidate) {
+                Ok(meta) if meta.file_type().is_symlink() => return Err(super::erase_symlink()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match fs::remove_file(&vault_key) {
+            Ok(()) => {
+                let _ = crate::platform::fs::sync_path(vault_parent);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    super::genesis::discard_unpublished(root, id, anchor)
 }

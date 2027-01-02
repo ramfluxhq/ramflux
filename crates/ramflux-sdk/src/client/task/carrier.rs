@@ -133,7 +133,7 @@ impl Carrier {
         }
     }
     pub(crate) fn verify(&self, public: &str) -> Result<TaskEvent, SdkError> {
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &self.signing_bytes()?,
             &self.signature,
             public,
@@ -164,12 +164,35 @@ impl RamfluxClient {
             && local.principal_id == principal
             && local.device_id == device
         {
-            return Ok(ramflux_protocol::encode_base64url(
-                local.signing_key.verifying_key().to_bytes(),
-            ));
+            return Ok(local.public_key_base64url());
         }
-        let identity = self.peer_device_identity(principal, device)?;
-        self.require_cached_root_authority(purpose, &identity)?;
+        let identity = match self.peer_device_identity(principal, device) {
+            Ok(identity) => identity,
+            Err(SdkError::Crypto(ramflux_crypto::CryptoError::IdentityAuthority(
+                "device absent from custody set" | "device absent from signed set",
+            ))) => {
+                if let Some(root) = self.task_signer_custody_root(principal)? {
+                    return Err(SdkError::FreshHeadRequired { root });
+                }
+                return Err(SdkError::InboundPending(
+                    "custody device authority unavailable".into(),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = self.require_cached_root_authority(purpose, &identity) {
+            if matches!(
+                &error,
+                SdkError::InboundRejected(reason)
+                    if reason == "identity authority: custody device metadata absent"
+            ) && self.custody_device_active_without_metadata(&identity)?
+            {
+                return Err(SdkError::SenderManifestRequired {
+                    root: identity.root_commitment().to_owned(),
+                });
+            }
+            return Err(error);
+        }
         let record = self
             .account_db()?
             .client_device_record(&identity)?
@@ -181,6 +204,64 @@ impl RamfluxClient {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| invalid("task signer key missing"))
+    }
+
+    fn task_signer_custody_root(&self, principal: &str) -> Result<Option<String>, SdkError> {
+        if self.device_branch.as_ref().is_some_and(|b| b.principal_id == principal) {
+            if let Some(account) = &self.born_v3_account {
+                return Ok(Some(account.record().body.account_anchor.clone()));
+            }
+            if let Some(reader) = &self.reader_device_identity {
+                return Ok(Some(reader.root_commitment().to_owned()));
+            }
+            return Ok(None);
+        }
+        if let Some(root) = self
+            .account_db()?
+            .client_record("identity", principal)?
+            .and_then(|record| record["contact_identity_commitment"].as_str().map(str::to_owned))
+        {
+            if self.born_v3_account.is_some() || self.custody_mode_observed(&root)? {
+                return Ok(Some(root));
+            }
+            return Ok(None);
+        }
+        if let Some(manifest) =
+            self.account_db()?.load_actor_state::<crate::prekey::SdkDeviceManifestResponse>(
+                &format!("identity/manifest/{principal}"),
+            )?
+            && manifest.principal_id == principal
+            && (manifest.custody.is_some() || self.born_v3_account.is_some())
+        {
+            return Ok(Some(manifest.principal_commitment));
+        }
+        Ok(None)
+    }
+
+    fn custody_device_active_without_metadata(
+        &self,
+        identity: &ramflux_crypto::RootQualifiedDeviceRef,
+    ) -> Result<bool, SdkError> {
+        if self
+            .account_db()?
+            .load_actor_state::<bool>(&Self::device_revocation_key(identity))?
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let now = u64::try_from(crate::time::now_unix_timestamp())
+            .map_err(|_| invalid("invalid authority clock"))?;
+        let Some(authority) = self.current_custody_authority(identity.root_commitment(), now)?
+        else {
+            return Ok(false);
+        };
+        if authority.revoked_ids().contains(identity.device_id()) {
+            return Ok(false);
+        }
+        Ok(authority.envelope().body.devices.iter().any(|entry| {
+            entry.device_id == identity.device_id()
+                && entry.status == ramflux_protocol::DeviceSetStatus::Active
+        }))
     }
     pub(crate) fn sign_task_event(
         &self,

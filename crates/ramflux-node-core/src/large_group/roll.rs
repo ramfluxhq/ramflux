@@ -9,8 +9,8 @@
 //! `roll` entry; the old epoch's spent set is dropped two epochs later.
 
 use ramflux_crypto::large_group::{
-    EnvAuth, EnvHeader, EnvKind, REVOKE_ROLL_GAP_MS, RollKind, RollPayload, RollRecord, RollWindow,
-    TAG_SLOTS, random_array,
+    EnvAuth, EnvHeader, EnvKind, RollKind, RollPayload, RollRecord, RollWindow, TAG_SLOTS,
+    random_array,
 };
 
 use super::check::DAY_MS;
@@ -56,21 +56,11 @@ pub(super) fn host_header(
 }
 
 /// Whether the held removals and leaves call for a revoke roll at `now`: an admin removal at
-/// once, a leave after its 10 minute window, and either only 30 minutes after the last revoke
-/// roll.
+/// once, or a leave after its 10 minute coalescing window.
 fn revoke_due(head: &HeadRow, now: u64) -> bool {
-    let wanted = !head.held_admin.is_empty()
+    !head.held_admin.is_empty()
         || (!head.held_leave.is_empty()
-            && now.saturating_sub(head.held_leave_since_ms) >= LEAVE_COALESCE_MS);
-    let last_revoke = head
-        .rolls
-        .iter()
-        .filter(|(code, _)| {
-            *code == RollKind::RevokeAdmin.code() || *code == RollKind::RevokeLeave.code()
-        })
-        .map(|(_, at)| *at)
-        .max();
-    wanted && last_revoke.is_none_or(|at| now.saturating_sub(at) >= REVOKE_ROLL_GAP_MS)
+            && now.saturating_sub(head.held_leave_since_ms) >= LEAVE_COALESCE_MS)
 }
 
 /// Whether some roll is due for `head` at `now` (the cheap read-side test; the roll caps decide
@@ -249,15 +239,15 @@ mod tests {
     }
 
     #[test]
-    fn one_revoke_roll_waits_thirty_minutes_after_the_last() {
+    fn admin_removals_roll_immediately_without_thirty_minute_cooldown() {
         let mut head = head();
         head.held_admin.push(5);
         assert!(revoke_due(&head, 1_000), "an admin removal rolls at once on a fresh group");
         head.rolls.push((RollKind::RevokeAdmin.code(), 1_000));
-        assert!(!revoke_due(&head, 1_000 + REVOKE_ROLL_GAP_MS - 1), "held within 30 min");
-        assert!(revoke_due(&head, 1_000 + REVOKE_ROLL_GAP_MS), "due 30 min after the last");
-        head.rolls.push((RollKind::Daily.code(), 1_000 + 10));
-        assert!(!revoke_due(&head, 1_000 + REVOKE_ROLL_GAP_MS - 1), "a daily roll does not reset");
+        assert!(
+            revoke_due(&head, 1_001),
+            "subsequent admin removals are not throttled by a 30-minute cooldown"
+        );
     }
 
     #[test]

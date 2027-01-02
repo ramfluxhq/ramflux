@@ -532,3 +532,76 @@ async fn failure_policy_stage_crash() -> Result<(), SdkError> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn waiting_retryable_hold_backs_off_and_filters_prepare_receive_until_due()
+-> Result<(), SdkError> {
+    super::expiry_hold::clear_all_for_test();
+    let _clock = crate::time::FixedClock::set(START);
+    let mut harness = open(Mode::RedbOnly)?;
+    let entry = retryable_entry(&harness.account);
+    let key = harness.account.client.inbox_admission_key(&entry.entry)?;
+
+    // Attempt 1 (!waiting): creates durable runtime_inbox_retry row due at START + 2.
+    queue_policy_kind(ReceiveFailureKind::Retryable);
+    drive(&mut harness.account, entry.clone(), || 1).await?;
+    assert_eq!(retry_count(db_of(&harness.account)?, &key)?, 1);
+    assert!(
+        !super::expiry_hold::resting(&key, START),
+        "initial generic hold relies on durable next_at before its first re-attempt"
+    );
+
+    // Attempt 2 (waiting == true) at START + 2: re-failure must arm bounded exponential rest
+    // so PrepareReceive and wake_due_inbox_retries do not spin on every 250 ms tick.
+    crate::time::FixedClock::advance_to(START + 2);
+    assert_eq!(crate::bus::sync_driver::prepare_receive(&harness.account, 1)?.retries.len(), 1);
+    queue_policy_kind(ReceiveFailureKind::Retryable);
+    drive(&mut harness.account, entry.clone(), || 1).await?;
+    assert!(
+        super::expiry_hold::resting(&key, START + 2),
+        "second consecutive retryable failure must enter exponential rest"
+    );
+    assert!(
+        crate::bus::sync_driver::prepare_receive(&harness.account, 1)?.retries.is_empty(),
+        "PrepareReceive must skip resting retries instead of re-driving W1 on every pass"
+    );
+
+    // While resting at START + 3, an already-covered replay short-circuits before classify.
+    crate::time::FixedClock::advance_to(START + 3);
+    queue_policy_kind(ReceiveFailureKind::Deterministic);
+    drive(&mut harness.account, entry.clone(), || 1).await?;
+    // Clear unused injected classify error and confirm the row was not dead-lettered while resting.
+    assert_eq!(retry_count(db_of(&harness.account)?, &key)?, 1);
+    assert_eq!(dead_letters(db_of(&harness.account)?)?, 0);
+    // Drain the unconsumed classify hook with a fresh throwaway seq so thread-local state stays clean.
+    let mut throwaway = retryable_entry(&harness.account);
+    throwaway.entry.inbox_seq = 2;
+    throwaway.entry.envelope.envelope_id = "env-2".into();
+    let _ = drive(&mut harness.account, throwaway, || 1).await?;
+
+    // Negative sensitivity control 1: once the 2 s backoff elapses (START + 4), the retry resumes.
+    crate::time::FixedClock::advance_to(START + 4);
+    assert!(
+        !super::expiry_hold::resting(&key, START + 4),
+        "retry must become eligible again once its exponential rest window elapses"
+    );
+    assert_eq!(
+        crate::bus::sync_driver::prepare_receive(&harness.account, 1)?.retries.len(),
+        1,
+        "PrepareReceive must re-admit the due retry after its rest window expires"
+    );
+
+    // Negative sensitivity control 2: re-failing arms the 4 s step (until START + 8), and an
+    // explicit dependency refresh clear unblocks PrepareReceive immediately at START + 5.
+    queue_policy_kind(ReceiveFailureKind::Retryable);
+    drive(&mut harness.account, entry, || 1).await?;
+    assert!(super::expiry_hold::resting(&key, START + 5));
+    assert!(super::expiry_hold::resting(&key, START + 7));
+    crate::time::FixedClock::advance_to(START + 5);
+    assert!(crate::bus::sync_driver::prepare_receive(&harness.account, 1)?.retries.is_empty());
+    super::expiry_hold::clear(&key);
+    assert!(!super::expiry_hold::resting(&key, START + 5));
+    assert_eq!(crate::bus::sync_driver::prepare_receive(&harness.account, 1)?.retries.len(), 1);
+    super::expiry_hold::clear_all_for_test();
+    Ok(())
+}

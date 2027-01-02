@@ -20,7 +20,7 @@ mod attachment_scheduler;
 pub(crate) mod backup_jobs;
 pub mod client;
 mod client_prompt;
-mod command_admission;
+pub(crate) mod command_admission;
 mod connection;
 pub(crate) mod connection_manager;
 mod control_state;
@@ -48,6 +48,7 @@ pub(crate) mod delivery_receipts;
 pub mod dispatch;
 mod events;
 pub(crate) use events::stamp_group_event;
+pub(crate) mod aura_manage;
 #[expect(dead_code, reason = "resume fence port follows in the next integration round")]
 mod gateway_resume;
 mod generated_typing;
@@ -69,7 +70,9 @@ pub(crate) mod own_device_copy;
 pub mod protocol;
 mod publication_wait;
 pub(crate) mod read_model;
-mod readers;
+pub(crate) mod readers;
+#[cfg(test)]
+pub(crate) use readers::test_account_reader_request_for;
 mod requests;
 pub(crate) mod secrets;
 pub(crate) mod session_event;
@@ -98,9 +101,9 @@ pub(crate) mod runtime_tests;
 #[cfg(test)]
 pub(crate) mod test_gateway;
 
-mod task_courier;
-mod task_courier_apply;
-mod task_courier_queue;
+pub(crate) mod task_courier;
+pub(crate) mod task_courier_apply;
+pub(crate) mod task_courier_queue;
 mod task_delivery;
 
 #[cfg(test)]
@@ -109,7 +112,7 @@ mod transport_security_tests;
 pub(crate) mod outbound;
 
 mod own_contact_backfill;
-mod pairing;
+pub(crate) mod pairing;
 #[cfg(test)]
 pub(crate) use pairing::unlock_for_test;
 
@@ -132,6 +135,8 @@ mod recovery_tests;
 #[cfg(test)]
 mod account_error_tests;
 
+#[cfg(all(test, unix, not(ramflux_release_profile), not(ramflux_production)))]
+mod account_delete_tests;
 #[cfg(all(test, unix))]
 mod custody_daemon_tests;
 

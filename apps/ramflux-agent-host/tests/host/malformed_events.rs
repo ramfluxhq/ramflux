@@ -18,6 +18,8 @@ enum Fault {
     MissingReference,
     RejectPoll,
     ReleaseAfterPoll,
+    TransientGroupBus,
+    RefuseGroupHistory,
 }
 #[derive(Default)]
 struct RowBus {
@@ -40,6 +42,14 @@ impl AgentBus for RowBus {
             self.gets += 1;
             if self.fail_get == Some(self.gets) {
                 return Err(Error::Bus);
+            }
+        }
+        if method == "group.history" {
+            if self.faults.contains(&Fault::TransientGroupBus) {
+                return Err(Error::Bus);
+            }
+            if self.faults.contains(&Fault::RefuseGroupHistory) {
+                return Err(Error::SurfaceRefused(Code::NotPermitted));
             }
         }
         let mut value = if method == "message.read" && body["conversation_id"] == "dm" {
@@ -205,5 +215,66 @@ async fn retired_message_shape_is_refused_without_serving_a_prompt_or_falling_ba
     assert_refused(&host, 11)?;
     assert_eq!(bus.inner.inner.replies, Vec::<serde_json::Value>::new());
     bus.faults.remove(&Fault::RetiredMessageShape);
+    serve_next(&mut host, &mut bus, 12).await
+}
+
+#[tokio::test]
+async fn group_event_transient_bus_error_preserves_cursor_while_permanent_refusal_records_group_id()
+-> TestResult {
+    let f = config()?;
+    let mut bus = RowBus::default();
+    let mut host = AgentHost::new(f.config.clone(), RuleEngine::new(&f.config)?)?;
+    host.start(&mut bus).await?;
+    assert_eq!(host.checkpoint().cursor, Some(10));
+
+    let mut group_frame = LocalBusFrame::request(
+        "event",
+        Some("agent".into()),
+        "group",
+        "group.event",
+        json!({
+            "kind": "post",
+            "group_id": "grp-post-event",
+            "post": {
+                "kind": "text",
+                "post_id": "post-11",
+                "log_seq": 7,
+                "body": "@agent ping",
+                "revision": 1
+            }
+        }),
+    );
+    group_frame.kind = LocalBusFrameKind::Event;
+    group_frame.seq = Some(11);
+
+    // Positive proof: transient Error::Bus (e.g. NetworkingPending) does NOT advance cursor or record refusal.
+    bus.faults.insert(Fault::TransientGroupBus);
+    let transient = host.apply(&mut bus, group_frame.clone(), 2000).await;
+    assert!(
+        matches!(transient, Err(Error::Bus)),
+        "test: transient group bus failure must surface Error::Bus, got {transient:?}"
+    );
+    assert_eq!(
+        host.checkpoint().cursor,
+        Some(10),
+        "test: transient Error::Bus must not advance cursor past unserved group event"
+    );
+    assert!(
+        host.checkpoint().last_refusal.is_none(),
+        "test: transient Error::Bus must not record last_refusal"
+    );
+    bus.faults.remove(&Fault::TransientGroupBus);
+
+    // Negative control: permanent refusal advances cursor and records group_id on last_refusal.
+    bus.faults.insert(Fault::RefuseGroupHistory);
+    host.apply(&mut bus, group_frame, 2000).await?;
+    assert_eq!(host.checkpoint().cursor, Some(11));
+    let refusal = host.checkpoint().last_refusal.as_ref().ok_or("missing group last_refusal")?;
+    assert_eq!(refusal.reason, Code::NotPermitted);
+    assert_eq!(
+        refusal.conversation_id, "grp-post-event",
+        "test: group.event refusal must record event.body.group_id instead of empty string"
+    );
+    bus.faults.remove(&Fault::RefuseGroupHistory);
     serve_next(&mut host, &mut bus, 12).await
 }

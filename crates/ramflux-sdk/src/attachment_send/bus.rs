@@ -70,6 +70,7 @@ async fn begin(
 ) -> Result<LocalBusDispatchResult, SdkError> {
     let body: BeginBody = serde_json::from_value(request.body.clone())?;
     let id = request_account_id(request)?;
+    ensure_headless_authority(account).await?;
     let recipient = recipient(&body)?;
     if let Recipient::Group { group_id } = &recipient {
         authority(&account.client)?;
@@ -119,6 +120,14 @@ fn finish(
     let store = open_store(&account.client, request_account_id(request)?)?;
     let digest =
         decode_hex(&body.plaintext_digest).map_err(|_| Refusal::new(CODE_LAYOUT_INVALID))?;
+    if body.voice_note == Some(false) && body.waveform.is_some() {
+        return Err(Refusal::new(CODE_LAYOUT_INVALID).into());
+    }
+    let (width, height) = if body.width == Some(0) && body.height == Some(0) {
+        (None, None)
+    } else {
+        (body.width, body.height)
+    };
     let row = store.finish(
         &body.prepare_id,
         body.generation,
@@ -126,10 +135,12 @@ fn finish(
         super::metadata::Finished {
             digest,
             metadata: super::metadata::Metadata {
-                width: body.width,
-                height: body.height,
-                duration_ms: body.duration_ms,
+                width,
+                height,
+                duration_ms: body.duration_ms.filter(|ms| *ms > 0),
                 animated: body.animated,
+                voice_note: body.voice_note.filter(|flag| *flag),
+                waveform: body.waveform,
             },
             thumbnail: body.thumbnail.map(super::thumbnail::Input::decode).transpose()?,
         },
@@ -296,6 +307,33 @@ async fn enable(
     })))
 }
 
+pub(crate) async fn ensure_headless_authority(
+    account: &mut crate::bus::state::LocalBusAccountState,
+) -> Result<(), SdkError> {
+    if account.client.born_v3_account.as_ref().is_none_or(|born| {
+        born.record().body.principal_kind != ramflux_protocol::PrincipalKind::HeadlessAi
+    }) {
+        return Ok(());
+    }
+    if flag(&account.client)? {
+        return Ok(());
+    }
+    let reply = node_authority(account).await?;
+    let key = ramflux_protocol::decode_base64url(&reply.signing_public_key)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| SdkError::from(Refusal::new(CODE_AUTHORITY_UNAVAILABLE)))?;
+    let row = json!({
+        "enabled": true,
+        "source": reply.source,
+        "authority_generation": reply.generation,
+        "authority_public_key": super::owner_wire::encode_hex(&key),
+        "home_node_id": reply.home_node_id,
+    });
+    account.client.account_db()?.persist_client_record(CONFIG_DIRECTORY, CONFIG_ID, &row)?;
+    Ok(())
+}
+
 async fn node_authority(
     account: &mut crate::bus::state::LocalBusAccountState,
 ) -> Result<ramflux_protocol::attachment_wire::AttachmentAuthorityReply, SdkError> {
@@ -399,10 +437,10 @@ pub(crate) fn plane_for(
     let handle = account.connection.clone().ok_or_else(|| {
         super::because(CODE_AUTHORITY_UNAVAILABLE, "the account has no live gateway connection")
     })?;
-    Ok(std::sync::Arc::new(crate::bus::attachment_plane::GatewayPlane::new(
-        handle,
-        tokio::runtime::Handle::current(),
-    )))
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+        super::because(CODE_AUTHORITY_UNAVAILABLE, "the attachment plane has no async runtime")
+    })?;
+    Ok(std::sync::Arc::new(crate::bus::attachment_plane::GatewayPlane::new(handle, runtime)))
 }
 
 pub(crate) fn unix_now() -> Result<u64, SdkError> {
@@ -414,6 +452,9 @@ fn recipient(body: &BeginBody) -> Result<Recipient, Refusal> {
         "dm" if !body.peer.is_empty() && body.group_id.is_none() => {
             Ok(Recipient::Dm { peer: body.peer.clone() })
         }
+        "notepad" if body.group_id.is_none() => Ok(Recipient::Dm {
+            peer: if body.peer.is_empty() { "notepad".to_owned() } else { body.peer.clone() },
+        }),
         "group" if body.peer.is_empty() => {
             let text = body.group_id.as_deref().ok_or(Refusal::new(CODE_LAYOUT_INVALID))?;
             let id =
@@ -517,6 +558,10 @@ struct FinishBody {
     #[serde(default, deserialize_with = "super::metadata::duration::deserialize")]
     duration_ms: Option<u64>,
     animated: Option<bool>,
+    #[serde(default)]
+    voice_note: Option<bool>,
+    #[serde(default, deserialize_with = "super::metadata::waveform::deserialize")]
+    waveform: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize)]

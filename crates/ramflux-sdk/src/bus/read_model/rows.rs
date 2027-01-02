@@ -67,6 +67,13 @@ fn conversation(
     for field in ["kind", "title", "participants", "group_id", "direct_route", "open_send"] {
         value[field] = saved.get(field).cloned().unwrap_or(Value::Null);
     }
+    if ramflux_protocol::message::dm_scope::is_notepad_id(id) && value["kind"].is_null() {
+        value["kind"] = json!("notepad");
+    }
+    value["is_notepad"] = json!(
+        value.get("kind").and_then(Value::as_str) == Some("notepad")
+            || ramflux_protocol::message::dm_scope::is_notepad_id(id)
+    );
     value["self_principal_id"] = own.get("principal_id").cloned().unwrap_or(Value::Null);
     attach_direct_peer(client, db, &mut value)?;
     if let Some(placement) = client.conversation_placement(id)? {
@@ -147,9 +154,10 @@ fn identity(client: &RamfluxClient, id: &str, mut saved: Value) -> Result<Value,
     if saved.get("devices").is_none() {
         saved["devices"] = json!([]);
     }
-    let commitment = saved.get("contact_identity_commitment").and_then(Value::as_str).unwrap_or("");
+    let commitment =
+        saved.get("contact_identity_commitment").and_then(Value::as_str).unwrap_or("").to_owned();
     saved["safety_state"] = match client.contact_safety_verification_state(
-        commitment,
+        &commitment,
         saved.get("device_set_hash").and_then(Value::as_str),
     ) {
         Ok(state) => json!(state),
@@ -169,6 +177,11 @@ fn identity(client: &RamfluxClient, id: &str, mut saved: Value) -> Result<Value,
     // Gateway-fetched safety material is persisted by the verified contact path.
     // Authority that is still loading is state A: leave the stored row and do not
     // present it as unverified. A missing born account stays CustodyModeDowngrade.
+    saved["voice_call_capable"] =
+        json!(client.principal_voice_call_capable(
+            id,
+            (!commitment.is_empty()).then_some(commitment.as_str())
+        ));
     match client.contact_entry(id) {
         Ok(contact) => {
             for field in [
@@ -182,6 +195,7 @@ fn identity(client: &RamfluxClient, id: &str, mut saved: Value) -> Result<Value,
                 "root_commitment",
                 "root_source",
                 "node",
+                "voice_call_capable",
             ] {
                 saved[field] = contact[field].clone();
             }

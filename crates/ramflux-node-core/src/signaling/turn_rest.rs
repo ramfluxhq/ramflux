@@ -15,8 +15,8 @@ use zeroize::Zeroizing;
 
 const MAX_ACCOUNTS: usize = 4096;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
-const ACCOUNT_REQUESTS_PER_WINDOW: u32 = 6;
-const NODE_REQUESTS_PER_WINDOW: u32 = 600;
+const ACCOUNT_REQUESTS_PER_WINDOW: u32 = 600;
+const NODE_REQUESTS_PER_WINDOW: u32 = 60_000;
 
 fn refused() -> NodeCoreError {
     NodeCoreError::Unauthorized("TURN credential request refused".into())

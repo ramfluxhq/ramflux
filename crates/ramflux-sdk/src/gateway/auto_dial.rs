@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_stays_serial_unless_the_host_opts_in() {
+    fn auto_defaults_to_raced_and_allows_explicit_serial() {
         let config = GatewaySessionConfig::auto(GatewayQuicEndpointConfig {
             bind_addr: "0.0.0.0:0".parse().expect("bind addr"),
             gateway_addr: "127.0.0.1:0".parse().expect("gateway addr"),
@@ -169,8 +169,10 @@ mod tests {
             target_delivery_id: "target_test".to_owned(),
             prekey_http_url: None,
         });
-        assert_eq!(config.connection_race, ConnectionRace::Serial);
+        assert_eq!(config.connection_race, ConnectionRace::Raced);
         assert!(!config.has_http_proxy());
+        let serial = config.with_connection_race(ConnectionRace::Serial);
+        assert_eq!(serial.connection_race, ConnectionRace::Serial);
     }
 
     #[test]

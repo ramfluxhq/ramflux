@@ -26,7 +26,7 @@ pub(crate) use helpers::*;
 pub use protocol::*;
 pub use push_route::*;
 
-mod custody;
+pub(crate) mod custody;
 #[cfg(test)]
 #[path = "submit_tests.rs"]
 mod submit_tests;

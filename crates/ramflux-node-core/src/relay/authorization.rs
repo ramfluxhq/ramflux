@@ -456,7 +456,7 @@ pub fn verify_object_access_grant(
     require_non_empty(&grant.owner_public_key, "grant owner_public_key")?;
     require_non_empty(&grant.owner_signature, "grant owner_signature")?;
     within_ttl(grant.issued_at, grant.expires_at, now, &grant.object_id)?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &object_access_grant_signing_bytes(grant)?,
         &grant.owner_signature,
         &grant.owner_public_key,
@@ -500,7 +500,7 @@ pub fn verify_owner_authorization_proof(
     require_non_empty(&proof.owner_public_key, "owner proof owner_public_key")?;
     require_non_empty(&proof.owner_signature, "owner proof owner_signature")?;
     within_ttl(proof.issued_at, proof.expires_at, now, &proof.object_id)?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &owner_authorization_proof_signing_bytes(proof)?,
         &proof.owner_signature,
         &proof.owner_public_key,
@@ -531,7 +531,7 @@ pub fn verify_requester_pop(
     require_non_empty(&pop.signer_public_key, "pop signer_public_key")?;
     require_non_empty(&pop.signature, "pop signature")?;
     within_ttl(pop.issued_at, pop.expires_at, now, &pop.token_id)?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &requester_pop_signing_bytes(pop)?,
         &pop.signature,
         signer_public_key,

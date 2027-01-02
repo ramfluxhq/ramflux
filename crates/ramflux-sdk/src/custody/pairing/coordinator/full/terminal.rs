@@ -44,6 +44,33 @@ impl PairingActor {
                 .await
         }
     }
+
+    pub(in crate::custody::pairing::coordinator) async fn persist_ordinary_terminal(
+        &self,
+        operation: Option<String>,
+        phase: &str,
+    ) -> Result<bool, SdkError> {
+        let (Some(operation), Some(participant)) = (operation, self.participant.clone()) else {
+            return Ok(false);
+        };
+        let phase = phase.to_owned();
+        if let Some(writer) = &self.local_writer {
+            writer
+                .request(move |db| participant.mark_ordinary_terminal_in(db, &operation, &phase))
+                .await
+        } else if self.full_runtime.require_live().is_ok() {
+            self.full_runtime
+                .clone()
+                .run_blocking(move || participant.mark_ordinary_terminal(&operation, &phase))
+                .await
+        } else {
+            tokio::task::spawn_blocking(move || {
+                participant.mark_ordinary_terminal(&operation, &phase)
+            })
+            .await
+            .map_err(|_| SdkError::PairingCode("Retired"))?
+        }
+    }
     pub(in crate::custody::pairing::coordinator) async fn reject_invalid_full_head(
         &mut self,
         error: &SdkError,

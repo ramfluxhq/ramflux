@@ -16,7 +16,7 @@ pub const SIGNED_SCHEMA: &str = "ramflux.device_label.signed.v1";
 /// Body schema covered by the setting device's branch signature.
 pub const BODY_SCHEMA: &str = "ramflux.device_label.v1";
 /// Largest canonical signed record, in bytes.
-pub const MAX_SIGNED_RECORD_BYTES: usize = 1024;
+pub const MAX_SIGNED_RECORD_BYTES: usize = 8 * 1024;
 /// Branch `not_before` is unix seconds. The bus reports milliseconds.
 #[must_use]
 pub fn linked_at_ms(not_before_unix_seconds: u64) -> Option<u64> {

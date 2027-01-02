@@ -134,6 +134,37 @@ impl RamfluxClient {
     /// Stage received history once for each certified own-device incarnation after
     /// its directory material is available. A completed transfer is not restarted
     /// by every background backfill pass.
+    fn has_pending_history_bootstrap(
+        &self,
+        local: &RootQualifiedDeviceRef,
+        local_epoch: u64,
+        authority: &ramflux_crypto::custody::VerifiedRecord,
+    ) -> Result<bool, SdkError> {
+        let db = self.account_db()?;
+        for entry in &authority.envelope().body.devices {
+            if entry.device_id == local.device_id() {
+                continue;
+            }
+            let target = RootQualifiedDeviceRef::from_custody_record(authority, &entry.device_id)?;
+            if db.client_device_record(&target)?.is_none()
+                || self.history_target_epoch(&target)?.is_none()
+            {
+                continue;
+            }
+            let marker = format!(
+                "history-out/bootstrap/{}/{}/{}/{}",
+                local.storage_key(),
+                local_epoch,
+                target.storage_key(),
+                entry.device_epoch
+            );
+            if !db.load_actor_state::<bool>(&marker)?.unwrap_or(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn stage_native_history_bootstrap(&self) -> Result<(), SdkError> {
         let local = self.owned_device_identity()?;
         let now = crate::custody::network_now()?;
@@ -168,6 +199,24 @@ impl RamfluxClient {
             Err(error) => return Err(error),
         }
         let db = self.account_db()?;
+        if let Some(stamp) = db.exclusive_writer_stamp()
+            && self.steady_backfill_stamps.borrow().history_bootstrap.as_ref().is_some_and(
+                |(s, key, sig)| {
+                    *s == stamp
+                        && key == local.storage_key()
+                        && sig == &authority.envelope().signature
+                },
+            )
+        {
+            return Ok(());
+        }
+        if !self.has_pending_history_bootstrap(&local, local_epoch, &authority)? {
+            self.steady_backfill_stamps.borrow_mut().history_bootstrap =
+                db.exclusive_writer_stamp().map(|stamp| {
+                    (stamp, local.storage_key().to_owned(), authority.envelope().signature.clone())
+                });
+            return Ok(());
+        }
         db.write_transaction(|| {
             for entry in &authority.envelope().body.devices {
                 if entry.device_id == local.device_id() {
@@ -193,8 +242,13 @@ impl RamfluxClient {
                 self.stage_generated_history_transfer(&target)?;
                 db.persist_actor_state(&marker, &true)?;
             }
-            Ok(())
-        })
+            Ok::<(), SdkError>(())
+        })?;
+        self.steady_backfill_stamps.borrow_mut().history_bootstrap =
+            db.exclusive_writer_stamp().map(|stamp| {
+                (stamp, local.storage_key().to_owned(), authority.envelope().signature.clone())
+            });
+        Ok(())
     }
 
     /// Current sync epoch of an own-root sibling, or `None` when it is not admitted.

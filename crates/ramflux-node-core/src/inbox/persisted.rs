@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Persisted inboxes require the server deadline of every pending delivery.
-use super::{BTreeMap, CursorAckState, Deserialize, InboxEntry, OpaqueDeviceInbox, pending_rows};
+use super::{
+    BTreeMap, CursorAckState, Deserialize, OpaqueDeviceInbox, PendingInboxRow, pending_rows,
+};
 
 #[derive(Deserialize)]
 pub(super) struct StoredInbox {
@@ -12,7 +14,7 @@ pub(super) struct StoredInbox {
     #[serde(default)]
     incarnations: BTreeMap<String, String>,
     #[serde(with = "pending_rows")]
-    pending: BTreeMap<String, BTreeMap<crate::inbox_page::SequenceKey, InboxEntry>>,
+    pending: BTreeMap<String, BTreeMap<crate::inbox_page::SequenceKey, PendingInboxRow>>,
     cursors: BTreeMap<String, CursorAckState>,
     #[serde(default)]
     retain_until: BTreeMap<String, BTreeMap<u64, i64>>,
@@ -33,11 +35,22 @@ impl TryFrom<StoredInbox> for OpaqueDeviceInbox {
                 }
             }
         }
+        let mut pending_bytes = BTreeMap::new();
+        for (target, entries) in &stored.pending {
+            let bytes: u64 = entries
+                .values()
+                .map(PendingInboxRow::estimated_bytes)
+                .fold(0_u64, u64::saturating_add);
+            if bytes > 0 {
+                pending_bytes.insert(target.clone(), bytes);
+            }
+        }
         Ok(Self {
             next_seq: stored.next_seq,
             aborted_ranges: stored.aborted_ranges,
             incarnations: stored.incarnations,
             pending: stored.pending,
+            pending_bytes,
             cursors: stored.cursors,
             retain_until: stored.retain_until,
             ..Self::default()

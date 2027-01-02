@@ -19,7 +19,6 @@ pub(crate) fn dispatch(
         if caller != agent_id {
             return Err(SdkError::LocalBus("agent_turn_stop_refused".into()));
         }
-        let kind = stop_kind(&conversation, "result");
         let record = json!({
             "agent_account_id": agent_id,
             "conversation_id": conversation,
@@ -29,13 +28,12 @@ pub(crate) fn dispatch(
             "report": "no_running_turn",
         });
         let agent = local_bus_account_mut(state, &agent_id)?;
-        agent.client.account_db()?.persist_actor_state(&kind, &record)?;
+        persist_stop_record(agent.client.account_db()?, &conversation, "result", &record)?;
         return Ok(local_bus_ok(json!({"stopped": false, "reason": "no_running_turn"})));
     }
     if !allowed(state, &caller, &agent_id, &conversation)? {
         return Err(SdkError::LocalBus("agent_turn_stop_refused".into()));
     }
-    let kind = stop_kind(&conversation, "ask");
     let mut record = json!({
         "agent_account_id": agent_id,
         "conversation_id": conversation,
@@ -45,18 +43,33 @@ pub(crate) fn dispatch(
         record["turn_id"] = json!(turn_id);
     }
     let agent = local_bus_account_mut(state, &agent_id)?;
-    agent.client.account_db()?.persist_actor_state(&kind, &record)?;
+    persist_stop_record(agent.client.account_db()?, &conversation, "ask", &record)?;
     Ok(local_bus_ok(json!({"stopped": true, "conversation_id": conversation, "turn_id": turn_id})))
 }
 
-fn stop_kind(conversation: &str, tag: &str) -> String {
-    format!(
-        "agent-turn-stop/{tag}-{}-{}",
-        crate::time::now_unix_timestamp(),
-        ramflux_protocol::hash_hex("ramflux.agent.bridge.stop.v1", conversation.as_bytes())
-            .get(..12)
-            .unwrap_or("0")
-    )
+const MAX_STOP_RECORDS: usize = 64;
+
+fn persist_stop_record(
+    db: &AccountDb,
+    conversation: &str,
+    tag: &str,
+    record: &Value,
+) -> Result<(), SdkError> {
+    let hash = ramflux_protocol::hash_hex("ramflux.agent.bridge.stop.v1", conversation.as_bytes());
+    let suffix = hash.get(..12).unwrap_or("0");
+    db.write_transaction(|| {
+        let seq = db.load_actor_state::<u64>("agent-turn-stop-seq")?.unwrap_or(0).saturating_add(1);
+        db.persist_actor_state("agent-turn-stop-seq", &seq)?;
+        let keys = db.actor_state_keys("agent-turn-stop/")?;
+        if keys.len() >= MAX_STOP_RECORDS {
+            for stale in keys.iter().take(keys.len().saturating_sub(MAX_STOP_RECORDS - 1)) {
+                db.remove_actor_state(stale)?;
+            }
+        }
+        let kind = format!("agent-turn-stop/{tag}-{seq:016x}-{suffix}");
+        db.persist_actor_state(&kind, record)?;
+        Ok::<_, SdkError>(())
+    })
 }
 
 fn allowed(
@@ -65,6 +78,9 @@ fn allowed(
     agent_id: &str,
     conversation: &str,
 ) -> Result<bool, SdkError> {
+    if caller == agent_id {
+        return Ok(true);
+    }
     let agent = local_bus_account(state, agent_id)?;
     let custodian = agent
         .client
@@ -76,14 +92,35 @@ fn allowed(
         return Ok(true);
     }
     let caller_account = local_bus_account(state, caller)?;
-    let principal = caller_account
-        .client
-        .born_v3_account
-        .as_ref()
-        .map(|account| account.record().body.principal_id.clone());
+    let born = caller_account.client.born_v3_account.as_ref();
+    let principal = born.map(|account| account.record().body.principal_id.clone());
+    let anchor = born.map(|account| account.record().body.account_anchor.clone());
     let Some(principal) = principal else { return Ok(false) };
     let row = caller_account.client.account_db()?.client_record("conversation", conversation)?;
-    Ok(row.is_some_and(|row| listed(&row, &principal)))
+    if row.is_some_and(|row| listed(&row, &principal)) {
+        return Ok(true);
+    }
+    let mut slot = None;
+    if let Ok(group_id) = crate::mls::group::parse_id(conversation)
+        && let Ok(runtime) = agent.client.mls_runtime(&mut slot)
+        && let Ok(members) = crate::mls::group::GroupEngine::new(&agent.client, runtime)
+            .members_json(&group_id, None, Some(3_000))
+    {
+        let matched = members.get("members").and_then(Value::as_array).is_some_and(|rows| {
+            rows.iter().any(|member| {
+                ["account_anchor", "root_commitment", "principal_id"].into_iter().any(|key| {
+                    member
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|val| val == principal || anchor.as_deref() == Some(val))
+                })
+            })
+        });
+        if matched {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn listed(row: &Value, principal: &str) -> bool {
@@ -124,7 +161,7 @@ fn optional_turn(body: &Value) -> Result<Option<String>, SdkError> {
     Ok(Some(text.to_owned()))
 }
 
-fn conversation_ok(value: &str) -> bool {
+pub(in crate::bus) fn conversation_ok(value: &str) -> bool {
     if id_ok(value) {
         return true;
     }
@@ -139,4 +176,92 @@ fn id_ok(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::native_test_support::people::native_person;
+
+    #[test]
+    fn same_second_stop_requests_preserve_distinct_journal_keys_and_enforce_authorization()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let agent_fixture = native_person("agent-stop-target", "agent-primary")?;
+        let stranger_fixture = native_person("stranger-caller", "stranger-primary")?;
+        let root = ramflux_test_support::TestPath::new()
+            .expect("test: allocate fixture directory")
+            .child(format!("agent-turn-stop-{}", std::process::id()));
+        let config = LocalBusConfig::new(root.join("bus.sock"), &root);
+        let mut state = LocalBusDaemonState {
+            account_index: None,
+            nodes: crate::node::NodeStore::default(),
+            config,
+            accounts: BTreeMap::new(),
+            active_account_id: None,
+            attended_accounts: BTreeSet::new(),
+            subscribers: BTreeMap::new(),
+        };
+        state.accounts.insert("agent-stop-target".to_owned(), agent_fixture);
+        state.accounts.insert("stranger-caller".to_owned(), stranger_fixture);
+        let dm = "dm:dZJZneH8KvI1gUEhTdk_GFxprXrAMZGXppGU8nEXBI4";
+
+        // Negative control: an unrelated account not in the conversation is refused and writes 0 rows.
+        let unauthorized = LocalBusFrame::request(
+            "stop-stranger",
+            Some("stranger-caller".into()),
+            "agent",
+            "agent.turn.stop",
+            json!({
+                "agent_account_id": "agent-stop-target",
+                "conversation_id": dm,
+                "turn_id": "turn-1",
+            }),
+        );
+        assert!(
+            dispatch(&unauthorized, &mut state).is_err(),
+            "unrelated account must be refused from stopping agent turns"
+        );
+        assert_eq!(
+            state
+                .accounts
+                .get("agent-stop-target")
+                .expect("test: agent account")
+                .client
+                .account_db()?
+                .actor_state_keys("agent-turn-stop/")?
+                .len(),
+            0,
+            "refused stop call must not persist any actor_state row"
+        );
+
+        // Two rapid authorized stop calls within the same second must allocate distinct monotonic keys.
+        for turn in ["turn-1", "turn-2"] {
+            let ask = LocalBusFrame::request(
+                turn,
+                Some("agent-stop-target".into()),
+                "agent",
+                "agent.turn.stop",
+                json!({
+                    "agent_account_id": "agent-stop-target",
+                    "conversation_id": dm,
+                    "turn_id": turn,
+                }),
+            );
+            let res = dispatch(&ask, &mut state)?.response_body;
+            assert_eq!(res["stopped"], true, "authorized stop ask must succeed");
+        }
+        let keys = state
+            .accounts
+            .get("agent-stop-target")
+            .expect("test: agent account")
+            .client
+            .account_db()?
+            .actor_state_keys("agent-turn-stop/")?;
+        assert_eq!(
+            keys.len(),
+            2,
+            "back-to-back stop requests in the same second must not collide on timestamp keys"
+        );
+        Ok(())
+    }
 }

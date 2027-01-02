@@ -22,8 +22,14 @@ pub(super) fn journal_events(db: &AccountDb, key: &str, record: &Progress) -> Re
             };
             append(db, key, record, Some(agent), state)?;
         }
-    } else if !record.pending && record.receipt.is_none() {
-        append(db, key, record, None, HistoryEraseState::FailedFinal)?;
+    } else if !record.pending {
+        match record.receipt.as_ref().and_then(serde_json::Value::as_array) {
+            None => append(db, key, record, None, HistoryEraseState::FailedFinal)?,
+            Some(scopes) if scopes.is_empty() => {
+                append(db, key, record, None, HistoryEraseState::Completed)?;
+            }
+            Some(_) => {}
+        }
     }
     Ok(())
 }

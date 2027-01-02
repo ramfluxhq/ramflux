@@ -39,6 +39,7 @@ pub async fn enroll(source: &mut Device, target: &mut Device, node: &Node) -> Re
 
             device_label: None,
             platform: None,
+            rendezvous_qr: None,
         })
         .await?;
     let Outcome::Begin { value } = begun.outcome else {

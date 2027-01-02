@@ -137,6 +137,25 @@ pub(super) fn start(
     store.write(DEVICE_JOBS, b"all", &jobs)
 }
 
+fn select_initiator<'a>(
+    peers: &'a [g::QualifiedDevice],
+    roster: &[super::super::store::RosterEntry],
+    primary_device_id: Option<&str>,
+) -> Option<&'a g::QualifiedDevice> {
+    let in_roster = |peer: &&g::QualifiedDevice| {
+        roster
+            .iter()
+            .any(|row| row.anchor == peer.account_anchor && row.devices.contains(&peer.device_id))
+    };
+    if let Some(primary_id) = primary_device_id
+        && let Some(primary) =
+            peers.iter().filter(in_roster).find(|peer| peer.device_id == primary_id)
+    {
+        return Some(primary);
+    }
+    peers.iter().find(in_roster)
+}
+
 fn start_one(
     client: &RamfluxClient,
     store: &Store,
@@ -171,11 +190,12 @@ fn start_one(
     {
         return Ok(true);
     }
-    let selected = peers.iter().find(|peer| {
-        roster
-            .iter()
-            .any(|row| row.anchor == peer.account_anchor && row.devices.contains(&peer.device_id))
-    });
+    let primary_id = client
+        .current_custody_authority(&local.account_anchor, crate::custody::network_now()?)?
+        .map(|record| {
+            record.envelope().body.master_certificate.body.primary_device_ref.device_id.clone()
+        });
+    let selected = select_initiator(peers, &roster, primary_id.as_deref());
     if selected != Some(local) || group.applied_seq != group.log_seq {
         return Ok(false);
     }
@@ -205,4 +225,51 @@ fn start_one(
     authorize_pair(client, &packet)?;
     save(store, &Exchange { packet, terminal: None, submitted: false, last_sent_ms: 0 })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str) -> g::QualifiedDevice {
+        g::QualifiedDevice {
+            account_anchor: "anchor-a".into(),
+            device_id: id.into(),
+            device_epoch: 1,
+        }
+    }
+
+    fn roster_row(p: u8, id: &str) -> super::super::super::store::RosterEntry {
+        super::super::super::store::RosterEntry {
+            p: [p; 32],
+            anchor: "anchor-a".into(),
+            self_name: None,
+            role: 0,
+            ai_flag: 0,
+            mention_key: [1; 32],
+            devices: vec![id.into()],
+            leaf: Some(u32::from(p)),
+        }
+    }
+
+    #[test]
+    fn initiator_prefers_primary_over_lexicographically_smaller_secondary_and_falls_back_cleanly() {
+        let peers =
+            vec![device("00-offline-desktop"), device("55-new-desktop"), device("zz-primary-ios")];
+        let both_in_roster =
+            vec![roster_row(1, "00-offline-desktop"), roster_row(2, "zz-primary-ios")];
+
+        // Positive control: primary in roster wins even when an older secondary has a smaller device_id.
+        assert_eq!(
+            select_initiator(&peers, &both_in_roster, Some("zz-primary-ios")),
+            Some(&device("zz-primary-ios"))
+        );
+
+        // Negative control: when primary is not in the group roster, fallback picks the deterministic first member.
+        let secondary_only = vec![roster_row(1, "00-offline-desktop")];
+        assert_eq!(
+            select_initiator(&peers, &secondary_only, Some("zz-primary-ios")),
+            Some(&device("00-offline-desktop"))
+        );
+    }
 }

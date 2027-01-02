@@ -69,7 +69,7 @@ impl Default for RegistrationPolicy {
         Self {
             challenge_policy: RegistrationChallengePolicy::None,
             pow_difficulty_bits: 0,
-            per_source_ip_registration_limit: 120,
+            per_source_ip_registration_limit: 4_096,
             registration_window_seconds: 60,
         }
     }

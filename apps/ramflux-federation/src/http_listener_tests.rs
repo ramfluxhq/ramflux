@@ -82,6 +82,7 @@ pub(super) fn context(
             },
             client: ramflux_transport::MeshHttpClient::new(),
             async_mesh: None,
+            gateway_endpoint: None,
         }),
         discovery: crate::FederationDiscoverySurface {
             node_id: "node-a".into(),

@@ -35,21 +35,22 @@ pub enum OpenAdmit {
     Refuse(&'static str),
 }
 
-/// `sender_is_custodian` is true only when the authenticated sender root is the verified
-/// human custodian of the recipient agent. Blocks still refuse such a sender.
+/// `custodian_agent_admitted` is true only when the authenticated sender root and
+/// recipient root form a verified live human-custodian <-> hosted-agent pair.
+/// Blocks still refuse such a sender.
 #[must_use]
 pub fn decide(
     policy: &OpenAccountPolicy,
     sender_ids: &[&str],
     recipient_root: &str,
-    sender_is_custodian: bool,
+    custodian_agent_admitted: bool,
     work_ok: Option<bool>,
     envelope_bytes: usize,
 ) -> OpenAdmit {
     if sender_ids.iter().any(|id| policy.blocked.contains(*id)) {
         return OpenAdmit::Refuse(RECIPIENT_BLOCKED);
     }
-    if sender_is_custodian
+    if custodian_agent_admitted
         || sender_ids.contains(&recipient_root)
         || sender_ids.iter().any(|id| policy.accepted.contains(*id) || policy.reply.contains(*id))
     {
@@ -112,6 +113,27 @@ mod tests {
             decide(&policy, &[STRANGER], AGENT, false, None, ENVELOPE_BYTES),
             OpenAdmit::Refuse(SEND_COST_REQUIRED),
             "the exemption is custodian-only; a stranger still needs work"
+        );
+    }
+
+    #[test]
+    fn admits_hosted_agent_to_custodian_without_accepted_entry() {
+        let policy = agent_policy();
+        assert_eq!(
+            decide(&policy, &[AGENT], CUSTODIAN, true, None, ENVELOPE_BYTES),
+            OpenAdmit::Pass,
+            "a verified live hosted agent must reach its human custodian without send_cost"
+        );
+    }
+
+    #[test]
+    fn refuses_blocked_hosted_agent_to_custodian() {
+        let mut policy = agent_policy();
+        policy.blocked.insert(AGENT.to_owned());
+        assert_eq!(
+            decide(&policy, &[AGENT], CUSTODIAN, true, None, ENVELOPE_BYTES),
+            OpenAdmit::Refuse(RECIPIENT_BLOCKED),
+            "a custodian block must win over hosted-agent reverse admission"
         );
     }
 }

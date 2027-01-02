@@ -8,7 +8,44 @@ use crate::{
     serialize_snapshot_value,
 };
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const GATEWAY_PURGE_SESSIONS_PATH: &str = "/internal/account-delete/purge-sessions";
+pub const MAX_GATEWAY_PURGE_SESSIONS_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPurgeSessionsRequest {
+    #[serde(default)]
+    pub anchors: Vec<String>,
+    #[serde(default)]
+    pub device_delivery_ids: Vec<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub forwarded: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPurgeSessionsResponse {
+    pub closed_sessions: usize,
+    pub purged_sessions: usize,
+}
+
+fn gateway_target_matches(
+    target: &str,
+    anchors: &BTreeSet<&str>,
+    devices: &BTreeSet<&str>,
+) -> bool {
+    if devices.contains(target) || anchors.contains(target) {
+        return true;
+    }
+    ramflux_protocol::parse_qualified_device_id(target)
+        .ok()
+        .flatten()
+        .is_some_and(|(root, _)| anchors.contains(root.as_str()))
+}
 
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("gateway_sessions_v2");
 const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("gateway_resume_tokens_v2");
@@ -48,6 +85,33 @@ impl GatewayState {
             })
             .transpose()?;
         Ok(GatewaySessionCheckpoint { session, token })
+    }
+
+    /// Purge all in-memory sessions, resume tokens, and buffered frames matching `anchors` or
+    /// `device_delivery_ids`.
+    pub fn purge_targets(&mut self, anchors: &[String], device_delivery_ids: &[String]) -> usize {
+        let anchor_set: BTreeSet<&str> = anchors.iter().map(String::as_str).collect();
+        let device_set: BTreeSet<&str> = device_delivery_ids.iter().map(String::as_str).collect();
+        if anchor_set.is_empty() && device_set.is_empty() {
+            return 0;
+        }
+        let mut removed_sessions = BTreeSet::new();
+        self.sessions_by_id.retain(|session_id, session| {
+            let matched =
+                gateway_target_matches(&session.target_delivery_id, &anchor_set, &device_set);
+            if matched {
+                removed_sessions.insert(session_id.clone());
+            }
+            !matched
+        });
+        for session_id in &removed_sessions {
+            self.frames_by_session.remove(session_id);
+        }
+        self.resume_token_index_by_hash.retain(|_, token| {
+            !removed_sessions.contains(&token.session_id)
+                && !gateway_target_matches(&token.target_delivery_id, &anchor_set, &device_set)
+        });
+        removed_sessions.len()
     }
 }
 
@@ -233,6 +297,77 @@ impl GatewayRedbStore {
         }
         write.commit().map_err(redb_error)?;
         Ok(())
+    }
+
+    /// Durably delete all persisted gateway sessions, resume tokens, buffered frames, expiry
+    /// indexes, and call-intent rows matching `anchors` or `device_delivery_ids`.
+    ///
+    /// # Errors
+    /// Returns writer-admission, decode, or redb transaction errors.
+    pub fn purge_targets(
+        &self,
+        anchors: &[String],
+        device_delivery_ids: &[String],
+    ) -> Result<usize, NodeCoreError> {
+        if anchors.len() > 256 || device_delivery_ids.len() > 256 {
+            return Err(NodeCoreError::PayloadTooLarge);
+        }
+        let anchor_set: BTreeSet<&str> = anchors.iter().map(String::as_str).collect();
+        let device_set: BTreeSet<&str> = device_delivery_ids.iter().map(String::as_str).collect();
+        if anchor_set.is_empty() && device_set.is_empty() {
+            return Ok(0);
+        }
+        let _writer = self.write_guard()?;
+        let write = self.db.begin_write().map_err(redb_error)?;
+        let mut removed_sessions = BTreeSet::new();
+        {
+            if let Ok(mut sessions) = write.open_table(SESSIONS) {
+                let mut to_remove = Vec::new();
+                for entry in sessions.iter().map_err(redb_error)? {
+                    let (key, value) = entry.map_err(redb_error)?;
+                    let session: GatewaySession = decode(value.value())?;
+                    if gateway_target_matches(&session.target_delivery_id, &anchor_set, &device_set)
+                    {
+                        to_remove.push((key.value().to_owned(), session.last_heartbeat_at));
+                    }
+                }
+                let mut expiry = write.open_table(SESSION_EXPIRY).map_err(redb_error)?;
+                for (session_id, heartbeat) in to_remove {
+                    sessions.remove(session_id.as_str()).map_err(redb_error)?;
+                    expiry.remove((heartbeat, session_id.as_str())).map_err(redb_error)?;
+                    removed_sessions.insert(session_id);
+                }
+            }
+            if let Ok(mut frames) = write.open_table(FRAMES) {
+                for session_id in &removed_sessions {
+                    frames.remove(session_id.as_str()).map_err(redb_error)?;
+                }
+            }
+            if let Ok(mut tokens) = write.open_table(TOKENS) {
+                let mut to_remove = Vec::new();
+                for entry in tokens.iter().map_err(redb_error)? {
+                    let (key, value) = entry.map_err(redb_error)?;
+                    let token: GatewayResumeTokenMetadata = decode(value.value())?;
+                    if removed_sessions.contains(&token.session_id)
+                        || gateway_target_matches(
+                            &token.target_delivery_id,
+                            &anchor_set,
+                            &device_set,
+                        )
+                    {
+                        to_remove.push((key.value().to_owned(), token.issued_at));
+                    }
+                }
+                let mut expiry = write.open_table(TOKEN_EXPIRY).map_err(redb_error)?;
+                for (hash, issued_at) in to_remove {
+                    tokens.remove(hash.as_str()).map_err(redb_error)?;
+                    expiry.remove((issued_at, hash.as_str())).map_err(redb_error)?;
+                }
+            }
+        }
+        self.purge_call_intents_in_tx(&write, &anchor_set, &device_set)?;
+        write.commit().map_err(redb_error)?;
+        Ok(removed_sessions.len())
     }
 }
 

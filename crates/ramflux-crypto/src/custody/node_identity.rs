@@ -3,7 +3,9 @@
 
 //! Node identity authentication against an independently retained receiving-node pin.
 
-use super::validate::{bytes, id, key, positive, reject, signature, time};
+use super::validate::{
+    bytes, ed25519_key as key, ed25519_signature as signature, id, positive, reject, time,
+};
 use crate::CryptoError;
 use ed25519_dalek::{Signer, SigningKey};
 use ramflux_protocol::{

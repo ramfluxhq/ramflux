@@ -123,7 +123,7 @@ impl Completion {
         match (&self.data_verified, self.outcome.as_str()) {
             (Some(packet @ DataPacket::DataVerified { signature, .. }), "merged") => {
                 packet.validate().map_err(|_| wrong())?;
-                ramflux_crypto::verify_canonical_signature(
+                ramflux_crypto::custody::verify_hybrid_signature(
                     &packet.data_verified_signing_bytes().map_err(|_| wrong())?,
                     signature,
                     &self.grant.branch_keys.destination,

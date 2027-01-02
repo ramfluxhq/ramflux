@@ -98,6 +98,8 @@ pub(crate) fn create_body(confirmed: Option<bool>) -> g::AgentCreate {
             tools: vec!["*".into()],
             enabled: Some(true),
             limits: None,
+            voice_enabled: None,
+            voice_preset: None,
         }),
         confirmed,
         access: Some(g::AgentAccessPolicy {
@@ -295,6 +297,50 @@ impl OwnRouter {
             target_delivery_id: read.target_delivery_id,
             envelope: read.envelope,
         };
+        assert!(receive_copy(&mut target.client, &target.gateway_config, &entry).await?);
+        Ok(())
+    }
+
+    pub(crate) async fn route_next_due(
+        &self,
+        source: &mut LocalBusAccountState,
+        target: &mut LocalBusAccountState,
+        sequence: u64,
+    ) -> TestResult {
+        let gateway = RecordingGateway::new(Arc::default());
+        let attempted = gateway.attempted.clone();
+        let engine = GatewaySessionEngine::with_test_transport(
+            source.gateway_config.clone(),
+            Box::new(gateway),
+        );
+        source.install_test_session(engine);
+        assert!(
+            own_device_copy::drive_once_for_test(source).await?,
+            "one due own-device packet must execute on a single pass"
+        );
+        let packet = attempted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .ok_or("test: expected one outbound packet from single own-device pass")?;
+        let target_id = packet.target_delivery_id.clone();
+        self.store.initialize_inbox(&target_id)?;
+        let sender = source.client.owned_device_identity()?;
+        let queued = publish_router_envelope(&self.router, &self.store, &sender, packet).await?;
+        let page = self.router.resume_page(&target_id, 0, 64, crate::time::now_unix_timestamp())?;
+        let read = page
+            .entries
+            .into_iter()
+            .map(|record| record.entry)
+            .find(|entry| entry.envelope.envelope_id == queued.envelope.envelope_id)
+            .ok_or("test: the routed packet is not on the target inbox page")?;
+        let entry = GatewayInboxEntry {
+            forwarded: false,
+            inbox_seq: read.inbox_seq,
+            target_delivery_id: read.target_delivery_id,
+            envelope: read.envelope,
+        };
+        let _ = sequence;
         assert!(receive_copy(&mut target.client, &target.gateway_config, &entry).await?);
         Ok(())
     }

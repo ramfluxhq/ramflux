@@ -18,7 +18,6 @@ use ramflux_crypto::large_group::{
     TokenBucket, host_head_sign, next_head, op_bind, random_array,
 };
 
-use super::check::{COMMIT_CAP_24H_DEFAULT, JoinBucket};
 use super::key_file::{self, HostKeys};
 use super::refusal::{LgRefusal, LgResult};
 use super::rows::{HeadRow, InviteRow, LogRow, PsetRow, ROLE_OWNER, key};
@@ -33,6 +32,10 @@ const ADMIN_CHAIN_MAX: usize = 64;
 const READ_PAGE_MAX: usize = 64;
 /// Soft byte budget of one read page (the frame limit is 768 KiB; at least one entry is sent).
 const READ_PAGE_BYTES: usize = 512 * 1024;
+/// Hard ceiling on a serialized `ReadReply` so base64url + JSON framing fits the 1 MiB wire bound.
+const MAX_READ_REPLY_BYTES: usize = crate::group_wire::GROUP_BODY_MAX_BYTES - 4096;
+/// Fixed `LogView` wire header around `envelope.encode()` and `ban_receipt`.
+const LOG_VIEW_FIXED_BYTES: usize = 152;
 /// Invites: most uses and longest life (spec 2.4: 100 per 7 d).
 const INVITE_MAX_USES: u32 = 100;
 const INVITE_MAX_TTL_MS: u64 = 7 * super::check::DAY_MS;
@@ -43,25 +46,13 @@ const MAX_GENESIS_BYTES: usize = 4096;
 pub struct HostConfig {
     /// This node's id; a genesis naming another host is refused.
     pub host_node_id: String,
-    /// `open` bucket quota per pseudonym per 24 h. Placeholder until MEAS-8 (`2 × p95` phone
-    /// reconnects); no real-run row asserts it before then.
-    pub open_per_day: u32,
-    /// Commit cap `C` per rolling 24 h (admin included); `min(1 440, ...)` once MEAS-1 exists.
-    pub commit_cap_24h: u32,
 }
 
 impl HostConfig {
-    /// Placeholder `open` quota until MEAS-8 (spec 2.6).
-    pub const OPEN_PER_DAY_PLACEHOLDER: u32 = 96;
-
-    /// Defaults for `host_node_id`: the `open` placeholder and the 1 440 commit cap bound.
+    /// Defaults for `host_node_id`.
     #[must_use]
     pub fn new(host_node_id: impl Into<String>) -> Self {
-        Self {
-            host_node_id: host_node_id.into(),
-            open_per_day: Self::OPEN_PER_DAY_PLACEHOLDER,
-            commit_cap_24h: COMMIT_CAP_24H_DEFAULT,
-        }
+        Self { host_node_id: host_node_id.into() }
     }
 }
 
@@ -114,7 +105,6 @@ pub struct LargeGroupHost {
     pub(super) key_dir: PathBuf,
     pub(super) config: HostConfig,
     keys: Mutex<HashMap<[u8; 32], Arc<HostKeySet>>>,
-    buckets: Mutex<HashMap<[u8; 32], JoinBucket>>,
     pub(super) wakes: Mutex<super::wakes::WakeQueue>,
 }
 
@@ -135,7 +125,6 @@ impl LargeGroupHost {
             key_dir: key_file::open_dir(key_dir)?,
             config,
             keys: Mutex::new(HashMap::new()),
-            buckets: Mutex::new(HashMap::new()),
             wakes: Mutex::new(super::wakes::WakeQueue::default()),
         })
     }
@@ -154,12 +143,6 @@ impl LargeGroupHost {
                 Err(refusal) => LgWrite::Abort(Err(refusal)),
             })
         })?
-    }
-
-    /// Take one request from the group's join bucket (1 per second, burst 10; in memory only).
-    pub(super) fn join_bucket_take(&self, gid: &[u8; 32], now: u64) -> bool {
-        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        buckets.entry(*gid).or_insert_with(|| JoinBucket::new(now)).take(now)
     }
 
     pub(super) fn group_keys(&self, gid: &[u8; 32]) -> LgResult<Arc<HostKeySet>> {
@@ -331,38 +314,6 @@ impl LargeGroupHost {
             if head.dissolved_seq == 0 && head.floor_seq > 0 && from_seq < head.floor_seq {
                 return Ok(Err(LgRefusal::Pruned { floor_seq: head.floor_seq }));
             }
-            let start = key(gid, &[&from_seq.max(head.floor_seq).max(1).to_be_bytes()]);
-            let mut entries = Vec::new();
-            let mut bytes = 0_usize;
-            for (row_key, value) in view.scan(LgTable::Log, gid, &start, limit)? {
-                if !entries.is_empty() && bytes >= READ_PAGE_BYTES {
-                    break;
-                }
-                bytes = bytes.saturating_add(value.len());
-                match log_view(&row_key, &value) {
-                    Ok(mut entry) => {
-                        if entry
-                            .envelope
-                            .header
-                            .removed
-                            .iter()
-                            .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban)
-                        {
-                            let Some(receipt) = view.get(
-                                LgTable::Ban,
-                                &super::ban::receipt_key(gid, &entry.envelope.header.post_id),
-                            )?
-                            else {
-                                return Ok(Err(LgRefusal::Internal));
-                            };
-                            entry.ban_receipt = receipt;
-                            bytes = bytes.saturating_add(entry.ban_receipt.len());
-                        }
-                        entries.push(entry);
-                    }
-                    Err(refusal) => return Ok(Err(refusal)),
-                }
-            }
             let chain_prefix = key(gid, &[&[ADMIN_CHAIN]]);
             let admin_chain = view
                 .scan(LgTable::Admin, &chain_prefix, &chain_prefix, ADMIN_CHAIN_MAX)?
@@ -377,7 +328,7 @@ impl LargeGroupHost {
                     Err(refusal) => return Ok(Err(refusal)),
                 }
             };
-            Ok(Ok(ReadReply {
+            let mut reply = ReadReply {
                 closure,
                 genesis: head.genesis,
                 te: head.te,
@@ -386,8 +337,46 @@ impl LargeGroupHost {
                 floor_seq: head.floor_seq,
                 now_ms: now,
                 admin_chain,
-                entries,
-            }))
+                entries: Vec::new(),
+            };
+            let base_bytes = reply.encode().len();
+            let start = key(gid, &[&from_seq.max(reply.floor_seq).max(1).to_be_bytes()]);
+            let mut entry_bytes_total = 0_usize;
+            for (row_key, value) in view.scan(LgTable::Log, gid, &start, limit)? {
+                let mut entry = match log_view(&row_key, &value) {
+                    Ok(entry) => entry,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                if entry
+                    .envelope
+                    .header
+                    .removed
+                    .iter()
+                    .any(|r| r.ground == ramflux_crypto::large_group::RemoveGround::Ban)
+                {
+                    let Some(receipt) = view.get(
+                        LgTable::Ban,
+                        &super::ban::receipt_key(gid, &entry.envelope.header.post_id),
+                    )?
+                    else {
+                        return Ok(Err(LgRefusal::Internal));
+                    };
+                    entry.ban_receipt = receipt;
+                }
+                let item_bytes = LOG_VIEW_FIXED_BYTES
+                    .saturating_add(entry.envelope.encode().len())
+                    .saturating_add(entry.ban_receipt.len());
+                let next_entry_bytes = entry_bytes_total.saturating_add(item_bytes);
+                if !reply.entries.is_empty()
+                    && (next_entry_bytes > READ_PAGE_BYTES
+                        || base_bytes.saturating_add(next_entry_bytes) > MAX_READ_REPLY_BYTES)
+                {
+                    break;
+                }
+                entry_bytes_total = next_entry_bytes;
+                reply.entries.push(entry);
+            }
+            Ok(Ok(reply))
         })?
     }
 
@@ -656,22 +645,144 @@ fn xor_into(acc: &mut [u8; 32], p: &[u8; 32]) {
 
 #[cfg(test)]
 mod tests {
+    use ed25519_dalek::{Signer, SigningKey};
+    use ramflux_crypto::large_group::{EnvAuth, EnvKind, Lifecycle, TAG_SLOTS, TIER_1000};
+
     use super::*;
 
+    fn create_test_group(
+        dir: &Path,
+    ) -> Result<(LargeGroupHost, RouterRedbStore, [u8; 32]), Box<dyn std::error::Error>> {
+        let store = RouterRedbStore::open_without_wal(dir.join("router.redb"))?;
+        let host = LargeGroupHost::open(&dir.join("lg-keys"), HostConfig::new("node.example"))?;
+        let prepared = host.create_prepare()?;
+        let owner_sk = SigningKey::from_bytes(&[9_u8; 32]);
+        let genesis = Genesis {
+            host_node_id: "node.example".to_owned(),
+            host_head_pk: prepared.host_head_pk,
+            owner_p_pub: owner_sk.verifying_key().to_bytes(),
+            token_root_pk: prepared.token_root_pk,
+            approval: false,
+            join_pk_0: vec![0x42; 64],
+            tier: TIER_1000,
+            created_at: 1_000,
+            nonce: [5_u8; 32],
+        };
+        let genesis_bytes = genesis.encode();
+        let mut msg = Enc::new(GENESIS_SIG_DOMAIN);
+        msg.var(&genesis_bytes);
+        let owner_sig = owner_sk.sign(&msg.finish()).to_bytes();
+        let gid = host.create(&store, 1_000, &prepared.prep_id, &genesis_bytes, &owner_sig)?;
+        Ok((host, store, gid))
+    }
+
+    fn append_test_entry(
+        host: &LargeGroupHost,
+        store: &RouterRedbStore,
+        gid: &[u8; 32],
+        now: u64,
+        post_byte: u8,
+        payload_len: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let header = EnvHeader {
+            group_id: *gid,
+            authority_hash: *gid,
+            ban_set_hash: [0; 32],
+            revoke_ban_ids: Vec::new(),
+            lifecycle: Lifecycle::None,
+            kind: EnvKind::Commit,
+            epoch: 0,
+            post_id: [post_byte; 16],
+            bucket: None,
+            tags: [[0; 16]; TAG_SLOTS],
+            del_hash: None,
+            blob_ref: None,
+            welcome_ref: None,
+            added_p: Vec::new(),
+            added_nonces: Vec::new(),
+            removed: Vec::new(),
+            join_pk_new: None,
+            auth: EnvAuth::AdminSig([7_u8; 64]),
+        };
+        host.run(store, now, |cx| {
+            let mut head = cx.head(gid)?;
+            let _ = cx.append_entry(gid, &mut head, header, vec![post_byte; payload_len])?;
+            cx.put_head(gid, &head)
+        })?;
+        Ok(())
+    }
+
     #[test]
-    fn default_open_quota_is_96_and_first_day_is_32() {
-        let config = HostConfig::new("node");
-        let open = TokenBucket::Open.quota(config.open_per_day);
+    fn host_config_stores_host_node_id_without_daily_quotas() {
+        let config = HostConfig::new("node.example");
+        assert_eq!(config.host_node_id, "node.example");
+    }
+
+    #[test]
+    fn read_splits_born_pq_commits_under_reply_and_quic_frame_caps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const GATEWAY_SESSION_FRAME_MAX_BYTES: usize = 1024 * 1024;
+        let dir = tempfile::tempdir()?;
+        let (host, store, gid) = create_test_group(dir.path())?;
+        let empty_len = host.read(&store, 1_000, &gid, 1, 64)?.encode().len();
+
+        append_test_entry(&host, &store, &gid, 1_001, 1, 390 * 1024)?;
+        append_test_entry(&host, &store, &gid, 1_002, 2, 390 * 1024)?;
+
+        let page1 = host.read(&store, 1_003, &gid, 1, 64)?;
+        assert_eq!(page1.entries.len(), 1, "two 390 KiB commits must split across pages");
+        assert_eq!(page1.entries[0].seq, 1);
+        assert_eq!(page1.last_seq, 2);
+
+        let page1_raw = page1.encode();
+        let exact_item_bytes = LOG_VIEW_FIXED_BYTES
+            + page1.entries[0].envelope.encode().len()
+            + page1.entries[0].ban_receipt.len();
         assert_eq!(
-            (open.per_day, open.first_day),
-            (96, 32),
-            "host Open allowance must use the shared-source capacity decision"
+            empty_len + exact_item_bytes,
+            page1_raw.len(),
+            "LOG_VIEW_FIXED_BYTES must match exact ReadReply wire growth"
         );
-        let post = TokenBucket::Post.quota(config.open_per_day);
+        assert_ne!(empty_len + exact_item_bytes + 1, page1_raw.len());
+        assert!(page1_raw.len() <= MAX_READ_REPLY_BYTES);
+        assert!(
+            ramflux_protocol::encode_base64url(&page1_raw).len() + 64
+                <= GATEWAY_SESSION_FRAME_MAX_BYTES
+        );
+
+        let page2 = host.read(&store, 1_004, &gid, 2, 64)?;
+        assert_eq!(page2.entries.len(), 1);
+        assert_eq!(page2.entries[0].seq, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn read_returns_single_entry_over_soft_page_budget_without_livelock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (host, store, gid) = create_test_group(dir.path())?;
+        append_test_entry(
+            &host,
+            &store,
+            &gid,
+            2_001,
+            7,
+            ramflux_crypto::large_group::MAX_INLINE_MLS,
+        )?;
+        append_test_entry(&host, &store, &gid, 2_002, 8, 1024)?;
+
+        let page1 = host.read(&store, 2_003, &gid, 1, 64)?;
         assert_eq!(
-            (post.per_day, post.first_day),
-            (500, 20),
-            "Open changes must not change Post quota"
+            page1.entries.len(),
+            1,
+            "first entry exceeding soft 512 KiB budget with header must still advance"
         );
+        assert_eq!(page1.entries[0].seq, 1);
+        assert!(page1.encode().len() <= MAX_READ_REPLY_BYTES);
+
+        let page2 = host.read(&store, 2_004, &gid, 2, 64)?;
+        assert_eq!(page2.entries.len(), 1);
+        assert_eq!(page2.entries[0].seq, 2);
+        Ok(())
     }
 }

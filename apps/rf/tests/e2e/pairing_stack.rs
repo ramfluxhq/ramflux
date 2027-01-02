@@ -597,8 +597,8 @@ fn pty_pairing_join(socket: &Path, id: &str, invitation: &Path, sas_out: &Path) 
     session.write_line(PASSPHRASE)?;
     cursor = session.wait_until("Repeat account code (hidden):", cursor, deadline)?;
     session.write_line(PASSPHRASE)?;
-    drop(session.stdin.take());
     let status = session.wait_exit(deadline)?;
+    drop(session.stdin.take());
     let output = lock_buf(&session.output).clone();
     let _ = cursor;
     if !status.success() {

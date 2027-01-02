@@ -43,7 +43,7 @@ impl AccountDb {
         Ok(self
             .connection
             .prepare(DUE)?
-            .query_map(params![now, limit.min(256)], |row| row.get(0))?
+            .query_map(params![now, limit.min(512)], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

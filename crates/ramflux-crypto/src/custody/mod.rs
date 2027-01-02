@@ -2,12 +2,19 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Born-v3 account authority. Legacy v1/v2 signing functions remain separate.
+mod account_delete;
 mod agent_master;
 mod branch_renewal;
 mod cooperative_transfer;
 mod genesis;
 mod keys;
 mod management;
+pub use account_delete::{
+    AccountDeleteAuthoritySigner, AccountDeleteVerifyError, sign_account_delete_authorization,
+    sign_central_account_delete_receipt, sign_node_account_delete_receipt,
+    verify_account_delete_authorization, verify_central_account_delete_receipt,
+    verify_node_account_delete_receipt,
+};
 pub use branch_renewal::{
     branch_renewal_due, verify_branch_extensions, verify_branch_renewal_only,
 };
@@ -19,7 +26,10 @@ pub use cooperative_transfer::{
 pub use recovery::{RecoveryInput, recover_primary};
 mod contact_card;
 pub use contact_card::verify_contact_card_v3;
-pub use genesis::{GenesisDraft, GenesisInput, create_genesis, create_genesis_from_draft};
+pub use genesis::{
+    GenesisDraft, GenesisInput, create_genesis, create_genesis_from_draft,
+    create_mobile_primary_genesis,
+};
 mod phrase;
 mod pins;
 pub use pins::{
@@ -27,11 +37,18 @@ pub use pins::{
 };
 mod anchor;
 mod device_chain;
+pub mod hybrid_sig;
 mod validate;
+pub use crate::{create_custody_device_branch, create_custody_device_branch_from_seed};
 pub use anchor::validate_native_account_anchor;
 pub use device_chain::{
     DeviceChain, DeviceChainCapability, MAX_DEVICE_CHAIN_BYTES, VerifiedDeviceChain,
     device_chain_principal_kind, encode_device_chain, verify_device_chain,
+};
+pub use hybrid_sig::{HybridSigningKey, HybridVerifyingKey, verify_hybrid_signature};
+pub use validate::{
+    device_key_commitments, root_commitment, root_commitment_from_base64url,
+    root_commitment_from_bytes,
 };
 mod verify;
 pub use agent_master::{

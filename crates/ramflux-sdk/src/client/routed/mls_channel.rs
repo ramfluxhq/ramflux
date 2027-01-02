@@ -102,6 +102,66 @@ impl RamfluxClient {
         Ok((header.epoch > local_epoch).then_some((header, local_epoch)))
     }
 
+    /// True when an inbound routed `PrivateMessage` needs MLS preparation before preview decrypt:
+    /// either its epoch is ahead of local MLS state, or the group was already joined via `Welcome`
+    /// while `ConvStore` has not yet mapped its scope against `dm_order`.
+    pub(crate) fn needs_routed_mls_prepare(
+        &self,
+        entry: &crate::GatewayInboxEntry,
+    ) -> Result<bool, SdkError> {
+        if self.future_routed_mls_epoch(entry)?.is_some() {
+            return Ok(true);
+        }
+        let packet = super::decode(&entry.envelope)?;
+        let header = outer_header(&packet.ciphertext.ciphertext)?;
+        let runtime = MlsRuntime::open_for(self, &[])?;
+        Ok(ConvStore::new(runtime.mls().kv()).scope_of(&header.group_id)?.is_none())
+    }
+
+    /// Reconciles `ConvStore` when an inbound `PrivateMessage` targets a group already installed by
+    /// `Welcome` (typically at `epoch == 1`) before any outbound send mapped its scope.
+    async fn reconcile_unmapped_routed_group(
+        &self,
+        engine: &mut impl GatewaySessionAccess,
+        entry: &crate::GatewayInboxEntry,
+        group_id: &[u8],
+    ) -> Result<(), SdkError> {
+        let runtime = MlsRuntime::open_for(self, &[])?;
+        if ConvStore::new(runtime.mls().kv()).scope_of(group_id)?.is_some() {
+            return Ok(());
+        }
+        let status = match runtime.mls().status(group_id) {
+            Ok(status) => status,
+            Err(MlsError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let own = self.own_account_anchor()?;
+        let roots: std::collections::BTreeSet<_> =
+            status.members.iter().filter_map(|member| member.root_commitment.as_deref()).collect();
+        if !roots.contains(own.as_str()) {
+            return Ok(());
+        }
+        let peer = match status.kind {
+            ramflux_mls::GroupKind::Own if roots.len() == 1 => own.clone(),
+            ramflux_mls::GroupKind::Dm if roots.len() == 2 => roots
+                .into_iter()
+                .find(|root| *root != own)
+                .ok_or_else(|| invalid("MLS direct peer missing"))?
+                .to_owned(),
+            _ => return Ok(()),
+        };
+        let remote = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
+        if remote.root_commitment() != own && remote.root_commitment() != peer {
+            return Err(invalid("MLS signing root is outside the conversation"));
+        }
+        let scope = self.dm_scope(&peer)?;
+        let runtime = MlsRuntime::open_for(self, &[&peer])?;
+        let store = ConvStore::new(runtime.mls().kv());
+        let now = u64::try_from(crate::time::now_unix_timestamp()).unwrap_or(0);
+        let _ = order::reconcile(engine, runtime.mls(), &store, &scope, now).await?;
+        Ok(())
+    }
+
     /// Bring an authenticated future-epoch application into the accepted commit window before
     /// any decrypt preview consumes its sender ratchet. An unavailable log keeps the inbox held.
     pub(crate) async fn prepare_routed_mls_epoch(
@@ -110,8 +170,12 @@ impl RamfluxClient {
         entry: &crate::GatewayInboxEntry,
     ) -> Result<(), SdkError> {
         let Some((header, local_epoch)) = self.future_routed_mls_epoch(entry)? else {
+            let packet = super::decode(&entry.envelope)?;
+            let header = outer_header(&packet.ciphertext.ciphertext)?;
+            self.reconcile_unmapped_routed_group(engine, entry, &header.group_id).await?;
             return Ok(());
         };
+        self.reconcile_unmapped_routed_group(engine, entry, &header.group_id).await?;
         let peer = self.mls_group_peer(&header.group_id)?;
         let own = self.own_account_anchor()?;
         let remote = self.authenticated_device_identity(HeadUse::NewAuthorization, entry)?;
@@ -463,4 +527,170 @@ pub(super) fn packet(
         collapse_tag,
         report_commitment,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::dispatch::surface_transport::fixture::RecordingGateway;
+    use crate::client::native_test_support::people::{manifest_of, native_person, native_sibling};
+    use crate::client::own_device_copy::{OwnMessageInput, OwnPayloadKind};
+    use crate::gateway::access::CountingGateway;
+    use crate::mls::order::DmOrderReply;
+    use ramflux_mls::{MlsKv as _, WriteBatch, WriteOp};
+    use std::sync::Arc;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn forge_foreign_sender(
+        eve: &crate::bus::state::LocalBusAccountState,
+        base: &crate::GatewayInboxEntry,
+    ) -> TestResult<crate::GatewayInboxEntry> {
+        let mut forged = base.clone();
+        let eve_id = eve.client.owned_device_identity()?;
+        let branch = eve.client.device_branch.as_ref().ok_or("eve branch")?;
+        forged.envelope.ext.ext.clear();
+        forged.envelope.source_principal_id.clone_from(&branch.principal_id);
+        forged.envelope.source_device_id.clone_from(&branch.device_id);
+        forged.envelope.signed.signing_key_id = format!("device:{}", branch.device_id);
+        let bytes = ramflux_protocol::decode_base64url(&forged.envelope.encrypted_payload)?;
+        let compact = ramflux_protocol::message::outer::decode_compact_cryptobox(&bytes)?;
+        let mut sidecar: serde_json::Value = serde_json::from_slice(compact.sidecar)?;
+        sidecar["source_principal_commitment"] =
+            serde_json::Value::String(eve_id.root_commitment().to_owned());
+        let rebuilt = ramflux_protocol::message::outer::encode_compact_cryptobox(
+            compact.ciphertext,
+            &serde_json::to_vec(&sidecar)?,
+        )?;
+        forged.envelope.encrypted_payload = ramflux_protocol::encode_base64url(&rebuilt);
+        forged.envelope.payload_hash = ramflux_crypto::blake3_256_base64url(
+            ramflux_protocol::domain::ENVELOPE,
+            forged.envelope.encrypted_payload.as_bytes(),
+        );
+        forged.envelope.signed.signature =
+            ramflux_crypto::sign_protocol_object_with_device_branch(branch, &forged.envelope)?;
+        Ok(forged)
+    }
+
+    async fn stage_epoch_one_entry(
+        phone: &mut crate::bus::state::LocalBusAccountState,
+    ) -> TestResult<crate::GatewayInboxEntry> {
+        let ctrl = crate::client::generated_control::control_from_payload(
+            ramflux_protocol::message::control::Payload::OwnDeviceLabel(
+                ramflux_protocol::message::OwnDeviceLabel { signed_record_json: b"{}".to_vec() },
+            ),
+        )?;
+        let body = prost::Message::encode_to_vec(&ctrl);
+        crate::bus::own_device_copy::stage(
+            &phone.client,
+            OwnMessageInput {
+                payload_kind: OwnPayloadKind::Control,
+                id: "unmapped-epoch1-msg",
+                created_at: crate::time::now_unix_timestamp(),
+                conversation: "dm:test",
+                body: &body,
+            },
+            None,
+        )?;
+        let gw = RecordingGateway::new(Arc::default());
+        let attempted = gw.attempted.clone();
+        phone.install_test_session(crate::GatewaySessionEngine::with_test_transport(
+            phone.gateway_config.clone(),
+            Box::new(gw),
+        ));
+        assert_eq!(crate::bus::own_device_copy::flush(phone).await?, 1);
+        let envelope =
+            attempted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(0);
+        Ok(crate::GatewayInboxEntry {
+            forwarded: false,
+            inbox_seq: 1,
+            target_delivery_id: envelope.target_delivery_id.clone(),
+            envelope,
+        })
+    }
+
+    #[test]
+    fn needs_routed_mls_prepare_reconciles_unmapped_epoch_one_group_and_rejects_foreign_signer()
+    -> TestResult {
+        let mut phone = native_person("unmapped-owner", "phone")?;
+        let laptop = native_sibling(&mut phone, "unmapped-laptop", "laptop")?;
+        let eve = native_person("unmapped-foreign-eve", "eve-phone")?;
+        let latest = manifest_of(&phone)?;
+        for holder in [&phone, &laptop] {
+            holder.client.persist_observed_identity_directory_now(&latest)?;
+        }
+        laptop.client.persist_observed_identity_directory_now(&manifest_of(&eve)?)?;
+        crate::client::native_test_support::bus::seed_pair(&phone.client, &laptop.client)?;
+
+        let own = phone.client.own_account_anchor()?;
+        let scope = Scope::own(&own);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let entry = stage_epoch_one_entry(&mut phone).await?;
+
+            // Simulate Welcome-installed MLS group at epoch 1 on laptop before ConvStore mapped it.
+            let group_id = {
+                let runtime = MlsRuntime::open_for(&laptop.client, &[])?;
+                let state = ConvStore::new(runtime.mls().kv())
+                    .get(&scope.conversation_id)?
+                    .ok_or("initial ConvState")?;
+                let gid = state.group_id;
+                runtime.mls().kv().commit_batch(
+                    WriteBatch {
+                        ops: vec![
+                            WriteOp::Delete {
+                                label: "mls/conv".into(),
+                                key: scope.conversation_id.clone(),
+                            },
+                            WriteOp::Delete { label: "mls/conv_group".into(), key: gid.clone() },
+                        ],
+                        epoch_changed: false,
+                    },
+                    |_| Ok(()),
+                )?;
+                assert!(ConvStore::new(runtime.mls().kv()).scope_of(&gid)?.is_none());
+                gid
+            };
+
+            assert!(laptop.client.future_routed_mls_epoch(&entry)?.is_none());
+            assert!(
+                laptop.client.needs_routed_mls_prepare(&entry)?,
+                "unmapped epoch-1 Welcome group must trigger prepare_mls_receive"
+            );
+
+            let mut engine = CountingGateway::new(laptop.gateway_config.clone());
+            engine.dm_order_reply =
+                Some(DmOrderReply::Status { group_id: group_id.clone(), epoch: 1, log_seq: 1 });
+
+            // Negative control: authenticated foreign signer targeting unmapped group fails closed.
+            let forged = forge_foreign_sender(&eve, &entry)?;
+            let err = laptop
+                .client
+                .prepare_routed_mls_epoch(&mut engine, &forged)
+                .await
+                .expect_err("foreign signer must not reconcile own group");
+            assert!(
+                err.to_string().contains("MLS signing root is outside the conversation"),
+                "got: {err:?}"
+            );
+            assert!(
+                ConvStore::new(MlsRuntime::open_for(&laptop.client, &[])?.mls().kv())
+                    .scope_of(&group_id)?
+                    .is_none()
+            );
+
+            // Positive control: valid own-device entry reconciles ConvStore and previews cleanly.
+            laptop.client.prepare_routed_mls_epoch(&mut engine, &entry).await?;
+            assert_eq!(
+                ConvStore::new(MlsRuntime::open_for(&laptop.client, &[])?.mls().kv())
+                    .scope_of(&group_id)?,
+                Some(scope.conversation_id)
+            );
+            assert!(!laptop.client.needs_routed_mls_prepare(&entry)?);
+            let preview =
+                laptop.client.preview_inbound_route(&entry, &laptop.gateway_config.device_id)?;
+            assert!(preview.is_some(), "reconciled epoch-1 entry must open without no_group");
+            Ok(())
+        })
+    }
 }

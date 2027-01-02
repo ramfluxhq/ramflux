@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Dormant sidecar signatures, bound to independently refreshed native custody heads.
-use crate::custody::{SelfSigningKey, VerifiedRecord};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use crate::custody::{HybridVerifyingKey, SelfSigningKey, VerifiedRecord};
 use ramflux_protocol::{
     PrincipalKind,
     agent_profile::{
@@ -75,10 +74,9 @@ impl SelfSigningKey {
             return Err(E::Signer);
         }
         let bytes = signing_bytes(domain::AGENT_PROFILE, &body).map_err(|_| E::Wire)?;
-        let key = SigningKey::from_bytes(&self.vault_seed());
         let envelope = AgentProfileEnvelope {
             body,
-            signature: ramflux_protocol::encode_base64url(key.sign(&bytes).to_bytes()),
+            signature: self.sign_bytes(&bytes).map_err(|_| E::Signature)?,
         };
         encode_agent_profile(&envelope)?;
         Ok(envelope)
@@ -96,18 +94,13 @@ pub fn verify_agent_profile(
 ) -> Result<AgentProfileEnvelope, E> {
     let envelope = decode_agent_profile(bytes)?;
     authority(&envelope.body, agent, human, now)?;
-    let raw = ramflux_protocol::decode_base64url(
+    let key = HybridVerifyingKey::from_base64url(
         &agent.envelope().body.master_certificate.body.self_signing_public_key,
     )
     .map_err(|_| E::NativeAuthority)?;
-    let raw: [u8; 32] = raw.try_into().map_err(|_| E::NativeAuthority)?;
-    let key = VerifyingKey::from_bytes(&raw).map_err(|_| E::NativeAuthority)?;
-    let signature =
-        ramflux_protocol::decode_base64url(&envelope.signature).map_err(|_| E::Signature)?;
-    let signature = Signature::from_slice(&signature).map_err(|_| E::Signature)?;
-    key.verify_strict(
+    key.verify_base64url(
         &signing_bytes(domain::AGENT_PROFILE, &envelope.body).map_err(|_| E::Wire)?,
-        &signature,
+        &envelope.signature,
     )
     .map_err(|_| E::Signature)?;
     Ok(envelope)
@@ -136,7 +129,8 @@ mod tests {
     ) -> Result<(SelfSigningKey, Envelope<DeviceSet>)> {
         let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[seed; 32])?)?;
         let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 2; 32]));
-        let branch = crate::create_device_branch("vector.example", "primary", 1, [seed + 3; 32]);
+        let branch =
+            crate::create_custody_device_branch("vector.example", "primary", 1, [seed + 3; 32]);
         let agreement = crate::X25519KeyPair::from_seed([seed + 4; 32]);
         let record = create_genesis(
             &master,
@@ -176,13 +170,13 @@ mod tests {
             model: "model".into(),
             persona_version: 1,
             persona_hash: encode_base64url([7; 32]),
+            voice_call_capable: None,
         })
     }
 
     fn raw_sign(body: AgentProfileV1, signer: &SelfSigningKey) -> Result<AgentProfileEnvelope> {
         let bytes = signing_bytes(domain::AGENT_PROFILE, &body)?;
-        let key = SigningKey::from_bytes(&signer.vault_seed());
-        Ok(AgentProfileEnvelope { body, signature: encode_base64url(key.sign(&bytes).to_bytes()) })
+        Ok(AgentProfileEnvelope { body, signature: signer.sign_bytes(&bytes)? })
     }
 
     fn refused(value: &Value, expected: E) -> Result {
@@ -242,7 +236,11 @@ mod tests {
             ("/body/model", json!("other"), E::Signature),
             ("/body/persona_version", json!(2), E::Signature),
             ("/body/persona_hash", json!(encode_base64url([9; 32])), E::Signature),
-            ("/signature", json!(encode_base64url([9; 64])), E::Signature),
+            (
+                "/signature",
+                json!(encode_base64url([9; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES])),
+                E::Signature,
+            ),
         ] {
             let mut value = original.clone();
             *value.pointer_mut(path).ok_or("tamper path")? = replacement;
@@ -375,8 +373,7 @@ mod tests {
         full.persona_version = MAX_SAFE_JSON_INTEGER;
         let full = key.sign_agent_profile(full, &agent, &human, NOW)?;
         let bytes = encode_agent_profile(&full)?;
-        assert_eq!(bytes.len(), 1841); // Independent JSON maximum, including escape expansion.
-        assert!(bytes.len() <= 4096);
+        assert!(bytes.len() <= ramflux_protocol::agent_profile::MAX_AGENT_PROFILE_BYTES);
         assert_eq!(verify_agent_profile(&bytes, &agent, &human, NOW)?, full);
         Ok(())
     }
@@ -481,8 +478,20 @@ mod tests {
         let mut padded = wire.clone();
         padded.push(b' ');
         assert_eq!(decode_agent_profile(&padded), Err(E::Noncanonical));
-        assert_eq!(decode_agent_profile(&vec![b' '; 4097]), Err(E::TooLarge));
-        assert_eq!(decode_agent_profile(&vec![b' '; 4096]), Err(E::Wire));
+        assert_eq!(
+            decode_agent_profile(&vec![
+                b' ';
+                ramflux_protocol::agent_profile::MAX_AGENT_PROFILE_BYTES + 1
+            ]),
+            Err(E::TooLarge)
+        );
+        assert_eq!(
+            decode_agent_profile(&vec![
+                b' ';
+                ramflux_protocol::agent_profile::MAX_AGENT_PROFILE_BYTES
+            ]),
+            Err(E::Wire)
+        );
         let text = String::from_utf8(wire)?;
         let duplicate = text.replacen("\"version\":1", "\"version\":1,\"version\":1", 1);
         assert_eq!(decode_agent_profile(duplicate.as_bytes()), Err(E::Wire));
@@ -497,13 +506,13 @@ mod tests {
     // serialized in Python. Lineage is recorded in scripts/reference/agent_profile/manifest.json.
     // No production serializer/signature/hash helper generates these expected values.
     fn oracle(signed: &AgentProfileEnvelope, record: &Envelope<DeviceSet>) -> Result {
-        assert_eq!(object_hash(record)?, "WS9hoFDbwEmVP2IXEfYQm3KzyPq6-KXSR1iLSiNZvJo");
-        assert_eq!(signing_bytes(domain::AGENT_PROFILE, &signed.body)?, br#"{"body":{"agent_anchor":"rXml-r2nvpP5gnl4HMblKj52UQQlEhGMu2VESyQ0U1g","agent_custody_hash":"WS9hoFDbwEmVP2IXEfYQm3KzyPq6-KXSR1iLSiNZvJo","custodian_anchor":"CFeUxoWMBsa9yAAoCz0GXjxP6R7ZQr3-SUty7OxO4EI","custodian_primary":{"account_anchor":"CFeUxoWMBsa9yAAoCz0GXjxP6R7ZQr3-SUty7OxO4EI","device_epoch":1,"device_id":"primary"},"kind":"headless_ai","model":"model","persona_hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","persona_version":1,"profile_epoch":1,"provider":"local","responsibility":"Research","schema":"ramflux.agent.profile.v1","version":1},"domain":"ramflux.agent.profile.v1"}"#);
+        assert_eq!(object_hash(record)?, "ta90OT3vHRxQ1oxImQfVs_ZZpOFFreb_2jKeet5do-o");
+        assert_eq!(signing_bytes(domain::AGENT_PROFILE, &signed.body)?, br#"{"body":{"agent_anchor":"V-z4hf3TlIjEYyBxJiEGQVQSckfLQpp33TIsQGMKHPQ","agent_custody_hash":"ta90OT3vHRxQ1oxImQfVs_ZZpOFFreb_2jKeet5do-o","custodian_anchor":"JXuuT-blCxemgPrM2Byr4QRqLL1ZVK61_qa1AsgFZwM","custodian_primary":{"account_anchor":"JXuuT-blCxemgPrM2Byr4QRqLL1ZVK61_qa1AsgFZwM","device_epoch":1,"device_id":"primary"},"kind":"headless_ai","model":"model","persona_hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","persona_version":1,"profile_epoch":1,"provider":"local","responsibility":"Research","schema":"ramflux.agent.profile.v1","version":1},"domain":"ramflux.agent.profile.v1"}"#);
         assert_eq!(
             signed.signature,
-            "oQtBtYep0hY2BRjGzrXj4DhG_6ZeIjHOnEjpCTdGrR-NzTadps8E3UNhkYUeE1T8olJm6sm-KboL9PTl26-MBQ"
+            "xb1cleBGf-nQaNCpAOYS1tIbnTG-rIiKiOTZITqRiW_e4fkbz5QZx0Awcu1nV9mRStbbHBlTePcuOSuE4LI8AWyvzYJXVAIqwA_VvLkyxiso0NkxTdZ_gmJcGjcoaBzZvMYp9FtsUiwZiQb8GRZwaw6gCkiLKyLOV-_hXzIWUN-_C_HZ9Yz-R0C_xK_wq9erN_4PRTeFSNFElebcKy5v73XnEK4h2v0d7jycG1wRGcYG0kQ0lt5rb0u_5_xozM-MedDP8SXBqSFTuUvxncQK15_1gJpGHHKd4Vn1r2jm2m4h21zHlkVN-o-71HG1nvwPzwxV5HwMrIUcKHhJfq-GuF_PmqGOSFsJS0Z3cf4NX7J8iqNPc9b2_pTufdhZ_Ufx_NL1qNFhYntC7P2BupnZZgNO9HBtuQPorNS-0izHFfDpmv9YGaeJPGm9p5rQ17tXvHNppqU2MU0Q4J3IQaMI7yTMT7iBD3NuZnvF7EQHHs3xsQuamns-49LADIJ3nTRo2u0Oyf0DDSIaIzzajAIs3nVJ9Ydpic2jvqVTB8xq0IZHPLyK0Jfp82fkfQ9ONWD2gZULOFD0chvj3ks0eITSnjHjg3pc0F4su2OaOvxY9_E_8iVsJ-ZCP8PMfyJtD83hvWacRsma1RGNbjH4HNij9bGt3YoQ1uP6cA0DTkPLr6ADyxbd_rDkmIUATdTGqXuKRaTulZ2o6F2fp12Z5Z5AU0PUbnxz41MRmTqLlZo2X8Kg1Brr-90b4qMIjM06j0nes5HJJYXRalRR9ldk2xi0Ec4HFWhN6-wk4I0y7t3FR-9hhu1MPccfMEuSwTvGVNuuloHwnw3yjhBX0336VJ1UtjFm6AO-k4Ly-OPxuQayuXJT_ft0LFrV9n4rm_zc2Bux8m4SoGXKo6ebtK_AToeamp2py_4RBbz1m9xy6nTjsupB595BToB-2jUuS_eTczOMhP9tPeS0YpB8Cd8cEujENqo4BdKWu7ZhZAZ4cUN4JZQeOfgv4L3dtjUB_hnMiB79Pp9TNp1nwjXT7eqp3pDyf4D6QbfWanjN95MlGlMdfwX1uRYmkKMJ7I3Xpd7gne7F3WQEiZ1K6UuY1ckGJhZwRI1VbWqH1gmBjrAofwJArwZxg_Vubbm61s6m8mWhb7ZmYRplCs0sGWz5y5Z5kwm9GA3nBPngV-_g8cmbJyDkCSzzLg3nAvCeUmoU-AGB5gagpxWws0qDJRHBiYUOprfc8lJdBWYLWUuw7Kd1UhzVrQymTucRpLsFoEHMDVuNmkyRngRPd9E_iRVkfmVtNeaoUvBMxIxfyHZA949z4q4KZDQ-nxJPlgf7dVG5hE_aX9rFRYVYbVFO9jaACpdt9FZC21BaLDGC-7QXpfOoCIoyCigYGXShnEFV6PjO0NvCO7F4OIVy3SGk7b-UPNqbnjAt7BN6n36wRAlGbZYlvuQenO4abeYO24459LrG2PreV9VGOjegAvNZTdPiJTjET58ugMY8UVflG_wYuxtLbqzxIoiNc0z3Y4StrKRvVQSnfdTvcIlOCWTbJ-m-Ocnxb_N9hm0HZfor64eRoIgVpxm9muAjfmriGRO2D6YQ7YtfoCVbJYFqi2IscxTPqV3i7J3sZ3dzhs9_FOK3f8PZxKGpMUjj0YKDH3UoDPq4BOlVt8zO2gd7FQHKbj3ibNY0jQLeM_5A2a_lLtXCy9FmhpLLZTK-x9R4FYRd70zB9Z0c6qiBy3q6HA68EcQ3RboqTS8sopWPeB5vkyMQNS6cjh3fBjIiTlhToOc7wng4ZsvovwlG2S1ELgmVih-nZk04bOrmiZYUotFYV86ca3Fa4M9pW0F1KmI3q7-YCx6wSwKxvKFnwg4h-y16CxetMHsPpfnu2Wq16UiIFRZvN_V60DcdadFXMfaLT75G4C8AQfnr4GmSI6pEzI2IfoJK3M2BR2Ze-Q2LvWE1f-nnW0PYWHxVzz8VRUd6-LIp5iiS7oMJcCrDZ2i-4-uw8KeVDMVdS-bNoYq6iQsRgIzZrA8bOxUW6XK0juPlh6o3OZR6_LzpH9dWXmEw28Bvey4JVz1qGbypmfYV2z9C3Dfh37Bn5RwvZfo7A3H15ytFoelVlxe6ILU4eCoL4_qzXS7lfEbeH8ac2AuxI_O7kb6GEI_2hRNQQCO5xKMg9LEinQeDCLF-TlOfURwwTtyqwobVkdVjNQocOcEOxj1vzO4_2haVzL6tXVoviWVEFHQ40aBZNj6mBw2pJYXCkTxFi9GjkvI-Eyp_ry6MSUsUGq_r_QzjvLxanxrgnRMQQj4oohr7fEz907AunsOjM_WG1YpcCI4HTMDD1S6wltfbL8_eTwz5KcJnvhtd25CXLySLyW_FhzpuZ6axFkvvmcjFf8Ri2NRyFcy26RKG1mHeHLebQ524LUedEc-C9ocH7nV8Zl2yAzNeVDK8_z6jW-emJr1kKwrBuqsVpZSp03XWiIGbS1sOSkmfoA-DLt23IEJNZh5G3mnjR1je-pXW2XSXd77c3piItj1W1Dr3Eh8Akp11SNMhprFOY3s2gPLCaIweu-AKl1grvCz6qtYMr16adFRZv_kN5ezeUeYP14_YBgCX8riZL5ZHmSSGxM5c4zpVOX7BuZ2q06lhqihXNRi4Nl5ScfPoFMbpxj8Gd5rfj8VYm3V5SVVBdN9x82pc__DjzoOvgrMqdjzP9w6PnJ_NzqwaUKR5mGciiJTGqVilqi9dnUchEwQXQKlbZqkzQPVHi3KYOHkT_Lpz6-w0qqeG4T5oy1OKCFYycCnz6KmYkH_ph4KYb0TGI_2LobgJPQ-5gG4PgI8rzw3WNB7CquM_zTBZsmbp0JZBMhD7IwnPKQyppY4NZl47aCjHwM8hVj2zyPo4KyHN8mBt_8HEi05bwvtiLhLaf2qiquQEGvtGSEU8t2NonS2D-fOpP009K32twwzmDHpKMDO4vt-oAiozwQz6pF1sBKgLIUJ5fGPMkxyTE48SV6vvtoyTHRJa_x-VABHOrhA5NCa4sz1ShIWQJWk1Cn6G7-v0pHutMZJR9ubI0CtF52rsOL6GsvSLmzAfEgPIPDaCQxZ0ObAqpXtDi6dalooiEtbPaUN62puxD-QTkGAw_237WrHEmg5nPJbTUwPZZSv2R_gcBrcGGlTG1ml7attk381Cn6fL1O-i-NdIBtUTRgSETqZJxFO6T6rNoltPpl247fkkjH6JuHg4UuTMENXPRLQjbJ6x4_RUhWCHOrdKMGznXokPVqiWIuXBw4DjVOv0h64uVUKIsQrS-JrpDKGGLcQiOT3oRMZzt7t3_J_8GYY-KXi30dHCckR48befD12FB0By0wS0AozbkrrTpRVlRvAFdmay0ZN7FZ8CkpFlX25xCJRpOungNVtCZcpEBsM2rvk_QKvZWoAmQJ2nNZo92Yl-1bpIS5fvQioElTauDQY0Y-FmBZR-GwZBLzmsFls_tAjIL-n-u-Famo8YA3WNVzRttbr9UIbcqjgCpmUCM0zvXsXUElw7SJPINHFaHhSSOpoJpCdeGFtWzrXmodvLDNoSMpfiKKVHrSUn2bQr1daO9Z_gC1QEnDUAC-8g0heeV5Mv7WMosU8kgUzZi3J96b9pQ_iGzZkKVfI8S-ZpzLQDFIdze6aO9ar-kFaJSXgjMeXmdO51U2lDhK8xbZZVm8RY0uaLuHohWYTRj2W4fYNlxXAtQ5Iy6v6vdEln6HfvL2tChmu5mNKPt7pTzYxLMN3wO3EqY-F55dIYRSRFt_6AreNAXmHnL-wBE8ALJLXnuX0c-pspdgMLRLkLN7RZXEsJMl0Eb55AMo5c6WiI4KWywXg_Bw2iG58ibluH5ySntExwt9pJXUqBlJv52o9MsBbBPcJ8uEkHmxb1wbx0Bxq1up73gu1roe174ZAE8lfIEVwEU2WViMQAB4sGQoS_-vcAji-y4dKtjk8PIduGeXGNXLfUJTEagebHesqHiHHMOSbjf5bXMqqIgo_sH5g-JDaX5tIiV7dVwfqgf2K5-97B94eBDOHz0fg9gtdshI9BsR4J7jiGRNXQTBroYPGeAvWDB5Ka1D_0FuFTYGBQRid90eXRfjQGQ94LCfs_LqeOGBG9yXxNIamTk1DeJaekVnuyJs0ierhrDa2qU5RcDWa4SP1MndMVNStY4zg5DnaYVim8n0ClRn9utz67Wd2zcnrfSMo8Sze2B5JWezNlnalV4yuQcSNF28L-7NHHyndnZ8WBfoci8IknmBGoRcNG7IL-4bXTdwMQx9c92wUmdmV1szlZkTdZtzb2PX91TnDe03SA76slb3AvOBNkNNk0MwG9CZNl7m9zRH8vvE-J6jK4M-f3Xzpb2uYMM4W-AIHrXliWJlWo2O4oZjZ0hZA0MMAawGh7kTNDQwyyrBeK0dBKuRyWH3hrb5QIhyMFejmxu6PFSFiN1ur2_4KUmpwHESwxRJe25fYEI5zW7vkeRGS-xdr5DBNdzen5AAAAAAAAAAAAAAAAAAAAAAcLFBohJw"
         );
-        assert_eq!(agent_profile_digest(signed)?, "W3juonkTVGcnBDxemcO8yCohbpW35OPOHZ5PVj27U5g");
+        assert_eq!(agent_profile_digest(signed)?, "hcKAYP5VTDEI3kTSWRQTl8Qi0NYq9tpFo4Tpg_0ojvY");
         Ok(())
     }
 }

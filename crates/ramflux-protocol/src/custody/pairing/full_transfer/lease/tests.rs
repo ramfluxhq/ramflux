@@ -28,8 +28,8 @@ fn fixture() -> TestResult<(LeaseRequest, TranscriptV3)> {
             opaque_commitment: encode_base64url(opaque_commitment(&[31; 32], &[32; 32])),
             expires_at: 100 + 604_800,
         },
-        source_signature: encode_base64url([1; 64]),
-        destination_signature: encode_base64url([2; 64]),
+        source_signature: encode_base64url([1; crate::custody::HYBRID_SIGNATURE_BYTES]),
+        destination_signature: encode_base64url([2; crate::custody::HYBRID_SIGNATURE_BYTES]),
     };
     Ok((request, transcript))
 }
@@ -38,13 +38,14 @@ fn full_data_lease_is_closed_bounded_and_binds_both_frozen_roles() -> TestResult
     let (request, transcript) = fixture()?;
     request.bind_transcript(&transcript, &encode_base64url([44; 32]))?;
     let encoded = request.to_wire_bytes()?;
-    assert!(encoded.len() < 8192);
+    assert!(encoded.len() <= LeaseRequest::LIMIT);
     assert!(LeaseRequest::from_wire_bytes(&encoded).is_ok());
     assert!(!String::from_utf8(encoded)?.contains("manifest_hash"));
     assert_ne!(request.signing_bytes("initiator")?, request.signing_bytes("responder")?);
     assert!(request.signing_bytes("primary").is_err());
     let mut changed = request.clone();
-    changed.grant.branch_keys.destination = encode_base64url([99; 32]);
+    changed.grant.branch_keys.destination =
+        encode_base64url([99; crate::custody::HYBRID_PUBLIC_KEY_BYTES]);
     assert!(changed.bind_transcript(&transcript, &encode_base64url([44; 32])).is_err());
     assert!(request.bind_transcript(&transcript, &encode_base64url([45; 32])).is_err());
     let mut changed = request;

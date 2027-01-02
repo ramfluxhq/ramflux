@@ -138,8 +138,7 @@ struct KindHeader {
 }
 
 pub(super) fn signature(value: &str) -> Result<()> {
-    let bytes = crate::decode_base64url(value).map_err(|_| WireError::Field("signature"))?;
-    require(bytes.len() == 64 && crate::encode_base64url(bytes) == value, "signature")
+    super::super::hybrid_sig(value, "signature")
 }
 impl PairingWire for DataPacket {
     const LIMIT: usize = 349_528 + 1024;

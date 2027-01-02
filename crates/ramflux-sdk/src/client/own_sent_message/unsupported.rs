@@ -80,6 +80,7 @@ impl RamfluxClient {
             &format!("routed/generated-identity/{owner}"),
             identity,
         )?;
+        self.mark_projection_owned_by_own_author(owner, &original)?;
         self.record_own_sent_projection(
             &original,
             OwnSentInput {

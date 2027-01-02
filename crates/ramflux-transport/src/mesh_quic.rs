@@ -29,7 +29,7 @@ use crate::tls_config::{
 use crate::{
     GatewayQuicRequest, GatewayQuicResponse, MeshTlsConfig, TransportError,
     quic_gateway::{read_quic_raw_frame, write_quic_raw_frame},
-    read_quic_json_frame, write_quic_json_message,
+    write_quic_json_message,
 };
 pub(crate) mod admitted;
 mod federation;
@@ -50,9 +50,9 @@ fn raw_attachment_body(
     let raw = serde_json::from_slice::<crate::mesh_quic_limited::RawBodyOnly>(frame)
         .map_err(ramflux_protocol::ProtocolError::IJson)?;
     if raw.body.get().len() > limit {
-        return Err(ramflux_protocol::ProtocolError::TransportProtocol(
-            "authority body exceeds 8KiB".into(),
-        ));
+        return Err(ramflux_protocol::ProtocolError::TransportProtocol(format!(
+            "mesh control body exceeds {limit}B cap"
+        )));
     }
     Ok(raw.body.get().as_bytes().to_vec())
 }
@@ -711,12 +711,20 @@ impl MeshQuicServer {
     ) -> Result<MeshQuicAcceptedWireRequest, TransportError> {
         let MeshQuicAcceptedBiStream { send, mut recv, remote_address } = stream;
         let request_read_started = std::time::Instant::now();
-        let frame = read_quic_raw_frame(&mut recv).await.map_err(|error| {
+        let frame = crate::quic_gateway::read_quic_raw_frame_limited(
+            &mut recv,
+            ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES,
+        )
+        .await
+        .map_err(|error| {
             tracing::error!(%remote_address, %error, "mesh QUIC request frame decode failed");
             error
         })?;
         record_mesh_server_quic_request_read(request_read_started.elapsed());
         if let Some(body) = frame.strip_prefix(MESH_QUIC_POSTCARD_MAGIC) {
+            if frame.len() > crate::MAX_GATEWAY_FRAME_BYTES {
+                return Err(TransportError::FrameTooLarge { len: frame.len() });
+            }
             let request = postcard_from_bytes::<MeshQuicPostcardRequest>(body)?;
             return Ok(MeshQuicAcceptedWireRequest::Postcard(MeshQuicPostcardAcceptedRequest {
                 method: request.method,
@@ -741,6 +749,10 @@ impl MeshQuicServer {
                 return Err(error);
             }
         };
+        if frame.len() > crate::MAX_GATEWAY_FRAME_BYTES && !allows_custody_mesh_frame(&request.path)
+        {
+            return Err(TransportError::FrameTooLarge { len: frame.len() });
+        }
         let raw_body = if request.path.starts_with(RAW_BODY_PATH_PREFIX)
             || authority_path(&request.path)
         {
@@ -826,7 +838,11 @@ impl MeshQuicServer {
         })?;
         record_mesh_server_quic_stream_accepted(stream_accept_started.elapsed());
         let request_read_started = std::time::Instant::now();
-        let frame = read_quic_raw_frame(&mut recv).await?;
+        let frame = crate::quic_gateway::read_quic_raw_frame_limited(
+            &mut recv,
+            ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES,
+        )
+        .await?;
         let request = match ramflux_protocol::parse_i_json::<GatewayQuicRequest>(&frame) {
             Ok(request) => request,
             Err(error) => {
@@ -843,6 +859,10 @@ impl MeshQuicServer {
                 return Err(error);
             }
         };
+        if frame.len() > crate::MAX_GATEWAY_FRAME_BYTES && !allows_custody_mesh_frame(&request.path)
+        {
+            return Err(TransportError::FrameTooLarge { len: frame.len() });
+        }
         record_mesh_server_quic_request_read(request_read_started.elapsed());
         let raw_body =
             if request.path.starts_with(RAW_BODY_PATH_PREFIX) || authority_path(&request.path) {
@@ -1896,6 +1916,13 @@ async fn open_mesh_request(
     Ok((send, recv))
 }
 
+pub(crate) fn allows_custody_mesh_frame(path: &str) -> bool {
+    matches!(
+        path,
+        ramflux_protocol::custody::CUSTODY_RPC_PATH | "/mvp1/dm-order" | "/mvp1/dm-order/inbound"
+    )
+}
+
 async fn read_mesh_response(
     request: &MeshQuicClientRequestPayload,
     send: quinn::SendStream,
@@ -1909,8 +1936,15 @@ async fn read_mesh_response(
                     crate::quic_gateway::read_quic_raw_frame_limited(recv, *limit).await?,
                 )
             }
-            MeshQuicClientRequestPayload::Json(_request) => {
-                MeshQuicClientResponsePayload::Json(read_quic_json_frame(recv).await?)
+            MeshQuicClientRequestPayload::Json(req) => {
+                let limit = if allows_custody_mesh_frame(&req.path) {
+                    ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES
+                } else {
+                    crate::MAX_GATEWAY_FRAME_BYTES
+                };
+                MeshQuicClientResponsePayload::Json(
+                    crate::quic_gateway::read_quic_json_frame_limited(recv, limit).await?,
+                )
             }
             MeshQuicClientRequestPayload::Postcard(_request) => {
                 let frame = read_quic_raw_frame(recv).await?;
@@ -3535,6 +3569,84 @@ mod tests {
         let _held = held?;
         let result: Result<(), TransportError> = result?;
         assert!(matches!(result, Err(TransportError::Quic(ref m)) if m.contains("deadline")));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custody_mesh_frame_allowlist_admits_dm_order_inbound_and_rejects_oversized_group_host()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(super::allows_custody_mesh_frame(ramflux_protocol::custody::CUSTODY_RPC_PATH));
+        assert!(super::allows_custody_mesh_frame("/mvp1/dm-order"));
+        assert!(super::allows_custody_mesh_frame("/mvp1/dm-order/inbound"));
+        assert!(!super::allows_custody_mesh_frame("/mvp1/group-host"));
+        assert!(!super::allows_custody_mesh_frame("/mvp1/inbox"));
+        assert!(!super::allows_custody_mesh_frame("/federation/v1/dm-order"));
+
+        let root = temp_cert_root("dm-order-inbound-bound")?;
+        let ca = issue_test_ca(&root)?;
+        let client = issue_test_service_cert(&ca, "node-dm", "ramflux-federation")?;
+        let server = issue_test_service_cert(&ca, "node-dm", "ramflux-router")?;
+        let client_ca = client.ca_pem.clone();
+        let listener = MeshQuicServer::bind_with_pem_roots_provider(
+            "127.0.0.1:0",
+            &server.tls,
+            Arc::new(move || Ok(vec![client_ca.clone()])),
+        )?;
+        let endpoint = listener.local_addr()?.to_string();
+        let task = tokio::spawn(async move {
+            let first_conn = listener.accept_connection().await?;
+            let MeshQuicAcceptedWireRequest::Json(accepted) =
+                MeshQuicServer::accept_json_or_postcard_request_on_connection(&first_conn).await?
+            else {
+                return Err(TransportError::Io(std::io::Error::other("expected JSON request")));
+            };
+            let body = accepted.request.body.clone();
+            accepted.write_json_response(200, &body).await?;
+
+            tokio::select! {
+                same_conn = MeshQuicServer::accept_json_or_postcard_request_on_connection(&first_conn) => same_conn,
+                next_conn = async {
+                    let second_conn = listener.accept_connection().await?;
+                    MeshQuicServer::accept_json_or_postcard_request_on_connection(&second_conn).await
+                } => next_conn,
+            }
+        });
+
+        let large_payload = serde_json::json!({ "blob": "A".repeat(1_200_000) });
+        let echoed: serde_json::Value = crate::mesh_quic_post_json_with_peer_ca_pems_async(
+            &endpoint,
+            "/mvp1/dm-order/inbound",
+            &client.tls,
+            "ramflux-router",
+            std::slice::from_ref(&server.ca_pem),
+            &large_payload,
+        )
+        .await?;
+        assert_eq!(echoed, large_payload);
+
+        let rejected = crate::mesh_quic_post_json_with_peer_ca_pems_async::<_, serde_json::Value>(
+            &endpoint,
+            "/mvp1/group-host",
+            &client.tls,
+            "ramflux-router",
+            std::slice::from_ref(&server.ca_pem),
+            &large_payload,
+        )
+        .await;
+        assert!(rejected.is_err(), "oversized /mvp1/group-host request must fail closed");
+        match task.await? {
+            Err(TransportError::FrameTooLarge { .. }) => {}
+            Ok(_) => {
+                return Err(test_error(
+                    "server accepted oversized /mvp1/group-host frame instead of rejecting it",
+                ));
+            }
+            Err(other) => {
+                return Err(test_error(format!(
+                    "expected FrameTooLarge on /mvp1/group-host, got {other:?}"
+                )));
+            }
+        }
         Ok(())
     }
 }

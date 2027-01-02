@@ -19,10 +19,12 @@ pub mod identity;
 pub mod media_metadata;
 pub mod original_header;
 pub mod private_revision;
+pub mod renderable;
 pub use client_class::{
     ClientDeliveryClass, ProviderPush, client_class_from_delivery, client_class_from_notification,
     provider_push,
 };
+pub use renderable::{RenderableInnerClass, classify_renderable_inner};
 pub mod dm_scope;
 pub mod outer;
 mod protojson;

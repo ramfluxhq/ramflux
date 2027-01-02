@@ -16,6 +16,7 @@ T = M - 10000000
 H = base64.urlsafe_b64encode(bytes(32)).decode().rstrip('=')
 I = base64.urlsafe_b64encode(bytes([1]) * 32).decode().rstrip('=')
 S = base64.urlsafe_b64encode(bytes(64)).decode().rstrip('=')
+SH = base64.urlsafe_b64encode(bytes(3373)).decode().rstrip('=')
 NODE = '.'.join(['a' * 63] * 3 + ['a' * 61])
 NAME = 'm' * 32
 
@@ -57,14 +58,17 @@ def size(value):
 def ref(epoch=M-1):
     return dict(version=2, epoch=epoch, hash=H)
 
-def signed(body):
-    return dict(body=body, signature=S)
+def signed(body, sig=S):
+    return dict(body=body, signature=sig)
+
+def user_signed(body):
+    return signed(body, SH)
 
 def binding(root=H, epoch=M-1):
-    return signed(dict(name=NAME, node=NODE, principal_commitment=root, epoch=epoch))
+    return user_signed(dict(name=NAME, node=NODE, principal_commitment=root, epoch=epoch))
 
 def operation(root=H, oid=I):
-    return signed(dict(action='profile_update', operation_id=oid, principal_commitment=root,
+    return user_signed(dict(action='profile_update', operation_id=oid, principal_commitment=root,
         expected_epoch=M-2, next_epoch=M-1, expected_profile=ref(M-2), profile=ref(),
         old_name=NAME, binding=binding(root), discoverable=False, issued_at=T-10, expires_at=T+290))
 
@@ -99,7 +103,7 @@ ALIASES = dict(UsernameBinding='UsernameBindingBody',SignedIdentityProfileV2='Id
     UsernameOperation='UsernameOperationBody',DirectoryReceipt='DirectoryReceiptBody',DirectoryResolve='DirectoryResolveBody')
 
 def fixtures():
-    profile=signed(dict(schema='ramflux.identity.profile.v2',principal_id='a'*256,
+    profile=user_signed(dict(schema='ramflux.identity.profile.v2',principal_id='a'*256,
         principal_commitment=H,kind='headless_ai',display_name='中'+'\\'*85+'😀'*42,
         bio='😀'*140,avatar=dict(content_hash=H,media_type='image/jpeg',size=524288,relay_ref=H),epoch=M-1))
     root=dict(epoch=M-1,name=NAME,node=NODE,discoverable=False,deleted=False,profile=ref(),binding_hash=H,
@@ -243,7 +247,7 @@ def fixtures():
     for field,value,error in [('next_epoch',M,'next_epoch'),('old_name',None,'old_name'),('expires_at',T+291,'expires_at')]:
         changed=copy.deepcopy(operation()['body']);changed[field]=value;reject('operation_cross_'+field,'UsernameOperationBody',changed,error)
     bad.append(dict(name='overfull_delta',type='CheckpointDelta',wire=encode(gc(33)),field='frame_size'))
-    for label,wire in [('whitespace',' '+encode(binding())),('trailing',encode(binding())+'x'),('duplicate',encode(binding()).replace('"signature":','"signature":"'+S+'","signature":',1)),('nonminimal_escape',encode(binding()).replace(NAME,'\\u006d'+NAME[1:],1))]:
+    for label,wire in [('whitespace',' '+encode(binding())),('trailing',encode(binding())+'x'),('duplicate',encode(binding()).replace('"signature":','"signature":"'+SH+'","signature":',1)),('nonminimal_escape',encode(binding()).replace(NAME,'\\u006d'+NAME[1:],1))]:
         bad.append(dict(name=label,type='UsernameBinding',wire=wire,field=''))
     # r4f: independent byte-identity and exact-field vectors for the narrow codec delta.
     delete=operation();delete['body'].update(action='delete',binding=None,discoverable=False,profile=ref(M-2))
@@ -292,9 +296,9 @@ def fixtures():
     unsigned=dict(old);del unsigned['signature']
     native=dict(kind='human',display_name='Alice',custodian=None)
     maxima={k:size(values[k]) for k in ('RootRow','UsernameBinding','ReceiptDecision','UsernameOperation','OperationRow','HomeRevalidateResult','CheckpointDelta','Checkpoint','SignedIdentityProfileV2')}
-    assert maxima['RootRow']==1449 and maxima['UsernameBinding']==510 and maxima['ReceiptDecision']==33
-    assert maxima['UsernameOperation']==1191 and maxima['OperationRow']==1424 and maxima['HomeRevalidateResult']==2482
-    assert maxima['CheckpointDelta']==65282 and maxima['Checkpoint']==65677 and size(gc(33))==67301
+    assert maxima['RootRow']==5861 and maxima['UsernameBinding']==4922 and maxima['ReceiptDecision']==33
+    assert maxima['UsernameOperation']==10015 and maxima['OperationRow']==10248 and maxima['HomeRevalidateResult']==6894
+    assert maxima['CheckpointDelta']==347650 and maxima['Checkpoint']==348045 and size(gc(33))==358493
     assert len(profile['body']['display_name'].encode())==256 and len(encode(profile['body']['display_name']).encode())==343
     return dict(codec_only=True,valid=valid,invalid=bad,review_rules={case["name"]:case["field"] for case in review_cases},maxima=maxima,legacy=dict(profile=encode(old),signing=encode(unsigned),native=encode(native)),transcripts={kind:encode(dict(domain=domain,body=values[kind]['body'])) for kind,domain in [('UsernameBinding','ramflux.identity.username_binding.v1'),('SignedIdentityProfileV2','ramflux.identity.profile.v2'),('UsernameOperation','ramflux.identity.username_operation.v1'),('DirectoryReceipt','ramflux.identity.username_receipt.v1'),('DirectoryResolve','ramflux.identity.username_resolve.v1')]})
 
@@ -530,10 +534,11 @@ def review_vectors(values, valid):
     changed('resolve_epoch_zero','DirectoryResolveBody','epoch',0,'epoch')
     # Canonical but wrong-width encodings isolate length checks from alphabet checks.
     ordinary={'name','old_name','node','home','center_id','schema','principal_id','display_name','bio','skeleton','action','state','kind','media_type','code'}
+    user_signed_kinds={'UsernameBinding','SignedIdentityProfileV2','UsernameOperation'}
     for kind,value in values.items():
         for field,old in value.items():
             if isinstance(old,str) and field not in ordinary:
-                width=64 if field=='signature' else 32
+                width=(3373 if kind in user_signed_kinds else 64) if field=='signature' else 32
                 for count in (width-1,width+1):
                     v=copy.deepcopy(value);v[field]=base64.urlsafe_b64encode(bytes(count)).decode().rstrip('=')
                     reject('width_'+kind+'_'+field+'_'+str(count),kind,v,field)

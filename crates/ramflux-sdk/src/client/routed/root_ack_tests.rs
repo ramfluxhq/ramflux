@@ -90,13 +90,13 @@ async fn exact_delivery_ack_is_signed_by_the_owned_device_and_carries_its_root()
     assert_eq!(ack.ext.ext["inbox_seq"], 42);
     let branch = receiver.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
     let bytes = ramflux_protocol::signed_bytes(ack)?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::verify_device_transport_signature(
         &bytes,
         &ack.signed.signature,
-        &ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+        &branch.public_key_base64url(),
     )?;
     assert!(
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::verify_device_transport_signature(
             &bytes,
             &ack.signed.signature,
             &ramflux_crypto::fixture_public_key_base64url()

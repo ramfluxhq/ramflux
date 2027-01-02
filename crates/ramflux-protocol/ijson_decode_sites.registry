@@ -50,6 +50,7 @@ crates/ramflux-protocol/src/custody/pairing/full_transfer/relay/control.rs | dec
 crates/ramflux-protocol/src/custody/pairing/full_transfer/relay/send.rs | from_wire_bytes | 1 | A | strict=parse_i_json_secret; admission=owned endpoint full-data Send after bounded strict borrowed preflight
 crates/ramflux-protocol/src/custody/pairing/full_transfer/relay/send.rs | from_wire_bytes | 2 | A | strict=parse_i_json_secret; admission=borrowed original full-data Send bytes within charged node body budget
 crates/ramflux-protocol/src/custody/pairing/mod.rs | from_wire_bytes | 1 | A | strict=parse_i_json_secret; admission=original-byte I-JSON and closed typed pairing schemas; no secret Value tree
+crates/ramflux-protocol/src/custody/pairing/qr_rendezvous.rs | parse_qr | 1 | A | strict=parse_i_json_secret; admission=bounded unpadded base64url QR rendezvous payload before closed field validation
 crates/ramflux-protocol/src/custody/pairing/sas_context.rs | require_context_version | 1 | A | strict=parse_i_json_secret; admission=bounded original-byte I-JSON version check before the selected closed SAS context decoder
 crates/ramflux-protocol/src/device_address.rs | parse_qualified_device_id | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure
 crates/ramflux-protocol/src/dm_fs_v3/frames.rs | from_json | 1 | E | excluded=target type is outside Envelope/Ack/Nack containment closure

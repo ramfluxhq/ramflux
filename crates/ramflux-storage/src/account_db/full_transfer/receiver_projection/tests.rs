@@ -35,10 +35,8 @@ pub(in crate::account_db::full_transfer) fn input(
     manifest.manifest.chunks_root = encode_base64url(encoded.chunks_root);
     manifest.manifest.storage_generation = U64(encoded.storage_generation);
     manifest.manifest.source_erasure_generation = U64(encoded.source_erasure_generation);
-    manifest.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &manifest.manifest.signing_bytes()?,
-        [7; 32],
-    );
+    manifest.source_signature =
+        super::super::stage_tests::hybrid_sign(&manifest.manifest.signing_bytes()?, 7)?;
     record.base_manifest_hash = encode_base64url(manifest_hash(&manifest)?);
     Ok((record, manifest, Zeroizing::new(bytes)))
 }

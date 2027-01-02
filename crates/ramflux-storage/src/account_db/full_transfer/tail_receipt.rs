@@ -83,7 +83,7 @@ impl FullTailEndpoint<'_> {
                 census_hash: manifest.manifest.census_hash,
                 destination_ref: record.grant.destination_ref,
                 manifest_chain_hash: encode_base64url(chain),
-                signature: encode_base64url([0; 64]),
+                signature: encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]),
             },
             operation: self.operation.clone(),
             hash: hash.into(),
@@ -193,7 +193,7 @@ fn verify_signature(packet: &DataPacket, branch: &str) -> Result<(), StorageErro
         return Err(wrong());
     };
     packet.validate().map_err(|_| wrong())?;
-    ramflux_crypto::verify_canonical_signature(
+    ramflux_crypto::custody::verify_hybrid_signature(
         &packet.data_verified_signing_bytes().map_err(|_| wrong())?,
         signature,
         branch,

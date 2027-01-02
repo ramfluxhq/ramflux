@@ -83,15 +83,23 @@ pub(crate) fn list_groups(
 }
 
 fn activity_of(parts: &Parts<'_>, group: &GroupRow) -> Result<u64, SdkError> {
+    let purged_seq = parts.store.purged_seq(&group.group_id)?;
     let hist = parts
         .store
         .visible_history(&group.group_id)?
         .into_iter()
+        .filter(|row| row.log_seq.is_some_and(|seq| seq > purged_seq))
         .filter_map(|row| row.appended_at)
         .max()
         .unwrap_or(0);
-    let service =
-        parts.store.services(&group.group_id)?.iter().map(|row| row.appended_at).max().unwrap_or(0);
+    let service = parts
+        .store
+        .services(&group.group_id)?
+        .iter()
+        .filter(|row| row.log_seq > purged_seq)
+        .map(|row| row.appended_at)
+        .max()
+        .unwrap_or(0);
     Ok(group.last_commit_ms.max(group.created_at_ms).max(hist).max(service))
 }
 
@@ -150,6 +158,8 @@ pub(crate) fn history_page(
     if after.is_some() && before.is_some() {
         return Err(fail("bad_request", "history direction"));
     }
+    let purged_seq = parts.store.purged_seq(group_id)?;
+    let effective_floor = group.floor_seq.max(purged_seq);
     let mut rows = parts
         .store
         .visible_history(group_id)?
@@ -161,7 +171,8 @@ pub(crate) fn history_page(
     let mut pending = Vec::new();
     rows.retain(|row| {
         let Some(seq) = row.sequence() else { return false };
-        commit::keep_history_seq(departed, seq, group.floor_seq, group.log_seq)
+        seq > purged_seq
+            && commit::keep_history_seq(departed, seq, effective_floor, group.log_seq)
             && after.is_none_or(|cursor| seq > cursor)
             && before.is_none_or(|cursor| seq < cursor)
     });
@@ -186,7 +197,8 @@ pub(crate) fn history_page(
     if !more {
         rows.extend(pending);
     }
-    Ok((rows, group.floor_seq, group.log_seq, more))
+    let last_log_seq = parts.store.observed_log_seq(&group)?;
+    Ok((rows, effective_floor, last_log_seq, more))
 }
 
 pub(crate) fn my_role(group: &GroupRow) -> &'static str {

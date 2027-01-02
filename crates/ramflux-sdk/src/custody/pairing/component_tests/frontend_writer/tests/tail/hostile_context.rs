@@ -3,7 +3,6 @@
 
 //! Valid original-source signatures and valid AEAD still cannot grant another tail context.
 use super::*;
-use ed25519_dalek::Signer as _;
 use ramflux_protocol::custody::pairing::{
     PairingWire as _,
     full_transfer::{FullError, ManifestKind, SourceManifest, U64},
@@ -95,8 +94,7 @@ fn forge(
         native.credentials(participant.vault.as_ref(), native.local_device_id()?, now)?;
     let bytes =
         value.manifest.signing_bytes().map_err(|_| SdkError::PairingCode("InvalidInput"))?;
-    value.source_signature =
-        ramflux_protocol::encode_base64url(credentials.signing.signing_key.sign(&bytes).to_bytes());
+    value.source_signature = credentials.signing.sign_hybrid(&bytes)?;
     value.validate().map_err(|_| SdkError::PairingCode("InvalidInput"))?;
     Ok(value)
 }

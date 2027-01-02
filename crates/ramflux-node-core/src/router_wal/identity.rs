@@ -82,6 +82,56 @@ impl Association {
         *metadata = next;
         Ok(())
     }
+    pub(super) fn current_chain(
+        &self,
+        directory: &Path,
+    ) -> Result<Option<(u64, u64)>, NodeCoreError> {
+        let key = directory_key(&self.root, directory)?;
+        let metadata = self.metadata.lock().map_err(error)?;
+        Ok(metadata.chains.get(&key).map(|chain| (chain.anchor, chain.head)))
+    }
+    pub(super) fn checkpoint_retire_through<F>(
+        &self,
+        directory: &Path,
+        retired_last: u64,
+        new_anchor: u64,
+        checkpoint: F,
+    ) -> Result<bool, NodeCoreError>
+    where
+        F: FnOnce(&redb::WriteTransaction, &BTreeMap<String, String>) -> Result<(), NodeCoreError>,
+    {
+        let key = directory_key(&self.root, directory)?;
+        let mut metadata = self.metadata.lock().map_err(error)?;
+        let ids_snapshot = self.ids.lock().map_err(error)?.clone();
+        let mut next = metadata.clone();
+        let Some(chain) = next.chains.get_mut(&key) else { return Ok(false) };
+        if new_anchor <= chain.anchor {
+            return Ok(true);
+        }
+        if retired_last < chain.anchor || new_anchor <= retired_last || new_anchor > chain.head {
+            return Ok(false);
+        }
+        if !router_wal_segment_path(directory, new_anchor).exists() {
+            return Ok(false);
+        }
+        chain.anchor = new_anchor;
+        chain.anchor_lsn = 0;
+        chain.legacy.retain(|id| *id >= new_anchor);
+        crate::fatal_durability::run(|| {
+            let mut txn = self.db.begin_write().map_err(error)?;
+            txn.set_durability(redb::Durability::Immediate).map_err(error)?;
+            checkpoint(&txn, &ids_snapshot)?;
+            {
+                let mut table = txn.open_table(crate::ROUTER_SNAPSHOT_TABLE).map_err(error)?;
+                table
+                    .insert(KEY, serde_json::to_vec(&next).map_err(error)?.as_slice())
+                    .map_err(error)?;
+            }
+            txn.commit().map_err(error)
+        })?;
+        *metadata = next;
+        Ok(true)
+    }
     pub(super) fn retire(&self, directory: &Path, segment: u64) -> Result<bool, NodeCoreError> {
         let key = directory_key(&self.root, directory)?;
         let mut metadata = self.metadata.lock().map_err(error)?;
@@ -201,11 +251,15 @@ pub(super) fn repair_empty_header(
     }
     Ok(())
 }
-pub(super) fn encode_payload(
+pub(super) fn encode_payload_with_assignment(
     association: Option<&Association>,
     payload: &RouterWalPayload,
+    sender_assigned: bool,
 ) -> Result<StoredRouterWalPayload, NodeCoreError> {
-    let stored = StoredRouterWalPayload::try_from(payload)?;
+    let mut stored = StoredRouterWalPayload::try_from(payload)?;
+    if !sender_assigned && let StoredRouterWalPayload::SenderAssigned { payload: inner } = stored {
+        stored = *inner;
+    }
     let RouterWalPayload::Submission { entry, .. } = payload;
     if let (Some(association), Some(entry)) = (association, entry) {
         return Ok(StoredRouterWalPayload::Incarnated {
@@ -279,7 +333,12 @@ impl RouterWalStore {
             pipeline,
             Some(&association),
         )?;
-        Ok(Self { root: root.into(), state, writer, association: Some(association) })
+        Ok(Self {
+            reader: super::RouterWalEntryReader::new(root.into()),
+            state,
+            writer,
+            association: Some(association),
+        })
     }
     pub(crate) fn reserve_incarnation(&self, target: &str) -> Result<String, NodeCoreError> {
         self.association

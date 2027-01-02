@@ -191,11 +191,11 @@ impl AuthorityOrigin {
         let tx = db.begin_read().map_err(storage)?;
         let table = tx.open_table(ORIGIN).map_err(storage)?;
         let Some(row) = read(&table, &key)? else { return Ok(None) };
-        if row.desired_payload.len() > 87384 {
+        if row.desired_payload.len() > 3 * 1024 * 1024 {
             return Err(SendAuthorityError::Capacity);
         }
         let payload = ramflux_protocol::decode_base64url(&row.desired_payload).map_err(storage)?;
-        if payload.len() > 64 * 1024 {
+        if payload.len() > 2 * 1024 * 1024 + 65536 {
             return Err(SendAuthorityError::Capacity);
         }
         Ok(Some(PendingAuthority {
@@ -225,7 +225,7 @@ impl AuthorityOrigin {
         if reservation.phase != super::reservation::ReservationPhase::Active {
             return Err(SendAuthorityError::Closed);
         }
-        if desired_payload.len() > 64 * 1024 {
+        if desired_payload.len() > 2 * 1024 * 1024 + 65536 {
             return Err(SendAuthorityError::Capacity);
         }
         let key = scope.key()?;
@@ -561,7 +561,7 @@ fn read(
     key: &str,
 ) -> Result<Option<OriginRow>, SendAuthorityError> {
     let Some(row) = table.get(key).map_err(storage)? else { return Ok(None) };
-    if row.value().len() > 128 * 1024 {
+    if row.value().len() > 6 * 1024 * 1024 {
         return Err(SendAuthorityError::Capacity);
     }
     ramflux_protocol::parse_i_json(row.value()).map(Some).map_err(storage)
@@ -585,7 +585,7 @@ fn write(
     if let Some(at) = row.shared_retire_after {
         tx.open_table(SHARED_DUE).map_err(storage)?.insert((at, key), 0).map_err(storage)?;
     }
-    if bytes.len() > 128 * 1024 {
+    if bytes.len() > 6 * 1024 * 1024 {
         return Err(SendAuthorityError::Capacity);
     }
     super::budget::charge(

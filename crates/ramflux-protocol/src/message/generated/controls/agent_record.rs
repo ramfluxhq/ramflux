@@ -40,6 +40,8 @@ pub struct AgentRecord {
     pub parent: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "14")]
     pub children: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(bool, optional, tag = "15")]
+    pub voice_call_capable: ::core::option::Option<bool>,
 }
 impl serde::Serialize for AgentRecord {
     #[allow(deprecated)]
@@ -91,6 +93,9 @@ impl serde::Serialize for AgentRecord {
         if !self.children.is_empty() {
             len += 1;
         }
+        if self.voice_call_capable.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("ramflux.message.v1.AgentRecord", len)?;
         if !self.agent_anchor.is_empty() {
             struct_ser.serialize_field("agentAnchor", &self.agent_anchor)?;
@@ -134,6 +139,9 @@ impl serde::Serialize for AgentRecord {
         if !self.children.is_empty() {
             struct_ser.serialize_field("children", &self.children)?;
         }
+        if let Some(v) = self.voice_call_capable.as_ref() {
+            struct_ser.serialize_field("voiceCallCapable", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -160,6 +168,8 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
             "base",
             "parent",
             "children",
+            "voice_call_capable",
+            "voiceCallCapable",
         ];
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
@@ -177,6 +187,7 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
             Base,
             Parent,
             Children,
+            VoiceCallCapable,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -214,6 +225,9 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
                             "base" => Ok(GeneratedField::Base),
                             "parent" => Ok(GeneratedField::Parent),
                             "children" => Ok(GeneratedField::Children),
+                            "voiceCallCapable" | "voice_call_capable" => {
+                                Ok(GeneratedField::VoiceCallCapable)
+                            }
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -245,6 +259,7 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
                 let mut base__ = None;
                 let mut parent__ = None;
                 let mut children__ = None;
+                let mut voice_call_capable__ = None;
                 let mut seen_fields__ = std::collections::HashSet::new();
                 while let Some(k) = map_.next_key()? {
                     if !seen_fields__.insert(std::mem::discriminant(&k)) {
@@ -335,6 +350,12 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
                             }
                             children__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::VoiceCallCapable => {
+                            if voice_call_capable__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("voiceCallCapable"));
+                            }
+                            voice_call_capable__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(AgentRecord {
@@ -352,6 +373,7 @@ impl<'de> serde::Deserialize<'de> for AgentRecord {
                     base: base__,
                     parent: parent__,
                     children: children__.unwrap_or_default(),
+                    voice_call_capable: voice_call_capable__,
                 })
             }
         }

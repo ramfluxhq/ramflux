@@ -113,7 +113,7 @@ impl<'db> FullSourcePreparation<'db> {
         {
             return Err(mismatch());
         }
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &body.signing_bytes().map_err(|_| mismatch())?,
             &manifest.source_signature,
             &record.grant.branch_keys.source,

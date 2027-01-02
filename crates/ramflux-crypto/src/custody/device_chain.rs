@@ -7,19 +7,21 @@
 //! [`MAX_DEVICE_CHAIN_BYTES`] of canonical JSON. Verification reads no clock, no directory and no
 //! fetched input: freshness (lease, revocation, key change) is a local decision of the checking
 //! device and never decides the validity of a received commit or Welcome.
-use ed25519_dalek::VerifyingKey;
 use ramflux_protocol::{
     PrincipalKind,
-    custody::{BranchCertificate, Envelope, MasterCertificate, decode, object_hash},
+    custody::{
+        BranchCertificate, Envelope, HYBRID_PUBLIC_KEY_BYTES, MasterCertificate, decode,
+        object_hash,
+    },
     domain,
 };
 use serde::{Deserialize, Serialize};
 
-use super::validate;
+use super::{HybridVerifyingKey, validate};
 use crate::CryptoError;
 
 /// Largest encoded device chain.
-pub const MAX_DEVICE_CHAIN_BYTES: usize = 4 * 1024;
+pub const MAX_DEVICE_CHAIN_BYTES: usize = 24 * 1024;
 
 /// The branch capability a chain must grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +103,7 @@ pub fn verify_device_chain(
     anchor: &str,
     device_id: &str,
     device_epoch: u64,
-    device_signing_pk: &[u8; 32],
+    device_signing_pk: &[u8; HYBRID_PUBLIC_KEY_BYTES],
     capability: DeviceChainCapability,
 ) -> Result<VerifiedDeviceChain, CryptoError> {
     let chain = decode_chain(bytes)?;
@@ -127,7 +129,7 @@ pub fn verify_device_chain(
     {
         return Err(validate::reject("device chain branch binding mismatch"));
     }
-    let branch_key: VerifyingKey = validate::key(&branch.branch_signing_public_key)?;
+    let branch_key: HybridVerifyingKey = validate::key(&branch.branch_signing_public_key)?;
     if branch_key.as_bytes() != device_signing_pk {
         return Err(validate::reject("device chain key is not the credential device key"));
     }

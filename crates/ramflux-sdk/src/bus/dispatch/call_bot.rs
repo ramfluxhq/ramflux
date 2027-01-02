@@ -72,8 +72,7 @@ fn bot_install(
     let now = now_unix_timestamp();
     let manifest_hash = verify_bot_manifest(&body.manifest, &trusted.bot_public_key, now)?;
     let device = account.client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
-    let installer_public_key =
-        ramflux_protocol::encode_base64url(device.signing_key.verifying_key().to_bytes());
+    let installer_public_key = device.public_key_base64url();
     verify_bot_install_grant(
         &body.manifest,
         &body.install_grant,
@@ -334,7 +333,7 @@ mod tests {
     }
 
     fn public_key(device: &DeviceBranch) -> String {
-        ramflux_protocol::encode_base64url(device.signing_key.verifying_key().to_bytes())
+        device.public_key_base64url()
     }
 
     fn unsigned_manifest() -> ramflux_protocol::BotManifest {

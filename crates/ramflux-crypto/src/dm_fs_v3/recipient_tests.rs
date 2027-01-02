@@ -382,12 +382,7 @@ pub(super) fn signed_source_peer(
     c: &Case,
     peer: [u8; 32],
 ) -> Result<(p::PrekeyLeaseResult, p::BootstrapTranscript)> {
-    let node = crate::DeviceBranch {
-        principal_id: "fixture-node".into(),
-        device_id: "fixture-device".into(),
-        device_epoch: 1,
-        signing_key: ed25519_dalek::SigningKey::from_bytes(&[60; 32]),
-    };
+    let node = crate::create_device_branch("fixture-node", "fixture-device", 1, [60; 32]);
     let mut lease = c.lease.clone();
     lease.requester.agreement_key = peer;
     lease = sign_lease_result(lease, &node)?;
@@ -425,18 +420,8 @@ enum DeadlineBound {
     SpkValidity,
 }
 fn reseal_deadline(lease: &mut p::PrekeyLeaseResult, t: &mut p::BootstrapTranscript) -> Result {
-    let branch = crate::DeviceBranch {
-        principal_id: "fixture-target".into(),
-        device_id: "fixture-device".into(),
-        device_epoch: 1,
-        signing_key: ed25519_dalek::SigningKey::from_bytes(&[14; 32]),
-    };
-    let node = crate::DeviceBranch {
-        principal_id: "fixture-node".into(),
-        device_id: "fixture-device".into(),
-        device_epoch: 1,
-        signing_key: ed25519_dalek::SigningKey::from_bytes(&[60; 32]),
-    };
+    let branch = crate::create_device_branch("fixture-target", "fixture-device", 1, [14; 32]);
+    let node = crate::create_device_branch("fixture-node", "fixture-device", 1, [60; 32]);
     lease.base = sign_base(lease.base.clone(), &branch)?;
     *lease = sign_lease_result(lease.clone(), &node)?;
     t.header.base = lease.base.clone();

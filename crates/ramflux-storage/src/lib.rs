@@ -5,6 +5,7 @@
 
 mod account_db;
 mod sync_path;
+pub use account_db::JournalWakeObserver;
 pub use account_db::backup::{AccountBackupSnapshot, BackupCounts, FullTransferCut};
 pub use account_db::backup_database::{
     BackupAttachmentVerification, BackupDatabase, BackupInputObservation, BackupOpenMode,
@@ -98,7 +99,6 @@ mod schema_receipt_identity;
 #[cfg(any(test, feature = "test-instrumentation"))]
 mod sqlite_work;
 
-pub use account_db::AccountDb;
 pub use account_db::checkpoint_writer::ProjectionCheckpointWriter;
 pub use account_db::full_transfer::{
     CellRule, CodecRule, EncryptedStageChunk, FamilyRule, FamilySelector, FieldRule,
@@ -149,6 +149,7 @@ pub use account_db::runtime::{AccountOutboxEntry, OperationLookup};
 pub use account_db::safety_verification::LEGACY_SAFETY_VERIFICATION_MARKER;
 pub use account_db::username_candidates::UsernameRecoveryCandidate;
 pub use account_db::username_directory::{UsernameFloor, UsernameNamePin, UsernameStorageError};
+pub use account_db::{AccountDb, WriterStamp};
 pub use account_db::{ConversationReadPosition, DirectoryTotals};
 pub use account_db::{
     ResidueHit, ResidueScan, ResidueScanStatus, ResidueTable, ResidueTableStatus, residue_needles,

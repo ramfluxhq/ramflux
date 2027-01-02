@@ -334,6 +334,7 @@ fn too_many() -> SdkError {
 pub(crate) fn fence_group(client: &crate::RamfluxClient, group: &[u8; 32]) -> Result<(), SdkError> {
     let db = client.account_db()?;
     super::group_fence::fence(&db.local_account_id, group);
+    super::offline_cache::purge_cached_imports_for_group_db(db, group);
     let prefix = format!("{PENDING}{}/", crate::mls::group::b64_id(group));
     for pending in db.actor_state_key_page(&prefix, 64)? {
         let hash = pending.strip_prefix(&prefix).ok_or(SdkError::ReplayMismatch)?;

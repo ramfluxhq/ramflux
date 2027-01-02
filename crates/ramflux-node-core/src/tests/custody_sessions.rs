@@ -62,7 +62,8 @@ fn node() -> Result<(VerifiedNodeRecord, SigningKey)> {
 impl Driver {
     pub(crate) fn new(principal: &str, seed: u8) -> Result<Self> {
         let publication = super::custody_registration::native(principal, seed)?;
-        let branch = ramflux_crypto::create_device_branch(principal, "primary", 1, [seed + 2; 32]);
+        let branch =
+            ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
         let reference = DeviceRef {
             account_anchor: publication.record.body.account_anchor.clone(),
             device_id: "primary".into(),
@@ -193,7 +194,7 @@ impl Driver {
     }
     pub(crate) fn bundle(&self, seed: u8) -> Result<serde_json::Value> {
         let agreement = ramflux_crypto::X25519KeyPair::from_seed([seed + 3; 32]);
-        Ok(serde_json::to_value(ramflux_crypto::create_prekey_bundle(
+        Ok(serde_json::to_value(ramflux_crypto::create_custody_prekey_bundle(
             &self.branch,
             &agreement,
             "signed",
@@ -553,7 +554,8 @@ fn custody_mesh_unauthenticated_ipv6_prefix_cannot_exhaust_other_sources() -> Re
 #[test]
 fn custody_publication_quota_refusal_does_not_occupy_successful_replay_cache() -> Result {
     let path = temp_store_path("custody-publication-quota-admission")?;
-    let store = RouterRedbStore::open_without_wal(&path)?;
+    let mut store = RouterRedbStore::open_without_wal(&path)?;
+    store.set_custody_budgets_for_test(Some(8), None);
     let router = RouterCore::new();
     store.bootstrap_router(&router)?;
     let first = Driver::new("quota-first", 150)?;
@@ -773,9 +775,9 @@ fn durable_view_publication() -> Result {
             "source_root_commitment".into(),
             serde_json::json!(driver.reference.account_anchor),
         );
-        envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
+        envelope.signed.signature = ramflux_crypto::sign_canonical_bytes_with_device_branch(
             &ramflux_protocol::envelope_sender_signed_bytes(&envelope)?,
-            [12; 32],
+            &driver.branch,
         );
         let action = CustodySessionAction::Submit { envelope: Box::new(envelope), send_cost: None };
         let request = signed_request(

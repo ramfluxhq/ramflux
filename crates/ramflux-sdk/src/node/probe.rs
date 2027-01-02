@@ -97,7 +97,13 @@ pub(crate) async fn dispatch_probe(
     let record = fetched?;
     let expires_at = record.expires_at;
     let node_version = record.version.clone();
-    let fresh = NodeProfile::from_record(record, now);
+    let fresh = match state.nodes.refresh_verified_profile(record.clone(), now)? {
+        Some(refreshed) => {
+            state.nodes.save(&state.config.data_root)?;
+            refreshed
+        }
+        None => NodeProfile::from_record(record, now),
+    };
     let ca = fresh.write_ca(&state.config.data_root)?;
     let gateway = probe_gateway(&fresh, &ca).await;
     let relay = probe_relay(&fresh, &ca).await;

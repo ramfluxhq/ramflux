@@ -138,6 +138,17 @@ impl AuthorityPins {
     /// # Errors
     /// Rejects absent, stale, conflicting or fenced authority.
     pub fn require_current(&self, record: &VerifiedRecord) -> Result<(), CryptoError> {
+        let hash = object_hash(record.envelope())?;
+        self.require_current_with_object_hash(record, &hash)
+    }
+    /// Require the exact accepted, unfenced head using a precomputed `object_hash(record.envelope())`.
+    /// # Errors
+    /// Rejects absent, stale, conflicting or fenced authority.
+    pub fn require_current_with_object_hash(
+        &self,
+        record: &VerifiedRecord,
+        record_object_hash: &str,
+    ) -> Result<(), CryptoError> {
         let body = &record.envelope().body;
         let pin = self
             .accounts
@@ -146,7 +157,7 @@ impl AuthorityPins {
         let range = decode_epoch(body.device_set_epoch)?.0;
         if pin.fenced_ranges.contains(&range)
             || pin.epoch != body.device_set_epoch
-            || pin.hash != object_hash(record.envelope())?
+            || pin.hash != record_object_hash
         {
             return Err(reject("custody head is stale or fenced"));
         }
@@ -394,6 +405,15 @@ fn prune_evidence(pin: &mut AccountPin, retained_conflict: Option<u64>) -> Resul
 
 fn validate_transition(pin: &AccountPin, record: &VerifiedRecord) -> Result<(), CryptoError> {
     let body = &record.envelope().body;
+    if body
+        .devices
+        .iter()
+        .filter(|device| device.status == ramflux_protocol::DeviceSetStatus::Active)
+        .count()
+        > ramflux_protocol::custody::MAX_ACTIVE_DEVICES
+    {
+        return Err(reject("custody active device capacity exceeded"));
+    }
     if body.devices.len() > ramflux_protocol::custody::MAX_ENROLLMENT_ROSTER {
         for device in body
             .devices

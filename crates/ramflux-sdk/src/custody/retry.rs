@@ -15,6 +15,7 @@ tokio::task_local! {
 
 const RETRY_BUDGET: Duration = Duration::from_secs(90);
 const MAX_BACKOFF: Duration = Duration::from_secs(16);
+const MAX_TIMEOUT_BACKOFF: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 thread_local! {
@@ -147,6 +148,7 @@ pub(crate) struct AdmissionRetry {
     not_before: Option<Instant>,
     reason: Option<RetryReason>,
     limit: Option<Instant>,
+    attempts: u32,
 }
 impl AdmissionRetry {
     pub(crate) fn record(&mut self, error: &SdkError, now: Instant) {
@@ -186,10 +188,10 @@ impl AdmissionRetry {
                 SdkError::NodeTimeout { .. } | SdkError::NodeUnreachable { .. }
             ) =>
             {
-                (
-                    RetryReason::Timeout,
-                    jitter(Duration::from_millis(crate::node::NODE_RETRY_AFTER_MS), random),
-                )
+                let shift = self.attempts.min(5);
+                let base = Duration::from_secs(1_u64 << shift).min(MAX_TIMEOUT_BACKOFF);
+                self.attempts = self.attempts.saturating_add(1);
+                (RetryReason::Timeout, timeout_jitter(base, random))
             }
             _ => return,
         };
@@ -217,6 +219,35 @@ impl AdmissionRetry {
         }
         self.limit.map_or_else(Budget::new, Budget::ending)
     }
+
+    /// Resets transient attempt count after a session stayed healthy past the stability window.
+    pub(crate) fn reset_attempts(&mut self) {
+        self.attempts = 0;
+        if matches!(self.reason, Some(RetryReason::Timeout | RetryReason::Busy { hint: None }))
+            && self.not_before.is_some_and(|at| at <= Instant::now())
+        {
+            self.not_before = None;
+            self.reason = None;
+        }
+    }
+
+    /// Resets transient timeout/unhinted-busy backoff when the host reports a network change,
+    /// while preserving any server-issued `RetryHint` or `CapacityHint` deadline.
+    pub(crate) fn reset_on_network_change(&mut self) {
+        self.attempts = 0;
+        if matches!(self.reason, Some(RetryReason::Timeout | RetryReason::Busy { hint: None })) {
+            self.not_before = None;
+            self.reason = None;
+        }
+    }
+}
+
+fn timeout_jitter(backoff: Duration, random: u64) -> Duration {
+    // Nominal 1, 2, 4, 8, 16, 30 seconds; the upper quarter is jittered, with a
+    // one-second floor and a thirty-second ceiling.
+    let upper = u64::try_from(backoff.as_millis()).unwrap_or(30_000).min(30_000);
+    let lower = (upper * 3 / 4).max(1_000);
+    Duration::from_millis(lower + random % (upper - lower + 1))
 }
 
 fn jitter(backoff: Duration, random: u64) -> Duration {

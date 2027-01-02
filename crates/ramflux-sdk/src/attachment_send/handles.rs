@@ -30,9 +30,9 @@ use crate::bus::protocol::LocalBusFrame;
 use super::budget;
 use super::bus;
 use super::codes::{
-    CODE_ATTACHMENT_DELETED, CODE_CANCELLED, CODE_DISK_FULL, CODE_DUPLICATE, CODE_EXPIRED,
-    CODE_LAYOUT_INVALID, CODE_NOT_GRANTEE, CODE_NOT_OWNER, CODE_NOT_READY, CODE_SEAL_FAILED,
-    CODE_STALE_GENERATION, CODE_STREAM_OFFSET, Refusal,
+    CODE_ATTACHMENT_DELETED, CODE_AUTHORITY_UNAVAILABLE, CODE_CANCELLED, CODE_DISK_FULL,
+    CODE_DUPLICATE, CODE_EXPIRED, CODE_LAYOUT_INVALID, CODE_NOT_GRANTEE, CODE_NOT_OWNER,
+    CODE_NOT_READY, CODE_SEAL_FAILED, CODE_STALE_GENERATION, CODE_STREAM_OFFSET, Refusal,
 };
 use super::import_cache;
 use super::import_job::{self, Importer, Opened, SourcePin};
@@ -117,6 +117,11 @@ impl Job {
             || now >= self.expires_at
             || self.failed.lock().map_or(true, |code| code.is_some())
     }
+
+    fn owns_retained_segment_cache(&self) -> bool {
+        matches!(&self.range, import_job::RangeKey::Remote { .. })
+            || matches!(&self.range, import_job::RangeKey::Cached { cache_dir, .. } if cache_dir == &self.dir)
+    }
 }
 
 fn jobs() -> &'static Mutex<BTreeMap<String, Arc<Job>>> {
@@ -146,6 +151,7 @@ async fn begin_inner(
     account: &mut crate::bus::state::LocalBusAccountState,
     request: &LocalBusFrame,
 ) -> Result<LocalBusDispatchResult, SdkError> {
+    bus::ensure_headless_authority(account).await?;
     let mut body: BeginBody = serde_json::from_value(request.body.clone())?;
     match normalize(&mut body)? {
         Some(scope) => begin_group(account, request, body, scope).await,
@@ -184,6 +190,9 @@ fn begin_direct(
         Resolved::Admit { resumed, import_id } => (resumed, import_id),
     };
     let source = Source::find(&account.client, &id, body)?;
+    if matches!(&source, Source::Remote { .. }) && !super::offline_cache::has_live_plane(account) {
+        return Err(Refusal::new(CODE_AUTHORITY_UNAVAILABLE).into());
+    }
     launch(
         account,
         request,
@@ -210,7 +219,12 @@ async fn begin_group(
     body: BeginBody,
     scope: GroupScope,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    super::group_import::require_reader(account, &scope.group, group_now()?).await?;
+    let online = super::offline_cache::has_live_plane(account);
+    if online {
+        super::group_import::require_reader(account, &scope.group, group_now()?).await?;
+    } else {
+        super::offline_cache::local_group_reader_gate(&account.client, &scope.group, &scope.post)?;
+    }
     let id = request_account_id(request)?.to_owned();
     super::retire::barrier(&account.client, &body.message_id)?;
     let now = bus::unix_now()?;
@@ -230,6 +244,41 @@ async fn begin_group(
         Resolved::Admit { resumed, import_id } => (resumed, import_id),
     };
     let metadata_budget = budget::memory(128 << 10)?;
+    if let Some(local_source) = super::offline_cache::try_resolve_offline_group_source(
+        account,
+        &id,
+        &scope.group,
+        &scope.post,
+        body.index,
+    )? {
+        let source = match local_source {
+            super::offline_cache::OfflineGroupSource::Owned { store, row, length } => {
+                Source::Owned { store, row, length }
+            }
+            super::offline_cache::OfflineGroupSource::Cached { opened, cache_dir, length } => {
+                Source::Cached { opened, cache_dir, length }
+            }
+        };
+        return launch(
+            account,
+            request,
+            &id,
+            &body,
+            now,
+            Admission {
+                import_id,
+                resumed,
+                source,
+                source_expires: u64::MAX,
+                group: Some((scope, metadata_budget)),
+                paused: false,
+                fingerprint,
+            },
+        );
+    }
+    if !online {
+        return Err(Refusal::new(CODE_AUTHORITY_UNAVAILABLE).into());
+    }
     let (opened, length, source_expires) =
         super::group_import::open(account, &scope.group, &scope.post, body.index).await?;
     launch(
@@ -288,6 +337,13 @@ fn launch(
     } else {
         None
     };
+    let cached_probe = if matches!(&source, Source::Cached { .. })
+        && super::offline_cache::has_live_plane(account)
+    {
+        Some(import_job::CachedRevocationProbe::new(bus::plane_for(account)?))
+    } else {
+        None
+    };
     let scheduler_large = length >= scheduler::LARGE_BYTES;
     let root = bus::account_dir(&account.client)?;
     let (scope, metadata_budget) = match group {
@@ -308,6 +364,7 @@ fn launch(
             root: &root,
             source: &source,
             plane: plane.as_ref(),
+            cached_probe: cached_probe.as_ref(),
             prior: resumed.as_ref(),
             scope,
         },
@@ -335,6 +392,7 @@ fn launch(
         job: Arc::clone(&job),
         source,
         plane,
+        cached_probe,
         ledger: Ledger {
             journal,
             record: RefCell::new(record.clone()),
@@ -537,6 +595,8 @@ fn register_recovery_privacy(
 enum Source {
     /// A reference this device holds an entry in.
     Remote { opened: Arc<Opened>, length: u64 },
+    /// Authenticated ciphertext segments already verified in local `attachment-imports/` storage.
+    Cached { opened: Arc<Opened>, cache_dir: PathBuf, length: u64 },
     /// A file this account sealed: its own prepare row and account-sealed key.
     Owned { store: Store, row: Box<super::meta::Row>, length: u64 },
     Recovered {
@@ -550,6 +610,7 @@ impl Source {
     fn length(&self) -> u64 {
         match self {
             Self::Remote { length, .. }
+            | Self::Cached { length, .. }
             | Self::Owned { length, .. }
             | Self::Recovered { length, .. } => *length,
         }
@@ -588,15 +649,31 @@ impl Source {
         let anchor = client.own_account_anchor()?;
         let local = client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?;
         let secret = client.attachment_device_secret()?;
+        let importer = Importer {
+            account_anchor: &anchor,
+            device_id: &local.device_id,
+            device_epoch: local.device_epoch,
+            secret: &secret,
+        };
+        if let (Ok(local_opened), Ok(account_dir), Ok(db)) = (
+            import_job::open_entry_for_local_cache(&media, &importer),
+            bus::account_dir(client),
+            client.account_db(),
+        ) && let Ok(Some(cache_dir)) = import_job::find_verified_cached_dir(
+            &import_job::CachedStreamTarget {
+                account_dir: &account_dir,
+                db,
+                message_id: &body.message_id,
+                index: body.index,
+            },
+            &local_opened,
+        ) {
+            return Ok(Self::Cached { opened: Arc::new(local_opened), cache_dir, length });
+        }
         let pin = bus::authority(client)?;
         let opened = import_job::open_entry(
             &media,
-            &Importer {
-                account_anchor: &anchor,
-                device_id: &local.device_id,
-                device_epoch: local.device_epoch,
-                secret: &secret,
-            },
+            &importer,
             &SourcePin {
                 source: &pin.source,
                 generation: pin.generation,
@@ -668,6 +745,7 @@ struct Task {
     job: Arc<Job>,
     source: Source,
     plane: Option<Arc<dyn Plane>>,
+    cached_probe: Option<Arc<import_job::CachedRevocationProbe>>,
     ledger: Ledger,
     done: tokio::sync::oneshot::Sender<()>,
     dispatch: tracing::Dispatch,
@@ -675,12 +753,12 @@ struct Task {
 
 impl Task {
     fn run(self) {
-        let Self { job, source, plane, ledger, done, dispatch } = self;
+        let Self { job, source, plane, cached_probe, ledger, done, dispatch } = self;
         let import_id = ledger.record.borrow().import_id.clone();
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::debug!(import_id, "attachment import worker started");
         });
-        let result = stream(&job, &source, plane.as_deref(), &ledger);
+        let result = stream(&job, &source, plane.as_deref(), cached_probe.as_deref(), &ledger);
         match result.and_then(|()| ledger.settle(ImportPhase::Ready, None)) {
             Ok(()) => job.ready.store(true, Ordering::Release),
             Err(_)
@@ -690,7 +768,9 @@ impl Task {
             }
             Err(refusal) => {
                 let code = refusal.code;
-                if !job.cancelled.load(Ordering::Acquire) && code != CODE_CANCELLED {
+                if code == CODE_ATTACHMENT_DELETED
+                    || (!job.cancelled.load(Ordering::Acquire) && code != CODE_CANCELLED)
+                {
                     let _ = ledger.settle(ImportPhase::Failed, Some(code));
                 }
                 tracing::dispatcher::with_default(&dispatch, || {
@@ -698,13 +778,24 @@ impl Task {
                 });
                 // A poll cannot observe the stored failure before its diagnostic is emitted.
                 fail(&job, code);
-                // A failed import never leaves bytes behind and returns what it reserved.
-                let _ = fs::remove_dir_all(&job.dir);
+                let preserve_same_dir_cache = matches!(
+                    &job.range,
+                    import_job::RangeKey::Cached { cache_dir, .. } if cache_dir == &job.dir
+                ) && code != INTEGRITY_FAILED
+                    && code != CODE_ATTACHMENT_DELETED
+                    && !job.cancelled.load(Ordering::Acquire);
+                if preserve_same_dir_cache {
+                    let _ = fs::remove_file(&job.path);
+                    let _ = fs::remove_file(job.dir.join("body.part"));
+                } else {
+                    // A failed import never leaves bytes behind and returns what it reserved.
+                    let _ = fs::remove_dir_all(&job.dir);
+                }
                 job.release();
             }
         }
         // Completion is a descriptor-close barrier, including the recovered source's DB reader.
-        drop((source, plane, ledger, job));
+        drop((source, plane, cached_probe, ledger, job));
         let _ = done.send(());
     }
 }
@@ -722,6 +813,7 @@ struct OpenHandle<'a> {
     root: &'a Path,
     source: &'a Source,
     plane: Option<&'a Arc<dyn Plane>>,
+    cached_probe: Option<&'a Arc<import_job::CachedRevocationProbe>>,
     prior: Option<&'a ImportRecord>,
     scope: Option<GroupScope>,
 }
@@ -738,7 +830,7 @@ fn open_handle(
         Some(prior) if prior.verified.len() == slots => prior.verified.clone(),
         _ => vec![false; slots],
     };
-    let range = range_key(parts.source, parts.plane)?;
+    let range = range_key(parts.source, parts.plane, parts.cached_probe)?;
     count_ok(parts.account)?;
     budget::reserve_disk(parts.root, reserve)?;
     let job = Arc::new(Job {
@@ -786,6 +878,7 @@ fn open_handle(
 fn range_key(
     source: &Source,
     plane: Option<&Arc<dyn Plane>>,
+    cached_probe: Option<&Arc<import_job::CachedRevocationProbe>>,
 ) -> Result<import_job::RangeKey, SdkError> {
     match source {
         Source::Remote { opened, .. } => {
@@ -797,6 +890,11 @@ fn range_key(
                 plane: Arc::clone(plane),
             })
         }
+        Source::Cached { opened, cache_dir, .. } => Ok(import_job::RangeKey::Cached {
+            opened: Arc::clone(opened),
+            cache_dir: cache_dir.clone(),
+            probe: cached_probe.cloned(),
+        }),
         Source::Owned { store, row, .. } => Ok(import_job::RangeKey::Owned {
             store: store.clone(),
             row: Arc::new(row.as_ref().clone()),
@@ -809,6 +907,7 @@ fn stream(
     job: &Job,
     source: &Source,
     plane: Option<&dyn Plane>,
+    cached_probe: Option<&import_job::CachedRevocationProbe>,
     ledger: &Ledger,
 ) -> Result<(), Refusal> {
     fs::create_dir_all(&job.dir).map_err(|_| Refusal::new(CODE_SEAL_FAILED))?;
@@ -850,6 +949,12 @@ fn stream(
                 &job.meter,
                 Some(&mut cache),
             )?;
+        }
+        Source::Cached { opened, cache_dir, .. } => {
+            if let Some(probe) = cached_probe {
+                probe.check(opened, Some(cache_dir), &fenced)?;
+            }
+            import_job::stream_from_cached_dir(cache_dir, opened, &mut sink, &fenced, &job.meter)?;
         }
         Source::Owned { store, row, .. } => {
             import_job::stream_owned(store, row, &mut sink, &fenced, &job.meter)?;
@@ -1086,6 +1191,14 @@ async fn finish_inner(
     let body: IdBody = serde_json::from_value(request.body.clone())?;
     request_account_id(request)?;
     if let Some(response) = completion::replay(account, &body.import_id, None).await? {
+        if let Ok(job) = lookup(&body.import_id, request_account_id(request)?) {
+            job.finished.store(true, Ordering::Release);
+            retire_finished_handle(&account.client, &body.import_id, &job);
+        } else if let Ok(root) = bus::account_dir(&account.client) {
+            let dir = root.join("attachment-imports").join(&body.import_id);
+            let _ = fs::remove_file(dir.join("body.bin"));
+            let _ = fs::remove_file(dir.join("body.part"));
+        }
         return Ok(local_bus_ok(response));
     }
     let job = lookup(&body.import_id, request_account_id(request)?)?;
@@ -1093,7 +1206,7 @@ async fn finish_inner(
     ready_or_refuse(&job)?;
     let response = completion::save(&account.client, &body.import_id, &job)?;
     job.finished.store(true, Ordering::Release);
-    remove(&body.import_id, &job);
+    retire_finished_handle(&account.client, &body.import_id, &job);
     import_journal::set_phase(
         account.client.account_db()?,
         &body.import_id,
@@ -1227,6 +1340,30 @@ fn remove(import_id: &str, job: &Job) {
     jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(import_id);
 }
 
+fn retire_finished_handle(client: &crate::RamfluxClient, import_id: &str, job: &Job) {
+    let keep_segments = job.owns_retained_segment_cache();
+    job.release();
+    if let Ok(mut reg) = job.privacy.lock() {
+        let _ = reg.take();
+    }
+    let live_ids = {
+        let mut table = jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.remove(import_id);
+        table.keys().cloned().collect::<std::collections::BTreeSet<_>>()
+    };
+    super::offline_cache::retire_finished_files(
+        client,
+        &job.path,
+        &job.dir,
+        keep_segments,
+        &live_ids,
+    );
+}
+
+pub(crate) fn live_import_ids() -> std::collections::BTreeSet<String> {
+    jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect()
+}
+
 /// Drops every handle that is finished, cancelled, failed or past its lease.
 fn reap(now: u64) {
     let mut table = jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1234,13 +1371,22 @@ fn reap(now: u64) {
         table.iter().filter(|(_, job)| job.dead(now)).map(|(id, _)| id.clone()).collect();
     for id in dead {
         if let Some(job) = table.remove(&id) {
+            let finished = job.finished.load(Ordering::Acquire);
+            let cancelled = job.cancelled.load(Ordering::Acquire);
             tracing::debug!(
                 import_id = %id,
-                cancelled = job.cancelled.load(Ordering::Acquire),
-                finished = job.finished.load(Ordering::Acquire),
+                cancelled,
+                finished,
                 "attachment import handle reaped"
             );
-            job.invalidate();
+            let has_failure = job.failed.lock().map_or(true, |code| code.is_some());
+            if !cancelled && !has_failure && job.owns_retained_segment_cache() {
+                let _ = fs::remove_file(&job.path);
+                let _ = fs::remove_file(job.dir.join("body.part"));
+                job.release();
+            } else {
+                job.invalidate();
+            }
         }
     }
 }
@@ -1413,12 +1559,22 @@ async fn current_gate(
     account: &crate::bus::state::LocalBusAccountState,
     job: &Job,
 ) -> Result<(), SdkError> {
-    if let Some(scope) = &job.group_scope
-        && let Err(error) =
+    if let Some(scope) = &job.group_scope {
+        let gate_res = if super::offline_cache::has_live_plane(account)
+            || matches!(&job.range, import_job::RangeKey::Remote { .. })
+        {
             super::group_import::require_reader(account, &scope.group, group_now()?).await
-    {
-        job.invalidate();
-        return Err(error);
+        } else {
+            super::offline_cache::local_group_reader_gate(
+                &account.client,
+                &scope.group,
+                &scope.post,
+            )
+        };
+        if let Err(error) = gate_res {
+            job.invalidate();
+            return Err(error);
+        }
     }
     gate(&account.client, job)
 }

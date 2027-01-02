@@ -32,7 +32,8 @@ fn pairing_full_j6_ack_and_tail_cut_bind_the_exact_pre_ack_view() -> TestResult 
     )?);
     let owner = crate::FullSourcePrimaryOwner {
         reference: encode_base64url([24; 32]),
-        public_key: encode_base64url([25; 32]),
+        public_key: ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[25; 32])
+            .public_key_base64url(),
     };
     let stage = encode_base64url([21; 32]);
     let snapshot = encode_base64url([22; 32]);

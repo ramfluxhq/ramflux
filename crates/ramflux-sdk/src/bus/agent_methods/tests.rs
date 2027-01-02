@@ -42,6 +42,8 @@ fn create_body(confirmed: Option<bool>) -> g::AgentCreate {
             tools: vec!["*".into()],
             enabled: Some(true),
             limits: None,
+            voice_enabled: None,
+            voice_preset: None,
         }),
         confirmed,
         access: Some(g::AgentAccessPolicy {
@@ -506,4 +508,197 @@ fn an_agent_sync_packet_cannot_start_a_creation() -> TestResult {
         );
         Ok(())
     })
+}
+
+#[test]
+fn same_account_agent_create_delivers_and_approves_when_primary_has_mismatched_reach_center_pin()
+-> TestResult {
+    let (mut phone, mut laptop) = pair("same-account-reach-pin")?;
+    block_on(async {
+        // Simulate C-ABI mobile runtime persisting production `central` in `reach/center`
+        // while connected to an isolated QA/self-hosted node (`NoNetwork` for directory RPCs).
+        phone.client.account_db()?.persist_actor_state(
+            "reach/center",
+            &ramflux_protocol::username_directory::NativeDirectoryPin {
+                url: "https://central.example.org".into(),
+                id: "central.example.org".into(),
+                public_key: ramflux_protocol::encode_base64url([0x7b_u8; 32]),
+                generation: 1,
+            },
+        )?;
+        let desk = vault_of(&laptop.client)?;
+        let mut body = create_body(Some(true));
+        if let Some(persona) = body.persona.as_mut() {
+            persona.name = "QA-Bot-01".into();
+        }
+        let created = laptop.client.agent_create(desk.as_ref(), &body, now()?)?;
+        assert_eq!(created.state, "authorization_pending");
+
+        // Must apply cleanly on the primary without hitting pre-receive ReachGet / trace.1087.
+        deliver(&mut laptop, &mut phone, 1).await?;
+        let waiting = phone.client.agent_operation_status("")?;
+        assert_eq!(waiting.request_id, created.request_id);
+        assert_eq!(waiting.state, "authorization_pending");
+
+        phone
+            .client
+            .native_bus_fixture
+            .as_ref()
+            .ok_or("the primary fixture vault")?
+            .vault
+            .arm_agent_decision(&waiting.request_hash)?;
+        let primary_vault = vault_of(&phone.client)?;
+        let approved = phone.client.agent_creation_decide(
+            primary_vault.as_ref(),
+            &decide_body(&waiting.request_id, &waiting.request_hash, Some(true)),
+            now()?,
+        )?;
+        assert_eq!(approved.state, "authorized");
+        deliver(&mut phone, &mut laptop, 2).await?;
+        assert_eq!(laptop.client.agent_operation_status(&created.request_id)?.state, "authorized");
+        Ok(())
+    })
+}
+
+#[test]
+fn create_refuses_reserved_names_case_insensitively_before_any_effect_and_allows_non_reserved()
+-> TestResult {
+    let (_phone, laptop) = pair("reserved-names")?;
+    let vault = vault_of(&laptop.client)?;
+    for reserved in ["catalog", "CATALOG", " catalog ", "main", "MAIN", "\tMain\n"] {
+        let mut body = create_body(Some(true));
+        if let Some(persona) = body.persona.as_mut() {
+            persona.name = reserved.into();
+        }
+        refused_with(laptop.client.agent_create(vault.as_ref(), &body, now()?), "field_invalid")?;
+    }
+    assert!(
+        laptop.client.agent_creation_store()?.pending()?.is_empty(),
+        "reserved-name refusals must leave zero pending creation records"
+    );
+
+    for allowed in ["QA-Bot-01", "catalog-helper", "main-assistant"] {
+        let mut body = create_body(Some(true));
+        if let Some(persona) = body.persona.as_mut() {
+            persona.name = allowed.into();
+        }
+        let status = laptop.client.agent_create(vault.as_ref(), &body, now()?)?;
+        assert_eq!(
+            status.state, "authorization_pending",
+            "non-reserved agent name {allowed:?} must be accepted"
+        );
+    }
+    Ok(())
+}
+
+fn named_create_body(name: &str) -> g::AgentCreate {
+    let mut body = create_body(Some(true));
+    if let Some(persona) = body.persona.as_mut() {
+        persona.name = name.into();
+    }
+    body
+}
+
+async fn create_and_flush_at(
+    laptop: &mut LocalBusAccountState,
+    name: &str,
+    at: u64,
+    seq: u64,
+) -> Result<(String, GatewayInboxEntry), Box<dyn std::error::Error>> {
+    let _desk = crate::time::FixedClock::set(i64::try_from(at)?);
+    let desk = vault_of(&laptop.client)?;
+    let status = laptop.client.agent_create(desk.as_ref(), &named_create_body(name), at)?;
+    let entry = outbound(laptop, seq).await?;
+    Ok((status.request_id, entry))
+}
+
+#[test]
+fn stale_and_invalid_inbound_agent_plans_settle_deterministically_while_live_skewed_plan_applies()
+-> TestResult {
+    let (mut phone, mut laptop) = pair("stale-plan-settle")?;
+    block_on(crate::bus::credentials::contract_tests::deadline(Box::pin(async {
+        let base_now = now()?;
+
+        // 1. Stale plan created at `base_now` and received past its 5-minute `REGISTER_TTL_SECONDS`.
+        let (stale_id, stale_entry) =
+            create_and_flush_at(&mut laptop, "QA-Bot-Stale", base_now, 4).await?;
+        let stale_err = {
+            let _late =
+                crate::time::FixedClock::set(i64::try_from(base_now.saturating_add(1_000))?);
+            receive_copy(&mut phone.client, &phone.gateway_config, &stale_entry)
+                .await
+                .err()
+                .ok_or("expired inbound plan must refuse")?
+        };
+        assert_eq!(
+            crate::client::inbox_failure::deterministic(&stale_err),
+            Some("routing_rejected"),
+            "expired inbound plan ({stale_id}) must settle deterministically without trace.1087: {stale_err:?}"
+        );
+
+        // 2. Corrupted/invalid plan payload (`CustodySetupInvalid`) must settle as `schema_invalid`.
+        let owner = laptop.client.own_account_anchor()?;
+        let target = phone.client.owned_device_identity()?;
+        let mut invalid_plan = decode_register_plan(
+            &laptop
+                .client
+                .agent_creation_store()?
+                .load(&stale_id)?
+                .ok_or("stale record")?
+                .plan_bytes()?,
+        )?;
+        invalid_plan.display_name = "catalog".into();
+        let invalid_bytes = ramflux_protocol::custody::encode_register_plan(&invalid_plan)?;
+        laptop.client.stage_agent_custody(AgentCustodySend {
+            target: &target,
+            owner_anchor: &owner,
+            agent_anchor: &invalid_plan.agent_anchor,
+            correlation_id: "invalid-reserved-plan",
+            custody: g::AgentCustodyPacket {
+                value: Some(g::agent_custody_packet::Value::RequestJson(invalid_bytes)),
+            },
+            now: base_now,
+        })?;
+        let invalid_entry = outbound(&mut laptop, 5).await?;
+        let invalid_err = receive_copy(&mut phone.client, &phone.gateway_config, &invalid_entry)
+            .await
+            .err()
+            .ok_or("reserved-name inbound plan must refuse")?;
+        assert_eq!(
+            crate::client::inbox_failure::deterministic(&invalid_err),
+            Some("schema_invalid"),
+            "invalid inbound plan must settle deterministically without trace.1087: {invalid_err:?}"
+        );
+
+        // 3. Negative control: excessive forward clock skew (> 60s) refuses deterministically.
+        let (_, far_entry) =
+            create_and_flush_at(&mut laptop, "QA-Bot-FarFuture", base_now + 120, 6).await?;
+        let far_err = receive_copy(&mut phone.client, &phone.gateway_config, &far_entry)
+            .await
+            .err()
+            .ok_or("plan >60s in future must refuse")?;
+        assert_eq!(crate::client::inbox_failure::deterministic(&far_err), Some("routing_rejected"));
+
+        // 4. Positive control: live plan with +15s desktop forward clock skew applies and signs cleanly.
+        let (live_id, live_entry) =
+            create_and_flush_at(&mut laptop, "QA-Bot-Live", base_now + 15, 7).await?;
+        assert!(receive_copy(&mut phone.client, &phone.gateway_config, &live_entry).await?);
+        let waiting = phone.client.agent_operation_status(&live_id)?;
+        assert_eq!(waiting.state, "authorization_pending");
+        phone
+            .client
+            .native_bus_fixture
+            .as_ref()
+            .ok_or("primary fixture vault")?
+            .vault
+            .arm_agent_decision(&waiting.request_hash)?;
+        let primary_vault = vault_of(&phone.client)?;
+        let decided = phone.client.agent_creation_decide(
+            primary_vault.as_ref(),
+            &decide_body(&waiting.request_id, &waiting.request_hash, Some(true)),
+            base_now,
+        )?;
+        assert_eq!(decided.state, "authorized");
+        Ok(())
+    })))
 }

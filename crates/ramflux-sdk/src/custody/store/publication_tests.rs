@@ -226,13 +226,11 @@ async fn native_own_checkpoint_payload_is_retained_across_publication_and_live_m
         compacted_before: now.saturating_sub(7_776_000),
         issued_at: now,
     };
-    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &ramflux_protocol::custody::signing_bytes(
+    let signature = ramflux_crypto::custody::HybridSigningKey::from_seed(&primary.vault_seed())?
+        .try_sign_base64url(&ramflux_protocol::custody::signing_bytes(
             ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT,
             &checkpoint,
-        )?,
-        *primary.vault_seed(),
-    );
+        )?)?;
     body.revoked_device_checkpoint =
         Some(ramflux_protocol::custody::Envelope { body: checkpoint, signature });
     next.publication.record = primary.sign_record(body)?;

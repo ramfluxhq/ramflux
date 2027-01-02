@@ -27,6 +27,15 @@ pub(crate) fn sweep(
 }
 pub(crate) fn start(router: std::sync::Arc<RouterHandle>) {
     if let Err(error) = ramflux_node_core::spawn_service_worker("router-retention", move |_| {
+        let initial = ramflux_node_core::RetentionGcSweepRequest {
+            owner_service: "router".into(),
+            sweep_id: "router-startup".into(),
+            now: ramflux_node_core::now_unix_seconds(),
+            dry_run: false,
+        };
+        if let Err(error) = sweep(&router, &initial) {
+            tracing::warn!(%error, "initial router retention sweep deferred");
+        }
         while ramflux_node_core::service_shutdown_sleep(std::time::Duration::from_secs(30)) {
             let request = ramflux_node_core::RetentionGcSweepRequest {
                 owner_service: "router".into(),

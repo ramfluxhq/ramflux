@@ -7,7 +7,7 @@ use super::{
     validation::{self, ValidationError},
 };
 
-/// Permanent operation numbers. Values from nine onward are reserved.
+/// Permanent operation numbers. Values from fourteen onward are reserved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Operation {
@@ -19,6 +19,11 @@ pub enum Operation {
     MuteSet = 6,
     MuteClear = 7,
     AvatarForward = 8,
+    ArchiveSet = 9,
+    ArchiveClear = 10,
+    HideSet = 11,
+    HideClear = 12,
+    NotepadClear = 13,
 }
 
 impl Operation {
@@ -31,6 +36,9 @@ impl Operation {
             Self::PinSet | Self::PinClear => "pin",
             Self::MuteSet | Self::MuteClear => "mute",
             Self::AvatarForward => "avatar",
+            Self::ArchiveSet | Self::ArchiveClear => "archive",
+            Self::HideSet | Self::HideClear => "hide",
+            Self::NotepadClear => "notepad_clear",
         }
     }
 }
@@ -48,6 +56,11 @@ pub fn validate(value: &SelfSync) -> Result<Operation, ValidationError> {
         6 => Operation::MuteSet,
         7 => Operation::MuteClear,
         8 => Operation::AvatarForward,
+        9 => Operation::ArchiveSet,
+        10 => Operation::ArchiveClear,
+        11 => Operation::HideSet,
+        12 => Operation::HideClear,
+        13 => Operation::NotepadClear,
         _ => return Err(ValidationError::Content),
     };
     if value.revision == 0

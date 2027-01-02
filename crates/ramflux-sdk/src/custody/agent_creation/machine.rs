@@ -10,7 +10,7 @@ use crate::SdkError;
 use crate::custody::vault::AGENT_MASTER_PREFIX;
 use crate::custody::{AgentDecisionSigning, PrimaryVault, valid_id};
 use ramflux_crypto::custody::{MasterKey, SelfSigningKey, master_anchor, verify_register_decision};
-use ramflux_crypto::{X25519KeyPair, create_device_branch_from_seed, random_32};
+use ramflux_crypto::{X25519KeyPair, create_custody_device_branch_from_seed, random_32};
 use ramflux_protocol::custody::{
     AGENT_REGISTER_VERSION, AgentDecisionRequest, AgentRegisterProfile, DeviceRef,
     GENESIS_BRANCH_CAPABILITIES, MAX_BRANCH_LEASE_SECONDS, REGISTER_PLAN_SCHEMA,
@@ -21,6 +21,9 @@ use ramflux_protocol::custody::{
 };
 use ramflux_protocol::{encode_base64url, normalize_profile_display_name};
 use zeroize::Zeroizing;
+
+/// Bounded forward clock skew tolerated on an incoming plan's `issued_at` while still `< expires_at`.
+const CLOCK_SKEW_SECONDS: u64 = 60;
 
 /// Public inputs of a creation request, all known on the desktop before the phone is asked.
 pub struct BeginInput {
@@ -87,6 +90,9 @@ pub fn begin(
     }
     let display_name = normalize_profile_display_name(&input.display_name)
         .map_err(|_| SdkError::CustodySetupInvalid)?;
+    if crate::agent_record::config::is_reserved_agent_name(&display_name) {
+        return Err(SdkError::CustodySetupInvalid);
+    }
     let master = MasterKey::generate().map_err(|_| SdkError::CustodyRandomUnavailable)?;
     let anchor = master_anchor(&master).map_err(|_| SdkError::CustodySetupInvalid)?;
     let account_id = random_id()?;
@@ -223,6 +229,9 @@ pub fn receive_plan(
 ) -> Result<AgentCreationRecord, SdkError> {
     let plan = decode_register_plan(plan_bytes).map_err(|_| SdkError::CustodySetupInvalid)?;
     validate_register_plan(&plan).map_err(|_| SdkError::CustodySetupInvalid)?;
+    if crate::agent_record::config::is_reserved_agent_name(&plan.display_name) {
+        return Err(SdkError::CustodySetupInvalid);
+    }
     valid_id(&plan.request_id)?;
     let hash = register_plan_hash(&plan).map_err(|_| SdkError::CustodySetupInvalid)?;
     if let Some(existing) = store.load(&plan.request_id)? {
@@ -232,7 +241,7 @@ pub fn receive_plan(
             Err(SdkError::CustodySetupInvalid)
         };
     }
-    if now < plan.issued_at || now >= plan.expires_at {
+    if plan.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS) || now >= plan.expires_at {
         return Err(SdkError::CustodyExpired);
     }
     let record = AgentCreationRecord {
@@ -312,10 +321,17 @@ pub fn primary_sign_decision(
     now: u64,
 ) -> Result<Vec<u8>, SdkError> {
     let plan = decode_register_plan(plan_bytes).map_err(|_| SdkError::CustodySetupInvalid)?;
+    if crate::agent_record::config::is_reserved_agent_name(&plan.display_name) {
+        return Err(SdkError::CustodySetupInvalid);
+    }
     if plan.human_primary != *signing.primary_device {
         return Err(SdkError::CustodySetupInvalid);
     }
-    if now < plan.issued_at || now >= plan.expires_at {
+    if plan.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS) || now >= plan.expires_at {
+        return Err(SdkError::CustodyExpired);
+    }
+    let issued_at = now.max(plan.issued_at);
+    if issued_at >= plan.expires_at {
         return Err(SdkError::CustodyExpired);
     }
     let request = AgentDecisionRequest {
@@ -323,7 +339,7 @@ pub fn primary_sign_decision(
         plan_hash: register_plan_hash(&plan).map_err(|_| SdkError::CustodySetupInvalid)?,
         decision,
         signer: plan.human_primary.clone(),
-        issued_at: now,
+        issued_at,
         expires_at: plan.expires_at,
     };
     let signed = vault.sign_agent_register_decision(AgentDecisionSigning {
@@ -353,7 +369,8 @@ fn stage_secrets(
     let agreement_seed =
         Zeroizing::new(random_32().map_err(|_| SdkError::CustodyRandomUnavailable)?);
     let provisioning = agent_passphrase()?;
-    let branch = create_device_branch_from_seed(&input.principal_id, &device_id, 1, &signing_seed);
+    let branch =
+        create_custody_device_branch_from_seed(&input.principal_id, &device_id, 1, &signing_seed);
     let agreement = X25519KeyPair::from_seed_ref(&agreement_seed);
 
     vault.store_agent_master(&refs.master, master)?;
@@ -388,7 +405,9 @@ fn stage_secrets(
         agent_device: DeviceRef { account_anchor: anchor, device_id, device_epoch: 1 },
         master_public_key: master.public_key(),
         self_signing_public_key: self_signing.public_key(),
-        branch_signing_public_key: encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+        branch_signing_public_key: branch
+            .hybrid_public_key()
+            .map_err(|_| SdkError::CustodySetupInvalid)?,
         agreement_public_key: encode_base64url(agreement.public),
         capabilities: GENESIS_BRANCH_CAPABILITIES.iter().map(|value| (*value).to_owned()).collect(),
         display_name,
@@ -408,9 +427,11 @@ fn stage_secrets(
     Ok(plan)
 }
 
-/// Refuse a deadline that has passed, and a clock that moved behind the stored issue time.
+/// Refuse a deadline that has passed, and a clock that moved behind the stored issue time
+/// (allowing bounded remote-issuer skew on phone-received plans where `account_id` is `None`).
 fn deadline_passed(record: &AgentCreationRecord, now: u64) -> bool {
-    now < record.issued_at || now >= record.expires_at
+    let skew = if record.account_id.is_none() { CLOCK_SKEW_SECONDS } else { 0 };
+    record.issued_at > now.saturating_add(skew) || now >= record.expires_at
 }
 
 /// The ids of create requests (not rebinds) still waiting for a decision or a commit whose

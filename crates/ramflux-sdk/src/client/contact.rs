@@ -28,6 +28,19 @@ impl RamfluxClient {
         verify_device_manifest(&manifest, expected_identity_commitment)
     }
 
+    pub(crate) fn verify_device_manifest(
+        &self,
+        manifest: &SdkDeviceManifestResponse,
+        expected_identity_commitment: &str,
+    ) -> Result<(), SdkError> {
+        verify_device_manifest(manifest, expected_identity_commitment)
+            .map_err(|_| SdkError::ContactInput(crate::ContactReason::ManifestInvalid))?;
+        if let Some(native) = &manifest.custody {
+            self.check_custody_manifest_pins(native, expected_identity_commitment)?;
+        }
+        Ok(())
+    }
+
     /// # Errors
     /// Returns an error when no account DB is unlocked or the friend link cannot be stored.
     pub fn establish_friend_link(
@@ -121,13 +134,37 @@ impl RamfluxClient {
         super::identity_authority::verify_manifest_authority(&manifest, principal_commitment)?;
         self.persist_fetched_identity_directory(&manifest)?;
         let verified_at = now_unix_timestamp();
+        let dedup_secs =
+            i64::try_from(super::identity_authority::PERSIST_DEDUP_FOR.as_secs()).unwrap_or(30);
+        let db = self.account_db()?;
+        let mut stale_devices = Vec::new();
         for device in &manifest.devices {
-            self.account_db()?.upsert_device_directory_entry(
-                &device.device_id,
+            let qualified = ramflux_protocol::qualified_device_id(
                 &manifest.principal_commitment,
-                source,
-                verified_at,
+                &device.device_id,
             )?;
+            let fresh = db.device_directory_entry(&qualified)?.is_some_and(|existing| {
+                existing.principal_commitment == manifest.principal_commitment
+                    && existing.source == source
+                    && verified_at >= existing.verified_at
+                    && verified_at.saturating_sub(existing.verified_at) < dedup_secs
+            });
+            if !fresh {
+                stale_devices.push(device.device_id.as_str());
+            }
+        }
+        if !stale_devices.is_empty() {
+            db.write_transaction(|| -> Result<(), SdkError> {
+                for device_id in stale_devices {
+                    db.upsert_device_directory_entry(
+                        device_id,
+                        &manifest.principal_commitment,
+                        source,
+                        verified_at,
+                    )?;
+                }
+                Ok(())
+            })?;
         }
         Ok(manifest)
     }
@@ -297,6 +334,32 @@ impl RamfluxClient {
         Err(SdkError::ContactInput(crate::ContactReason::ExpectedSafetyRequired))
     }
 
+    /// Resolves either a canonical 32-byte base64url identity commitment or a known contact
+    /// `principal_id` to its stored canonical 32-byte commitment, refusing malformed/unknown
+    /// selectors with a typed `UnknownPrincipal` error instead of an internal storage key error.
+    pub(crate) fn resolve_contact_verification_commitment(
+        &self,
+        selector: &str,
+    ) -> Result<String, SdkError> {
+        let is_canonical_32 = |value: &str| {
+            ramflux_protocol::decode_base64url(value).is_ok_and(|bytes| {
+                bytes.len() == 32 && ramflux_protocol::encode_base64url(bytes) == value
+            })
+        };
+        if is_canonical_32(selector) {
+            return Ok(selector.to_owned());
+        }
+        if !selector.is_empty()
+            && let Some(identity) = self.account_db()?.client_record("identity", selector)?
+            && let Some(commitment) =
+                identity.get("contact_identity_commitment").and_then(serde_json::Value::as_str)
+            && is_canonical_32(commitment)
+        {
+            return Ok(commitment.to_owned());
+        }
+        Err(SdkError::ContactInput(crate::ContactReason::UnknownPrincipal))
+    }
+
     /// # Errors
     /// Returns an error when verification state cannot be read.
     pub fn contact_verification_status(
@@ -333,12 +396,22 @@ impl RamfluxClient {
             self.remove_principal_pairs(&link.requester_id)?;
             self.remove_principal_pairs(&link.target_id)?;
             self.append_contact_control_event("friend.removed", &link)?;
-            if matches!(link.remove_scope.as_deref(), Some("own_devices" | "both")) {
-                self.stage_own_contact_removal(&link)?;
-            }
             self.cascade_object_share_revocations(&link, "friend_removed", removed_at)?;
             Ok(link)
         })?;
+        if matches!(link.remove_scope.as_deref(), Some("own_devices" | "both"))
+            && let Err(error) = self.stage_own_contact_removal(&link)
+        {
+            if crate::bus::own_device_copy::is_capacity_exceeded(&error) {
+                self.mark_own_contact_backfill_dirty()?;
+                tracing::warn!(
+                    %error,
+                    "local contact removal committed; sibling own-contact tombstone durably deferred under full own-device queue"
+                );
+            } else {
+                return Err(error);
+            }
+        }
         self.finish_pair_retirement()?;
         Ok(link)
     }
@@ -363,7 +436,7 @@ impl RamfluxClient {
             Ok(link)
         })?;
         self.finish_pair_retirement()?;
-        self.stage_block_decisions(blocked_at)?;
+        self.stage_block_decisions_best_effort_on_full(blocked_at)?;
         Ok(link)
     }
 
@@ -372,14 +445,15 @@ impl RamfluxClient {
         link_id: &str,
     ) -> Result<FriendLinkRecord, SdkError> {
         let db = self.account_db()?;
-        db.write_transaction(|| -> Result<_, SdkError> {
-            let link = self.unblock_friend_link(link_id)?;
+        let link = db.write_transaction(|| -> Result<_, SdkError> {
+            let link = self.unblock_friend_link_in_tx(link_id, now_unix_timestamp())?;
             for root in [&link.requester_id, &link.target_id] {
                 db.clear_contact_request_fence(root, None)?;
             }
-            self.stage_block_decisions(now_unix_timestamp())?;
             Ok(link)
-        })
+        })?;
+        self.stage_block_decisions_best_effort_on_full(now_unix_timestamp())?;
+        Ok(link)
     }
 
     /// Updates the shared link without lifting local contact-request fences.
@@ -389,19 +463,65 @@ impl RamfluxClient {
         self.unblock_friend_link_at(link_id, now_unix_timestamp())
     }
 
+    fn unblock_friend_link_in_tx(
+        &self,
+        link_id: &str,
+        unblocked_at: i64,
+    ) -> Result<FriendLinkRecord, SdkError> {
+        let db = self.account_db()?;
+        let link = db.unblock_friend_link(link_id, unblocked_at)?;
+        self.append_contact_control_event("friend.unblocked", &link)?;
+        Ok(link)
+    }
+
     fn unblock_friend_link_at(
         &self,
         link_id: &str,
         unblocked_at: i64,
     ) -> Result<FriendLinkRecord, SdkError> {
         let db = self.account_db()?;
-        let link = db.write_transaction(|| -> Result<_, SdkError> {
-            let link = db.unblock_friend_link(link_id, unblocked_at)?;
-            self.append_contact_control_event("friend.unblocked", &link)?;
-            Ok(link)
-        })?;
-        self.stage_block_decisions(unblocked_at)?;
+        let link =
+            db.write_transaction(|| self.unblock_friend_link_in_tx(link_id, unblocked_at))?;
+        self.stage_block_decisions_best_effort_on_full(unblocked_at)?;
         Ok(link)
+    }
+
+    pub(crate) fn stage_block_decisions_best_effort_on_full(
+        &self,
+        now: i64,
+    ) -> Result<(), SdkError> {
+        const DEFERRED_BLOCK_SYNC_KEY: &str = "own-device/deferred-block-sync";
+        match self.stage_block_decisions(now) {
+            Ok(()) => {
+                self.account_db()?.remove_actor_state(DEFERRED_BLOCK_SYNC_KEY)?;
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                self.account_db()?.persist_actor_state(DEFERRED_BLOCK_SYNC_KEY, &true)?;
+                tracing::warn!(
+                    %error,
+                    "local block decision committed; sibling block-sync durably deferred under full own-device queue"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn flush_deferred_block_sync(&self, now: i64) -> Result<(), SdkError> {
+        const DEFERRED_BLOCK_SYNC_KEY: &str = "own-device/deferred-block-sync";
+        let db = self.account_db()?;
+        if !db.load_actor_state::<bool>(DEFERRED_BLOCK_SYNC_KEY)?.unwrap_or(false) {
+            return Ok(());
+        }
+        match self.stage_block_decisions(now) {
+            Ok(()) => {
+                db.remove_actor_state(DEFERRED_BLOCK_SYNC_KEY)?;
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Records an inbound friend request as a pending friend link awaiting the
@@ -553,7 +673,7 @@ impl RamfluxClient {
                 &branch.principal_id,
                 &branch.device_id,
                 branch.device_epoch.to_string(),
-                ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+                branch.public_key_base64url(),
             )
         });
         let removal_nonce: Option<String> =

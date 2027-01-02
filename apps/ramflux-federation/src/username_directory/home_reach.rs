@@ -10,11 +10,9 @@ use ramflux_protocol::{
 };
 
 impl HomeService {
-    pub(super) fn execute_reach(
+    pub(super) fn execute_local_reach(
         &self,
         root: &str,
-        authority: &Envelope<DeviceSet>,
-        history: &ResolveResult,
         action: w::NativeUsernameAction,
     ) -> Result<w::NativeUsernameReply> {
         match action {
@@ -38,27 +36,6 @@ impl HomeService {
                 self.directory.delete_reach_grant(root, &peer_root)?;
                 self.publish_open_account(root)?;
                 Ok(w::NativeUsernameReply::ReplyDeleted { peer_root })
-            }
-            w::NativeUsernameAction::ReachGet => {
-                self.publish_open_account(root)?;
-                Ok(w::NativeUsernameReply::Reach {
-                    state: Box::new(self.reach_state(root, authority, history)?),
-                })
-            }
-            w::NativeUsernameAction::ReachSet { policy } => {
-                let mut state = self.directory.commit_reach(
-                    *policy,
-                    authority,
-                    history,
-                    crate::now_unix_seconds()?,
-                )?;
-                // Resolve responses carry the centre's retained reach record. Publish this
-                // owner's new floor before acknowledging it, so profile fetches see the same
-                // revision at the centre and at this home. Replays also repair a lost exchange.
-                let _ = self.client.revalidate(&self.directory, root, None)?;
-                self.publish_open_account(root)?;
-                state.grants = self.directory.reach_grants(root)?;
-                Ok(w::NativeUsernameReply::Reach { state: Box::new(state) })
             }
             w::NativeUsernameAction::RelationshipReport {
                 expected_revision,
@@ -86,7 +63,40 @@ impl HomeService {
                     decisions: row.decisions,
                 })
             }
-            _ => refuse("unsupported reach action"),
+            _ => refuse("unsupported local reach action"),
+        }
+    }
+
+    pub(super) fn execute_reach(
+        &self,
+        root: &str,
+        authority: &Envelope<DeviceSet>,
+        history: &ResolveResult,
+        action: w::NativeUsernameAction,
+    ) -> Result<w::NativeUsernameReply> {
+        match action {
+            w::NativeUsernameAction::ReachGet => {
+                self.publish_open_account(root)?;
+                Ok(w::NativeUsernameReply::Reach {
+                    state: Box::new(self.reach_state(root, authority, history)?),
+                })
+            }
+            w::NativeUsernameAction::ReachSet { policy } => {
+                let mut state = self.directory.commit_reach(
+                    *policy,
+                    authority,
+                    history,
+                    crate::now_unix_seconds()?,
+                )?;
+                // Resolve responses carry the centre's retained reach record. Publish this
+                // owner's new floor before acknowledging it, so profile fetches see the same
+                // revision at the centre and at this home. Replays also repair a lost exchange.
+                let _ = self.client.revalidate(&self.directory, root, None)?;
+                self.publish_open_account(root)?;
+                state.grants = self.directory.reach_grants(root)?;
+                Ok(w::NativeUsernameReply::Reach { state: Box::new(state) })
+            }
+            other => self.execute_local_reach(root, other),
         }
     }
 

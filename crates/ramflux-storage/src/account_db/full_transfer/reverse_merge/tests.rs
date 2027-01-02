@@ -88,10 +88,11 @@ fn pairing_full_linked_reverse_merge_replays_committed_record_and_signs_only_aft
         "test: B's older floor lowered A's maximum"
     );
     let proof = stage.prepare_applied_reverse_receipt(1000)?;
-    let packet = proof.signed_packet(ramflux_crypto::sign_canonical_bytes_with_seed(
-        &proof.packet().data_verified_signing_bytes()?,
-        [7; 32],
-    ))?;
+    let packet =
+        proof.signed_packet(crate::account_db::full_transfer::stage_tests::hybrid_sign(
+            &proof.packet().data_verified_signing_bytes()?,
+            7,
+        )?)?;
     stage.record_reverse_application_receipt(&proof, &packet, 1000)?;
     assert_eq!(
         stage.connection.query_row(

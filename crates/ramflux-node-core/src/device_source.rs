@@ -142,8 +142,11 @@ impl DeviceAuthKeyResponse {
         let authority: Self = if value.get("custody_authority").is_some_and(|v| !v.is_null()) {
             let bytes = ramflux_protocol::canonical_json_bytes(value)
                 .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?;
-            ramflux_protocol::custody::decode(&bytes, 5 * 1024 * 1024)
-                .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?
+            ramflux_protocol::custody::decode(
+                &bytes,
+                ramflux_protocol::custody::MAX_CUSTODY_FRAME_BYTES,
+            )
+            .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?
         } else {
             serde_json::from_value(value.clone())
                 .map_err(|error| NodeCoreError::ItestJson(error.to_string()))?

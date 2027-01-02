@@ -485,6 +485,27 @@ impl CustodyLeases {
             self.remove_session(&id);
         }
     }
+
+    /// Alias for [`Self::close_account`] used during irreversible account deletion.
+    pub fn evict_anchor(&mut self, anchor: &str) {
+        self.close_account(anchor);
+    }
+
+    /// Drop every custody lease belonging to one specific `(anchor, device_id)`.
+    pub fn close_device(&mut self, anchor: &str, device_id: &str) {
+        let ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, lease)| {
+                lease.session.device_ref.account_anchor == anchor
+                    && lease.session.device_ref.device_id == device_id
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.remove_session(&id);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -49,8 +49,9 @@ impl UsernameFloor {
     /// # Errors
     /// Refuses substituted roots, invalid signatures, oversized records and avatars.
     pub fn validate(&self) -> Result<()> {
-        let key = ramflux_crypto::verifying_key_from_base64url(&self.master_public_key)
-            .map_err(|_| refused(Code::SignatureInvalid))?;
+        let key =
+            ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&self.master_public_key)
+                .map_err(|_| refused(Code::SignatureInvalid))?;
         ramflux_crypto::username_directory::verify_operation(&key, &self.operation)
             .map_err(|_| refused(Code::SignatureInvalid))?;
         if let Some(binding) = &self.binding {
@@ -68,7 +69,7 @@ impl UsernameFloor {
                     &ramflux_crypto::username_directory::profile_hash_v2(&self.profile)
                         .map_err(|_| refused(Code::InvalidProfile))?,
                 )
-            || ramflux_crypto::identity_root_commitment(&key)
+            || ramflux_crypto::custody::root_commitment(&key)
                 != self.operation.body.principal_commitment
         {
             return Err(refused(Code::OwnershipMismatch));
@@ -151,11 +152,12 @@ impl UsernameNamePin {
     /// # Errors
     /// Refuses invalid root-signed name evidence.
     pub fn validate(&self) -> Result<()> {
-        let key = ramflux_crypto::verifying_key_from_base64url(&self.master_public_key)
-            .map_err(|_| refused(Code::SignatureInvalid))?;
+        let key =
+            ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&self.master_public_key)
+                .map_err(|_| refused(Code::SignatureInvalid))?;
         ramflux_crypto::username_directory::verify_binding(&key, &self.binding)
             .map_err(|_| refused(Code::SignatureInvalid))?;
-        if ramflux_crypto::identity_root_commitment(&key) != self.binding.body.principal_commitment
+        if ramflux_crypto::custody::root_commitment(&key) != self.binding.body.principal_commitment
         {
             return Err(refused(Code::OwnershipMismatch));
         }
@@ -166,14 +168,14 @@ impl UsernameNamePin {
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     let bytes = ramflux_protocol::canonical_json_bytes(value)
         .map_err(|e| UsernameStorageError::Storage(StorageError::Protocol(e)))?;
-    if bytes.len() > 8192 {
+    if bytes.len() > 65_536 {
         return Err(refused(Code::Capacity));
     }
     Ok(bytes)
 }
 
 pub(super) fn decode_floor(bytes: &[u8]) -> Result<UsernameFloor> {
-    if bytes.len() > 8192 {
+    if bytes.len() > 65_536 {
         return Err(refused(Code::Capacity));
     }
     let floor: UsernameFloor = serde_json::from_slice(bytes)
@@ -186,7 +188,7 @@ pub(super) fn decode_floor(bytes: &[u8]) -> Result<UsernameFloor> {
 }
 
 pub(super) fn decode_name(bytes: &[u8]) -> Result<UsernameNamePin> {
-    if bytes.len() > 2048 {
+    if bytes.len() > 16_384 {
         return Err(refused(Code::Capacity));
     }
     let pin: UsernameNamePin = serde_json::from_slice(bytes)

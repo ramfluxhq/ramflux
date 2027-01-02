@@ -163,7 +163,7 @@ fn init_uses_the_discovery_pin_and_authorizes_the_gateway_signer() -> Result {
     let hash = encode_base64url([1; 32]);
     let observed = branch_exporter_hash(&[2; 32]);
     let proof = ramflux_crypto::custody::sign_branch_proof_v3(
-        &ramflux_crypto::create_device_branch("alice", "primary", 1, [3; 32]),
+        &ramflux_crypto::create_custody_device_branch("alice", "primary", 1, [3; 32]),
         BranchProofV3 {
             schema: ramflux_protocol::domain::BRANCH_PROOF_V3.into(),
             version: 3,

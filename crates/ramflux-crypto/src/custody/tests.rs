@@ -13,7 +13,7 @@ pub(super) fn fixture() -> Result<(serde_json::Value, SelfSigningKey, Envelope<D
     let phrase = RecoveryPhrase::from_entropy(&[0; 32])?;
     let master = MasterKey::from_phrase(&phrase)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([2; 32]));
-    let branch = crate::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch = crate::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let agreement = crate::X25519KeyPair::from_seed([4; 32]);
     let record = create_genesis(
         &master,
@@ -52,10 +52,8 @@ fn compacted_native_revocation_is_nameable_for_cleanup_and_never_authorizes_a_br
         compacted_before: now - 7_776_000,
         issued_at: now,
     };
-    let signature = crate::sign_canonical_bytes_with_seed(
-        &signing_bytes(domain::CUSTODY_REVOKED_CHECKPOINT, &checkpoint)?,
-        *primary.vault_seed(),
-    );
+    let signature =
+        primary.sign_bytes(&signing_bytes(domain::CUSTODY_REVOKED_CHECKPOINT, &checkpoint)?)?;
     body.revoked_device_checkpoint = Some(Envelope { body: checkpoint, signature });
     let record = primary.sign_record(body)?;
     let verified = verify_record(&record, now, Some(&names), None)?;
@@ -157,13 +155,13 @@ fn tampering_wrong_signers_reused_keys_and_unsupported_modes_fail_closed() -> Re
     let mut wrong = record.clone();
     wrong.signature = encode_base64url([0; 64]);
     assert!(verify_record(&wrong, 1_700_000_000, None, None).is_err());
+    wrong.signature = encode_base64url([0; HYBRID_SIGNATURE_BYTES]);
+    assert!(verify_record(&wrong, 1_700_000_000, None, None).is_err());
     let master_seed: [u8; 32] = hex::decode(vector["master_seed_hex"].as_str().ok_or("seed")?)?
         .try_into()
         .map_err(|_| "seed length")?;
-    wrong.signature = crate::sign_canonical_bytes_with_seed(
-        &signing_bytes(domain::SIGNED_DEVICE_SET_V3, &wrong.body)?,
-        master_seed,
-    );
+    wrong.signature = HybridSigningKey::from_seed(&master_seed)?
+        .try_sign_base64url(&signing_bytes(domain::SIGNED_DEVICE_SET_V3, &wrong.body)?)?;
     assert!(verify_record(&wrong, 1_700_000_000, None, None).is_err());
     let mut body = record.body.clone();
     body.profile.display_name = "tampered".into();
@@ -193,12 +191,10 @@ fn tampering_wrong_signers_reused_keys_and_unsupported_modes_fail_closed() -> Re
 }
 #[test]
 fn wrong_signature_domain_and_noncanonical_base64_are_rejected() -> Result {
-    let (_, _, record) = fixture()?;
+    let (_, primary, record) = fixture()?;
     let mut wrong_domain = record.clone();
-    wrong_domain.signature = crate::sign_canonical_bytes_with_seed(
-        &signing_bytes(domain::CUSTODY_BRANCH_CERTIFICATE, &wrong_domain.body)?,
-        [2; 32],
-    );
+    wrong_domain.signature = primary
+        .sign_bytes(&signing_bytes(domain::CUSTODY_BRANCH_CERTIFICATE, &wrong_domain.body)?)?;
     assert!(verify_record(&wrong_domain, 1_700_000_000, None, None).is_err());
 
     let mut bad_base64 = record;
@@ -356,7 +352,7 @@ fn full_roster_and_reserved_enrollment_space_do_not_block_in_place_revocation() 
     let verified = verify_record(&record, now, None, None)?;
     let mut branch = record.body.devices[0].branch_certificate.clone().ok_or("branch")?;
     branch.body.device_id = "new-device".into();
-    let dummy = crate::create_device_branch("vector.example", "new-device", 1, [9; 32]);
+    let dummy = crate::create_custody_device_branch("vector.example", "new-device", 1, [9; 32]);
     let message_layer = crate::custody::sign_enrollment_layer(&dummy, &branch.body)?;
     let branch = primary.certify_branch(branch.body)?;
     assert!(primary.enroll_device(&verified, branch, message_layer, now + 1).is_err());
@@ -374,7 +370,7 @@ fn external_custody_authorization_rechecks_the_human_lease_at_each_use() -> Resu
     let human = verify_record(&human, now, None, None)?;
     let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[11; 32])?)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([12; 32]));
-    let branch = crate::create_device_branch("service.example", "worker", 1, [13; 32]);
+    let branch = crate::create_custody_device_branch("service.example", "worker", 1, [13; 32]);
     let agreement = crate::X25519KeyPair::from_seed([14; 32]);
     let record = create_genesis(
         &master,
@@ -428,7 +424,7 @@ fn authenticated_certificate_forks_fence_a_range_and_a_higher_range_preserves_de
     assert!(pins.require_current(&revoked_verified).is_err());
 
     let next_primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([20; 32]));
-    let branch = crate::create_device_branch("vector.example", "replacement", 1, [21; 32]);
+    let branch = crate::create_custody_device_branch("vector.example", "replacement", 1, [21; 32]);
     let agreement = crate::X25519KeyPair::from_seed([22; 32]);
     let mut replacement = create_genesis(
         &master,
@@ -472,7 +468,7 @@ fn custody_pin_rosters_keep_equal_device_names_in_separate_authenticated_account
     let (_, _, alice) = fixture()?;
     let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[9; 32])?)?;
     let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([10; 32]));
-    let branch = crate::create_device_branch("other.example", "primary", 1, [11; 32]);
+    let branch = crate::create_custody_device_branch("other.example", "primary", 1, [11; 32]);
     let bob = create_genesis(
         &master,
         &primary,

@@ -261,7 +261,7 @@ fn runtime(
     let (shutdown_owner, shutdown) = watch::channel(false);
     let (events, _batches) = mpsc::channel(1);
     let (connection_sender, connection_work) =
-        crate::bus::connection_manager::WorkSender::channel(1);
+        crate::bus::connection_manager::WorkSender::channel_with_urgent(1);
     let (head_completion_sender, head_rx) = crate::bus::connection_manager::WorkSender::channel(1);
     Ok((
         AccountRuntime {
@@ -282,6 +282,7 @@ fn runtime(
             receiver,
             lifecycle,
             preempt,
+            journal_wake: watch::channel(0_u64).0,
             command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             readers: Arc::new(Mutex::new(None)),
             events,
@@ -310,4 +311,132 @@ fn runtime(
         },
         RuntimeOwners { _preempt: preempt_owner, _shutdown: shutdown_owner },
     ))
+}
+
+fn signed_new_join_body(now: u64) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use ramflux_protocol::custody::pairing::{
+        local_dto::Join,
+        native::{Invitation, InviteToken, invitation_signing_bytes},
+    };
+    let node_seed = [0x41_u8; 32];
+    let node_key = ramflux_crypto::public_key_base64url_from_seed(&node_seed);
+    let anchor = ramflux_protocol::encode_base64url([0x12_u8; 32]);
+    let invitation_body = Invitation {
+        schema: "ramflux.pairing.Invitation.v2".into(),
+        version: 2,
+        invitation_id: ramflux_protocol::encode_base64url([0x21_u8; 32]),
+        issuer_seq: 1,
+        request_id: ramflux_protocol::encode_base64url([0x22_u8; 32]),
+        node_key,
+        public_origin: "https://vd2.example.org:8443".into(),
+        account_anchor: anchor.clone(),
+        primary_ref: DeviceRef {
+            account_anchor: anchor,
+            device_id: "phone".into(),
+            device_epoch: 1,
+        },
+        base_record_hash: ramflux_protocol::encode_base64url([0x23_u8; 32]),
+        base_epoch: 1,
+        purpose: "enroll".into(),
+        recipient_mode: "new".into(),
+        destination_ref: None,
+        capabilities: vec!["message".into(), "register".into(), "sync".into()],
+        lease_not_before: now,
+        lease_expires_at: now + 86_400,
+        data_selection: Vec::new(),
+        transfer_id: None,
+        created_at: now,
+        expires_at: now + 300,
+    };
+    let sig_bytes = invitation_signing_bytes(&invitation_body)?;
+    let signature = ramflux_crypto::sign_canonical_bytes_with_seed(&sig_bytes, node_seed);
+    let join = Join {
+        schema: "ramflux.pairing.Join.v2".into(),
+        version: 2,
+        token: InviteToken {
+            schema: "ramflux.pairing.InviteToken.v2".into(),
+            version: 2,
+            invitation: ramflux_protocol::custody::Envelope { body: invitation_body, signature },
+            recipient_token: ramflux_protocol::encode_base64url([0x24_u8; 32]),
+        },
+        display_name: "QA-Desktop".into(),
+        device_label: None,
+        platform: None,
+    };
+    Ok(serde_json::to_value(join)?)
+}
+
+fn non_pairing_node_store() -> crate::node::NodeStore {
+    use crate::node::{NodeGateway, NodePinSource, NodeProfile, NodeRelay, NodeStore};
+    let profile = NodeProfile {
+        discovery_url: "https://vd2.example.org:8443".into(),
+        node_id: "vd2-test".into(),
+        node_public_key: ramflux_crypto::public_key_base64url_from_seed(&[0x41_u8; 32]),
+        pin_source: NodePinSource::Tofu,
+        ca_cert_pem: String::new(),
+        gateway: NodeGateway {
+            quic_addr: "127.0.0.1:443".into(),
+            tcp_addr: "127.0.0.1:443".into(),
+            server_name: "ramflux-gateway".into(),
+        },
+        relay: NodeRelay {
+            quic_addr: "127.0.0.1:17447".into(),
+            server_name: "ramflux-relay".into(),
+        },
+        key_package_http_url: "https://vd2.example.org:8443".into(),
+        signaling_turn_addr: String::new(),
+        protocol_versions: vec!["2".into()],
+        client_capabilities: vec!["key_package".into()],
+        discovered_at: 0,
+        expires_at: u64::MAX,
+        enabled: true,
+        builtin: false,
+        safety_warnings: BTreeSet::new(),
+    };
+    let mut store = NodeStore::default();
+    store.profiles.insert("vd2-test".into(), profile);
+    store.default_node_id = Some("vd2-test".into());
+    store
+}
+
+#[tokio::test]
+async fn start_pairing_begin_refreshes_runtime_nodes_from_command_snapshot() -> TestResult {
+    crate::bus::credentials::contract_tests::deadline(Box::pin(async {
+        let root = tempfile::tempdir()?;
+        let id = "joining-runtime";
+        let now = crate::custody::network_now()?;
+        let (mut runtime, _owners) =
+            runtime(RamfluxClient::new(), root.path(), id, "unused-anchor")?;
+        runtime.state.accounts.clear();
+        runtime.state.config.pairing =
+            Some(PairingConfig { enabled: true, extra_root_ca_pem: None });
+        let join_body = signed_new_join_body(now)?;
+
+        // Negative control: before any default node is selected, `device.pair.join` refuses NoNodeSelected.
+        let (first, first_rx) = command(id, "device.pair.join", join_body.clone());
+        runtime.apply(first).await?;
+        assert!(
+            matches!(first_rx.await?, Err(SdkError::NoNodeSelected)),
+            "joining without a default node must fail closed with NoNodeSelected"
+        );
+
+        // After supervisor attaches an updated NodeStore snapshot (`command.nodes`), the same runtime
+        // must refresh `self.state.nodes` instead of remaining poisoned on `NoNodeSelected`.
+        let (mut second, second_rx) = command(id, "device.pair.join", join_body);
+        second.nodes = Some(non_pairing_node_store());
+        runtime.apply(second).await?;
+        let outcome = second_rx.await?;
+        let outcome_err = outcome.err();
+        assert!(
+            matches!(outcome_err, Some(SdkError::CapabilityDenied(ref msg)) if msg.contains("device_pairing_v2")),
+            "expected refreshed NodeStore to advance past NoNodeSelected to capability check, got {outcome_err:?}"
+        );
+        assert_eq!(
+            runtime.state.nodes.default_node_id.as_deref(),
+            Some("vd2-test"),
+            "runtime.state.nodes must retain the refreshed default node"
+        );
+        Ok(())
+    }))
+    .await
 }

@@ -6,7 +6,7 @@ use super::{g, refused};
 use crate::SdkError;
 use ramflux_protocol as n;
 
-const MAX_START_BYTES: usize = 8 * 1024;
+const MAX_START_BYTES: usize = 12 * 1024;
 
 fn endpoint(value: &n::CallEndpoint) -> g::CallEndpoint {
     g::CallEndpoint {
@@ -29,7 +29,7 @@ pub(crate) fn from_native(value: &n::CallControl) -> Result<g::Call, SdkError> {
         .as_ref()
         .map(|start| {
             start.body.validate_shape()?;
-            if start.signature.len() > 128 {
+            if start.signature.len() > n::custody::HYBRID_SIGNATURE_BASE64URL_LEN {
                 return Err(refused("call Start signature byte budget"));
             }
             Ok::<_, SdkError>(serde_json::to_vec(start)?)

@@ -63,7 +63,7 @@ impl FullAppliedDataReceipt {
         let DataPacket::DataVerified { signature, .. } = &packet else {
             return Err(wrong());
         };
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &packet.data_verified_signing_bytes().map_err(|_| wrong())?,
             signature,
             &self.branch_key,
@@ -141,7 +141,7 @@ impl FullReceiverBaseCopy {
                 census_hash: manifest.manifest.census_hash,
                 destination_ref: record.grant.destination_ref,
                 manifest_chain_hash: encode_base64url(chain.finish().map_err(|_| wrong())?),
-                signature: encode_base64url([0; 64]),
+                signature: encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]),
             },
             nonce: union.generation_nonce,
             applied_root: union.chunks_root,

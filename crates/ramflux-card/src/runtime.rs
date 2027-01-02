@@ -67,7 +67,10 @@ impl CardRuntime {
                     let result = if value.len() > MAX_TREE {
                         Err(CardError::Limit("commit bytes"))
                     } else {
-                        Tree::parse(value.as_str().as_bytes(), &current.borrow())
+                        match value.validate() {
+                            Ok(utf8) => Tree::parse(utf8.as_bytes(), &current.borrow()),
+                            Err(_) => Err(CardError::Invalid("commit utf-8")),
+                        }
                     };
                     *shared.borrow_mut() = Some(result);
                     Ok(())
@@ -241,6 +244,7 @@ pub(crate) mod tests {
             ("export function render(){(function(){}).constructor('return 1')()}", "script"),
             ("export function render(){fetch('https://example.invalid')}", "script"),
             ("export function render(){__rf_commit('{}');__rf_commit('{}')}", "commit"),
+            ("export function render(){__rf_commit('{\"k\":\"\\ud800\"}')}", "utf8"),
         ] {
             let p = package(source);
             let mut vm = CardRuntime::new(&p, spec.clone()).expect("test: signed module setup");
@@ -253,6 +257,7 @@ pub(crate) mod tests {
                         | ("memory", CardError::Memory)
                         | ("script", CardError::Script)
                         | ("commit", CardError::Invalid("multiple commits"))
+                        | ("utf8", CardError::Invalid("commit utf-8"))
                 ),
                 "wrong rejection for {expected}: {error:?}"
             );

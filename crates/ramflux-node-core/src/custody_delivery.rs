@@ -44,7 +44,7 @@ pub(crate) fn submit(
     preflight(&envelope)?;
     let DeliveryAuthority { source, .. } = credentials;
     verify_sender(credentials, &envelope, now)?;
-    let lease = acquire_submission(router, store, &envelope, now)?;
+    let lease = acquire_submission(router, store, source, &envelope, now)?;
     if store
         .custody_prekey(&envelope.target_delivery_id)
         .map_err(|_| CustodyRefusal::PersistenceUnavailable)?
@@ -106,6 +106,7 @@ pub(crate) fn submit(
             "online",
         ),
         RouterSubmitOutcome::OfflineQueued(queued) => (queued.entry, "offline_queued"),
+        RouterSubmitOutcome::RejectedDeleted { .. } => return Err(CustodyRefusal::AccountDeleted),
         RouterSubmitOutcome::RejectedSecurity { reason, .. } => {
             if reason == "payload_too_large" {
                 return Err(CustodyRefusal::PayloadTooLarge);
@@ -188,10 +189,17 @@ fn verify_sender(
 fn acquire_submission(
     router: &RouterCore,
     store: &RouterRedbStore,
+    source: &RootQualifiedDeviceRef,
     envelope: &ramflux_protocol::Envelope,
     now: u64,
 ) -> Result<crate::SubmissionLease, CustodyRefusal> {
+    if router.is_custody_anchor_deleted(source.root_commitment()) {
+        return Err(CustodyRefusal::AccountDeleted);
+    }
     match router.fenced_submit_outcome(store, envelope, now) {
+        Ok(Some(RouterSubmitOutcome::RejectedDeleted { .. })) => {
+            return Err(CustodyRefusal::AccountDeleted);
+        }
         Ok(Some(_)) => return Err(CustodyRefusal::RecipientUnreachable),
         Ok(None) => {}
         Err(_) => return Err(CustodyRefusal::PersistenceUnavailable),

@@ -6,7 +6,7 @@ use super::{
     FullDataKeys, FullHpkeScope, FullSenderSetup, HpkeSecrets, PairingRole, open_full_receiver,
     setup_full_sender,
 };
-use crate::{CryptoError, verify_canonical_signature};
+use crate::{CryptoError, custody::verify_hybrid_signature};
 use ramflux_protocol::custody::{
     Envelope,
     pairing::{
@@ -162,7 +162,7 @@ impl FullResumeTrust {
         if !same_lease {
             return attempt.fail();
         }
-        attempt.keys.validate()?;
+        attempt.keys.validate_hpke()?;
         let decoded =
             decode_base64url(&attempt.epoch).map_err(|_| CryptoError::Pairing("WrongContext"))?;
         if decoded.len() != 32 || encode_base64url(decoded) != attempt.epoch {
@@ -262,7 +262,7 @@ impl FullResumeAttempt {
         {
             return self.fail();
         }
-        if verify_canonical_signature(
+        if verify_hybrid_signature(
             &token.peer_proof.body.signing_bytes()?,
             &token.peer_proof.signature,
             &self.peer_branch_key,

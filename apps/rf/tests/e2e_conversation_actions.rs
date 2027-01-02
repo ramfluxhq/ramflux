@@ -107,8 +107,21 @@ fn live(world: &mut World<'_>) -> e2e::Result<()> {
     if cleared.pointer("/content/message/text").and_then(Value::as_str) != Some("live edit") {
         return Err(format!("reaction removal changed the edit: {cleared}").into());
     }
+    let peer_edit = edit_as_bob(world, &message)?;
+    expect_code(&peer_edit, "conversation.edit", "not_authorized")?;
     let peer = mutate_as_bob(world, &message)?;
-    expect_code(&peer, "conversation.delete", "not_authorized")?;
+    expect_submitted(&peer, "conversation.delete")?;
+    let bob_tombstone = wait_view(world, false, &message, |view| view["state"] == "tombstone")?;
+    let alice_tombstone = wait_view(world, true, &message, |view| view["state"] == "tombstone")?;
+    for tombstone in [&bob_tombstone, &alice_tombstone] {
+        if tombstone["erasure"]["scope"] != "everyone"
+            || !tombstone["text"].is_null()
+            || !tombstone["content"].is_null()
+            || tombstone.to_string().contains("live edit")
+        {
+            return Err(format!("bilateral peer tombstone: {tombstone}").into());
+        }
+    }
     expect_submitted(
         &mutate(world, "delete", &reply_id, &["--scope", "everyone"])?,
         "conversation.delete",
@@ -935,6 +948,29 @@ fn mutate_as_bob(world: &World<'_>, message: &str) -> e2e::Result<Value> {
             message,
             "--scope",
             "everyone",
+            "--operation-id",
+            &op,
+        ],
+    )
+}
+
+fn edit_as_bob(world: &World<'_>, message: &str) -> e2e::Result<Value> {
+    let op = unique("peer-edit-op");
+    rf_json(
+        &world.bob_daemon()?.socket,
+        &[
+            "conversation",
+            "edit",
+            "--account",
+            &world.bob.id,
+            "--conversation",
+            world.conversation,
+            "--message",
+            message,
+            "--text",
+            "forged peer edit",
+            "--expected-revision",
+            "1",
             "--operation-id",
             &op,
         ],

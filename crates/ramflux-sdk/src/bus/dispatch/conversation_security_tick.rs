@@ -10,31 +10,87 @@
 use super::{
     CommitOutcome, ConvStore, DEVICE_ADD_PREFIX, DeviceAdd, DeviceAdder, FetchOutcome,
     LocalBusAccountState, RamfluxClient, ReconcileOutcome, Scope, SdkError, UpdateContext,
-    clear_custody, custody_changed, doomed_old, drain_pin_sync, evict_forgotten, fan_welcome,
-    fetch_packages, hex, json, lifecycle, local_scope_lost, mark_daily, member_json, membership,
-    note_error, now_u64, now_unix_timestamp, open_kv, order, quiet, reestablish_known_scope,
-    scope_of_row, scopes, store_event, store_fork,
+    WELCOME_OUTBOX, clear_custody, custody_changed, doomed_old, drain_pin_sync,
+    drain_welcomes_cooperative, evict_forgotten, fan_welcome, fetch_packages, hex, json, lifecycle,
+    local_scope_lost, mark_daily, member_json, membership, note_error, now_u64, now_unix_timestamp,
+    open_kv, order, quiet, reestablish_known_scope, scope_of_row, scopes, store_event, store_fork,
 };
+use crate::bus::connection_manager::CooperativeYield;
 
 use std::collections::BTreeMap;
 
 const MIN_SCOPE_SWEEP_SECONDS: u64 = 15;
 const MAX_SCOPE_SWEEP_SECONDS: u64 = 60;
 const SCOPE_SWEEP_SECONDS_PER_SCOPE: u64 = 3;
+const TOP_UP_STEADY_SWEEP_SECONDS: u64 = 60;
+const SELF_GROUP_STEADY_SWEEP_SECONDS: u64 = 60;
 const DEVICE_ADD_BASE_BACKOFF_SECONDS: u64 = 5;
 const SELF_GROUP_PENDING_BACKOFF_SECONDS: u64 = 2;
 const DEVICE_ADD_MAX_BACKOFF_SECONDS: u64 = 60;
 const DEVICE_ADD_BACKOFF_CAP: usize = 256;
+
+type ScopeEpoch = (Vec<u8>, Option<u64>);
+type SelfGroupSettled = (Option<u64>, Vec<ScopeEpoch>, u64);
 
 /// In-memory pacing and rate-limit backoff for periodic MLS scope ticks and device-Add retries.
 #[derive(Default)]
 pub(crate) struct TickThrottle {
     status_not_before: u64,
     last_scope_sweep: u64,
+    top_up_sufficient_at: u64,
+    self_group_settled: Option<SelfGroupSettled>,
     device_add_backoff: BTreeMap<(String, Vec<u8>), (u32, u64)>,
+    uninitialized_backoff: BTreeMap<Vec<u8>, u64>,
 }
 
 impl TickThrottle {
+    pub(crate) fn reset_session(&mut self) {
+        self.top_up_sufficient_at = 0;
+        self.self_group_settled = None;
+    }
+
+    pub(super) fn top_up_due(&self, now: u64) -> bool {
+        self.top_up_sufficient_at == 0
+            || now < self.top_up_sufficient_at
+            || now.saturating_sub(self.top_up_sufficient_at) >= TOP_UP_STEADY_SWEEP_SECONDS
+    }
+
+    pub(super) fn note_top_up_sufficient(&mut self, now: u64) {
+        self.top_up_sufficient_at = now;
+    }
+
+    pub(super) fn clear_top_up_sufficient(&mut self) {
+        self.top_up_sufficient_at = 0;
+    }
+
+    pub(super) fn self_group_settled_for(
+        &self,
+        own_epoch: Option<u64>,
+        targets: &[ScopeEpoch],
+        now: u64,
+    ) -> bool {
+        let Some((settled_epoch, settled_targets, settled_at)) = &self.self_group_settled else {
+            return false;
+        };
+        *settled_epoch == own_epoch
+            && settled_targets.as_slice() == targets
+            && now >= *settled_at
+            && now.saturating_sub(*settled_at) < SELF_GROUP_STEADY_SWEEP_SECONDS
+    }
+
+    pub(super) fn note_self_group_settled(
+        &mut self,
+        own_epoch: Option<u64>,
+        targets: Vec<ScopeEpoch>,
+        now: u64,
+    ) {
+        self.self_group_settled = Some((own_epoch, targets, now));
+    }
+
+    pub(super) fn clear_self_group_settled(&mut self) {
+        self.self_group_settled = None;
+    }
+
     fn status_allowed(&self, now: u64) -> bool {
         now >= self.status_not_before
     }
@@ -54,7 +110,7 @@ impl TickThrottle {
         now.saturating_sub(self.last_scope_sweep) >= interval
     }
 
-    fn note_scope_sweep(&mut self, now: u64) {
+    pub(super) fn note_scope_sweep(&mut self, now: u64) {
         self.last_scope_sweep = now;
     }
 
@@ -91,12 +147,76 @@ impl TickThrottle {
     fn clear_device_add_key(&mut self, key: &str) {
         self.device_add_backoff.retain(|(entry_key, _), _| entry_key != key);
     }
+
+    fn uninitialized_due(&self, conversation_id: &[u8], now: u64) -> bool {
+        self.uninitialized_backoff.get(conversation_id).is_none_or(|&not_before| now >= not_before)
+    }
+
+    fn note_uninitialized_deferred(&mut self, conversation_id: &[u8], now: u64) {
+        if !self.uninitialized_backoff.contains_key(conversation_id)
+            && self.uninitialized_backoff.len() >= DEVICE_ADD_BACKOFF_CAP
+        {
+            self.uninitialized_backoff.clear();
+        }
+        self.uninitialized_backoff
+            .insert(conversation_id.to_vec(), now.saturating_add(MIN_SCOPE_SWEEP_SECONDS));
+    }
+
+    fn clear_uninitialized(&mut self, conversation_id: &[u8]) {
+        self.uninitialized_backoff.remove(conversation_id);
+    }
+}
+
+fn waiting_on_yield(yield_signal: Option<CooperativeYield<'_>>) -> bool {
+    yield_signal.is_some_and(CooperativeYield::requested)
+}
+
+pub(super) fn tick_scopes_needs_session(
+    account: &mut LocalBusAccountState,
+    daily: bool,
+) -> Result<bool, SdkError> {
+    let now = now_u64();
+    quiet::sweep(&account.client, now)?;
+    if daily || custody_changed(&account.client)? {
+        return Ok(true);
+    }
+    let db = account.client.account_db()?;
+    if !db.actor_state_key_page(WELCOME_OUTBOX, 1)?.is_empty()
+        || !db.actor_state_keys(DEVICE_ADD_PREFIX)?.is_empty()
+    {
+        return Ok(true);
+    }
+    if !account.mls_tick.status_allowed(now) {
+        return Ok(false);
+    }
+    let rows = scopes(&account.client)?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    if account.mls_tick.scope_sweep_due(now, rows.len()) {
+        return Ok(true);
+    }
+    let kv = open_kv(&account.client)?;
+    let store = ConvStore::new(&kv);
+    for row in &rows {
+        let Some(scope) = scope_of_row(&account.client, row) else { continue };
+        if local_scope_lost(&account.client, &scope)? {
+            return Ok(true);
+        }
+        if account.mls_tick.uninitialized_due(&scope.conversation_id, now)
+            && store.get(&scope.conversation_id)?.is_none()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) async fn tick_scopes(
     account: &mut LocalBusAccountState,
     engine: &mut impl crate::gateway::access::GatewaySessionAccess,
     daily: bool,
+    yield_signal: Option<CooperativeYield<'_>>,
 ) -> Result<(), SdkError> {
     let now = now_u64();
     quiet::sweep(&account.client, now)?;
@@ -107,23 +227,50 @@ pub(super) async fn tick_scopes(
     let rows = scopes(&account.client)?;
     let mut skipped = false;
     if account.mls_tick.status_allowed(now) {
+        if waiting_on_yield(yield_signal) {
+            return Ok(());
+        }
+        note_error(
+            drain_welcomes_cooperative(&account.client, engine, yield_signal).await,
+            "mls welcome fan-out",
+        );
+        let kv = open_kv(&account.client)?;
+        let store = ConvStore::new(&kv);
         let any_lost = rows.iter().any(|row| {
             scope_of_row(&account.client, row)
                 .is_some_and(|scope| local_scope_lost(&account.client, &scope).unwrap_or(false))
         });
+        let any_uninitialized = rows.iter().any(|row| {
+            scope_of_row(&account.client, row).is_some_and(|scope| {
+                account.mls_tick.uninitialized_due(&scope.conversation_id, now)
+                    && matches!(store.get(&scope.conversation_id), Ok(None))
+            })
+        });
         let sweep_due = daily
             || context.custody_head_changed
             || any_lost
+            || any_uninitialized
             || account.mls_tick.scope_sweep_due(now, rows.len());
         if sweep_due && !rows.is_empty() {
-            account.mls_tick.note_scope_sweep(now);
+            let mut yielded_early = false;
             for row in &rows {
+                if waiting_on_yield(yield_signal) {
+                    skipped = true;
+                    yielded_early = true;
+                    break;
+                }
                 let Some(scope) = scope_of_row(&account.client, row) else { continue };
                 let quiet = quiet::is_quiet(&account.client, row)?;
                 // One scope's refusal (orderer error, fork) never stops the others,
                 // except an anchor-wide status rate limit which stops the remaining scopes.
                 let step = ScopeTick { scope: &scope, quiet, daily, now, context };
-                if let Err(error) = tick_scope(account, engine, &step).await {
+                let tick_result = tick_scope(account, engine, &step).await;
+                if store.get(&scope.conversation_id)?.is_some() {
+                    account.mls_tick.clear_uninitialized(&scope.conversation_id);
+                } else {
+                    account.mls_tick.note_uninitialized_deferred(&scope.conversation_id, now);
+                }
+                if let Err(error) = tick_result {
                     skipped = true;
                     if let Some(secs) = order::status_retry_after(&error) {
                         account.mls_tick.note_status_rate_limited(now, secs);
@@ -138,12 +285,21 @@ pub(super) async fn tick_scopes(
                     }
                 }
             }
+            if !yielded_early {
+                account.mls_tick.note_scope_sweep(now);
+            }
         }
     } else {
         skipped = true;
     }
-    drain_device_adds(account, engine).await?;
-    clear_custody(&account.client)?;
+    if waiting_on_yield(yield_signal) {
+        skipped = true;
+    } else {
+        drain_device_adds(account, engine, yield_signal).await?;
+    }
+    if context.custody_head_changed && !skipped {
+        clear_custody(&account.client)?;
+    }
     if daily && !skipped {
         mark_daily(&account.client, now_unix_timestamp())?;
         drain_pin_sync(account)?;
@@ -176,11 +332,19 @@ async fn tick_scope(
         let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
         let runtime = crate::mls::MlsRuntime::open_for(&account.client, &peers)?;
         let store = ConvStore::new(runtime.mls().kv());
-        if !matches!(
-            order::reconcile(engine, runtime.mls(), &store, scope, now).await?,
-            ReconcileOutcome::InSync { .. } | ReconcileOutcome::Switched { .. }
-        ) {
-            return Ok(());
+        let outcome = order::reconcile(engine, runtime.mls(), &store, scope, now).await?;
+        match outcome {
+            ReconcileOutcome::InSync { .. } | ReconcileOutcome::Switched { .. } => {}
+            ReconcileOutcome::WaitingForWelcome { group_id } => {
+                drop(runtime);
+                if !quiet {
+                    tick_waiting_for_welcome(&account.client, engine, scope, &group_id).await?;
+                }
+                return Ok(());
+            }
+            ReconcileOutcome::UnknownScope | ReconcileOutcome::NotYetAvailable => {
+                return Ok(());
+            }
         }
         match order::catch_up(engine, runtime.mls(), &store, scope).await? {
             order::CatchUpOutcome::Pruned => {
@@ -255,6 +419,48 @@ async fn tick_scope(
     evict_forgotten(&account.client, &doomed)
 }
 
+async fn tick_waiting_for_welcome(
+    client: &RamfluxClient,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    scope: &Scope,
+    group_id: &[u8],
+) -> Result<(), SdkError> {
+    let own = client.own_account_anchor()?;
+    let peer = scope
+        .anchors
+        .iter()
+        .map(String::as_str)
+        .find(|anchor| *anchor != own.as_str())
+        .unwrap_or(own.as_str());
+    let replaceable = super::welcome_wait::self_group_replaceable(client, scope, group_id)?
+        || super::welcome_wait::custodian_agent_dm_replaceable(client, scope, peer, group_id)?;
+    if !replaceable {
+        return super::welcome_wait::hold(client, scope, Some(group_id), None);
+    }
+    let conversation = if scope.kind == order::DmGroupKind::SelfGroup {
+        format!("self:{}", ramflux_protocol::encode_base64url(&scope.conversation_id))
+    } else {
+        String::from_utf8(scope.conversation_id.clone())
+            .map_err(|_| SdkError::InboundRejected("invalid MLS tick scope".into()))?
+    };
+    super::recovery::replace_forgotten(
+        client,
+        engine,
+        super::EstablishSend {
+            scope,
+            anchor: peer,
+            conversation: &conversation,
+            operation: "scope-tick-recovery",
+            kind: order::EstablishKind::ReEstablish,
+        },
+    )
+    .await?;
+    if scope.kind == order::DmGroupKind::Dm {
+        super::release_awaiting_welcome(client, &conversation)?;
+    }
+    Ok(())
+}
+
 fn add_role(add: &DeviceAdd) -> Result<DeviceAdder, SdkError> {
     match add.role.as_str() {
         "approver" => Ok(DeviceAdder::PairingPrimary),
@@ -289,41 +495,66 @@ fn self_group_sole_member(client: &RamfluxClient, scope: &Scope) -> bool {
     runtime.mls().status(&state.group_id).is_ok_and(|status| status.members.len() <= 1)
 }
 
-async fn drain_device_adds(
-    account: &mut LocalBusAccountState,
-    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
-) -> Result<(), SdkError> {
-    let now = now_u64();
-    let mut scope_rows = scopes(&account.client)?;
-    scope_rows.sort_by_key(|row| !lifecycle::add_eagerly(row.last_used, now));
-    let sole_self_group = scope_rows.iter().any(|row| {
-        scope_of_row(&account.client, row)
-            .is_some_and(|scope| self_group_sole_member(&account.client, &scope))
-    });
-    let db = account.client.account_db()?;
+fn collect_due_device_adds(
+    client: &crate::RamfluxClient,
+    add_keys: Vec<String>,
+    scope_rows: &[super::ScopeRow],
+    now: u64,
+    sole_self_group: &mut Option<bool>,
+) -> Result<Vec<(String, DeviceAdd)>, SdkError> {
+    let db = client.account_db()?;
     let mut due = Vec::new();
-    for key in db.actor_state_keys(DEVICE_ADD_PREFIX)? {
+    for key in add_keys {
         if let Some(row) = db.load_actor_state::<DeviceAdd>(&key)? {
             let role = add_role(&row)?;
             // The own-device group is the one scope where a sibling does not wait out the long
             // backup delay: a member of it adds a missing own device on the approver's schedule.
-            // Otherwise a device that created the group before its siblings connected, or that
-            // joined it after approving a sibling, leaves that sibling out for the whole delay.
-            if lifecycle::add_due(role, row.missing_since, now, row.jitter)
-                || lifecycle::add_due(
-                    self_group_adder(role, sole_self_group),
-                    row.missing_since,
-                    now,
-                    row.jitter,
-                )
-            {
+            let is_due = if lifecycle::add_due(role, row.missing_since, now, row.jitter) {
+                true
+            } else if role == DeviceAdder::OwnSibling {
+                let sole = *sole_self_group.get_or_insert_with(|| {
+                    scope_rows.iter().any(|scope_row| {
+                        scope_of_row(client, scope_row)
+                            .is_some_and(|scope| self_group_sole_member(client, &scope))
+                    })
+                });
+                lifecycle::add_due(self_group_adder(role, sole), row.missing_since, now, row.jitter)
+            } else {
+                false
+            };
+            if is_due {
                 due.push((key, row));
             }
         }
     }
+    Ok(due)
+}
+
+async fn drain_device_adds(
+    account: &mut LocalBusAccountState,
+    engine: &mut impl crate::gateway::access::GatewaySessionAccess,
+    yield_signal: Option<CooperativeYield<'_>>,
+) -> Result<(), SdkError> {
+    let add_keys = account.client.account_db()?.actor_state_keys(DEVICE_ADD_PREFIX)?;
+    if add_keys.is_empty() {
+        return Ok(());
+    }
+    let now = now_u64();
+    let mut scope_rows = scopes(&account.client)?;
+    scope_rows.sort_by_key(|row| !lifecycle::add_eagerly(row.last_used, now));
+    let mut sole_self_group: Option<bool> = None;
+    let due =
+        collect_due_device_adds(&account.client, add_keys, &scope_rows, now, &mut sole_self_group)?;
     for (key, add) in due {
+        if waiting_on_yield(yield_signal) {
+            break;
+        }
         let mut complete = true;
         for row in &scope_rows {
+            if waiting_on_yield(yield_signal) {
+                complete = false;
+                break;
+            }
             let Some(scope) = scope_of_row(&account.client, row) else { continue };
             if !scope.anchors.contains(&add.anchor) {
                 continue;
@@ -395,7 +626,7 @@ async fn add_device_to_scope(
     let peers: Vec<&str> = scope.anchors.iter().map(String::as_str).collect();
     let runtime = crate::mls::MlsRuntime::open_for(client, &peers)?;
     let store = ConvStore::new(runtime.mls().kv());
-    let Some(state) = store.get(&scope.conversation_id)? else { return Ok(true) };
+    let Some(state) = store.get(&scope.conversation_id)? else { return Ok(false) };
     if state.removed {
         return Ok(true);
     }

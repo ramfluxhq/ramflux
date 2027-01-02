@@ -40,7 +40,7 @@ pub fn logical_redb_rows(path: &Path) -> Result<BTreeMap<String, Vec<String>>, N
     let copy = TempCopy::create();
     std::fs::write(&copy.path, &bytes)
         .map_err(|error| NodeCoreError::Redb(format!("write {}: {error}", copy.path.display())))?;
-    let database = redb::Database::open(&copy.path)
+    let database = crate::redb_open::open_service(&copy.path)
         .map_err(|error| NodeCoreError::Redb(format!("open {}: {error}", path.display())))?;
     let transaction =
         database.begin_read().map_err(|error| NodeCoreError::Redb(error.to_string()))?;

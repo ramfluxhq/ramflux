@@ -464,6 +464,26 @@ async fn crossed_decline_still_fences_new_requests_after_outbound_expires_body()
         ))?
         .ok_or_else(|| invalid("manifest"))?;
     client.stage_contact_request(&manifest, &inbound.link_id, None)?;
+    // Prepare a second distinct request from Alice before Bob declines so its `issued_at`
+    // deterministically predates or matches the decline regardless of wall-clock ticks.
+    let peer = r2::root(&state, "bob")?;
+    let sender = account(&state, "alice")?;
+    let sender_db = sender.account_db()?;
+    let old =
+        sender_db.contact_request(&peer, "outbound")?.ok_or_else(|| invalid("sender request"))?;
+    sender_db.remove_contact_request(&peer, "outbound", &old.request_id)?;
+    let sender_manifest = sender_db
+        .load_actor_state::<crate::prekey::SdkDeviceManifestResponse>(&format!(
+            "identity/manifest-root/{peer}"
+        ))?
+        .ok_or_else(|| invalid("sender manifest"))?;
+    sender.stage_contact_request(&sender_manifest, &old.link_id, None)?;
+    let fresh =
+        sender_db.contact_request(&peer, "outbound")?.ok_or_else(|| invalid("fresh request"))?;
+    assert_ne!(fresh.request_id, inbound.request_id);
+    flush(&mut state, "alice").await?;
+    let entries = frames(&directory)?;
+    assert!(!entries.is_empty(), "fresh outbound request must produce a carrier");
     contact(&mut state, "bob", "contact.decline", json!({"request_id":inbound.request_id})).await?;
     let client = account(&state, "bob")?;
     let db = client.account_db()?;
@@ -478,32 +498,25 @@ async fn crossed_decline_still_fences_new_requests_after_outbound_expires_body()
     assert_eq!(db.contact_request(&root, "outbound")?.map(|r| r.state), Some("expired".into()));
     assert_eq!(db.retained_contact_request_fence(&root)?, fence);
     assert!(client.contact_request_admission(&entry).is_err());
-    // Remove the old inbound decision: the retained fence alone must refuse a fresh request.
+    // Remove the old inbound decision: the retained decline fence alone must still refuse any
+    // unseen request that predates the decline, and an explicit block still refuses at candidate
+    // admission.
     db.remove_contact_request(&root, "inbound", &inbound.request_id)?;
-    let peer = r2::root(&state, "bob")?;
-    let sender = account(&state, "alice")?;
-    let sender_db = sender.account_db()?;
-    let old =
-        sender_db.contact_request(&peer, "outbound")?.ok_or_else(|| invalid("sender request"))?;
-    sender_db.remove_contact_request(&peer, "outbound", &old.request_id)?;
-    let manifest = sender_db
-        .load_actor_state::<crate::prekey::SdkDeviceManifestResponse>(&format!(
-            "identity/manifest-root/{peer}"
-        ))?
-        .ok_or_else(|| invalid("sender manifest"))?;
-    sender.stage_contact_request(&manifest, &old.link_id, None)?;
-    let fresh =
-        sender_db.contact_request(&peer, "outbound")?.ok_or_else(|| invalid("fresh request"))?;
-    assert_ne!(fresh.request_id, inbound.request_id);
-    flush(&mut state, "alice").await?;
-    let entries = frames(&directory)?;
-    assert!(!entries.is_empty(), "fresh outbound request must produce a carrier");
+    for pre_decline in &entries {
+        assert!(deliver(&mut state, "bob", pre_decline).await.is_err());
+    }
+    assert!(account(&state, "bob")?.account_db()?.contact_request(&root, "inbound")?.is_none());
+    assert_eq!(account(&state, "bob")?.account_db()?.retained_contact_request_fence(&root)?, fence);
     let client = account(&state, "bob")?;
+    client.account_db()?.fence_contact_request(&root, "blocked", 0)?;
     let gateway = state.accounts["bob"].gateway_config.clone();
     for entry in entries {
         assert!(client.contact_request_candidate(&gateway, &entry).await.is_err());
     }
-    assert_eq!(client.account_db()?.retained_contact_request_fence(&root)?, fence);
+    assert_eq!(
+        client.account_db()?.retained_contact_request_fence(&root)?,
+        Some(("blocked".into(), 0))
+    );
     Ok(())
 }
 

@@ -283,6 +283,7 @@ impl RamfluxClient {
         )?;
         db.persist_message_actor_state(&id, &format!("routed/generated-identity/{id}"), identity)?;
         db.mark_generated_message_owned(&id, source)?;
+        let _ = db.unhide_conversation(&identity.conversation_id)?;
         db.persist_message_actor_state(
             &id,
             &format!("routed/generated-order/{id}"),

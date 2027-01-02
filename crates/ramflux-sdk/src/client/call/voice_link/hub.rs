@@ -185,6 +185,7 @@ impl Drop for Startup {
 /// Voice transports for one client, with each slot bound to its account database worker.
 pub(crate) struct VoiceHub {
     inner: Mutex<Inner>,
+    pub(crate) translations: crate::aura_host::CallTranslationRegistry,
 }
 
 impl VoiceHub {
@@ -196,6 +197,7 @@ impl VoiceHub {
                 used: BTreeSet::new(),
                 next_ticket: 0,
             }),
+            translations: crate::aura_host::CallTranslationRegistry::default(),
         });
         let listener: Arc<dyn EpochListener> = hub.clone();
         epoch_event::register(&listener);

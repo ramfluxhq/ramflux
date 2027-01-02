@@ -76,7 +76,11 @@ impl CheckpointWitness {
             batch.map(|seed| make_batch(&records, root, &seed.request_hash)).transpose()?;
         require(
             canonical(&(&records, &descriptor))?.len()
-                <= if descriptor.is_some() { 135_168 } else { 67_584 + 16 },
+                <= if descriptor.is_some() {
+                    2 * <w::Checkpoint as w::Wire>::LIMIT + 1024
+                } else {
+                    <w::Checkpoint as w::Wire>::LIMIT + 16
+                },
             "batch_frame",
         )?;
         let slots =

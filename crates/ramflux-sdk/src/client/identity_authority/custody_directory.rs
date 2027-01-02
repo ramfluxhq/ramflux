@@ -51,6 +51,31 @@ impl RamfluxClient {
         verify_native_authority(manifest, expected, crate::custody::network_now()?)
     }
 
+    pub(crate) fn check_custody_manifest_pins(
+        &self,
+        manifest: &CustodyManifest,
+        expected: &str,
+    ) -> Result<(), SdkError> {
+        let verified = verify_native_authority(manifest, expected, crate::custody::network_now()?)?;
+        let Some(db) = self.active_account_db.as_ref() else {
+            return Ok(());
+        };
+        let Some(mut probed) = db.load_actor_state::<RetainedAuthority>(&key(expected)?)? else {
+            return Ok(());
+        };
+        let outcome = probed
+            .pins
+            .observe_with_previous(
+                &verified,
+                probed.publication.as_ref().map(|publication| &publication.record),
+            )
+            .map_err(|_| SdkError::ContactInput(crate::ContactReason::AuthorityStale))?;
+        if matches!(outcome, PinOutcome::Fenced(_)) {
+            return Err(crate::ContactReason::AuthorityStale.into());
+        }
+        Ok(())
+    }
+
     /// Record candidate pins inside the caller's transaction. The public authority file and
     /// the principal pin stay unchanged until that transaction commits.
     /// # Errors
@@ -319,14 +344,16 @@ impl RamfluxClient {
             };
             if own.pairing_adoption_required() {
                 if let Some(vault) = &self.born_v3_vault {
-                    crate::custody::pairing::refresh_owner::observe(
-                        root,
-                        self.account_db()?,
-                        vault.as_ref(),
-                        own.local_account_id(),
-                        &authority,
-                        now,
-                    )?;
+                    if !self.unchanged_admitted_paired_authority(root, own, &authority, now)? {
+                        crate::custody::pairing::refresh_owner::observe(
+                            root,
+                            self.account_db()?,
+                            vault.as_ref(),
+                            own.local_account_id(),
+                            &authority,
+                            now,
+                        )?;
+                    }
                 } else if ramflux_protocol::custody::object_hash(own.record())?
                     != ramflux_protocol::custody::object_hash(&authority.publication.record)?
                     || !crate::custody::pairing::ordinary_session_admitted(
@@ -341,6 +368,54 @@ impl RamfluxClient {
             }
         }
         Ok(())
+    }
+
+    /// Skips repeating hardware-keystore branch re-derivation on passive directory observations
+    /// when the observed own authority is byte-identical to the already-admitted in-memory head
+    /// and no refresh or install handover is pending. Any changed record, full-generation
+    /// handover, or pending marker falls back to full `refresh_owner::observe` verification.
+    pub(super) fn unchanged_admitted_paired_authority(
+        &self,
+        root: &std::path::Path,
+        own: &crate::custody::BornAccount,
+        authority: &ramflux_protocol::custody::CustodyAuthority,
+        now: u64,
+    ) -> Result<bool, SdkError> {
+        if own.branch_pending()
+            || own.authority_blocked()
+            || self.device_branch.is_none()
+            || own.record() != &authority.publication.record
+        {
+            return Ok(false);
+        }
+        let db = self.account_db()?;
+        if db.authority_refresh_pending()? {
+            return Ok(false);
+        }
+        if own.custodian_publication(root, now)?.as_ref()
+            != authority.custodian_publication.as_ref()
+        {
+            return Ok(false);
+        }
+        let id = own.local_account_id();
+        if !crate::custody::pairing::install_store::list_pending(root, id)?.is_empty() {
+            return Ok(false);
+        }
+        let (Some(installed), Some(adoption)) = (
+            crate::custody::pairing::install_store::read_installed(root, id)?,
+            db.pairing_adoption()?,
+        ) else {
+            return Ok(false);
+        };
+        if installed.state != "installed"
+            || installed.full_transfer.is_some()
+            || adoption.full_generation_nonce.is_some()
+            || adoption.full_initial_union_root.is_some()
+        {
+            return Ok(false);
+        }
+        Ok(crate::custody::pairing::activate::adoption(&installed)? == adoption
+            && crate::custody::matches_install(own, &installed)?)
     }
 
     fn observe_custodian_manifest(
@@ -377,7 +452,96 @@ impl RamfluxClient {
         anchor: &str,
         now: u64,
     ) -> Result<Option<VerifiedRecord>, SdkError> {
+        Ok(self.load_current_custody_authority(anchor, now, true)?.map(|(record, _)| record))
+    }
+
+    pub(crate) fn current_custody_authority_with_hash(
+        &self,
+        anchor: &str,
+        now: u64,
+    ) -> Result<Option<(VerifiedRecord, String)>, SdkError> {
         self.load_current_custody_authority(anchor, now, true)
+    }
+
+    fn try_cached_custody_authority(
+        &self,
+        anchor: &str,
+        now: u64,
+        allow_external: bool,
+        writer_stamp: Option<ramflux_storage::WriterStamp>,
+        raw_hash: Option<[u8; 32]>,
+    ) -> Result<Option<(VerifiedRecord, String)>, SdkError> {
+        if let Some(stamp) = writer_stamp
+            && raw_hash.is_none()
+        {
+            let l1 = {
+                let cache = self.verified_authority_cache.borrow();
+                cache.entry(anchor).and_then(|entry| {
+                    (entry.writer_stamp == Some(stamp)
+                        && now >= entry.verified_at
+                        && now <= entry.valid_until)
+                        .then(|| {
+                            (
+                                entry.custodian.is_some(),
+                                entry.pins.clone(),
+                                entry.record.clone(),
+                                entry.record_object_hash.clone(),
+                            )
+                        })
+                })
+            };
+            if let Some((has_custodian, pins, record, object_hash)) = l1 {
+                if has_custodian && !allow_external {
+                    return Err(invalid("human custodian cannot be externally chained"));
+                }
+                pins.require_current_with_object_hash(&record, &object_hash)?;
+                #[cfg(test)]
+                self.verified_authority_cache.borrow_mut().note_l1_hit();
+                return Ok(Some((record, object_hash)));
+            }
+            return Ok(None);
+        }
+        let Some(raw_hash) = raw_hash else {
+            return Ok(None);
+        };
+        let l2_candidate = {
+            let cache = self.verified_authority_cache.borrow();
+            cache.entry(anchor).and_then(|entry| {
+                (entry.raw_hash == raw_hash && now >= entry.verified_at && now <= entry.valid_until)
+                    .then(|| {
+                        (
+                            entry.custodian.clone(),
+                            entry.pins.clone(),
+                            entry.record.clone(),
+                            entry.record_object_hash.clone(),
+                        )
+                    })
+            })
+        };
+        let Some((custodian, pins, record, object_hash)) = l2_candidate else {
+            return Ok(None);
+        };
+        let custodian_matches = match custodian {
+            None => true,
+            Some(_) if !allow_external => {
+                return Err(invalid("human custodian cannot be externally chained"));
+            }
+            Some((human_anchor, expected_human_hash)) => {
+                let (_, actual_human_hash) = self
+                    .load_current_custody_authority(&human_anchor, now, false)?
+                    .ok_or_else(|| invalid("current human custodian authority absent"))?;
+                actual_human_hash == expected_human_hash
+            }
+        };
+        if !custodian_matches {
+            return Ok(None);
+        }
+        pins.require_current_with_object_hash(&record, &object_hash)?;
+        let mut cache = self.verified_authority_cache.borrow_mut();
+        cache.refresh_writer_stamp(anchor, writer_stamp);
+        #[cfg(test)]
+        cache.note_l2_hit();
+        Ok(Some((record, object_hash)))
     }
 
     fn load_current_custody_authority(
@@ -385,14 +549,36 @@ impl RamfluxClient {
         anchor: &str,
         now: u64,
         allow_external: bool,
-    ) -> Result<Option<VerifiedRecord>, SdkError> {
-        let Some(state) =
-            self.account_db()?.load_actor_state::<RetainedAuthority>(&key(anchor)?)?
-        else {
+    ) -> Result<Option<(VerifiedRecord, String)>, SdkError> {
+        let db = self.account_db()?;
+        let writer_stamp = db.exclusive_writer_stamp();
+        if let Some(hit) =
+            self.try_cached_custody_authority(anchor, now, allow_external, writer_stamp, None)?
+        {
+            return Ok(Some(hit));
+        }
+        let actor_key = key(anchor)?;
+        let Some(raw_bytes) = db.actor_state_raw(&actor_key)? else {
+            self.verified_authority_cache.borrow_mut().remove(anchor);
             return Ok(None);
         };
-        let publication =
-            state.publication.as_ref().ok_or_else(|| invalid("custody publication absent"))?;
+        let raw_hash = *blake3::hash(&raw_bytes).as_bytes();
+        if let Some(hit) = self.try_cached_custody_authority(
+            anchor,
+            now,
+            allow_external,
+            writer_stamp,
+            Some(raw_hash),
+        )? {
+            return Ok(Some(hit));
+        }
+        #[cfg(test)]
+        self.verified_authority_cache.borrow_mut().note_parse();
+        let state: RetainedAuthority = serde_json::from_slice(&raw_bytes)?;
+        let Some(publication) = state.publication.as_ref() else {
+            self.verified_authority_cache.borrow_mut().remove(anchor);
+            return Err(invalid("custody publication absent"));
+        };
         if publication.record.body.account_anchor != anchor {
             return Err(invalid("custody cache namespace mismatch"));
         }
@@ -413,39 +599,69 @@ impl RamfluxClient {
         } else {
             None
         };
-        let fingerprint = ramflux_crypto::blake3_256(
-            "ramflux.sdk.verified-authority-cache.v1",
-            // Private cache fingerprint: serialize every field without constructing a
-            // second canonical JSON tree. This is never a wire or signing transcript.
-            &serde_json::to_vec(&(&state, human.as_ref().map(VerifiedRecord::envelope)))?,
-        );
-        let cached = self.verified_authority_cache.borrow().get(anchor, now, &fingerprint);
-        let verified = if let Some(cached) = cached {
-            cached
-        } else {
-            let verified = ramflux_crypto::custody::verify_record(
-                &publication.record,
-                now,
-                publication.compacted_ids.as_deref(),
-                human.as_ref(),
-            )?;
-            self.verified_authority_cache.borrow_mut().remember(
-                anchor,
-                now,
-                fingerprint,
-                verified.clone(),
-            );
-            verified
+        #[cfg(test)]
+        self.verified_authority_cache.borrow_mut().note_verification();
+        let verified = ramflux_crypto::custody::verify_record(
+            &publication.record,
+            now,
+            publication.compacted_ids.as_deref(),
+            human.as_ref().map(|(record, _)| record),
+        )?;
+        let record_object_hash = ramflux_protocol::custody::object_hash(verified.envelope())?;
+        state.pins.require_current_with_object_hash(&verified, &record_object_hash)?;
+        let valid_until = match human.as_ref() {
+            Some((human_record, _)) => human_record
+                .authorization_deadline(&master.primary_device_ref, "register", now)?
+                .min(ramflux_protocol::MAX_SAFE_JSON_INTEGER),
+            None => ramflux_protocol::MAX_SAFE_JSON_INTEGER,
         };
-        state.pins.require_current(&verified)?;
-        Ok(Some(verified))
+        let custodian = human
+            .map(|(_, human_hash)| (master.primary_device_ref.account_anchor.clone(), human_hash));
+        self.verified_authority_cache.borrow_mut().remember(
+            anchor,
+            super::verification_cache::CachedAuthority {
+                writer_stamp,
+                raw_hash,
+                pins: state.pins,
+                custodian,
+                verified_at: now,
+                valid_until,
+                record_object_hash: record_object_hash.clone(),
+                record: verified.clone(),
+            },
+        );
+        Ok(Some((verified, record_object_hash)))
     }
 
     pub(crate) fn custody_epoch_floor(&self, anchor: &str) -> Result<Option<u64>, SdkError> {
-        Ok(self
-            .account_db()?
-            .load_actor_state::<RetainedAuthority>(&key(anchor)?)?
-            .and_then(|state| state.pins.accepted_epoch_floor(anchor)))
+        let db = self.account_db()?;
+        let writer_stamp = db.exclusive_writer_stamp();
+        if let Some(stamp) = writer_stamp {
+            let cached = self.verified_authority_cache.borrow().entry(anchor).and_then(|entry| {
+                (entry.writer_stamp == Some(stamp)).then(|| entry.pins.accepted_epoch_floor(anchor))
+            });
+            if let Some(floor) = cached {
+                return Ok(floor);
+            }
+        }
+        let actor_key = key(anchor)?;
+        let Some(raw_bytes) = db.actor_state_raw(&actor_key)? else {
+            self.verified_authority_cache.borrow_mut().remove(anchor);
+            return Ok(None);
+        };
+        let raw_hash = *blake3::hash(&raw_bytes).as_bytes();
+        let cached = {
+            let cache = self.verified_authority_cache.borrow();
+            cache.entry(anchor).and_then(|entry| {
+                (entry.raw_hash == raw_hash).then(|| entry.pins.accepted_epoch_floor(anchor))
+            })
+        };
+        if let Some(floor) = cached {
+            self.verified_authority_cache.borrow_mut().refresh_writer_stamp(anchor, writer_stamp);
+            return Ok(floor);
+        }
+        let state: RetainedAuthority = serde_json::from_slice(&raw_bytes)?;
+        Ok(state.pins.accepted_epoch_floor(anchor))
     }
 
     pub(crate) fn retire_custody_directory_payload(&self, anchor: &str) -> Result<(), SdkError> {
@@ -489,20 +705,6 @@ impl RamfluxClient {
         Ok(Some(ramflux_protocol::custody::CustodyAuthority { publication, custodian_publication }))
     }
 
-    fn require_owned_custody_floor(
-        &self,
-        anchor: &str,
-        cached: &VerifiedRecord,
-        now: u64,
-    ) -> Result<(), SdkError> {
-        if self.owned_custody_floor_mismatch(anchor, cached, now)?.is_some() {
-            return Err(SdkError::InboundPending(
-                "own custody cache is behind the durable authority floor".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// For this account's own root, returns the durable authority when it differs from the
     /// cached directory authority. The same mismatch asks the head refresh for an immediate
     /// network observation (rate limited), so the cache follows the floor without waiting
@@ -523,15 +725,18 @@ impl RamfluxClient {
             Some(root) => root.as_path(),
             None => self.account_index()?.root(),
         };
-        let current = crate::custody::load_account_with_cache(
+        let (current, current_hash) = crate::custody::load_account_with_cache_and_hash(
             root,
             owned.local_account_id(),
             now,
             &mut self.verified_durable_authority.borrow_mut(),
         )?;
-        if ramflux_protocol::custody::object_hash(current.record())?
-            == ramflux_protocol::custody::object_hash(cached.envelope())?
-        {
+        let cached_hash =
+            match self.verified_authority_cache.borrow().object_hash_for(anchor, cached) {
+                Some(hash) => hash,
+                None => ramflux_protocol::custody::object_hash(cached.envelope())?,
+            };
+        if current_hash == cached_hash {
             return Ok(None);
         }
         self.manifest_demand.request_throttled(anchor);
@@ -544,22 +749,72 @@ impl RamfluxClient {
         identity: &RootQualifiedDeviceRef,
         now: u64,
     ) -> Result<bool, SdkError> {
-        let Some(verified) = self.current_custody_authority(identity.root_commitment(), now)?
+        self.check_custody_device(purpose, identity, now, false)
+    }
+
+    pub(crate) fn require_active_own_pair_device(
+        &self,
+        identity: &RootQualifiedDeviceRef,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        if db.load_actor_state::<bool>(&Self::device_revocation_key(identity))?.unwrap_or(false) {
+            return Err(invalid("device is locally fenced by a pending root revocation"));
+        }
+        let now = u64::try_from(crate::time::now_unix_timestamp())
+            .map_err(|_| invalid("invalid authority clock"))?;
+        if !self.check_custody_device(HeadUse::NewAuthorization, identity, now, true)? {
+            return Err(SdkError::InboundPending("custody device authority unavailable".into()));
+        }
+        Ok(())
+    }
+
+    fn check_custody_device(
+        &self,
+        purpose: HeadUse,
+        identity: &RootQualifiedDeviceRef,
+        now: u64,
+        allow_newer_own_floor: bool,
+    ) -> Result<bool, SdkError> {
+        let Some((cached, cached_hash)) =
+            self.current_custody_authority_with_hash(identity.root_commitment(), now)?
         else {
             return Ok(false);
         };
-        self.require_owned_custody_floor(identity.root_commitment(), &verified, now)?;
-        self.require_fresh_custody_head(purpose, identity.root_commitment(), verified.envelope())?;
-        let row = self
-            .account_db()?
-            .client_record("device", identity.storage_key())?
-            .ok_or_else(|| invalid("custody device metadata absent"))?;
+        let (verified, preloaded_row) =
+            self.resolve_custody_device_floor(identity, &cached, now, allow_newer_own_floor)?;
+        // Freshness tracks the fetched directory head while any newer local floor stands in.
+        self.require_fresh_custody_head_hash(purpose, identity.root_commitment(), &cached_hash)?;
+        let db = self.account_db()?;
+        let writer_stamp = db.exclusive_writer_stamp();
+        if preloaded_row.is_none()
+            && let Some(stamp) = writer_stamp
+            && let Some(device_epoch) =
+                self.verified_authority_cache.borrow().verified_device_epoch(
+                    stamp,
+                    identity.storage_key(),
+                    &verified.envelope().signature,
+                )
+        {
+            let reference = DeviceRef {
+                account_anchor: identity.root_commitment().into(),
+                device_id: identity.device_id().into(),
+                device_epoch,
+            };
+            verified.authorize(&reference, "message", now)?;
+            return Ok(true);
+        }
+        let row = match preloaded_row {
+            Some(row) => row,
+            None => db
+                .client_record("device", identity.storage_key())?
+                .ok_or_else(|| invalid("custody device metadata absent"))?,
+        };
+        let device_epoch =
+            row["device_epoch"].as_u64().ok_or_else(|| invalid("custody device epoch absent"))?;
         let reference = DeviceRef {
             account_anchor: identity.root_commitment().into(),
             device_id: identity.device_id().into(),
-            device_epoch: row["device_epoch"]
-                .as_u64()
-                .ok_or_else(|| invalid("custody device epoch absent"))?,
+            device_epoch,
         };
         let cert = verified.authorize(&reference, "message", now)?;
         let agreement: Vec<u8> = serde_json::from_value(row["x25519_identity_public"].clone())?;
@@ -572,7 +827,57 @@ impl RamfluxClient {
         {
             return Err(invalid("custody directory differs from signed authority"));
         }
+        if let Some(stamp) = writer_stamp {
+            self.verified_authority_cache.borrow_mut().remember_verified_device_epoch(
+                stamp,
+                identity.storage_key().to_owned(),
+                device_epoch,
+                verified.envelope().signature.clone(),
+            );
+        }
         Ok(true)
+    }
+
+    fn resolve_custody_device_floor(
+        &self,
+        identity: &RootQualifiedDeviceRef,
+        cached: &VerifiedRecord,
+        now: u64,
+        allow_newer_own_floor: bool,
+    ) -> Result<(VerifiedRecord, Option<serde_json::Value>), SdkError> {
+        let Some(durable) =
+            self.owned_custody_floor_mismatch(identity.root_commitment(), cached, now)?
+        else {
+            return Ok((cached.clone(), None));
+        };
+        if !allow_newer_own_floor
+            || durable.envelope().body.device_set_epoch <= cached.envelope().body.device_set_epoch
+        {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
+        }
+        if self.device_locally_revoked_fenced(identity)? {
+            return Err(invalid("device is locally fenced by a pending root revocation"));
+        }
+        let Some(row) = self.account_db()?.client_record("device", identity.storage_key())? else {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
+        };
+        let reference = DeviceRef {
+            account_anchor: identity.root_commitment().into(),
+            device_id: identity.device_id().into(),
+            device_epoch: row["device_epoch"]
+                .as_u64()
+                .ok_or_else(|| invalid("custody device epoch absent"))?,
+        };
+        if durable.authorize(&reference, "message", now).is_err() {
+            return Err(SdkError::InboundPending(
+                "own custody cache is behind the durable authority floor".into(),
+            ));
+        }
+        Ok((durable, Some(row)))
     }
 }
 
@@ -669,10 +974,7 @@ pub(super) fn verify_native_material(
         {
             return Err(invalid("custody prekey or delivery binding mismatch"));
         }
-        ramflux_crypto::verify_prekey_bundle(
-            &ramflux_crypto::verifying_key_from_base64url(&cert.branch_signing_public_key)?,
-            &bundle,
-        )?;
+        ramflux_crypto::verify_custody_prekey_bundle(&cert.branch_signing_public_key, &bundle)?;
     }
     Ok(())
 }
@@ -768,6 +1070,205 @@ mod cache_tests {
         );
         std::fs::write(&path, original)?;
         fixture.client.trusted_device(HeadUse::NewAuthorization, &own)?;
+        Ok(())
+    }
+
+    struct CountingVault {
+        inner: std::sync::Arc<crate::custody::tests::TestVault>,
+        load_branch_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::custody::PrimaryVault for CountingVault {
+        fn preflight(&self) -> Result<(), SdkError> {
+            self.inner.preflight()
+        }
+        fn store_new(
+            &self,
+            reference: &str,
+            key: &ramflux_crypto::custody::SelfSigningKey,
+        ) -> Result<(), SdkError> {
+            self.inner.store_new(reference, key)
+        }
+        fn load_primary(
+            &self,
+            reference: &str,
+        ) -> Result<ramflux_crypto::custody::SelfSigningKey, SdkError> {
+            self.inner.load_primary(reference)
+        }
+        fn delete(&self, reference: &str) -> Result<(), SdkError> {
+            self.inner.delete(reference)
+        }
+        fn store_branch(
+            &self,
+            reference: &str,
+            seeds: &zeroize::Zeroizing<[u8; 64]>,
+        ) -> Result<(), SdkError> {
+            self.inner.store_branch(reference, seeds)
+        }
+        fn load_branch(
+            &self,
+            reference: &str,
+            principal: &str,
+            device: &ramflux_protocol::custody::DeviceRef,
+        ) -> Result<crate::custody::BranchCredentials, SdkError> {
+            self.load_branch_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.load_branch(reference, principal, device)
+        }
+        fn store_provisioning_secret(
+            &self,
+            reference: &str,
+            secret: &[u8],
+        ) -> Result<(), SdkError> {
+            self.inner.store_provisioning_secret(reference, secret)
+        }
+        fn load_provisioning_secret(
+            &self,
+            reference: &str,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, SdkError> {
+            self.inner.load_provisioning_secret(reference)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn paired_secondary_unchanged_manifest_skips_vault_load_branch_while_changed_head_invokes_it()
+    -> TestResult {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut primary = Fixture::with_device("paired-obs-primary", "phone").await?;
+        let mut secondary_seed = primary.enroll_sibling("paired-obs-sec", "oppo-secondary").await?;
+        let now = crate::custody::network_now()?;
+
+        // Convert secondary_seed into a genuine pairing-adopted store (`pairing_adoption_required = true`)
+        // with matching `installed.json` and `pairing_adoption` receipt, mirroring mobile pairing.
+        let sec_id = "paired-obs-sec";
+        let anchor = primary.manifest.principal_commitment.clone();
+        let sec_native = secondary_seed.manifest.custody.as_ref().ok_or("secondary custody")?;
+        let authority = ramflux_protocol::custody::CustodyAuthority {
+            publication: sec_native.publication.clone(),
+            custodian_publication: sec_native.custodian_publication.clone(),
+        };
+        let sec_device_entry = authority
+            .publication
+            .record
+            .body
+            .devices
+            .iter()
+            .find(|d| d.device_id == "oppo-secondary")
+            .ok_or("oppo-secondary device entry")?;
+        let recipient_ref = ramflux_protocol::custody::DeviceRef {
+            account_anchor: anchor.clone(),
+            device_id: "oppo-secondary".into(),
+            device_epoch: sec_device_entry.device_epoch,
+        };
+        let branch_vault_ref = secondary_seed
+            .client
+            .born_v3_account
+            .as_ref()
+            .ok_or("seed born account")?
+            .branch_vault_ref()
+            .to_owned();
+        let mut install = crate::custody::pairing::install_store::Install {
+            schema: "ramflux.pairing.Install.v2".into(),
+            version: 2,
+            account_id: sec_id.into(),
+            account_anchor: anchor.clone(),
+            operation_id: ramflux_protocol::encode_base64url([7_u8; 32]),
+            recipient_mode: "new".into(),
+            install_purpose: "enroll".into(),
+            record_hash: Some(ramflux_protocol::custody::object_hash(
+                &authority.publication.record,
+            )?),
+            prior_record_hash: None,
+            branch_vault_ref,
+            data_vault_ref: ramflux_storage::FileVaultSecretSource::owner_ref(sec_id),
+            primary_vault_ref: None,
+            recipient_ref,
+            state: "installed".into(),
+            cleanup_ref: None,
+            cleanup_owner_ref: None,
+            full_transfer: None,
+        };
+        let counting_vault = Arc::new(CountingVault {
+            inner: secondary_seed.vault.clone(),
+            load_branch_calls: AtomicUsize::new(0),
+        });
+        let _ = std::fs::remove_file(
+            secondary_seed.root.0.join("custody_accounts").join(sec_id).join("authority.json"),
+        );
+        crate::custody::write_pairing_authority(
+            &secondary_seed.root.0,
+            &install,
+            &authority,
+            counting_vault.as_ref(),
+            now,
+        )?;
+        crate::custody::pairing::install_store::write_installed(&secondary_seed.root.0, &install)?;
+        let adoption = crate::custody::pairing::activate::adoption(&install)?;
+        secondary_seed.client.account_db()?.put_pairing_adoption(&adoption)?;
+        secondary_seed
+            .client
+            .initialize_born_v3_branch("oppo-secondary", counting_vault.clone())
+            .await?;
+        assert!(
+            secondary_seed
+                .client
+                .born_v3_account
+                .as_ref()
+                .is_some_and(|own| own.pairing_adoption_required()),
+            "fixture must exercise pairing_adoption_required == true"
+        );
+
+        // Positive control: 16 passive directory observations of the unchanged own manifest
+        // must invoke vault.load_branch 0 times (zero Android Keystore TEE IPC spin).
+        counting_vault.load_branch_calls.store(0, Ordering::SeqCst);
+        for _ in 0..16 {
+            secondary_seed.client.persist_observed_identity_directory_now(&primary.manifest)?;
+        }
+        assert_eq!(
+            counting_vault.load_branch_calls.load(Ordering::SeqCst),
+            0,
+            "unchanged admitted paired manifest observations must not re-invoke vault.load_branch"
+        );
+
+        // Negative sensitivity control 1: tampered pairing_adoption receipt must not take the
+        // fast bypass; it falls through to refresh_owner::observe and fails closed.
+        let mut tampered = adoption.clone();
+        tampered.data_vault_ref = "foreign-owner".into();
+        secondary_seed.client.account_db()?.put_pairing_adoption(&tampered)?;
+        assert!(
+            secondary_seed
+                .client
+                .persist_observed_identity_directory_now(&primary.manifest)
+                .is_err(),
+            "corrupted pairing_adoption must fail closed rather than bypassing refresh_owner"
+        );
+        secondary_seed.client.account_db()?.put_pairing_adoption(&adoption)?;
+
+        // Negative sensitivity control 2: when primary publishes a new device_set_epoch head,
+        // the secondary detects record inequality and invokes vault.load_branch in refresh_owner.
+        crate::client::native_test_support::activation_send::tests::publish_layer_four(
+            &mut primary,
+        )
+        .await?;
+        let new_hash = ramflux_protocol::custody::object_hash(
+            &primary.manifest.custody.as_ref().ok_or("new primary custody")?.publication.record,
+        )?;
+        assert_ne!(Some(new_hash.as_str()), install.record_hash.as_deref());
+        counting_vault.load_branch_calls.store(0, Ordering::SeqCst);
+        secondary_seed.client.persist_observed_identity_directory_now(&primary.manifest)?;
+        assert!(
+            counting_vault.load_branch_calls.load(Ordering::SeqCst) >= 1,
+            "changed primary authority epoch must invoke vault.load_branch during refresh_owner::observe"
+        );
+        install.record_hash = Some(new_hash.clone());
+        let refreshed_account = crate::custody::load_account(&secondary_seed.root.0, sec_id, now)?;
+        assert_eq!(
+            ramflux_protocol::custody::object_hash(refreshed_account.record())?,
+            new_hash,
+            "refresh_owner::observe must adopt the advanced primary record"
+        );
         Ok(())
     }
 }

@@ -90,7 +90,7 @@ pub const CREDENTIAL_TYPE_PSEUDONYM: u16 = 0xF0D2;
 /// Format version of the device credential `0xF0D1` (v2: it no longer embeds the device record).
 pub const CREDENTIAL_VERSION: u8 = 2;
 /// Largest accepted credential.
-pub const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
+pub const MAX_CREDENTIAL_BYTES: usize = 32 * 1024;
 /// Largest accepted `KeyPackage` message.
 pub const MAX_KEY_PACKAGE_BYTES: usize = 64 * 1024;
 /// Largest accepted Welcome, commit, proposal or application message.

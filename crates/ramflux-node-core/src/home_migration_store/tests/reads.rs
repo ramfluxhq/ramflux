@@ -79,7 +79,8 @@ fn owner_control_at(
 ) -> TestResult<Request> {
     let pubn = publication()?;
     let authority = verify_record(&pubn.record, now, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let control = Control {
         version: 1,
         action,

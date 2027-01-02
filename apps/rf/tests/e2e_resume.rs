@@ -8,10 +8,32 @@
 mod e2e;
 
 use e2e::{
-    assert_texts_once_in_order, boot_stack, configure_node, create_account, dm_send, dump_logs,
-    exchange_contacts, shutdown_daemon, start_daemon, start_daemon_at, unique, unlock_account,
-    wait_dm_texts,
+    Account, Daemon, Stack, assert_texts_once_in_order, boot_stack, configure_node, create_account,
+    dm_send, dump_logs, exchange_contacts, node_get, shutdown_daemon, start_daemon,
+    start_daemon_at, unique, unlock_account, wait_dm_texts,
 };
+
+fn wait_mls_ready_before_shutdown(
+    stack: &Stack,
+    daemon: &Daemon,
+    account: &Account,
+) -> e2e::Result<serde_json::Value> {
+    let settled = e2e::wait_receive_settled(daemon, account)?;
+    let path = format!("/v1/key-packages/{}", account.principal_commitment);
+    let _ = e2e::wait_json(daemon, &["account", "status", "--account", &account.id], |_| {
+        node_get(stack, &path)
+            .ok()
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+            .and_then(|parsed| {
+                parsed
+                    .get("key_packages")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|items| !items.is_empty())
+            })
+            .unwrap_or(false)
+    })?;
+    Ok(settled)
+}
 
 #[ignore = "cli e2e: CI job cli-e2e only; not a local lane gate"]
 #[test]
@@ -25,6 +47,8 @@ fn f2_restart_catchup_three_dms_once_in_order() -> e2e::Result<()> {
     let bob = create_account(&bob_d, "Bob")?;
     exchange_contacts(&alice_d, &alice, &bob_d, &bob)?;
     let conversation = e2e::dm_conversation(&alice, &bob)?;
+    let _ = wait_mls_ready_before_shutdown(&stack, &alice_d, &alice)?;
+    let _ = wait_mls_ready_before_shutdown(&stack, &bob_d, &bob)?;
     let (bob_socket, bob_root) = shutdown_daemon(bob_d)?;
     let bodies = ["resume-one", "resume-two", "resume-three"];
     for (index, body) in bodies.iter().enumerate() {
@@ -75,7 +99,8 @@ fn offline_demo_b(wal: bool, crash_after: Option<u64>) -> e2e::Result<()> {
     let bob = create_account(&bob_d, "Bob")?;
     exchange_contacts(&alice_d, &alice, &bob_d, &bob)?;
     let conversation = e2e::dm_conversation(&alice, &bob)?;
-    let base = e2e::wait_receive_settled(&bob_d, &bob)?;
+    let _ = wait_mls_ready_before_shutdown(&stack, &alice_d, &alice)?;
+    let base = wait_mls_ready_before_shutdown(&stack, &bob_d, &bob)?;
     let base_cursor = e2e::receive_counter(&base, "committed_cursor")?;
     let (socket, root) = shutdown_daemon(bob_d)?;
     let bodies: Vec<String> = (0..20).map(|i| format!("offline-dm-{i:02}")).collect();

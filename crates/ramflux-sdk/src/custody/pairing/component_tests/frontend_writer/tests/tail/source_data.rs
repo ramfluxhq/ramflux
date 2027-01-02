@@ -109,10 +109,25 @@ fn assert_branch_retained(
     let new =
         after.branch_certificate.as_ref().ok_or("test: surviving source certificate missing")?;
     let mut body = new.body.clone();
-    // A new primary reissues the certificate under its new master binding, preserving policy.
-    body.master_certificate_hash.clone_from(&old.body.master_certificate_hash);
-    body.cert_id.clone_from(&old.body.cert_id);
-    assert_eq!(body, old.body, "test: handoff changed A's branch keys, capabilities or lease");
+    // A new primary reissues the certificate under its new master binding, stripping primary-only
+    // mobile_account_delete from demoted secondary A while preserving secondary policy and lease.
+    assert!(
+        !new.body
+            .capabilities
+            .iter()
+            .any(|cap| cap == ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE),
+        "test: demoted secondary A retained mobile_account_delete capability"
+    );
+    let mut expected_old = old.body.clone();
+    expected_old
+        .capabilities
+        .retain(|cap| cap != ramflux_protocol::custody::CAPABILITY_MOBILE_ACCOUNT_DELETE);
+    body.master_certificate_hash.clone_from(&expected_old.master_certificate_hash);
+    body.cert_id.clone_from(&expected_old.cert_id);
+    assert_eq!(
+        body, expected_old,
+        "test: handoff changed A's branch keys, secondary capabilities or lease"
+    );
     let mut normalized = after.clone();
     normalized.branch_certificate.clone_from(&before.branch_certificate);
     assert_eq!(

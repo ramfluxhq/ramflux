@@ -70,6 +70,7 @@ pub(super) async fn run(
                 session,
                 mode,
                 generation: context.generation,
+                established_manifest: None,
             }),
         };
         tokio::select! {biased;_=context.cancel.changed()=>break,result=work.send(outcome)=>{if result.is_err(){break;}}}

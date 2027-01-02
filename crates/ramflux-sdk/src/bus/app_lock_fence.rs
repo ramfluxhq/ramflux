@@ -188,6 +188,21 @@ impl Fences {
         self.state.lock().accounts.remove(account);
         Ok(())
     }
+    pub(crate) fn has_account(&self, account: &str) -> bool {
+        self.state.lock().accounts.contains_key(account)
+    }
+    /// Suspends any active auto-lock deadline while an explicit account deletion or self-unlink
+    /// operation is running, returning `true` when an armed non-locked deadline was cleared.
+    pub(crate) fn suspend_auto_lock(&self, account: &str) -> bool {
+        let mut state = self.state.lock();
+        let Some(epoch) = state.accounts.get_mut(account) else {
+            return false;
+        };
+        if epoch.locked {
+            return false;
+        }
+        epoch.deadline.take().is_some()
+    }
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn any_locked(&self) -> Result<bool, SdkError> {
         Ok(self.state.lock().accounts.values().any(Epoch::blocks_access))
@@ -329,6 +344,7 @@ pub(crate) fn scope<'a>(method: &str, account: Option<&'a str>) -> Option<&'a st
                 | "account.backup.cancel"
                 | "account.restore.verify"
                 | "account.restore.install"
+                | "account.delete_with_recovery"
         )
     {
         None
@@ -336,9 +352,9 @@ pub(crate) fn scope<'a>(method: &str, account: Option<&'a str>) -> Option<&'a st
         account
     }
 }
-/// Local removal leaves the lock screen of the locked account named in the header.
+/// Local removal, account deletion, and self-unlink leave the lock screen of the locked account named in the header.
 fn exit_method(method: &str) -> bool {
-    method == "account.remove_local"
+    matches!(method, "account.remove_local" | "account.delete" | "device.unlink_self")
 }
 pub(crate) fn control(method: &str) -> bool {
     matches!(
@@ -354,6 +370,7 @@ pub(crate) fn control(method: &str) -> bool {
             | "device.credential.request"
             | "daemon.status"
             | "daemon.stop"
+            | "network.changed"
             | "subscription.close"
             | "account.app_lock.changed"
             | "account.session.changed"
@@ -384,8 +401,10 @@ fn device_level_open(method: &str) -> bool {
             "diag.export"
                 | "diag.snapshot"
                 | "agent.host.manage"
+                | "aura.host.manage"
                 | "account.restore.verify"
                 | "account.restore.install"
+                | "account.delete_with_recovery"
         )
         || method == "account.create"
         || method.starts_with("account.create.")

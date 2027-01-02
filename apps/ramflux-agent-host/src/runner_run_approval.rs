@@ -82,11 +82,11 @@ async fn apply_post(
             let cause = posted.cause.as_deref().unwrap_or("expired");
             publish(bus, record, "denied", Some(cause), &posted.run_id).await
         }
-        Some("approval_unknown") => {
+        Some("approval_unknown" | "approval_not_found") => {
             eprintln!("prx approval unknown");
             Ok(())
         }
-        Some("approval_decided") => {
+        Some("approval_decided" | "approval_already_decided") => {
             eprintln!("prx approval already decided");
             Ok(())
         }

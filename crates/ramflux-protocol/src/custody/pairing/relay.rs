@@ -6,6 +6,9 @@ use super::{
     Commit, Deserialize, PairingWire, Result, Serialize, WireError, b32, budget, decode_base64url,
     domain, encode_base64url, header, integer, require,
 };
+mod rendezvous;
+pub use rendezvous::*;
+
 fn role(v: &str) -> Result<()> {
     require(matches!(v, "initiator" | "responder"), "role")
 }
@@ -19,7 +22,7 @@ fn issuer(v: u64) -> Result<()> {
     integer(v, "issuer_seq")?;
     require(v >= 1, "issuer_seq")
 }
-fn raw(v: &str, min: usize, max: usize, field: &'static str) -> Result<usize> {
+pub(super) fn raw(v: &str, min: usize, max: usize, field: &'static str) -> Result<usize> {
     let b = decode_base64url(v).map_err(|_| WireError::Field(field))?;
     require(b.len() >= min && b.len() <= max && encode_base64url(&b) == v, field)?;
     Ok(b.len())
@@ -41,10 +44,10 @@ impl RelayFrame {
         match self {
             Self::Commit { value } => value.validate(),
             Self::RevealChunk { object_id, index, count, total_bytes, bytes } => {
-                chunk(object_id, *index, *count, *total_bytes, bytes, 24576)
+                chunk(object_id, *index, *count, *total_bytes, bytes, 32_768)
             }
             Self::OfferChunk { object_id, index, count, total_bytes, bytes } => {
-                chunk(object_id, *index, *count, *total_bytes, bytes, 16384)
+                chunk(object_id, *index, *count, *total_bytes, bytes, 24_576)
             }
             Self::Confirm { role: r, transcript_hash, mac } => {
                 role(r)?;
@@ -53,7 +56,7 @@ impl RelayFrame {
             }
             Self::Channel { counter, ciphertext } => {
                 integer(*counter, "counter")?;
-                raw(ciphertext, 16, 11716, "ciphertext")?;
+                raw(ciphertext, 16, 16_400, "ciphertext")?;
                 Ok(())
             }
         }
@@ -72,7 +75,7 @@ fn chunk(id: &str, index: u64, count: u64, total: u64, encoded: &str, max: u64) 
     integer(count, "count")?;
     integer(total, "total_bytes")?;
     require(total > 0 && total <= max, "total_bytes")?;
-    require(count == total.div_ceil(8192) && count <= 3, "count")?;
+    require(count == total.div_ceil(8192) && count <= max.div_ceil(8192), "count")?;
     require(index < count, "index")?;
     let n = raw(encoded, 1, 8192, "bytes")?;
     require(
@@ -137,7 +140,7 @@ pub struct Send {
     pub frame: RelayFrame,
 }
 impl PairingWire for Send {
-    const LIMIT: usize = 16_384;
+    const LIMIT: usize = 32_768;
     fn validate(&self) -> Result<()> {
         header(&self.schema, self.version, "Send")?;
         b32(&self.invitation_id, "invitation_id")?;
@@ -216,7 +219,7 @@ pub struct Polled {
     pub closed: bool,
 }
 impl PairingWire for Polled {
-    const LIMIT: usize = 16_384;
+    const LIMIT: usize = 32_768;
     fn validate(&self) -> Result<()> {
         header(&self.schema, self.version, "Polled")?;
         b32(&self.invitation_id, "invitation_id")?;

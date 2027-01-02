@@ -4,7 +4,7 @@
 //! Revocation-aware full-data admission. Data grants never authorize publication or sessions.
 use crate::{
     CryptoError,
-    custody::{VerifiedNodeRecord, VerifiedRecord},
+    custody::{VerifiedNodeRecord, VerifiedRecord, verify_hybrid_signature},
     verify_canonical_signature,
 };
 use ramflux_protocol::custody::Envelope;
@@ -108,7 +108,7 @@ pub fn verify_full_lease_request(
         ("initiator", &request.grant.branch_keys.source, &request.source_signature),
         ("responder", &request.grant.branch_keys.destination, &request.destination_signature),
     ] {
-        verify_canonical_signature(&request.signing_bytes(role)?, signature, key)
+        verify_hybrid_signature(&request.signing_bytes(role)?, signature, key)
             .map_err(|_| CryptoError::Pairing("WrongContext"))?;
     }
     Ok(())
@@ -152,7 +152,9 @@ pub fn verify_full_resume_pair(
     now: u64,
 ) -> Result {
     lease.require_live(now)?;
-    if source.signature.len() != 86 || destination.signature.len() != 86 {
+    if source.signature.len() != ramflux_protocol::custody::HYBRID_SIGNATURE_BASE64URL_LEN
+        || destination.signature.len() != ramflux_protocol::custody::HYBRID_SIGNATURE_BASE64URL_LEN
+    {
         return Err(CryptoError::Pairing("WrongContext"));
     }
     source.body.require_peer(&destination.body)?;
@@ -168,7 +170,7 @@ pub fn verify_full_resume_pair(
         (source, &lease.grant.branch_keys.source),
         (destination, &lease.grant.branch_keys.destination),
     ] {
-        verify_canonical_signature(&proof.body.signing_bytes()?, &proof.signature, key)
+        verify_hybrid_signature(&proof.body.signing_bytes()?, &proof.signature, key)
             .map_err(|_| CryptoError::Pairing("WrongContext"))?;
     }
     Ok(())

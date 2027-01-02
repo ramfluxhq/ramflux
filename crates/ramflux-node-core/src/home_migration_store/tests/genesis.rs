@@ -14,7 +14,8 @@ fn request_with(declaration: Option<Signed<HomeDeclarationV1>>) -> TestResult<At
         &request.payload,
     )?;
     let authority = verify_record(&publication()?.record, NOW, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     request.control = crypto::sign_actor(request.control.body, &branch, &authority, NOW)?;
     Ok(request)
 }

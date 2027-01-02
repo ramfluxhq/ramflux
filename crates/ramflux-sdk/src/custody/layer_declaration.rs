@@ -52,10 +52,7 @@ pub(crate) fn candidate(
         ramflux_protocol::domain::CUSTODY_MESSAGE_LAYER_DECLARATION,
         &declaration,
     )?;
-    Ok(SignedLayerDeclaration {
-        branch_signature: ramflux_crypto::sign_canonical_bytes_with_device_branch(&bytes, branch),
-        declaration,
-    })
+    Ok(SignedLayerDeclaration { branch_signature: branch.sign_hybrid(&bytes)?, declaration })
 }
 
 /// Highest accepted signed layer statement for one exact account/device epoch.
@@ -355,7 +352,7 @@ mod tests {
     #[test]
     fn candidate_layer_declaration_enforces_inclusive_expiry_bound()
     -> Result<(), Box<dyn std::error::Error>> {
-        let branch = ramflux_crypto::create_device_branch("principal", "phone", 7, [3; 32]);
+        let branch = ramflux_crypto::create_custody_device_branch("principal", "phone", 7, [3; 32]);
         let reference = DeviceRef {
             account_anchor: "anchor".into(),
             device_id: "phone".into(),
@@ -366,10 +363,10 @@ mod tests {
             ramflux_protocol::domain::CUSTODY_MESSAGE_LAYER_DECLARATION,
             &signed.declaration,
         )?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &bytes,
             &signed.branch_signature,
-            &ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().to_bytes()),
+            &branch.hybrid_public_key()?,
         )?;
         candidate(&branch, reference.clone(), MESSAGE_LAYER_FLOOR, 1, 100, 101)?;
         candidate(&branch, reference.clone(), MAX_MESSAGE_LAYER, 1, 100, 86_500)?;

@@ -40,6 +40,32 @@ impl Supervisor {
                     .map_err(|_| SearchError::InvalidQuery)?;
                 // Correlation-only identity is preserved, never replaced by an operation receipt.
                 query.validate()?;
+                if let Ok(ticket) = runtime.start_rebuild(owner, "auto-catchup") {
+                    let job = ticket.work_id().to_owned();
+                    let catchup_actor = actor.clone();
+                    if let Some(remaining) = runtime
+                        .run_catchup_slice_with(
+                            ticket,
+                            32,
+                            std::time::Duration::from_millis(60),
+                            move |admission, reset| {
+                                let actor = catchup_actor.clone();
+                                let job = job.clone();
+                                async move {
+                                    actor.search_rebuild_batch(owner, job, admission, reset).await
+                                }
+                            },
+                        )
+                        .await
+                    {
+                        self.spawn_search_rebuild_continuing(
+                            actor.clone(),
+                            std::sync::Arc::clone(&runtime),
+                            owner,
+                            remaining,
+                        );
+                    }
+                }
                 pool.search_query(owner, query).await?
             }
             "search.index.status" => {
@@ -116,6 +142,52 @@ impl Supervisor {
                 runtime.disconnect(owner);
             }
         }
+    }
+
+    pub(super) fn spawn_search_rebuild(
+        &self,
+        actor: super::actor::AccountActor,
+        runtime: std::sync::Arc<crate::search::LocalSearch>,
+        owner: u64,
+        ticket: crate::search::rebuild_job::RebuildTicket,
+    ) {
+        self.spawn_search_rebuild_mode(actor, runtime, owner, ticket, true);
+    }
+
+    pub(super) fn spawn_search_rebuild_continuing(
+        &self,
+        actor: super::actor::AccountActor,
+        runtime: std::sync::Arc<crate::search::LocalSearch>,
+        owner: u64,
+        ticket: crate::search::rebuild_job::RebuildTicket,
+    ) {
+        self.spawn_search_rebuild_mode(actor, runtime, owner, ticket, false);
+    }
+
+    fn spawn_search_rebuild_mode(
+        &self,
+        actor: super::actor::AccountActor,
+        runtime: std::sync::Arc<crate::search::LocalSearch>,
+        owner: u64,
+        ticket: crate::search::rebuild_job::RebuildTicket,
+        reset: bool,
+    ) {
+        let job = ticket.work_id().to_owned();
+        let mut tasks = self.lifecycle_tasks.borrow_mut();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn_local(async move {
+            let step = move |admission, do_reset| {
+                let actor = actor.clone();
+                let job = job.clone();
+                async move { actor.search_rebuild_batch(owner, job, admission, do_reset).await }
+            };
+            let _ = if reset {
+                runtime.run_rebuild_with(ticket, step).await
+            } else {
+                runtime.run_rebuild_continuing(ticket, step).await
+            };
+        });
+        self.lifecycle_changed.notify_one();
     }
 }
 

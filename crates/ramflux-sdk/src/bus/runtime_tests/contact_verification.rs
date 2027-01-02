@@ -67,6 +67,31 @@ async fn contact_verification_status_is_a_local_read_with_stored_authority_disti
     let verified = pool.request(read()).await?;
     assert_eq!(verified["verification_state"], "verified");
     assert_eq!(verified["stored_verification_state"], "verified");
+    let by_principal = pool
+        .request(LocalBusFrame::request(
+            "safety-by-principal",
+            Some("local-safety".into()),
+            "contact",
+            "contact.verification.status",
+            json!({"contact_identity_commitment": peer.manifest.principal_id}),
+        ))
+        .await?;
+    assert_eq!(by_principal["contact_identity_commitment"], peer_root);
+    assert_eq!(by_principal["verification_state"], "verified");
+    let bad_selector = pool
+        .request(LocalBusFrame::request(
+            "safety-bad-selector",
+            Some("local-safety".into()),
+            "contact",
+            "contact.verification.status",
+            json!({"contact_identity_commitment": "not-a-valid-32b-commitment"}),
+        ))
+        .await
+        .expect_err("non-commitment unknown selector must refuse cleanly");
+    assert!(
+        matches!(bad_selector, SdkError::ContactInput(crate::ContactReason::UnknownPrincipal)),
+        "expected typed UnknownPrincipal refusal, got {bad_selector:?}"
+    );
     assert!(
         account.connection.is_none() && account.engine.is_none(),
         "local verification must not create a session"

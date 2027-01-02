@@ -13,29 +13,19 @@ use ramflux_crypto::large_group::{
 };
 use ramflux_protocol::domain::LG_OPEN_V1;
 
-use super::check::DAY_MS;
 use super::host::{Cx, LargeGroupHost};
 use super::refusal::{LgRefusal, LgResult};
-use super::rows::{HeadRow, IssueRow, key};
+use super::rows::{HeadRow, key};
 use crate::RouterRedbStore;
 use crate::router_store::lg_store::LgTable;
 
 /// After a `daily` or `spent_full` roll the host still takes the previous epoch's tokens (10 min);
 /// after a `revoke` roll it does not.
 const GRACE_MS: u64 = 10 * 60 * 1_000;
-/// Free refill batches per bucket per 24 h (after rolls).
-const FREE_BATCHES_PER_DAY: usize = 10;
-const ISSUE_ROW: u8 = 1;
 const REPLY_CACHE: u8 = 2;
 /// Evaluations one token root may perform before issuance is refused (spec 2.6, ruling 8): the
 /// root is fixed in the beta; rotation is the post-beta card `TOKEN-ROOT-ROTATE`.
 pub const ROOT_EVALUATIONS_MAX: u64 = 1 << 30;
-
-/// A paid batch of `count` tokens fits when the last 24 h plus `count` stay within `day_quota`.
-#[must_use]
-pub(super) const fn paid_batch_fits(day_quota: u32, issued_24h: u32, count: u32) -> bool {
-    issued_24h.saturating_add(count) <= day_quota
-}
 
 /// Issuance of `count` more evaluations is allowed below the root's 2^30 bound.
 #[must_use]
@@ -219,36 +209,8 @@ impl LargeGroupHost {
             if !root_may_issue(head.evals, count) {
                 return Err(LgRefusal::TokenRootExhausted);
             }
-            let issue_key = key(&gid, &[&[ISSUE_ROW], &req.p, &[bucket.code()]]);
-            let mut row = cx
-                .tx
-                .get(LgTable::Tokens, &issue_key)?
-                .map(|bytes| IssueRow::decode(&bytes))
-                .transpose()?
-                .unwrap_or_default();
-            row.batches.retain(|(at, _)| cx.now.saturating_sub(*at) < DAY_MS);
-            row.free.retain(|at| cx.now.saturating_sub(*at) < DAY_MS);
-            let quota = bucket.quota(cx.host.config.open_per_day);
-            let first_day =
-                leaf.as_ref().is_some_and(|l| cx.now.saturating_sub(l.joined_ms) < DAY_MS);
-            let day = if first_day { quota.first_day } else { quota.per_day };
             if let Some(tomb) = tomb {
-                if !paid_batch_fits(day, row.paid_tokens(), count) {
-                    return Err(LgRefusal::Quota);
-                }
                 cx.tomb_charge(&gid, &req.p, tomb, count)?;
-                row.batches.push((cx.now, count));
-            } else if bucket.free_refill()
-                && row.last_free_te < head.te
-                && row.free.len() < FREE_BATCHES_PER_DAY
-                && count <= day.min(batch_max)
-            {
-                row.last_free_te = head.te;
-                row.free.push(cx.now);
-            } else if !paid_batch_fits(day, row.paid_tokens(), count) {
-                return Err(LgRefusal::Quota);
-            } else {
-                row.batches.push((cx.now, count));
             }
             let keys = cx.host.group_keys(&gid)?;
             let issued = keys
@@ -257,7 +219,6 @@ impl LargeGroupHost {
                 .map_err(|_| LgRefusal::Internal)?;
             let reply = TokenReply { evaluated: issued.evaluated, proof: issued.proof };
             cx.tx.put(LgTable::Tokens, &cache_key, &reply.encode())?;
-            cx.tx.put(LgTable::Tokens, &issue_key, &row.encode())?;
             head.evals = head.evals.saturating_add(u64::from(count));
             cx.put_head(&gid, &head)?;
             Ok(reply)
@@ -270,15 +231,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_day_commit_quota_is_four_commits() {
-        let quota = TokenBucket::Commit.quota(0);
-        assert_eq!(quota.first_day, 16, "first-day commit quota stays 16 tokens");
-        assert!(paid_batch_fits(quota.first_day, 0, 16), "one batch of 16 fits");
-        assert!(!paid_batch_fits(quota.first_day, 0, 20), "a batch of 20 exceeds the quota");
-        assert!(!paid_batch_fits(quota.first_day, 16, 1), "nothing is left after 16");
-        assert!(paid_batch_fits(quota.per_day, 80, 16), "96 a day: 80 + 16 fits");
-        assert!(!paid_batch_fits(quota.per_day, 80, 17), "80 + 17 does not");
-        assert_eq!(quota.first_day / 4, 4, "four tokens per commit: four commits");
+    fn active_buckets_keep_wire_batch_bounds_without_daily_quotas() {
+        for bucket in [TokenBucket::Post, TokenBucket::Commit, TokenBucket::Open] {
+            assert_eq!(bucket.batch_max(), BATCH_SIZE);
+        }
     }
 
     #[test]

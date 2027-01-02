@@ -187,9 +187,20 @@ impl RamfluxClient {
             .account_db()?
             .load_actor_state(&format!("identity/manifest-root/{peer}"))?
             .ok_or(SdkError::NetworkingPending)?;
-        self.stage_own_contact(&manifest, &link)?;
-        self.account_db()?.remove_actor_state(&key)?;
-        Ok(())
+        match self.stage_own_contact(&manifest, &link) {
+            Ok(()) => {
+                self.account_db()?.remove_actor_state(&key)?;
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                tracing::warn!(
+                    %error,
+                    "rekeyed own-contact publish deferred under full own-device queue"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn rotate_revoked_contact_channel(

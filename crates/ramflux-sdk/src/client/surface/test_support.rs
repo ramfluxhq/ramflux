@@ -23,7 +23,7 @@ pub(crate) async fn owned_pair_with_vault(
 ) -> TestResult<(RamfluxClient, RamfluxClient, Arc<TestVault>)> {
     crate::mls::init_process_crypto()?;
     std::fs::create_dir_all(root)?;
-    let now = crate::custody::network_now()?;
+    let now = crate::custody::network_now()?.saturating_sub(4);
     let vault = Arc::new(TestVault::default());
     let input = |id: &str, kind, custodian| CreateInput {
         local_account_id: id.into(),
@@ -259,7 +259,7 @@ async fn enroll_surface_sibling(
     let primary = vault.primary_for_public_key(
         &native.publication.record.body.master_certificate.body.self_signing_public_key,
     )?;
-    let now = crate::custody::network_now()?;
+    let now = crate::custody::network_now()?.max(native.publication.record.body.issued_at);
     native.custodian_publication = source
         .born_v3_account
         .as_ref()
@@ -287,7 +287,7 @@ async fn enroll_surface_sibling(
     getrandom::fill(&mut *seeds).map_err(|_| SdkError::CustodyRandomUnavailable)?;
     let signing: [u8; 32] = seeds.get(..32).ok_or("signing seed")?.try_into()?;
     let agreement: [u8; 32] = seeds.get(32..).ok_or("agreement seed")?.try_into()?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         &native.publication.record.body.principal_id,
         device,
         1,
@@ -305,8 +305,8 @@ async fn enroll_surface_sibling(
         .body
         .clone();
     certificate.device_id = device.into();
-    certificate.branch_signing_public_key =
-        ramflux_protocol::encode_base64url(branch.signing_key.verifying_key().as_bytes());
+    certificate.capabilities.retain(|c| c != "mobile_account_delete");
+    certificate.branch_signing_public_key = branch.hybrid_public_key()?;
     certificate.agreement_identity_public_key =
         ramflux_protocol::encode_base64url(agreement.public);
     certificate.cert_id = ramflux_protocol::encode_base64url(ramflux_crypto::random_32()?);
@@ -368,7 +368,7 @@ fn native_manifest(client: &RamfluxClient) -> TestResult<crate::prekey::SdkDevic
     let manifest = crate::prekey::SdkDeviceManifestResponse::from_native(CustodyManifest {
         custodian_publication: account.custodian_publication(
             client.account_index()?.root(),
-            crate::custody::network_now()?,
+            crate::custody::network_now()?.max(publication.record.body.issued_at),
         )?,
         devices: vec![CustodyManifestDevice {
             message_layer: crate::custody::layer_declaration::endorsed_for(

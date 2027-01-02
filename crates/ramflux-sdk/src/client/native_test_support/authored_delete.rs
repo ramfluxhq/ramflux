@@ -91,7 +91,7 @@ async fn exercise() -> TestResult {
         .project_authored_message(&original, &prepared.exact, &original.encrypted_body)
         .map_err(|e| format!("original projection: {e}"))?;
     target.receive(first, 1).await.map_err(|e| format!("original receive: {e}"))?;
-    refuse_peer_and_selected_tombstone(&source, &target, &original)?;
+    refuse_unbound_and_selected_tombstone(&source, &target, &original)?;
     let draft = source.client.authored_delete_draft(&conversation, &original.message_id, None)?;
     let mut erase = request(&source, &target, &conversation, &draft.operation);
     let retry_input = erase.clone();
@@ -155,28 +155,61 @@ async fn exercise() -> TestResult {
     Ok(())
 }
 
-fn refuse_peer_and_selected_tombstone(
+fn refuse_unbound_and_selected_tombstone(
     source: &Fixture,
     target: &Fixture,
     original: &GatewayDirectMessage,
 ) -> TestResult {
+    // Bound 1:1 DM recipient can draft a bilateral `everyone` delete without mutating actors;
+    // an unbound / foreign-participant conversation record MUST fail closed with `Authority`.
     let before = super::generation_zero_tests::actors(&target.client)?;
     assert!(
-        matches!(
-            target.client.authored_delete_draft(
-                &original.conversation_id,
-                &original.message_id,
-                None
-            ),
-            Err(SdkError::GeneratedRefused { code: crate::GeneratedRefusalCode::Authority, .. })
-        ),
-        "a recipient must not delete an original author's message for everyone"
+        target
+            .client
+            .authored_delete_draft(&original.conversation_id, &original.message_id, None)
+            .is_ok(),
+        "bound 1:1 DM recipient must be able to draft bilateral delete for everyone"
     );
     assert_eq!(
         super::generation_zero_tests::actors(&target.client)?,
         before,
+        "drafting bilateral delete must not mutate actor state before prepare"
+    );
+    let saved_conv = target
+        .client
+        .account_db()?
+        .client_record("conversation", &original.conversation_id)?
+        .ok_or("bound conversation record")?;
+    target.client.account_db()?.persist_client_record(
+        "conversation",
+        &original.conversation_id,
+        &serde_json::json!({
+            "kind": "direct",
+            "group_id": serde_json::Value::Null,
+            "participants": ["foreign-a", "foreign-b"],
+            "participant_roots": ["foreign-root-a", "foreign-root-b"],
+        }),
+    )?;
+    let before_unbound = super::generation_zero_tests::actors(&target.client)?;
+    let unbound_res =
+        target.client.authored_delete_draft(&original.conversation_id, &original.message_id, None);
+    assert!(
+        matches!(
+            unbound_res,
+            Err(SdkError::GeneratedRefused { code: crate::GeneratedRefusalCode::Authority, .. })
+        ),
+        "an unbound / non-participant caller must not delete an original author's message for everyone"
+    );
+    assert_eq!(
+        super::generation_zero_tests::actors(&target.client)?,
+        before_unbound,
         "authority refusal must precede revision allocation and writes"
     );
+    target.client.account_db()?.persist_client_record(
+        "conversation",
+        &original.conversation_id,
+        &saved_conv,
+    )?;
     let before = super::generation_zero_tests::actors(&source.client)?;
     let draft = source.client.authored_delete_draft(
         &original.conversation_id,

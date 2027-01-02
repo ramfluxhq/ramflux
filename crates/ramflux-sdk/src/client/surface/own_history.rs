@@ -56,7 +56,7 @@ impl RamfluxClient {
                 continue;
             };
             let size = serde_json::to_vec(&checkpoint)?.len();
-            if bytes + size > 8 * 1024 * 1024 {
+            if bytes + size > HISTORY_BYTES {
                 result.metadata.truncated = true;
                 result.metadata.skip("surface_byte_budget");
                 continue;
@@ -131,7 +131,7 @@ impl RamfluxClient {
                 continue;
             };
             let size = serde_json::to_vec(&control)?.len();
-            if *bytes + size > 8 * 1024 * 1024 {
+            if *bytes + size > HISTORY_BYTES {
                 metadata.truncated = true;
                 metadata.skip("action_byte_budget");
                 continue;
@@ -144,7 +144,7 @@ impl RamfluxClient {
     }
 }
 
-const HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 fn fit_export(page: &mut SurfaceHistoryExport, budget: usize) -> Result<(), SdkError> {
     let control_sizes = page
         .controls

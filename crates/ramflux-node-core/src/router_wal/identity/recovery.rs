@@ -4,13 +4,22 @@
 //! Offline association validation, pre-S6 upgrade and resumable incarnation rotation.
 use super::{
     Arc, Association, BTreeMap, Chain, File, HEADER_LEN, KEY, MAGIC, Metadata, Mutex,
-    NodeCoreError, OpenOptions, Path, ROUTER_WAL_MAGIC, ReadableDatabase, ReadableTable,
+    NodeCoreError, OpenOptions, Path, ROUTER_WAL_MAGIC, Read, ReadableDatabase, ReadableTable,
     RouterWalPayload, RouterWalRecovery, StoredRouterWalPayload, Write, commit, directory_key,
     durability_io, error, fs, header_bytes, incarnation, io, read_header, read_router_wal_record,
     recover_router_wal_at, router_wal_existing_shard_roots, router_wal_segment_ids,
     router_wal_segment_path, write_router_wal_record_to_file,
 };
 type CursorInventory = (BTreeMap<String, String>, BTreeMap<String, u64>);
+
+fn read_segment_prefix(path: &Path) -> Result<(u64, Vec<u8>), NodeCoreError> {
+    let mut file = File::open(path).map_err(error)?;
+    let size = file.metadata().map_err(error)?.len();
+    let prefix_len = usize::try_from(size.min(HEADER_LEN as u64)).unwrap_or(HEADER_LEN);
+    let mut prefix = vec![0_u8; prefix_len];
+    file.read_exact(&mut prefix).map_err(error)?;
+    Ok((size, prefix))
+}
 
 fn inventory(root: &Path) -> Result<BTreeMap<String, Vec<u64>>, NodeCoreError> {
     let roots = std::iter::once(root.to_path_buf())
@@ -102,9 +111,9 @@ pub(super) fn preflight(
         });
         for segment in &segments {
             let path = router_wal_segment_path(&directory, *segment);
-            let bytes = fs::read(&path).map_err(error)?;
+            let (size, prefix) = read_segment_prefix(&path)?;
             let newest = segments.last() == Some(segment);
-            let legacy = bytes.starts_with(ROUTER_WAL_MAGIC);
+            let legacy = prefix.starts_with(ROUTER_WAL_MAGIC);
             let expected_len = if chain.is_some_and(|chain| chain.legacy.contains(segment))
                 || (metadata.is_none() && legacy)
             {
@@ -113,11 +122,11 @@ pub(super) fn preflight(
                 HEADER_LEN
             };
             let repairable = newest
-                && (bytes.len() <= ROUTER_WAL_MAGIC.len()
+                && (size <= ROUTER_WAL_MAGIC.len() as u64
                     || (metadata.is_some()
                         && expected_len == HEADER_LEN
-                        && bytes.len() <= HEADER_LEN
-                        && (bytes.starts_with(super::MAGIC) || bytes.iter().all(|b| *b == 0))));
+                        && size <= HEADER_LEN as u64
+                        && (prefix.starts_with(super::MAGIC) || prefix.iter().all(|b| *b == 0))));
             if repairable {
                 continue;
             }
@@ -194,8 +203,8 @@ fn inspect(
                 continue;
             }
             let path = router_wal_segment_path(&directory, *segment);
-            let mut bytes = fs::read(&path).map_err(error)?;
-            let legacy = bytes.starts_with(ROUTER_WAL_MAGIC);
+            let (mut size, mut prefix) = read_segment_prefix(&path)?;
+            let legacy = prefix.starts_with(ROUTER_WAL_MAGIC);
             let newest = ids.last() == Some(segment);
             let expected_len = if chain.is_some_and(|chain| chain.legacy.contains(segment))
                 || (metadata.is_none() && legacy)
@@ -205,10 +214,10 @@ fn inspect(
                 HEADER_LEN
             };
             let empty_residue = newest
-                && bytes.len() <= expected_len
-                && (bytes.len() <= ROUTER_WAL_MAGIC.len()
-                    || bytes.starts_with(MAGIC)
-                    || bytes.iter().all(|byte| *byte == 0));
+                && size <= expected_len as u64
+                && (size <= ROUTER_WAL_MAGIC.len() as u64
+                    || prefix.starts_with(MAGIC)
+                    || prefix.iter().all(|byte| *byte == 0));
             if empty_residue
                 && let Some(metadata) = metadata
                 && expected_len == HEADER_LEN
@@ -223,9 +232,10 @@ fn inspect(
                     file.sync_all()
                 })
                 .map_err(error)?;
-                bytes = header;
+                size = header.len() as u64;
+                prefix = header;
             }
-            if bytes.len() >= MAGIC.len() && bytes.starts_with(MAGIC) {
+            if size >= MAGIC.len() as u64 && prefix.starts_with(MAGIC) {
                 let mut file = File::open(&path).map_err(error)?;
                 let (_, header) =
                     read_header(&mut file).map_err(|cause| super::segment_error(&path, cause))?;
@@ -259,8 +269,8 @@ fn chains(
         let anchor = old.and_then(|old| old.chains.get(key)).map_or(ids[0], |chain| chain.anchor);
         let mut legacy = Vec::new();
         for id in ids.iter().filter(|id| **id >= anchor) {
-            let bytes = fs::read(router_wal_segment_path(&root.join(key), *id)).map_err(error)?;
-            if bytes.starts_with(ROUTER_WAL_MAGIC) {
+            let (_, prefix) = read_segment_prefix(&router_wal_segment_path(&root.join(key), *id))?;
+            if prefix.starts_with(ROUTER_WAL_MAGIC) {
                 legacy.push(*id);
             }
         }

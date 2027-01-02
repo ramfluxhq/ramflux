@@ -237,6 +237,7 @@ impl RamfluxClient {
             )),
         };
         message.ttl = self.content_ttl()?;
+        let client_message_id = message.message_id.clone();
         self.resolve_message_recipient(engine.config(), &mut message).await?;
         let prepared = self.prepare_authored_content(&mut message, &content)?;
         let sealed = self.seal_open_message(engine, &message, &prepared.wire).await?;
@@ -247,6 +248,19 @@ impl RamfluxClient {
             sealed,
             None,
         )?;
+        if !client_message_id.is_empty() && client_message_id != message.message_id {
+            let db = self.account_db()?;
+            db.write_transaction(|| {
+                if !db.message_is_deleted(&message.message_id)? {
+                    db.persist_message_actor_state(
+                        &message.message_id,
+                        &format!("routed/client-message-id/{}", message.message_id),
+                        &client_message_id,
+                    )?;
+                }
+                Ok::<_, SdkError>(())
+            })?;
+        }
         self.project_authored_message(&message, &prepared.wire, &message.encrypted_body)?;
         Ok((message, envelope))
     }
@@ -750,7 +764,13 @@ impl RamfluxClient {
             if self.account_db()?.message_is_deleted(message_id)? {
                 return Ok(());
             }
-            self.account_db()?.store_message_content(conversation_id, message_id, plaintext)?;
+            let db = self.account_db()?;
+            db.store_message_content(conversation_id, message_id, plaintext)?;
+            crate::client::voice_played::promote_early_dm_if_voice_note(
+                db,
+                conversation_id,
+                message_id,
+            )?;
             let already_projected = self
                 .direct_message_by_id(message_id)?
                 .is_some_and(|message| message.conversation_id == conversation_id);

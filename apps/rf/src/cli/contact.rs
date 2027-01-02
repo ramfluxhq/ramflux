@@ -31,7 +31,19 @@ pub(crate) enum ContactAction {
 }
 
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("contact_selector").args(["principal", "card", "target", "username"]).required(true).multiple(false)))]
+#[command(
+    group(
+        clap::ArgGroup::new("contact_selector")
+            .args(["principal", "card", "card_file", "target", "username"])
+            .required(true)
+            .multiple(false)
+    ),
+    group(
+        clap::ArgGroup::new("card_source")
+            .args(["card", "card_file"])
+            .multiple(false)
+    )
+)]
 pub(crate) struct ContactAdd {
     /// Exact @username to resolve and add.
     pub(crate) username: Option<String>,
@@ -41,7 +53,9 @@ pub(crate) struct ContactAdd {
     pub(crate) principal: Option<String>,
     #[arg(long)]
     pub(crate) card: Option<String>,
-    #[arg(allow_hyphen_values = true, long, requires = "card")]
+    #[arg(long)]
+    pub(crate) card_file: Option<PathBuf>,
+    #[arg(allow_hyphen_values = true, long, requires = "card_source")]
     pub(crate) replace_provisional_root: Option<String>,
     #[arg(long, requires_all = ["link", "requester"], allow_hyphen_values = true)]
     pub(crate) target: Option<String>,

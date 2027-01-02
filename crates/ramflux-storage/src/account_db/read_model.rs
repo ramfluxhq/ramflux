@@ -27,7 +27,7 @@ impl AccountDb {
                 "SELECT substr(state_kind,18) AS id FROM runtime_actor_state WHERE state_kind GLOB 'directory/device/*'"
             }
             "conversation" => {
-                "SELECT conversation_id AS id FROM direct_message_projection UNION SELECT conversation_id FROM conversation_projection UNION SELECT conversation_id FROM conversation_list_state UNION SELECT substr(state_kind,24) FROM runtime_actor_state WHERE state_kind GLOB 'directory/conversation/*'"
+                "SELECT conversation_id AS id FROM direct_message_projection UNION SELECT conversation_id FROM conversation_projection UNION SELECT conversation_id FROM conversation_list_state WHERE conversation_id NOT GLOB 'mls:*' UNION SELECT substr(state_kind,24) FROM runtime_actor_state WHERE state_kind GLOB 'directory/conversation/*'"
             }
             "identity" => {
                 "SELECT substr(state_kind,20) AS id FROM runtime_actor_state WHERE state_kind GLOB 'directory/identity/*'"
@@ -121,19 +121,40 @@ impl AccountDb {
         let state = self.read_conversation_list_state(id)?;
         let projection = self.conversation_projection(id, reader)?;
         let reader = reader.map(ramflux_crypto::RootQualifiedDeviceRef::storage_key);
-        let activity:Option<i64>=self.connection.query_row("SELECT max(created_at) FROM direct_message_projection WHERE conversation_id=?1 AND deleted=0",params![id],|row|row.get(0))?;
-        let unread:u64=self.connection.query_row("SELECT count(*) FROM direct_message_projection m WHERE m.conversation_id=?1 AND m.deleted=0 AND m.is_own=0 AND m.created_at>?3 AND NOT EXISTS (SELECT 1 FROM conversation_read_state r JOIN direct_message_projection last ON last.message_id=r.read_through_message_id WHERE r.conversation_id=?1 AND r.reader_id=?2 AND (m.created_at<last.created_at OR (m.created_at=last.created_at AND m.message_id<=last.message_id)))",params![id,reader,state.cleared_at.unwrap_or(i64::MIN)],|row|row.get(0))?;
+        let addressable = crate::conversation_helpers::ADDRESSABLE_PROJECTION_M_SQL;
+        let cleared_at = state.cleared_at.unwrap_or(i64::MIN);
+        let activity: Option<i64> = self.connection.query_row(
+            &format!(
+                "SELECT max(m.created_at)
+                   FROM direct_message_projection m
+                  WHERE m.conversation_id=?1 AND m.deleted=0 AND m.created_at>?2 AND {addressable}"
+            ),
+            params![id, cleared_at],
+            |row| row.get(0),
+        )?;
+        let is_notepad = id.starts_with("notepad:");
+        let (unread, _) = if is_notepad {
+            (0, None)
+        } else {
+            crate::conversation_helpers::unread_messages_after_read(
+                &self.connection,
+                id,
+                reader,
+                cleared_at,
+            )?
+        };
         let (muted, mute_until) = self.conversation_mute_fields(state.mute_until);
         let disappearing = self.disappearing_policy(id)?.map(|policy| {
             json!({"timer_seconds":policy.timer_seconds,"countdown_mode":policy.countdown_mode,"scope":policy.scope})
         });
         Ok(json!({
             "id": id,
+            "is_notepad": is_notepad,
             "archived": state.archived,
             "hidden": state.hidden_at.is_some(),
             "last_activity": activity,
             "unread_count": unread,
-            "is_unread": projection.is_unread,
+            "is_unread": !is_notepad && projection.is_unread,
             "muted": muted,
             "mute_until": mute_until,
             "pinned": state.pin_order.is_some(),
@@ -154,7 +175,7 @@ impl AccountDb {
             if deleted {
                 Ok(json!({"message_id":row.get::<_,String>(0)?,"deleted":true,"conversation_id":row.get::<_,String>(1)?,"is_own":row.get::<_,i64>(4)?!=0,"created_at":row.get::<_,i64>(5)?}))
             } else {
-                Ok(json!({"id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(0)?,"conversation_id":row.get::<_,String>(1)?,"sender_id":row.get::<_,String>(2)?,"deleted":false,"created_at":row.get::<_,i64>(5)?}))
+                Ok(json!({"id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(0)?,"conversation_id":row.get::<_,String>(1)?,"sender_id":row.get::<_,String>(2)?,"is_own":row.get::<_,i64>(4)?!=0,"deleted":false,"created_at":row.get::<_,i64>(5)?}))
             }
         }).optional()?)
     }

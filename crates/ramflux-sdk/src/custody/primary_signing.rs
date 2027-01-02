@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-const LIMIT: u64 = 4096;
+const LIMIT: u64 = 8192;
 /// The key erases before the cross-process signing barrier is released. Keep this
 /// owner within local signing work; release it before publishing any public result.
 pub(crate) struct PrimarySigningLease {
@@ -58,13 +58,14 @@ fn validate(fence: &SubmittedPrimaryFence) -> Result<(), SdkError> {
         &fence.base_record_hash,
         &fence.candidate_hash,
         &fence.source_ref.account_anchor,
-        &fence.old_self_key,
     ] {
         let bytes = ramflux_protocol::decode_base64url(value).map_err(|_| wrong())?;
         if bytes.len() != 32 || ramflux_protocol::encode_base64url(bytes) != *value {
             return Err(wrong());
         }
     }
+    ramflux_crypto::custody::HybridVerifyingKey::from_base64url(&fence.old_self_key)
+        .map_err(|_| wrong())?;
     Ok(())
 }
 fn read(dir: &Path) -> Result<Option<SubmittedPrimaryFence>, SdkError> {
@@ -78,7 +79,7 @@ fn read(dir: &Path) -> Result<Option<SubmittedPrimaryFence>, SdkError> {
     }
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 4096 {
+    if bytes.len() > 8192 {
         return Err(wrong());
     }
     let fence: SubmittedPrimaryFence = parse_i_json(&bytes)?;

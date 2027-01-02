@@ -241,23 +241,13 @@ canonical_control!(ResumeTokenFull, value, {
             && value.peer_proof.body.lease_id == value.lease_id,
         "resume_context",
     )?;
-    let signature = crate::decode_base64url(&value.peer_proof.signature)
-        .map_err(|_| WireError::Field("signature"))?;
-    require(
-        signature.len() == 64 && crate::encode_base64url(signature) == value.peer_proof.signature,
-        "signature",
-    )
+    super::super::super::hybrid_sig(&value.peer_proof.signature, "signature")
 });
 
 canonical_control!(ProveFull, value, {
     require(value.kind == "prove_full" && value.profile == super::super::PROFILE, "profile")?;
     value.proof.body.validate()?;
-    let signature = crate::decode_base64url(&value.proof.signature)
-        .map_err(|_| WireError::Field("signature"))?;
-    require(
-        signature.len() == 64 && crate::encode_base64url(signature) == value.proof.signature,
-        "signature",
-    )
+    super::super::super::hybrid_sig(&value.proof.signature, "signature")
 });
 canonical_control!(ResumePendingFull, value, {
     require(

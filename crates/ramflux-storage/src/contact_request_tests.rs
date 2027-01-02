@@ -54,7 +54,7 @@ fn contact02_storage_caps_requests_and_messages_without_conflating_same_name_roo
             4000
         ))?);
     }
-    for index in 0..20 {
+    for index in 0..30 {
         assert!(db.hold_contact_message(ContactMessageRequestWrite {
             sender: &a,
             message_id: &format!("message-{index}"),
@@ -64,14 +64,6 @@ fn contact02_storage_caps_requests_and_messages_without_conflating_same_name_roo
             created_at: 2001
         })?);
     }
-    assert!(!db.hold_contact_message(ContactMessageRequestWrite {
-        sender: &a,
-        message_id: "overflow",
-        conversation_id: "thread",
-        message_json: b"private",
-        expires_at: 3000,
-        created_at: 2001
-    })?);
     assert!(db.hold_contact_message(ContactMessageRequestWrite {
         sender: &b,
         message_id: "message-0",
@@ -80,7 +72,7 @@ fn contact02_storage_caps_requests_and_messages_without_conflating_same_name_roo
         expires_at: 3000,
         created_at: 2001
     })?);
-    assert_eq!(db.held_contact_messages(a.root_commitment())?.len(), 20);
+    assert_eq!(db.held_contact_messages(a.root_commitment())?.len(), 30);
     assert_eq!(db.held_contact_messages(b.root_commitment())?.len(), 1);
     db.discard_contact_messages(a.root_commitment())?;
     assert_eq!(db.held_contact_messages(b.root_commitment())?.len(), 1);

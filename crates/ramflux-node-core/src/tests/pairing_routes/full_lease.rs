@@ -35,26 +35,29 @@ fn request(created: &Created, driver: &custody_sessions::Driver) -> TestResult<L
                     .body
                     .branch_signing_public_key
                     .clone(),
-                destination: ramflux_crypto::public_key_base64url_from_seed(&[37; 32]),
+                destination: ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(
+                    &[37; 32],
+                )
+                .public_key_base64url(),
             },
             opaque_commitment: encode_base64url([32; 32]),
             expires_at: WALL + 604_800,
         },
-        source_signature: encode_base64url([0; 64]),
-        destination_signature: encode_base64url([0; 64]),
+        source_signature: encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]),
+        destination_signature: encode_base64url(
+            [0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES],
+        ),
     };
     sign(&mut request)?;
     Ok(request)
 }
 fn sign(request: &mut LeaseRequest) -> TestResult {
-    request.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &request.signing_bytes("initiator")?,
-        [12; 32],
-    );
-    request.destination_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &request.signing_bytes("responder")?,
-        [37; 32],
-    );
+    request.source_signature =
+        ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[12; 32])
+            .try_sign_base64url(&request.signing_bytes("initiator")?)?;
+    request.destination_signature =
+        ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[37; 32])
+            .try_sign_base64url(&request.signing_bytes("responder")?)?;
     Ok(())
 }
 fn action(request: &LeaseRequest) -> CustodyProofAction {
@@ -133,7 +136,8 @@ fn run_native_lease(control_case: Option<resume::ControlCase>) -> TestResult {
     let request = request(&created, &driver)?;
     let before = locked(&relay)?.accounted_bytes();
     let mut missing = request.clone();
-    missing.destination_signature = encode_base64url([0; 64]);
+    missing.destination_signature =
+        encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]);
     assert_eq!(
         failure_code(driver.run(&service, &router, &store, action(&missing))?)?,
         "WrongContext"

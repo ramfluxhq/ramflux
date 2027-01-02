@@ -63,6 +63,7 @@ mod tests {
 
                 device_label: None,
                 platform: None,
+                rendezvous_qr: None,
             })
             .await?;
         let Outcome::Begin { value } = begun.outcome else {

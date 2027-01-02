@@ -98,6 +98,8 @@ fn prepared_media() -> Result<MediaRef, Box<dyn std::error::Error>> {
         height: None,
         duration_ms: None,
         animated: None,
+        voice_note: None,
+        waveform: None,
         mime_type: "image/png".into(),
         size: manifest.plaintext_length,
         key_slots: manifest.key_slots.clone(),

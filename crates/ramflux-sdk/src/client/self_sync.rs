@@ -16,12 +16,14 @@ mod bootstrap;
 pub(crate) mod delivery;
 mod draft;
 mod fence;
-mod refresh;
+pub(crate) mod refresh;
 pub(crate) mod restore;
 mod retirement;
 
 pub const SELF_SYNC_MAX_PINS_PER_CONVERSATION: usize = 100;
 const SELF_SYNC_MAX_UNSEEN_CONVERSATIONS: usize = 4096;
+pub(super) const DEFERRED_READ_THROUGH_PREFIX: &str = "own-device/deferred-read-through/";
+const DEFERRED_NOTEPAD_CLEAR_KEY: &str = "own-device/deferred-notepad-clear";
 
 /// Accepted state for one revision scope; includes the explicit clear operation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +40,8 @@ pub struct State {
     pending_read: Option<PendingRead>,
     #[serde(default)]
     read_marker_body: Option<ReadBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_hlc: Option<u64>,
     // Named references participate in the generic erasure/backup registration.
     references: Vec<Reference>,
 }
@@ -87,6 +91,25 @@ fn body_hash(body: &[u8]) -> Result<[u8; 32], SdkError> {
     self_sync::body_hash(body).map_err(|_| refused("body too large"))
 }
 
+fn apply_list_state_self_sync_projection(
+    db: &ramflux_storage::AccountDb,
+    conversation: &str,
+    operation: Operation,
+) -> Result<(), SdkError> {
+    match operation {
+        Operation::ArchiveSet => db.set_conversation_archived(conversation, true)?,
+        Operation::ArchiveClear => db.set_conversation_archived(conversation, false)?,
+        Operation::HideSet => {
+            db.hide_conversation_at(conversation, crate::time::now_unix_timestamp())?;
+        }
+        Operation::HideClear => {
+            let _ = db.unhide_conversation(conversation)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl RamfluxClient {
     pub(crate) fn persist_self_sync_delivery(
         &self,
@@ -134,6 +157,11 @@ impl RamfluxClient {
         }
         if conversation.is_empty() {
             return Err(refused("conversation is not authorized locally"));
+        }
+        if g::dm_scope::is_notepad_id(conversation)
+            && g::dm_scope::validate_notepad(conversation, local.root_commitment()) != Ok(true)
+        {
+            return Err(refused("foreign or malformed personal notepad conversation"));
         }
         Ok(())
     }
@@ -208,12 +236,34 @@ impl RamfluxClient {
         value: &g::SelfSync,
         exact_body: &[u8],
     ) -> Result<bool, SdkError> {
+        self.apply_self_sync_exact_at_hlc(source, conversation, value, exact_body, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn apply_self_sync_exact_at_hlc(
+        &self,
+        source: &RootQualifiedDeviceRef,
+        conversation: &str,
+        value: &g::SelfSync,
+        exact_body: &[u8],
+        inbound_hlc: Option<u64>,
+    ) -> Result<bool, SdkError> {
         self.authorize_self_sync_value(source, conversation, Some(value))?;
         self.note_device_seen(source)?;
         // A register is applied only under a roster at or beyond the refresh barrier.
         self.enter_self_sync_refresh()?;
         let operation =
             self_sync::validate(value).map_err(|_| refused("invalid operation payload"))?;
+        if operation == Operation::NotepadClear {
+            if g::dm_scope::validate_notepad(conversation, source.root_commitment()) != Ok(true) {
+                return Err(refused(
+                    "notepad_clear requires the account's canonical notepad scope",
+                ));
+            }
+            if source != &self.owned_device_identity()? && inbound_hlc.is_none() {
+                return Err(refused("inbound notepad_clear requires authenticated identity hlc"));
+            }
+        }
         let state_key = key(source.root_commitment(), conversation, value)?;
         let db = self.account_db()?;
         let old = db.load_actor_state::<State>(&state_key)?;
@@ -247,7 +297,16 @@ impl RamfluxClient {
         self.note_self_sync_sibling_reachable(source)?;
         if !wins {
             if let Some(mut state) = old {
-                let changed = state.read_marker != marker
+                let mut clear_advanced = false;
+                if operation == Operation::NotepadClear
+                    && let Some(hlc) = inbound_hlc
+                    && state.cleared_hlc.is_none_or(|prev| hlc > prev)
+                {
+                    state.cleared_hlc = Some(hlc);
+                    clear_advanced = true;
+                }
+                let changed = clear_advanced
+                    || state.read_marker != marker
                     || state.read_marker_body != read_body
                     || state.pending_read.as_ref().map(|p| (&p.reference, p.revision, p.tie_break))
                         != pending.as_ref().map(|p| (&p.reference, p.revision, p.tie_break));
@@ -272,6 +331,9 @@ impl RamfluxClient {
                     )?;
                     db.persist_actor_state(&state_key, &state)?;
                 }
+                if clear_advanced {
+                    self.apply_inbound_notepad_clear(conversation, state.cleared_hlc)?;
+                }
                 if operation != Operation::ReadThrough
                     && (value.revision, tie_break) < (state.value.revision, state.tie_break)
                 {
@@ -281,6 +343,11 @@ impl RamfluxClient {
             }
             return Ok(false);
         }
+        let cleared_hlc = if operation == Operation::NotepadClear {
+            old.as_ref().and_then(|s| s.cleared_hlc).into_iter().chain(inbound_hlc).max()
+        } else {
+            old.as_ref().and_then(|s| s.cleared_hlc)
+        };
         self.retire_self_sync_publications(&state_key)?;
         self.remember_self_sync_revision(conversation, &state_key, value.revision)?;
         db.persist_actor_state(
@@ -300,9 +367,14 @@ impl RamfluxClient {
                 )?,
                 read_marker: marker,
                 read_marker_body: read_body,
+                cleared_hlc,
                 pending_read: pending,
             },
         )?;
+        apply_list_state_self_sync_projection(db, conversation, operation)?;
+        if operation == Operation::NotepadClear && inbound_hlc.is_some() {
+            self.apply_inbound_notepad_clear(conversation, cleared_hlc)?;
+        }
         Ok(true)
     }
 
@@ -687,14 +759,77 @@ impl RamfluxClient {
                 }
             }
         }
-        self.account_db()?.write_transaction(|| {
+        let (inner, id) = self.account_db()?.write_transaction(|| {
             let value = self.change_self_sync(conversation, scope)?;
             let inner = self.self_sync_publication_inner(conversation, &value)?;
             let (identity, _) = Self::decode_generated_inner(&inner)?;
-            let id = ramflux_protocol::encode_base64url(&identity.id);
-            // The read register and its durable fanout commit together. This is live
-            // read propagation, not the unavailable floor/erase bootstrap protocol.
-            crate::bus::own_device_copy::stage(
+            Ok::<_, SdkError>((inner, ramflux_protocol::encode_base64url(&identity.id)))
+        })?;
+        let deferred_key = format!("{DEFERRED_READ_THROUGH_PREFIX}{conversation}");
+        match crate::bus::own_device_copy::stage_coalesced_read_through(
+            self,
+            crate::client::own_device_copy::OwnMessageInput {
+                payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                id: &id,
+                created_at: crate::time::now_unix_timestamp(),
+                conversation,
+                body: &inner,
+            },
+            Some(("message", message_id)),
+        ) {
+            Ok(()) => {
+                self.account_db()?.remove_actor_state(&deferred_key)?;
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => {
+                self.account_db()?.persist_message_actor_state(
+                    message_id,
+                    &deferred_key,
+                    &message_id.to_owned(),
+                )?;
+                tracing::warn!(
+                    %error,
+                    conversation,
+                    message_id,
+                    "local DM read marker committed; sibling ReadThrough fanout deferred under full own-device queue"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn flush_deferred_read_through(&self) -> Result<(), SdkError> {
+        self.flush_deferred_notepad_clear()?;
+        let db = self.account_db()?;
+        let keys = db.actor_state_keys(DEFERRED_READ_THROUGH_PREFIX)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let own = self.owned_device_identity()?;
+        for key in keys {
+            if !crate::bus::own_device_copy::has_stage_headroom(self)? {
+                break;
+            }
+            let Some(conversation) = key.strip_prefix(DEFERRED_READ_THROUGH_PREFIX) else {
+                continue;
+            };
+            let Some(message_id) = db.load_actor_state::<String>(&key)? else {
+                continue;
+            };
+            if self.self_sync_conversation_erased(own.root_commitment(), conversation)?
+                || db.message_is_deleted(&message_id)?
+            {
+                db.remove_actor_state(&key)?;
+                continue;
+            }
+            let Some((inner, id, owner_msg_id)) =
+                self.rebuild_deferred_read_through_publication(conversation, &message_id)?
+            else {
+                db.remove_actor_state(&key)?;
+                continue;
+            };
+            match crate::bus::own_device_copy::stage_coalesced_read_through(
                 self,
                 crate::client::own_device_copy::OwnMessageInput {
                     payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
@@ -703,9 +838,57 @@ impl RamfluxClient {
                     conversation,
                     body: &inner,
                 },
-                Some(("message", message_id)),
-            )
-        })
+                Some(("message", owner_msg_id.as_str())),
+            ) {
+                Ok(()) => {
+                    db.remove_actor_state(&key)?;
+                }
+                Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => break,
+                Err(error) => {
+                    tracing::debug!(%error, conversation, "deferred ReadThrough flush skipped");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_deferred_read_through_publication(
+        &self,
+        conversation: &str,
+        message_id: &str,
+    ) -> Result<Option<(Vec<u8>, String, String)>, SdkError> {
+        let Some(reference) = self.read_through_reference(conversation, message_id)? else {
+            return Ok(None);
+        };
+        let probe = g::SelfSync {
+            operation: Operation::ReadThrough as u32,
+            read_through: Some(reference),
+            revision: 1,
+            ..Default::default()
+        };
+        let Some(state) = self.self_sync_state(conversation, &probe)? else {
+            return Ok(None);
+        };
+        let Some(marker) = state.read_marker.as_ref() else {
+            return Ok(None);
+        };
+        let owner_msg_id = ramflux_protocol::encode_base64url(&marker.id);
+        if self.account_db()?.message_is_deleted(&owner_msg_id)? {
+            return Ok(None);
+        }
+        let value = if state.value.operation == Operation::ReadThrough as u32
+            && state.value.read_through.as_ref() == Some(marker)
+        {
+            state.value.clone()
+        } else if let Some(body) = state.read_marker_body.as_ref() {
+            self_sync::decode_stored_body(&body.exact_body)
+                .map_err(|_| refused("invalid stored publication body"))?
+        } else {
+            return Ok(None);
+        };
+        let inner = self.self_sync_publication_inner(conversation, &value)?;
+        let (identity, _) = Self::decode_generated_inner(&inner)?;
+        Ok(Some((inner, ramflux_protocol::encode_base64url(&identity.id), owner_msg_id)))
     }
 
     fn read_through_reference(
@@ -747,10 +930,303 @@ mod tests;
 mod publication;
 
 impl RamfluxClient {
-    /// Live read marks are monotonic references, not replaceable private registers.
-    /// All other operations still require the unavailable floor/erase bootstrap.
+    /// Best-effort own-device sync of content-free list-state transitions (`archived`, `hidden`).
+    /// Never blocks or fails a local offline list-state mutation when single-device or gated.
+    pub(crate) fn commit_list_state_sync(&self, conversation: &str, operation: Operation) {
+        if self.device_branch.is_none()
+            || !matches!(
+                operation,
+                Operation::ArchiveSet
+                    | Operation::ArchiveClear
+                    | Operation::HideSet
+                    | Operation::HideClear
+            )
+        {
+            return;
+        }
+        let scope = g::SelfSync { operation: operation as u32, revision: 1, ..Default::default() };
+        let Ok(Some(db)) = self.account_db().map(Some) else {
+            return;
+        };
+        if let Ok(Some(existing)) = self.self_sync_state(conversation, &scope)
+            && existing.value.operation == operation as u32
+        {
+            return;
+        }
+        let staged = db.write_transaction(|| {
+            let value = self.change_self_sync(conversation, scope)?;
+            let inner = self.self_sync_publication_inner(conversation, &value)?;
+            let (identity, _) = Self::decode_generated_inner(&inner)?;
+            Ok::<_, SdkError>((inner, ramflux_protocol::encode_base64url(&identity.id)))
+        });
+        if let Ok((inner, id)) = staged {
+            let _ = crate::bus::own_device_copy::stage_coalesced_self_sync_family(
+                self,
+                crate::client::own_device_copy::OwnMessageInput {
+                    payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                    id: &id,
+                    created_at: crate::time::now_unix_timestamp(),
+                    conversation,
+                    body: &inner,
+                },
+                operation.family(),
+                None,
+            );
+        }
+    }
+
+    /// Returns the highest causal HLC cleared on Notepad, if a `NotepadClear` register exists.
+    pub(crate) fn notepad_cleared_hlc(&self, conversation: &str) -> Result<Option<u64>, SdkError> {
+        let scope = g::SelfSync {
+            operation: Operation::NotepadClear as u32,
+            revision: 1,
+            ..Default::default()
+        };
+        Ok(self.self_sync_state(conversation, &scope)?.and_then(|state| state.cleared_hlc))
+    }
+
+    fn apply_inbound_notepad_clear(
+        &self,
+        conversation: &str,
+        cutoff_hlc: Option<u64>,
+    ) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let now_u64 = crate::attachment_send::unix_now()?;
+        db.join_write(|| {
+            let existing = db.direct_messages(conversation)?;
+            let mut previews = Vec::new();
+            for row in &existing {
+                if let Some(cutoff) = cutoff_hlc {
+                    let row_hlc = db
+                        .load_actor_state::<u64>(&format!(
+                            "routed/generated-order/{}",
+                            row.message_id
+                        ))?
+                        .or_else(|| {
+                            db.load_actor_state::<g::EventIdentity>(&format!(
+                                "routed/generated-identity/{}",
+                                row.message_id
+                            ))
+                            .ok()
+                            .flatten()
+                            .map(|id| id.hlc)
+                        });
+                    if row_hlc.is_some_and(|hlc| hlc > cutoff) {
+                        continue;
+                    }
+                }
+                previews
+                    .extend(crate::bus::dispatch::object_erasure::preview(db, &row.message_id)?);
+                crate::attachment_send::fence_deleted(db, &row.message_id, now_u64)?;
+                crate::client::voice_played::clear_dm_played(db, conversation, &row.message_id)?;
+            }
+            let (messages_erased, _) =
+                db.purge_notepad_history_through_hlc(conversation, cutoff_hlc)?;
+            if cutoff_hlc.is_none() || db.direct_messages(conversation)?.iter().all(|r| r.deleted) {
+                crate::client::voice_transcript::clear_conversation_transcripts(db, conversation)?;
+            }
+            let _ = crate::bus::dispatch::object_erasure::confirm_counts(db, &previews)?;
+            self.scrub_notepad_pending_edits(conversation, cutoff_hlc)?;
+            let now_ts = crate::time::now_unix_timestamp();
+            let hlc_tag = cutoff_hlc.unwrap_or(0);
+            db.append_journal(
+                &format!("notepad-clear/{conversation}/{hlc_tag}/{now_ts}"),
+                "conversation.updated",
+                &serde_json::json!({
+                    "conversation_id": conversation,
+                    "cleared": true,
+                    "messages_erased": messages_erased,
+                }),
+                now_ts,
+                None,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Commits a new `NotepadClear` revision on the canonical Notepad conversation, records
+    /// its causal HLC cutoff, and reliably stages `own_device_copy` sync to all linked own
+    /// devices across primary and secondary devices (even under stale directory head cache,
+    /// active restore-refresh quiet timer, or a full `own-device/send/` queue).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn commit_notepad_clear_sync(&self, conversation: &str) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let own_root = self.own_account_anchor()?;
+        if g::dm_scope::validate_notepad(conversation, &own_root) != Ok(true) {
+            return Err(refused("notepad_clear requires canonical own notepad scope"));
+        }
+        let Some(source) = self.read_device_identity()? else {
+            return Ok(());
+        };
+        if source.root_commitment() != own_root {
+            return Err(refused("foreign root"));
+        }
+        if let Err(
+            SdkError::FreshHeadRequired { root } | SdkError::SenderManifestRequired { root },
+        ) = self.require_native_operation(&source, NativeOperation::Sync)
+        {
+            self.manifest_demand.request(&root);
+        }
+
+        let probe = g::SelfSync {
+            operation: Operation::NotepadClear as u32,
+            revision: 1,
+            ..Default::default()
+        };
+        let state_key = key(&own_root, conversation, &probe)?;
+        let (inner, id, clear_hlc) = db.write_transaction(|| {
+            let old = db.load_actor_state::<State>(&state_key)?;
+            let next_rev = old
+                .as_ref()
+                .map_or(0, |state| state.value.revision)
+                .max(self.self_sync_revision_floor(&state_key)?)
+                .checked_add(1)
+                .ok_or_else(|| refused("revision exhausted"))?;
+            if next_rev == u64::MAX {
+                return Err(refused("revision exhausted"));
+            }
+            let value = g::SelfSync {
+                operation: Operation::NotepadClear as u32,
+                revision: next_rev,
+                ..Default::default()
+            };
+            let exact_body = value.encode_to_vec();
+            let tie_break = body_hash(&exact_body)?;
+            let identity = self.allocate_generated_identity(
+                conversation,
+                crate::client::generated_identity::now_ms(),
+                true,
+            )?;
+            g::identity::verify(&identity)
+                .map_err(|_| refused("invalid notepad_clear publication identity"))?;
+            let clear_hlc = old
+                .as_ref()
+                .and_then(|s| s.cleared_hlc)
+                .into_iter()
+                .chain(Some(identity.hlc))
+                .max()
+                .unwrap_or(identity.hlc);
+            self.retire_self_sync_publications(&state_key)?;
+            self.remember_self_sync_revision(conversation, &state_key, value.revision)?;
+            db.persist_actor_state(
+                &state_key,
+                &State {
+                    conversation_id: conversation.to_owned(),
+                    value: value.clone(),
+                    exact_body: exact_body.clone(),
+                    tie_break,
+                    publication_identity: Some(identity.clone()),
+                    read_publication_identity: None,
+                    references: Vec::new(),
+                    read_marker: old.as_ref().and_then(|s| s.read_marker.clone()),
+                    read_marker_body: old.as_ref().and_then(|s| s.read_marker_body.clone()),
+                    cleared_hlc: Some(clear_hlc),
+                    pending_read: old.and_then(|s| s.pending_read),
+                },
+            )?;
+            let layer = Self::required_content_layer(&g::Content {
+                value: Some(g::content::Value::SelfSync(value)),
+            })?;
+            let inner =
+                g::Inner { layer, kind: 12, identity: Some(identity.clone()), body: exact_body }
+                    .encode_to_vec();
+            Ok::<_, SdkError>((inner, ramflux_protocol::encode_base64url(&identity.id), clear_hlc))
+        })?;
+
+        match crate::bus::own_device_copy::stage_coalesced_self_sync_family(
+            self,
+            crate::client::own_device_copy::OwnMessageInput {
+                payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                id: &id,
+                created_at: crate::time::now_unix_timestamp(),
+                conversation,
+                body: &inner,
+            },
+            Operation::NotepadClear.family(),
+            Some(clear_hlc),
+        ) {
+            Ok(()) => {
+                db.remove_actor_state(DEFERRED_NOTEPAD_CLEAR_KEY)?;
+                Ok(())
+            }
+            Err(error)
+                if crate::bus::own_device_copy::is_capacity_exceeded(&error)
+                    || self.require_backup_outbound_ready().is_err() =>
+            {
+                let encoded = ramflux_protocol::encode_base64url(&inner);
+                db.persist_actor_state(
+                    DEFERRED_NOTEPAD_CLEAR_KEY,
+                    &serde_json::json!({
+                        "conversation": conversation,
+                        "id": id,
+                        "inner_b64": encoded,
+                        "clear_hlc": clear_hlc,
+                    }),
+                )?;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn flush_deferred_notepad_clear(&self) -> Result<(), SdkError> {
+        let db = self.account_db()?;
+        let Some(saved) = db.load_actor_state::<serde_json::Value>(DEFERRED_NOTEPAD_CLEAR_KEY)?
+        else {
+            return Ok(());
+        };
+        if self.require_backup_outbound_ready().is_err() {
+            return Ok(());
+        }
+        let (Some(conversation), Some(id), Some(inner_b64), Some(clear_hlc)) = (
+            saved.get("conversation").and_then(serde_json::Value::as_str),
+            saved.get("id").and_then(serde_json::Value::as_str),
+            saved.get("inner_b64").and_then(serde_json::Value::as_str),
+            saved.get("clear_hlc").and_then(serde_json::Value::as_u64),
+        ) else {
+            db.remove_actor_state(DEFERRED_NOTEPAD_CLEAR_KEY)?;
+            return Ok(());
+        };
+        let Ok(inner) = ramflux_protocol::decode_base64url(inner_b64) else {
+            db.remove_actor_state(DEFERRED_NOTEPAD_CLEAR_KEY)?;
+            return Ok(());
+        };
+        match crate::bus::own_device_copy::stage_coalesced_self_sync_family(
+            self,
+            crate::client::own_device_copy::OwnMessageInput {
+                payload_kind: crate::client::own_device_copy::OwnPayloadKind::RawInner,
+                id,
+                created_at: crate::time::now_unix_timestamp(),
+                conversation,
+                body: &inner,
+            },
+            Operation::NotepadClear.family(),
+            Some(clear_hlc),
+        ) {
+            Ok(()) => {
+                db.remove_actor_state(DEFERRED_NOTEPAD_CLEAR_KEY)?;
+                Ok(())
+            }
+            Err(error) if crate::bus::own_device_copy::is_capacity_exceeded(&error) => Ok(()),
+            Err(error) => {
+                tracing::debug!(%error, "deferred NotepadClear flush skipped");
+                Ok(())
+            }
+        }
+    }
+
+    /// Live read marks and content-free `archive`/`hide`/`notepad_clear` flags carry no message bodies
+    /// or message references. Replaceable content registers (`Draft`/`Pin`/`Mute`) still require bootstrap.
     pub(crate) fn require_self_sync_live_read(value: &g::SelfSync) -> Result<(), SdkError> {
-        if self_sync::validate(value) == Ok(Operation::ReadThrough) {
+        if matches!(
+            self_sync::validate(value),
+            Ok(Operation::ReadThrough
+                | Operation::ArchiveSet
+                | Operation::ArchiveClear
+                | Operation::HideSet
+                | Operation::HideClear
+                | Operation::NotepadClear)
+        ) {
             return Ok(());
         }
         Self::require_self_sync_floor_bootstrap()

@@ -22,7 +22,8 @@ fn lease(
     let now = wall()?;
     let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[61; 32])?)?;
     let management = SelfSigningKey::from_vault_seed(&zeroize::Zeroizing::new([62; 32]));
-    let branch = ramflux_crypto::create_device_branch("raw-pairing", "primary", 1, [63; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("raw-pairing", "primary", 1, [63; 32]);
     let agreement = ramflux_crypto::X25519KeyPair::from_seed([64; 32]);
     let record = create_genesis(
         &master,
@@ -57,7 +58,8 @@ fn lease(
         .clone();
     destination_branch.device_id = destination_ref.device_id.clone();
     destination_branch.branch_signing_public_key =
-        ramflux_crypto::public_key_base64url_from_seed(&[69; 32]);
+        ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[69; 32])
+            .public_key_base64url();
     destination_branch.agreement_identity_public_key =
         encode_base64url(ramflux_crypto::X25519KeyPair::from_seed([79; 32]).public);
     destination_branch.cert_id = id(80);
@@ -87,8 +89,12 @@ fn lease(
             source_ref,
             destination_ref,
             branch_keys: BranchKeys {
-                source: ramflux_crypto::public_key_base64url_from_seed(&[63; 32]),
-                destination: ramflux_crypto::public_key_base64url_from_seed(&[69; 32]),
+                source: ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[63; 32])
+                    .public_key_base64url(),
+                destination: ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(
+                    &[69; 32],
+                )
+                .public_key_base64url(),
             },
             opaque_commitment: id(70),
             expires_at: now + 604_800,
@@ -143,10 +149,8 @@ fn prove(
     let mut body = template.clone();
     body.role = who.into();
     let proof = Envelope {
-        signature: ramflux_crypto::sign_canonical_bytes_with_seed(
-            &body.signing_bytes()?,
-            [seed; 32],
-        ),
+        signature: ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[seed; 32])
+            .sign_infallible_base64url(&body.signing_bytes()?),
         body,
     };
     Ok(FullProofReply::from_wire_bytes(&claim(

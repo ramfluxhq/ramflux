@@ -161,6 +161,7 @@ async fn cf02_missing_and_stale_home_profiles_have_distinct_export_and_import_bu
         if reason == "home_profile_stale" {
             let mut stale = profile.clone();
             stale.expires_at = 1;
+            stale.safety_warnings.insert("key_changed".into());
             s.nodes.profiles.insert(stale.node_id.clone(), stale);
         }
         for (id, method, body) in [
@@ -178,6 +179,26 @@ async fn cf02_missing_and_stale_home_profiles_have_distinct_export_and_import_bu
         }
     }
     assert_eq!(origin.requests.load(Ordering::SeqCst), 0);
+
+    // An expired profile without safety warnings attempts verified renewal against the pinned
+    // home discovery endpoint, and still fails closed with `home_profile_stale` when unreachable.
+    drop(origin);
+    let mut unrefreshable = profile;
+    unrefreshable.expires_at = 1;
+    s.nodes.profiles.insert(unrefreshable.node_id.clone(), unrefreshable);
+    for (id, method, body) in [
+        ("alice", "contact.card.export", json!({})),
+        ("bob", "contact.add", json!({"card":exported["card"]})),
+    ] {
+        let error = call(&mut s, id, method, body)
+            .await
+            .err()
+            .ok_or_else(|| invalid("expired unrefreshable home accepted"))?;
+        assert_eq!(
+            crate::bus::io::local_bus_error_body(&error).reason_code.as_deref(),
+            Some("home_profile_stale")
+        );
+    }
     Ok(())
 }
 

@@ -94,14 +94,15 @@ impl OpaqueDeviceInbox {
             return Err(EntryFetchError::InvalidSeq);
         }
         let id = self.incarnation_id(target);
-        let entry = self.pending.get(target).and_then(|rows| rows.get(&seq));
-        let reason = if let Some(entry) = entry {
-            let deadline = self.retain_until(entry);
+        let row = self.pending.get(target).and_then(|rows| rows.get(&seq));
+        let reason = if let Some(row) = row {
+            let deadline = self.retain_until_row(row);
             if deadline > now {
+                let entry = row.resolve().map_err(|_| EntryFetchError::Serialization)?;
                 let wire = BorrowedEntryReply {
                     frame_type: "entry",
                     incarnation_id: id,
-                    record: BorrowedRecord { entry, retain_until: deadline },
+                    record: BorrowedRecord { entry: entry.as_ref(), retain_until: deadline },
                 };
                 let size = crate::entry_bound::serialized_size(&wire)
                     .map_err(|_| EntryFetchError::Serialization)?;
@@ -115,7 +116,7 @@ impl OpaqueDeviceInbox {
                     Ok(InboxEntryResponse::Entry {
                         incarnation_id: id.map(str::to_owned),
                         record: Box::new(PageEntryRecord {
-                            entry: entry.clone(),
+                            entry: entry.into_owned(),
                             retain_until: deadline,
                         }),
                     })

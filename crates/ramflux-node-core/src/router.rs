@@ -267,28 +267,41 @@ impl RouterCore {
         }
         let _ = self.publication.set(Arc::clone(&core));
         let targets = self.target_shards.iter().map(Arc::downgrade).collect::<Vec<_>>();
+        let demote_targets = self.target_shards.iter().map(Arc::downgrade).collect::<Vec<_>>();
         let indexes =
             self.envelope_target_index_shards.iter().map(Arc::downgrade).collect::<Vec<_>>();
         let replays = self.replay_guard_shards.iter().map(Arc::downgrade).collect::<Vec<_>>();
         core.install_cleanup(
             Arc::new(move |target, seq| {
-                if let Some(shard) = targets[target_shard_index(target)].upgrade() {
-                    let entry = lock_unpoisoned(&shard).inbox.retire_pending(target, seq);
-                    if let Some(entry) = entry
+                if let Some(shard) =
+                    targets.get(target_shard_index(target)).and_then(std::sync::Weak::upgrade)
+                {
+                    let row = lock_unpoisoned(&shard).inbox.retire_pending(target, seq);
+                    if let Some(row) = row
                         && let Some(index) = indexes
-                            [envelope_target_index_shard_index(&entry.envelope.envelope_id)]
-                        .upgrade()
+                            .get(envelope_target_index_shard_index(&row.envelope_id))
+                            .and_then(std::sync::Weak::upgrade)
                     {
-                        lock_unpoisoned(&index).remove(&entry.envelope.envelope_id);
+                        lock_unpoisoned(&index).remove(&row.envelope_id);
                     }
                 }
             }),
             Arc::new(move |resource| {
-                if let Some(replay) = replays[replay_guard_shard_index(resource)].upgrade() {
+                if let Some(replay) = replays
+                    .get(replay_guard_shard_index(resource))
+                    .and_then(std::sync::Weak::upgrade)
+                {
                     lock_unpoisoned(&replay).retain_keys(|key| key != resource);
                 }
             }),
         );
+        core.install_demote(Arc::new(move |target, seq, wal| {
+            if let Some(shard) =
+                demote_targets.get(target_shard_index(target)).and_then(std::sync::Weak::upgrade)
+            {
+                lock_unpoisoned(&shard).inbox.demote_pending_to_wal(target, seq, wal);
+            }
+        }));
         for shard in &self.target_shards {
             lock_unpoisoned(shard).inbox.publication = Some(Arc::clone(&core));
         }
@@ -385,6 +398,12 @@ impl RouterCore {
         self.target_shard(target_delivery_id).inbox.pull_after(target_delivery_id, 0, usize::MAX)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn pending_entry_count_for_target(&self, target_delivery_id: &str) -> usize {
+        self.target_shard(target_delivery_id).inbox.pending_count(target_delivery_id)
+    }
+
     pub fn set_node_franking_public_key(&self, public_key_base64url: Option<String>) {
         crate::lock_unpoisoned(&self.control).node_franking_public_key = public_key_base64url;
     }
@@ -400,6 +419,61 @@ impl RouterCore {
 
     pub(crate) fn node_service_signer(&self) -> Option<NodeServiceSigningKey> {
         lock_unpoisoned(&self.node_service_signer).clone()
+    }
+
+    pub(crate) fn sign_account_delete_receipt_if_matching(
+        &self,
+        expected_pub: &str,
+        body: ramflux_protocol::custody::NodeAccountDeleteReceiptBodyV1,
+    ) -> Option<Result<ramflux_protocol::custody::NodeAccountDeleteReceiptV1, NodeCoreError>> {
+        let signer = self.node_service_signer()?;
+        if signer.public_key_base64url() != expected_pub {
+            return None;
+        }
+        Some(signer.sign_node_account_delete_receipt(body))
+    }
+
+    pub(crate) fn apply_account_delete_tombstones(
+        &self,
+        tombstones: &[crate::DeletedAccountTombstoneV1],
+        targets: &[String],
+    ) {
+        {
+            let mut control = lock_unpoisoned(&self.control);
+            for tombstone in tombstones {
+                let _ = control.mvp1_identities.apply_deleted_account_tombstone(
+                    tombstone.account_anchor.clone(),
+                    tombstone.clone(),
+                );
+            }
+            self.refresh_migration_read_snapshot_from_control(&control);
+        }
+        for target in targets {
+            {
+                let mut shard = self.target_shard(target);
+                shard.registry.remove_target(target);
+                shard.inbox.remove_target(target);
+                shard.deactivated_delivery_targets.remove(target);
+                shard.deleted_delivery_targets.insert(target.clone());
+            }
+            self.remove_target_index(target);
+        }
+    }
+
+    pub fn update_deleted_account_tombstone(&self, tombstone: crate::DeletedAccountTombstoneV1) {
+        let mut control = lock_unpoisoned(&self.control);
+        let _ = control
+            .mvp1_identities
+            .apply_deleted_account_tombstone(tombstone.account_anchor.clone(), tombstone);
+    }
+
+    pub(crate) fn wipe_single_device_runtime(&self, target: &str) {
+        {
+            let mut shard = self.target_shard(target);
+            shard.registry.remove_target(target);
+            shard.inbox.clear_pending_for_self_revoked_target(target);
+        }
+        self.remove_target_index(target);
     }
 
     pub fn set_local_home_node_id(&self, node_id: Option<String>) {
@@ -465,7 +539,7 @@ impl RouterCore {
     ) -> Result<bool, NodeCoreError> {
         let control = lock_unpoisoned(&self.control);
         let registry = &control.mvp1_identities;
-        let Some(device) = registry.resolve_device_selector(target_delivery_id) else {
+        let Some(device) = registry.resolve_device_selector_at(target_delivery_id, now) else {
             return Ok(false);
         };
         Ok(registry.custody_authority(device.root_commitment(), now)?.is_some())
@@ -484,10 +558,11 @@ impl RouterCore {
         send_cost: Option<&ramflux_protocol::send_cost::SendCost>,
         now: u64,
     ) -> Result<Option<&'static str>, NodeCoreError> {
-        let (recipient, custodian) = {
+        let (recipient, recipient_custodian, source_is_recipient_hosted_agent) = {
             let control = lock_unpoisoned(&self.control);
             let registry = &control.mvp1_identities;
-            let Some(device) = registry.resolve_device_selector(&envelope.target_delivery_id)
+            let Some(device) =
+                registry.resolve_device_selector_at(&envelope.target_delivery_id, now)
             else {
                 return Ok(self
                     .open_account_enforcement_enabled()
@@ -521,18 +596,29 @@ impl RouterCore {
             if authority.authorize(&reference, "message", now).is_err() {
                 return Ok(Some("recipient_policy_unavailable"));
             }
-            // A hosted agent cannot publish its own accepted set; its verified current
-            // custodian (the human primary's account) is admitted, after blocks.
+            let recipient = device.root_commitment().to_owned();
+            // A hosted agent cannot publish its own accepted set, and a secondary desktop
+            // adding an own hosted agent cannot publish the human's server-side accepted set.
+            // Both directions of a verified live human-custodian <-> hosted-agent pair are
+            // admitted after blocks and operability/retirement fencing.
             let body = &authority.envelope().body;
             let master = &body.master_certificate.body;
-            let custodian = (body.principal_kind == ramflux_protocol::PrincipalKind::HeadlessAi
+            let recipient_custodian = (body.principal_kind
+                == ramflux_protocol::PrincipalKind::HeadlessAi
                 && master.custody_kind == ramflux_protocol::custody::CustodyKind::ExternalHuman)
                 .then(|| master.primary_device_ref.account_anchor.clone());
-            (device.root_commitment().to_owned(), custodian)
+            let source_is_recipient_hosted_agent =
+                verified_hosted_agent_of_recipient(registry, source, envelope, &recipient, now)?;
+            (recipient, recipient_custodian, source_is_recipient_hosted_agent)
         };
         if source.root_commitment() == recipient {
             return Ok(None);
         }
+        let custodian_to_agent = recipient_custodian.as_deref() == Some(source.root_commitment())
+            && !self.agent_anchor_fenced(store, &recipient, now)?;
+        let agent_to_custodian = source_is_recipient_hosted_agent
+            && !self.agent_anchor_fenced(store, source.root_commitment(), now)?;
+        let custodian_agent_admitted = custodian_to_agent || agent_to_custodian;
         let Some(policy) = store.open_account_policy(&recipient)? else {
             return Ok(Some("recipient_policy_unavailable"));
         };
@@ -544,7 +630,7 @@ impl RouterCore {
                 &policy,
                 &ids,
                 &recipient,
-                custodian.as_deref() == Some(source.root_commitment()),
+                custodian_agent_admitted,
                 work_ok,
                 ramflux_crypto::send_cost::sealed_envelope_preimage(envelope)
                     .map_err(|error| NodeCoreError::InvalidConfiguration(error.to_string()))?
@@ -894,15 +980,31 @@ impl RouterCore {
         limit: usize,
         now: i64,
     ) -> InboxFetchResponse {
-        InboxFetchResponse {
-            target_delivery_id: target_delivery_id.to_owned(),
-            entries: self.target_shard(target_delivery_id).inbox.pull_live_after(
-                target_delivery_id,
-                after_inbox_seq,
-                limit,
-                now,
-            ),
-        }
+        self.try_mvp1_inbox_at(target_delivery_id, after_inbox_seq, limit, now).unwrap_or_else(
+            |_| InboxFetchResponse {
+                target_delivery_id: target_delivery_id.to_owned(),
+                entries: Vec::new(),
+            },
+        )
+    }
+
+    /// Checked variant of [`Self::mvp1_inbox_at`] that fails closed on storage read errors.
+    /// # Errors
+    /// Returns durability fence or WAL entry read errors without releasing an empty response.
+    pub fn try_mvp1_inbox_at(
+        &self,
+        target_delivery_id: &str,
+        after_inbox_seq: u64,
+        limit: usize,
+        now: i64,
+    ) -> Result<InboxFetchResponse, NodeCoreError> {
+        let entries = self.target_shard(target_delivery_id).inbox.pull_live_after_checked(
+            target_delivery_id,
+            after_inbox_seq,
+            limit,
+            now,
+        )?;
+        Ok(InboxFetchResponse { target_delivery_id: target_delivery_id.to_owned(), entries })
     }
 
     /// Fans out at the current server time.
@@ -1209,6 +1311,11 @@ impl RouterCore {
                 reason: error.to_string(),
             };
         }
+        if self.is_custody_anchor_deleted(source.root_commitment()) {
+            return RouterSubmitOutcome::RejectedDeleted {
+                target_delivery_id: envelope.target_delivery_id,
+            };
+        }
         let forwarding_key = forwarding_submission_key(source, &envelope.envelope_id);
         let mut forwarding = lock_unpoisoned(
             &self.forwarding_reservations.shards
@@ -1269,6 +1376,7 @@ impl RouterCore {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = "serialized replay and migration forward")]
     #[must_use]
     pub fn prepare_envelope_with_home_node_forward_at(
         &self,
@@ -1288,6 +1396,11 @@ impl RouterCore {
             return complete_forward_preparation(RouterSubmitOutcome::RejectedSecurity {
                 target_delivery_id: envelope.target_delivery_id,
                 reason: error.to_string(),
+            });
+        }
+        if self.is_custody_anchor_deleted(source.root_commitment()) {
+            return complete_forward_preparation(RouterSubmitOutcome::RejectedDeleted {
+                target_delivery_id: envelope.target_delivery_id,
             });
         }
         let shard_index = envelope_target_index_shard_index(&envelope.envelope_id);
@@ -1462,6 +1575,15 @@ impl RouterCore {
             return RouterSubmitOutcome::RejectedSecurity {
                 target_delivery_id: envelope.target_delivery_id,
                 reason: NodeCoreError::from(error).to_string(),
+            };
+        }
+        if ramflux_protocol::parse_qualified_device_id(&envelope.target_delivery_id)
+            .ok()
+            .flatten()
+            .is_some_and(|(root, _)| self.is_custody_anchor_deleted(&root))
+        {
+            return RouterSubmitOutcome::RejectedDeleted {
+                target_delivery_id: envelope.target_delivery_id,
             };
         }
         let mut shard = self.target_shard(&envelope.target_delivery_id);
@@ -1750,12 +1872,12 @@ impl RouterCore {
                 .registry
                 .restore_session(session.clone());
         }
-        for (entry, deadline) in snapshot.inbox.pending_entries_with_deadline() {
-            router.index_envelope_target(entry);
+        for (row, deadline) in snapshot.inbox.pending_rows_with_deadline() {
+            router.index_envelope_target_id(&row.envelope_id, &row.target_delivery_id);
             router
-                .target_shard(&entry.target_delivery_id)
+                .target_shard(&row.target_delivery_id)
                 .inbox
-                .restore_pending_entry_until(entry.clone(), deadline);
+                .restore_pending_row_until(row.clone(), deadline);
         }
         for cursor in snapshot.inbox.cursor_states().cloned().collect::<Vec<_>>() {
             router.index_cursor_targets(&cursor);
@@ -1807,11 +1929,11 @@ impl RouterCore {
                 .registry
                 .restore_session(session.clone());
         }
-        for (entry, deadline) in snapshot.inbox.pending_entries_with_deadline() {
-            self.index_envelope_target(entry);
-            self.target_shard(&entry.target_delivery_id)
+        for (row, deadline) in snapshot.inbox.pending_rows_with_deadline() {
+            self.index_envelope_target_id(&row.envelope_id, &row.target_delivery_id);
+            self.target_shard(&row.target_delivery_id)
                 .inbox
-                .restore_pending_entry_until(entry.clone(), deadline);
+                .restore_pending_row_until(row.clone(), deadline);
         }
         for cursor in snapshot.inbox.cursor_states().cloned().collect::<Vec<_>>() {
             self.index_cursor_targets(&cursor);
@@ -1923,11 +2045,15 @@ impl RouterCore {
     }
 
     fn index_envelope_target(&self, entry: &InboxEntry) {
-        lock_unpoisoned(
-            &self.envelope_target_index_shards
-                [envelope_target_index_shard_index(&entry.envelope.envelope_id)],
-        )
-        .insert(entry.envelope.envelope_id.clone(), entry.target_delivery_id.clone());
+        self.index_envelope_target_id(&entry.envelope.envelope_id, &entry.target_delivery_id);
+    }
+
+    fn index_envelope_target_id(&self, envelope_id: &str, target_delivery_id: &str) {
+        if let Some(shard) =
+            self.envelope_target_index_shards.get(envelope_target_index_shard_index(envelope_id))
+        {
+            lock_unpoisoned(shard).insert(envelope_id.to_owned(), target_delivery_id.to_owned());
+        }
     }
 
     fn index_cursor_targets(&self, cursor: &CursorAckState) {
@@ -2215,6 +2341,47 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn elapsed_us(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+fn verified_hosted_agent_of_recipient(
+    registry: &crate::IdentityRegistry,
+    source: &ramflux_crypto::RootQualifiedDeviceRef,
+    envelope: &ramflux_protocol::Envelope,
+    recipient: &str,
+    now: u64,
+) -> Result<bool, NodeCoreError> {
+    if source.root_commitment() == recipient {
+        return Ok(false);
+    }
+    let authority = match registry.custody_authority(source.root_commitment(), now) {
+        Ok(Some((_, authority))) => authority,
+        Err(NodeCoreError::Redb(message)) => return Err(NodeCoreError::Redb(message)),
+        Ok(None) | Err(_) => return Ok(false),
+    };
+    let body = &authority.envelope().body;
+    let master = &body.master_certificate.body;
+    if body.principal_kind != ramflux_protocol::PrincipalKind::HeadlessAi
+        || master.custody_kind != ramflux_protocol::custody::CustodyKind::ExternalHuman
+        || master.primary_device_ref.account_anchor != recipient
+        || body
+            .profile
+            .custodian
+            .as_ref()
+            .is_some_and(|custodian| custodian.account_anchor != recipient)
+        || envelope.source_principal_id != body.principal_id
+    {
+        return Ok(false);
+    }
+    let Some(certificate) = body.devices.iter().find(|entry| entry.device_id == source.device_id())
+    else {
+        return Ok(false);
+    };
+    let reference = ramflux_protocol::custody::DeviceRef {
+        account_anchor: source.root_commitment().to_owned(),
+        device_id: source.device_id().to_owned(),
+        device_epoch: certificate.device_epoch,
+    };
+    Ok(authority.authorize(&reference, "message", now).is_ok())
 }
 
 mod sender_fanout;

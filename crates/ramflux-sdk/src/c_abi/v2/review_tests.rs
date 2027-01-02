@@ -79,6 +79,79 @@ fn c_event_poll_fences_late_zero_and_already_queued_stale_generations() {
 }
 
 #[test]
+fn c_event_poll_delivers_session_changed_before_terminal_subscription_close() {
+    let fixture = Fixture::open();
+    let body = json!({"topics":["account.backup.job.changed"],"attended_frontend":true});
+    let opened = fixture.result(fixture.submit_body("subscription.open", &body, deadline()));
+    let current = opened["subscription_generation"]
+        .as_str()
+        .expect("test: subscription generation")
+        .parse::<u64>()
+        .expect("test: generation u64");
+    let shared = super::exports::test_shared(fixture.handle);
+
+    // Queue terminal stream.lagged (app_locked) FIRST, global app_lock.changed, and session.changed
+    // BEFORE polling once: C-ABI v2 must still deliver global app_lock.changed -> session.changed
+    // -> terminal stream.lagged so Swift/Kotlin EventSubscription never stops before session.changed!
+    shared
+        .push_subscription_close(
+            serde_json::to_vec(&json!({
+                "kind": "event",
+                "method": "stream.lagged",
+                "body": { "terminal": true, "reason": "app_locked" },
+                "subscription_generation": current.to_string(),
+            }))
+            .expect("test: close json"),
+            current,
+        )
+        .expect("test: push close");
+    shared
+        .push_control(
+            serde_json::to_vec(&json!({
+                "kind": "event",
+                "method": "account.app_lock.changed",
+                "body": { "locked": true },
+            }))
+            .expect("test: app_lock json"),
+        )
+        .expect("test: push app_lock");
+    shared.push_session(
+        serde_json::to_vec(&json!({
+            "kind": "event",
+            "method": "account.session.changed",
+            "body": {
+                "local_account_id": "acc_1",
+                "state": "deleted",
+                "reason": "account_deleted",
+                "generation": 1,
+            },
+        }))
+        .expect("test: session json"),
+    );
+
+    // Even when terminal stream.lagged (generation == current) was pushed into controls before
+    // global app_lock.changed (generation == 0) and session.changed, C-ABI v2 drains global
+    // app_lock.changed -> session.changed -> terminal stream.lagged last so EventSubscription
+    // never terminates polling before observing session.changed.
+    let mut out = std::ptr::null_mut();
+    assert_eq!(ramflux_v2_event_poll(fixture.handle, &raw mut out), 0);
+    let first = take_buffer(out);
+    assert_eq!(first["method"], "account.app_lock.changed");
+
+    assert_eq!(ramflux_v2_event_poll(fixture.handle, &raw mut out), 0);
+    let second = take_buffer(out);
+    assert_eq!(second["method"], "account.session.changed");
+    assert_eq!(second["body"]["state"], "deleted");
+
+    assert_eq!(ramflux_v2_event_poll(fixture.handle, &raw mut out), 0);
+    let third = take_buffer(out);
+    assert_eq!(third["method"], "stream.lagged");
+    assert_eq!(third["body"]["terminal"], true);
+
+    assert_eq!(ramflux_v2_event_poll(fixture.handle, &raw mut out), 24);
+}
+
+#[test]
 fn policy_refuses_unknown_sensitive_exports_and_oversized_operation_keys() {
     let fixture = Fixture::configured_exports(false, false);
     for (method, operation_id, expected) in [

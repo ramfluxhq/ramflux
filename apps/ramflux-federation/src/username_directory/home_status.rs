@@ -12,7 +12,7 @@ impl HomeService {
         operation_id: Option<String>,
         master: &str,
     ) -> Result<w::NativeUsernameReply> {
-        let master = ramflux_crypto::verifying_key_from_base64url(master)?;
+        let master = ramflux_crypto::custody::HybridVerifyingKey::from_base64url(master)?;
         let pending = self.directory.intent(root)?.filter(|intent| {
             operation_id.as_ref().is_none_or(|id| id == &intent.operation.body.operation_id)
         });
@@ -21,7 +21,7 @@ impl HomeService {
             root,
             &directory::DirectoryRequest::Status { operation_id: query_id.clone() },
         )? {
-            directory::AuthorityResponse::Receipt { receipt } => {
+            directory::AuthorityResponse::Receipt { receipt, .. } => {
                 let center =
                     ramflux_crypto::verifying_key_from_base64url(&self.client.pin.public_key)?;
                 ramflux_crypto::username_directory::verify_receipt(

@@ -25,8 +25,10 @@ pub(crate) fn request(client: &RamfluxClient, row: &Row, generation: u64) -> Res
     let db = client.account_db()?;
     db.write_transaction(|| {
         let key = format!("{PENDING}{}", row.prepare_id);
-        let limit = u64::from(crate::bus::dispatch::conversation_journal::LIMIT)
-            * u64::try_from(super::super::MAX_ATTACHMENTS).map_err(|_| SdkError::ReplayMismatch)?;
+        let limit = (u64::from(crate::bus::dispatch::conversation_journal::LIMIT)
+            * u64::try_from(super::super::MAX_ATTACHMENTS)
+                .map_err(|_| SdkError::ReplayMismatch)?)
+        .max(65_536);
         if !db.actor_state_exists(&key)? && db.actor_state_usage(PENDING)?.0 >= limit {
             return Err(Refusal::new(super::super::codes::CODE_QUOTA_EXCEEDED).into());
         }

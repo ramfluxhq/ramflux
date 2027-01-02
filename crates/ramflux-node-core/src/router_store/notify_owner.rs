@@ -122,6 +122,104 @@ impl RouterRedbStore {
         Ok(prepared)
     }
 
+    pub(crate) fn prepare_notify_owner_tombstones(
+        &self,
+        anchors_and_tombstones: &[(String, Vec<u8>)],
+    ) -> Result<Vec<PreparedAuthority>, NodeCoreError> {
+        let Some(client) = self.notify_authority.get() else {
+            return Ok(Vec::new());
+        };
+        let tx = self.db.begin_read().map_err(error)?;
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (anchor, payload) in anchors_and_tombstones {
+            let mut targets = BTreeSet::new();
+            if let Some(previous) = account(&tx, anchor)? {
+                for device in &previous.publication.record.body.devices {
+                    targets.insert(
+                        ramflux_protocol::qualified_device_id(anchor, &device.device_id)
+                            .map_err(error)?,
+                    );
+                }
+            }
+            for target in targets {
+                let scope = AuthorityScope::Owner { target_delivery_id: target.clone() };
+                if AuthorityOrigin::pending(&self.db, &scope)?.is_some()
+                    && seen.insert(target.clone())
+                {
+                    records.push((
+                        target.clone(),
+                        AuthorityRecord::Owner {
+                            version: 1,
+                            target_delivery_id: target,
+                            owner: None,
+                            branch_public_key: None,
+                            custody_authority: None,
+                            revoked: true,
+                        },
+                        anchor.clone(),
+                        payload.clone(),
+                    ));
+                }
+            }
+            for scope in AuthorityOrigin::dependent_owner_scopes(&self.db, anchor)? {
+                let AuthorityScope::Owner { target_delivery_id } = scope else {
+                    continue;
+                };
+                if !seen.insert(target_delivery_id.clone()) {
+                    continue;
+                }
+                let child = ramflux_protocol::parse_qualified_device_id(&target_delivery_id)
+                    .map_err(error)?
+                    .map_or_else(|| anchor.clone(), |(root, _)| root);
+                let child_payload = anchors_and_tombstones
+                    .iter()
+                    .find(|(a, _)| a == &child)
+                    .map(|(_, bytes)| bytes.clone())
+                    .or_else(|| {
+                        account(&tx, &child)
+                            .ok()
+                            .flatten()
+                            .and_then(|st| ramflux_protocol::canonical_json_bytes(&st).ok())
+                    })
+                    .unwrap_or_else(|| payload.clone());
+                records.push((
+                    target_delivery_id.clone(),
+                    AuthorityRecord::Owner {
+                        version: 1,
+                        target_delivery_id,
+                        owner: None,
+                        branch_public_key: None,
+                        custody_authority: None,
+                        revoked: true,
+                    },
+                    child,
+                    child_payload,
+                ));
+            }
+        }
+        drop(tx);
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut prepared = Vec::new();
+        for (target, record, root, payload) in records {
+            prepared.push(client.prepare(
+                &self.db,
+                AuthorityUpdate {
+                    scope: &AuthorityScope::Owner { target_delivery_id: target },
+                    record: &record,
+                    recipient_root: &root,
+                    slot_id: None,
+                    desired_payload: &payload,
+                    deadline,
+                },
+            )?);
+        }
+        Ok(prepared)
+    }
+
     /// Collect denied owner components only after their fixed replay horizon.
     /// # Errors
     /// Uncertain writes or a missing retirement ACK retain the reservation for survey retry.
@@ -180,9 +278,28 @@ impl RouterRedbStore {
         target_delivery_id: &str,
     ) -> Result<(), NodeCoreError> {
         let tx = self.db.begin_read().map_err(error)?;
-        let state = account(&tx, anchor)?.ok_or(SendAuthorityError::Closed)?;
-        let record = owner_record(&tx, &state, target_delivery_id, crate::now_unix_seconds())?;
-        let payload = ramflux_protocol::canonical_json_bytes(&state).map_err(error)?;
+        let (record, payload) = match stored_account(&tx, anchor)?
+            .ok_or(SendAuthorityError::Closed)?
+        {
+            super::account_delete::StoredCustodyAccount::Active(state) => {
+                let record =
+                    owner_record(&tx, &state, target_delivery_id, crate::now_unix_seconds())?;
+                let payload = ramflux_protocol::canonical_json_bytes(&*state).map_err(error)?;
+                (record, payload)
+            }
+            super::account_delete::StoredCustodyAccount::Deleted(tombstone) => {
+                let record = AuthorityRecord::Owner {
+                    version: 1,
+                    target_delivery_id: target_delivery_id.to_owned(),
+                    owner: None,
+                    branch_public_key: None,
+                    custody_authority: None,
+                    revoked: true,
+                };
+                let payload = ramflux_protocol::canonical_json_bytes(&*tombstone).map_err(error)?;
+                (record, payload)
+            }
+        };
         drop(tx);
         client.update(
             &self.db,
@@ -195,8 +312,7 @@ impl RouterRedbStore {
                 deadline: Instant::now() + Duration::from_secs(5),
             },
             |tx, bytes| {
-                let expected: CustodyAccountState =
-                    ramflux_protocol::parse_i_json(bytes).map_err(error)?;
+                let expected = super::account_delete::decode_stored_custody_account(bytes)?;
                 let current = tx
                     .open_table(ACCOUNTS)
                     .map_err(error)?
@@ -204,8 +320,7 @@ impl RouterRedbStore {
                     .map_err(error)?
                     .map(|value| value.value().to_vec())
                     .ok_or(SendAuthorityError::Closed)?;
-                let current: CustodyAccountState =
-                    ramflux_protocol::parse_i_json(&current).map_err(error)?;
+                let current = super::account_delete::decode_stored_custody_account(&current)?;
                 if current != expected {
                     return Err(SendAuthorityError::Conflict.into());
                 }
@@ -243,18 +358,16 @@ impl RouterRedbStore {
                 })
             {
                 client.ensure_current(&self.db, &request.scope, |tx, bytes| {
-                    let state: CustodyAccountState =
-                        ramflux_protocol::parse_i_json(bytes).map_err(error)?;
+                    let expected = super::account_delete::decode_stored_custody_account(bytes)?;
                     let table = tx.open_table(ACCOUNTS).map_err(error)?;
                     // An unchanged owner resync cannot replay publication budgets or migration side effects.
                     let current =
                         table.get(anchor.as_str()).map_err(error)?.map(|v| v.value().to_vec());
                     let current = current
                         .as_deref()
-                        .map(ramflux_protocol::parse_i_json::<CustodyAccountState>)
-                        .transpose()
-                        .map_err(error)?;
-                    if current.as_ref() != Some(&state) {
+                        .map(super::account_delete::decode_stored_custody_account)
+                        .transpose()?;
+                    if current.as_ref() != Some(&expected) {
                         return Err(SendAuthorityError::Conflict.into());
                     }
                     Ok(())
@@ -262,10 +375,22 @@ impl RouterRedbStore {
             }
         }
         let tx = self.db.begin_read().map_err(error)?;
-        let current = account(&tx, &anchor)?
-            .as_ref()
-            .map(|state| owner_record(&tx, state, target_delivery_id, crate::now_unix_seconds()))
-            .transpose()?;
+        let current = match stored_account(&tx, &anchor)? {
+            Some(super::account_delete::StoredCustodyAccount::Active(state)) => {
+                Some(owner_record(&tx, &state, target_delivery_id, crate::now_unix_seconds())?)
+            }
+            Some(super::account_delete::StoredCustodyAccount::Deleted(_)) => {
+                Some(AuthorityRecord::Owner {
+                    version: 1,
+                    target_delivery_id: target_delivery_id.clone(),
+                    owner: None,
+                    branch_public_key: None,
+                    custody_authority: None,
+                    revoked: true,
+                })
+            }
+            None => None,
+        };
         let ready =
             self.notify_authority.get().is_some_and(|client| client.scope_ready(&request.scope));
         let result = if request.purpose == AuthorityReadPurpose::Current && !ready {
@@ -294,10 +419,10 @@ impl RouterRedbStore {
     }
 }
 
-fn account(
+fn stored_account(
     tx: &redb::ReadTransaction,
     anchor: &str,
-) -> Result<Option<CustodyAccountState>, NodeCoreError> {
+) -> Result<Option<super::account_delete::StoredCustodyAccount>, NodeCoreError> {
     let table = match tx.open_table(ACCOUNTS) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -307,7 +432,17 @@ fn account(
     if bytes.value().len() > 16 * 1024 * 1024 {
         return Err(SendAuthorityError::Capacity.into());
     }
-    ramflux_protocol::parse_i_json(bytes.value()).map(Some).map_err(error)
+    super::account_delete::decode_stored_custody_account(bytes.value()).map(Some)
+}
+
+fn account(
+    tx: &redb::ReadTransaction,
+    anchor: &str,
+) -> Result<Option<CustodyAccountState>, NodeCoreError> {
+    Ok(match stored_account(tx, anchor)? {
+        Some(super::account_delete::StoredCustodyAccount::Active(state)) => Some(*state),
+        Some(super::account_delete::StoredCustodyAccount::Deleted(_)) | None => None,
+    })
 }
 
 fn owner_record(

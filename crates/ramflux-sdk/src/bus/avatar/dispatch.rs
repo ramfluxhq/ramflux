@@ -13,9 +13,6 @@ use crate::bus::daemon::LocalBusDispatchResult;
 use crate::bus::protocol::{LocalBusFrame, LocalBusFrameKind};
 use crate::bus::state::LocalBusDaemonState;
 
-const BURST: u32 = 2;
-const REFILL_MS: u64 = 60_000;
-
 pub(crate) async fn dispatch(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
@@ -83,7 +80,6 @@ fn set(
     if let Some(saved) = replay(&current, &operation, &request_hash)? {
         return Ok(saved);
     }
-    admit_change(&account.client)?;
     if current.seq == u64::MAX {
         return Err(refused("avatar_conflict", "avatar revision cannot advance"));
     }
@@ -123,7 +119,6 @@ fn remove(
         return Err(refused("avatar_conflict", "avatar revision cannot advance"));
     }
     ensure_live_epoch(account, &current, &expected)?;
-    admit_change(&account.client)?;
     let signed = sign_tombstone(
         account,
         vault,
@@ -460,20 +455,6 @@ fn replay(
         ));
     }
     Ok(Some(result_body(current)))
-}
-
-fn admit_change(client: &crate::RamfluxClient) -> Result<(), SdkError> {
-    let now = u64::try_from(crate::time::now_unix_timestamp().saturating_mul(1000)).unwrap_or(0);
-    let mut budget = state::load_budget(client)?;
-    if budget.window_start_ms == 0 || now.saturating_sub(budget.window_start_ms) >= REFILL_MS {
-        budget.window_start_ms = now;
-        budget.used_in_window = 0;
-    }
-    if budget.used_in_window >= BURST {
-        return Err(refused("avatar_busy", "avatar changes are limited to two per minute"));
-    }
-    budget.used_in_window = budget.used_in_window.saturating_add(1);
-    state::save_budget(client, &budget)
 }
 
 fn decode_canonical_base64(text: &str) -> Result<Vec<u8>, SdkError> {

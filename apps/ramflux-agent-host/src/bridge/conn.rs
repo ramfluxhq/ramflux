@@ -8,6 +8,7 @@ use super::{
     objects::Objects,
     outbox::Journal,
     peers::{self, Peers},
+    reactions::{self, Reactions},
     wire::{self, Frame, Id},
 };
 use crate::{BridgeAuthorization, BridgeConfig, Error, Result};
@@ -35,7 +36,7 @@ pub(super) const REQUIRED_PEER_CAPABILITIES: [&str; 8] = [
     "bridge_approval_outcome_v1",
     "bridge_agent_runtime_v1",
 ];
-const HOST_CAPABILITIES: [&str; 7] = [
+const HOST_CAPABILITIES: [&str; 8] = [
     "bridge_v1",
     "bridge_object_ref_v1",
     "turn_status_provider_waiting_v1",
@@ -43,6 +44,7 @@ const HOST_CAPABILITIES: [&str; 7] = [
     "bridge_attachment_refused_v1",
     "bridge_group_roster_v1",
     "bridge_reply_mentions_v1",
+    "bridge_reaction_v1",
 ];
 pub(super) const OPTIONAL_PEER_CAPABILITIES: [&str; 5] = [
     "bridge_terminal_replay_v1",
@@ -53,6 +55,7 @@ pub(super) const OPTIONAL_PEER_CAPABILITIES: [&str; 5] = [
 ];
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const PRE_RECOVERY_ORPHAN_GRACE: Duration = Duration::from_secs(10);
 enum PendingKind {
     Hello,
     Barrier,
@@ -66,6 +69,13 @@ enum PendingKind {
 struct Pending {
     kind: PendingKind,
     began: Instant,
+}
+
+const fn rfd_transient(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Bus | Error::Resync | Error::AccountRestorePending | Error::RateLimited { .. }
+    )
 }
 
 pub(super) async fn run(
@@ -99,7 +109,9 @@ pub(super) async fn run(
             }
             _ => {}
         }
-        if journal.disconnected().is_err() {
+        if !matches!(result, Err(ref error) if rfd_transient(error))
+            && journal.disconnected().is_err()
+        {
             journal.fail(0);
             return;
         }
@@ -174,11 +186,12 @@ async fn answer(writer: &mut OwnedWriteHalf, id: &Id, diagnostics: &mut Diagnost
 }
 
 async fn prepare_incoming(
-    journal: &Journal,
+    journal: &Arc<Journal>,
     frame: &Frame,
     writer: &mut OwnedWriteHalf,
     diagnostics: &mut Diagnostics,
     peers: &mut Peers,
+    reactions: &mut Reactions,
 ) -> Result<bool> {
     let Some(method) = frame.method.as_deref() else {
         return Ok(true);
@@ -186,6 +199,13 @@ async fn prepare_incoming(
     if method == peers::METHOD {
         if let Some(refused) = peers.start(journal, frame) {
             write(writer, &refused).await?;
+            diagnostics.answered(&frame.id);
+        }
+        return Ok(false);
+    }
+    if reactions::handles(method) {
+        if let Some(immediate) = reactions.start(journal, frame) {
+            write(writer, &immediate).await?;
             diagnostics.answered(&frame.id);
         }
         return Ok(false);
@@ -213,6 +233,11 @@ async fn prepare_incoming(
     let admitted = super::unsolicited::admit(journal, method, params).await;
     match admitted.and_then(|()| super::mentions::check(journal, method, params)) {
         Ok(()) => Ok(true),
+        Err(error) if rfd_transient(&error) => {
+            write(writer, &wire::answer(&frame.id, Some(-32603))).await?;
+            diagnostics.answered(&frame.id);
+            Ok(false)
+        }
         Err(Error::Unauthorized | Error::EngineRejected | Error::Limit) => {
             write(writer, &wire::answer(&frame.id, Some(-32602))).await?;
             diagnostics.answered(&frame.id);
@@ -225,7 +250,7 @@ async fn prepare_incoming(
 async fn session(
     config: &BridgeConfig,
     account: &str,
-    journal: &Journal,
+    journal: &Arc<Journal>,
     objects: &Objects,
     number: &mut u64,
     diagnostics: &mut Diagnostics,
@@ -234,6 +259,7 @@ async fn session(
     journal.files.peer_waiting();
     journal.update(|state| {
         state.peer_features.clear();
+        state.in_flight_reactions.clear();
         Ok(())
     })?;
     let object_dir = objects.path().to_str().ok_or(Error::Config)?;
@@ -244,8 +270,10 @@ async fn session(
     let mut partial = wire::Reader::default();
     let (file_tx, mut file_rx) = tokio::sync::mpsc::channel::<attach::Completion>(2);
     let mut peers = Peers::default();
+    let mut reactions = Reactions::default();
     let mut pending = BTreeMap::new();
     let mut ready = false;
+    let mut ready_at: Option<Instant> = None;
     let mut last_ping = Instant::now();
     let authorization = match config.authorization {
         BridgeAuthorization::Full => "full",
@@ -271,21 +299,16 @@ async fn session(
                 write(&mut writer, &reply).await?;
                 diagnostics.answered(&id);
             }
+            Some(done) = reactions.next(), if !reactions.is_empty() => {
+                let (id, reply) = done?;
+                write(&mut writer, &reply).await?;
+                diagnostics.answered(&id);
+            }
             bytes = partial.read(&mut reader) => {
                 let result = match bytes {
                     Ok(wire::ReadFrame::Normal(bytes)) => Frame::parse(&bytes),
                     Ok(wire::ReadFrame::Oversized(frame)) => {
-                        let params = json!({"conversation_id":frame.params.conversation_id,"turn_id":frame.params.turn_id});
-                        diagnostics.received(&frame.id, &params);
-                        if super::unsolicited::handles(&frame.method) {
-                            super::unsolicited::log_frame(&frame.method, &params, "refused", "other");
-                        }
-                        attach::refuse_oversized(journal, &frame)?;
-                        let code = matches!(frame.method.as_str(), "reply.attachment" | peers::METHOD).then_some(-32602);
-                        write(&mut writer, &wire::answer(&frame.id, code)).await?;
-                        diagnostics.answered(&frame.id);
-                        // Host request watchdogs exclude time spent draining an oversized frame.
-                        for item in pending.values_mut() { item.began = Instant::now(); }
+                        handle_oversized_frame(journal, &frame, &mut writer, diagnostics, &mut pending).await?;
                         continue;
                     }
                     Err(error) => Err(error),
@@ -302,25 +325,25 @@ async fn session(
                 #[cfg(all(feature = "itest-bridge-tap", ramflux_itest, not(ramflux_production)))]
                 super::tap::record("prx_to_host", &frame.raw)?;
                 if frame.method.is_some() { diagnostics.received(&frame.id, frame.params.as_ref().ok_or(Error::EngineRejected)?); }
-                if !prepare_incoming(journal, &frame, &mut writer, diagnostics, &mut peers).await? { continue; }
+                if !prepare_incoming(journal, &frame, &mut writer, diagnostics, &mut peers, &mut reactions).await? { continue; }
                 if attach::dispatch(journal, &mut frame, &file_tx)? { continue; }
                 if let Some(method) = frame.method.as_deref() {
                     incoming(&mut writer, journal, diagnostics, Call { id: &frame.id, method, params: frame.params.as_ref().ok_or(Error::EngineRejected)? }).await?;
-                } else if response(frame, &mut writer, number, &mut pending, journal, config.authorization).await? { ready = true; }
+                } else if response(frame, &mut writer, number, &mut pending, journal, config.authorization).await? {
+                    ready = true;
+                    ready_at = Some(Instant::now());
+                }
             }
             _ = tick.tick() => {
                 diagnostics.tick(journal);
+                retire_expired_recovery_orphans(ready, ready_at, journal)?;
                 if !partial.is_draining() && pending.values().any(|item| item.began.elapsed() >= REQUEST_TIMEOUT) { return Err(Error::EngineTimeout); }
                 if ready && pending.len() < 16 {
                     send_approvals(&mut writer, number, &mut pending, journal).await?;
                     if pending.len() < 16 { send_input(&mut writer, number, &mut pending, journal, diagnostics).await?; }
                 }
-                if ready && pending.len() < 16 {
-                    send_lifecycle(&mut writer, number, &mut pending, journal).await?;
-                }
-                if ready && pending.len() < 16 {
-                    send_outbound(&mut writer, number, &mut pending, journal).await?;
-                }
+                if ready && pending.len() < 16 { send_lifecycle(&mut writer, number, &mut pending, journal).await?; }
+                if ready && pending.len() < 16 { send_outbound(&mut writer, number, &mut pending, journal).await?; }
                 if ready && last_ping.elapsed() >= Duration::from_secs(10) && pending.len() < 16 {
                     request(&mut writer, number, &mut pending, "bridge.ping", json!({}), PendingKind::Ping).await?;
                     last_ping = Instant::now();
@@ -328,6 +351,48 @@ async fn session(
             }
         }
     }
+}
+
+async fn handle_oversized_frame(
+    journal: &Arc<Journal>,
+    frame: &super::wire_drain::OversizedRequest,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    diagnostics: &mut Diagnostics,
+    pending: &mut BTreeMap<String, Pending>,
+) -> Result<()> {
+    let params =
+        json!({"conversation_id": frame.params.conversation_id, "turn_id": frame.params.turn_id});
+    diagnostics.received(&frame.id, &params);
+    if super::unsolicited::handles(&frame.method) {
+        super::unsolicited::log_frame(&frame.method, &params, "refused", "other");
+    }
+    attach::refuse_oversized(journal, frame)?;
+    let code = matches!(
+        frame.method.as_str(),
+        "reply.attachment" | peers::METHOD | "reply.react" | "reply.reaction"
+    )
+    .then_some(-32602);
+    write(writer, &wire::answer(&frame.id, code)).await?;
+    diagnostics.answered(&frame.id);
+    // Host request watchdogs exclude time spent draining an oversized frame.
+    for item in pending.values_mut() {
+        item.began = Instant::now();
+    }
+    Ok(())
+}
+
+fn retire_expired_recovery_orphans(
+    ready: bool,
+    ready_at: Option<Instant>,
+    journal: &Journal,
+) -> Result<()> {
+    if ready
+        && ready_at.is_some_and(|at| at.elapsed() >= PRE_RECOVERY_ORPHAN_GRACE)
+        && journal.has_pre_recovery_turns()?
+    {
+        let _ = journal.retire_silent_recovery_orphans()?;
+    }
+    Ok(())
 }
 
 async fn send_input(

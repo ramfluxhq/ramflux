@@ -164,7 +164,7 @@ pub(super) fn prepare_approval(
         && approved.agreement_key == cert.agreement_identity_public_key
         && approved.consent.body.expires_at > now
     {
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &ramflux_protocol::custody::signing_bytes(
                 ramflux_protocol::domain::CONTACT_REQUEST_V2,
                 &approved.consent.body,

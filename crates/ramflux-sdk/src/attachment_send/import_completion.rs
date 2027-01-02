@@ -95,7 +95,15 @@ async fn check_scope(
         (Some(group), Some(post)) => {
             let group = crate::mls::group::parse_id(group)?;
             let post = crate::mls::group::parse_id16(post)?;
-            super::super::group_import::require_reader(account, &group, group_now()?).await?;
+            if super::super::offline_cache::has_live_plane(account) {
+                super::super::group_import::require_reader(account, &group, group_now()?).await?;
+            } else {
+                super::super::offline_cache::local_group_reader_gate(
+                    &account.client,
+                    &group,
+                    &post,
+                )?;
+            }
             let mut slot = None;
             let runtime = account.client.mls_runtime(&mut slot)?;
             crate::mls::group::GroupEngine::new(&account.client, runtime)

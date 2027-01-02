@@ -8,8 +8,9 @@ use crate::CryptoError;
 use ramflux_protocol::{
     DeviceSetStatus, PrincipalKind,
     custody::{
-        BranchCertificate, Device, DeviceRef, DeviceSet, Envelope, MAX_ENROLLMENT_ROSTER,
-        MigrationState, decode_epoch, encode_epoch, object_hash,
+        BranchCertificate, CAPABILITY_MOBILE_ACCOUNT_DELETE, Device, DeviceRef, DeviceSet,
+        Envelope, MAX_ACTIVE_DEVICES, MAX_ENROLLMENT_ROSTER, MigrationState, decode_epoch,
+        encode_epoch, object_hash,
     },
 };
 
@@ -71,9 +72,15 @@ pub fn cooperative_transfer_preserving_devices(
                 && branch.device_epoch == input.destination.device_epoch
                 && branch.account_anchor == body.account_anchor
                 && branch.principal_kind == body.principal_kind
-                && body.devices.len() < MAX_ENROLLMENT_ROSTER =>
+                && body.devices.len() < MAX_ENROLLMENT_ROSTER
+                && body
+                    .devices
+                    .iter()
+                    .filter(|device| device.status == DeviceSetStatus::Active)
+                    .count()
+                    < MAX_ACTIVE_DEVICES =>
         {
-            let (signing_key_commitment, agreement_key_commitment) = crate::device_key_commitments(
+            let (signing_key_commitment, agreement_key_commitment) = super::device_key_commitments(
                 &branch.branch_signing_public_key,
                 &branch.agreement_identity_public_key,
             )?;
@@ -94,22 +101,13 @@ pub fn cooperative_transfer_preserving_devices(
         }
         _ => return Err(reject("cooperative transfer destination is not an active owned branch")),
     }
-    for device in &mut body.devices {
-        if device.status != DeviceSetStatus::Active {
-            continue;
-        }
-        let certificate = device
-            .branch_certificate
-            .as_ref()
-            .ok_or_else(|| reject("cooperative transfer missing branch certificate"))?;
-        let mut branch = certificate.body.clone();
-        if input.issued_at < branch.not_before || input.issued_at >= branch.expires_at {
-            return Err(reject("cooperative transfer requires current branch leases"));
-        }
-        branch.master_certificate_hash.clone_from(&master_hash);
-        branch.cert_id = ramflux_protocol::encode_base64url(*super::random_secret()?);
-        device.branch_certificate = Some(primary.certify_branch(branch)?);
-    }
+    recertify_active_devices(
+        &mut body.devices,
+        primary,
+        &master_hash,
+        &input.destination,
+        input.issued_at,
+    )?;
     body.devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
     body.device_set_epoch = encode_epoch(range, 1)?;
     body.previous_record_hash = Some(object_hash(prior)?);
@@ -121,16 +119,44 @@ pub fn cooperative_transfer_preserving_devices(
         checkpoint.device_set_epoch = body.device_set_epoch;
         checkpoint.previous_checkpoint_hash = Some(object_hash(previous)?);
         checkpoint.issued_at = input.issued_at;
-        let signature = crate::sign_canonical_bytes_with_seed(
-            &ramflux_protocol::custody::signing_bytes(
-                ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT,
-                &checkpoint,
-            )?,
-            *primary.vault_seed(),
-        );
+        let signature = primary.sign_bytes(&ramflux_protocol::custody::signing_bytes(
+            ramflux_protocol::domain::CUSTODY_REVOKED_CHECKPOINT,
+            &checkpoint,
+        )?)?;
         body.revoked_device_checkpoint = Some(Envelope { body: checkpoint, signature });
     }
     primary.sign_record(body)
+}
+
+fn recertify_active_devices(
+    devices: &mut [Device],
+    primary: &SelfSigningKey,
+    master_hash: &str,
+    destination: &DeviceRef,
+    issued_at: u64,
+) -> Result<(), CryptoError> {
+    for device in devices {
+        if device.status != DeviceSetStatus::Active {
+            continue;
+        }
+        let certificate = device
+            .branch_certificate
+            .as_ref()
+            .ok_or_else(|| reject("cooperative transfer missing branch certificate"))?;
+        let mut branch = certificate.body.clone();
+        if issued_at < branch.not_before || issued_at >= branch.expires_at {
+            return Err(reject("cooperative transfer requires current branch leases"));
+        }
+        if device.device_id != destination.device_id
+            || device.device_epoch != destination.device_epoch
+        {
+            branch.capabilities.retain(|cap| cap != CAPABILITY_MOBILE_ACCOUNT_DELETE);
+        }
+        master_hash.clone_into(&mut branch.master_certificate_hash);
+        branch.cert_id = ramflux_protocol::encode_base64url(*super::random_secret()?);
+        device.branch_certificate = Some(primary.certify_branch(branch)?);
+    }
+    Ok(())
 }
 
 /// Independently check the complete roster and denial policy before the old primary approves.
@@ -182,6 +208,13 @@ pub fn verify_cooperative_preservation(
                 let mut branch = new_cert.body.clone();
                 branch.master_certificate_hash.clone_from(&old_cert.body.master_certificate_hash);
                 branch.cert_id.clone_from(&old_cert.body.cert_id);
+                normalize_transferred_branch_capabilities(
+                    old,
+                    &old_cert.body,
+                    &mut branch,
+                    &old_master.primary_device_ref,
+                    destination,
+                );
                 if branch != old_cert.body {
                     return Err(reject("cooperative transfer changed branch policy"));
                 }
@@ -217,6 +250,39 @@ pub fn verify_cooperative_preservation(
         return Err(reject("cooperative transfer changed retained authority"));
     }
     Ok(())
+}
+
+fn normalize_transferred_branch_capabilities(
+    old: &Device,
+    old_cert: &BranchCertificate,
+    branch: &mut BranchCertificate,
+    old_primary: &DeviceRef,
+    destination: &DeviceRef,
+) {
+    let is_demoted_old_primary =
+        old.device_id == old_primary.device_id && old.device_epoch == old_primary.device_epoch;
+    let is_promoted_destination =
+        old.device_id == destination.device_id && old.device_epoch == destination.device_epoch;
+    if is_demoted_old_primary
+        && old_cert.capabilities.iter().any(|cap| cap == CAPABILITY_MOBILE_ACCOUNT_DELETE)
+        && !branch.capabilities.iter().any(|cap| cap == CAPABILITY_MOBILE_ACCOUNT_DELETE)
+    {
+        let mut stripped = old_cert.capabilities.clone();
+        stripped.retain(|cap| cap != CAPABILITY_MOBILE_ACCOUNT_DELETE);
+        if branch.capabilities == stripped {
+            branch.capabilities.clone_from(&old_cert.capabilities);
+        }
+    } else if is_promoted_destination
+        && !old_cert.capabilities.iter().any(|cap| cap == CAPABILITY_MOBILE_ACCOUNT_DELETE)
+        && branch.capabilities.iter().any(|cap| cap == CAPABILITY_MOBILE_ACCOUNT_DELETE)
+    {
+        let mut upgraded = old_cert.capabilities.clone();
+        upgraded.push(CAPABILITY_MOBILE_ACCOUNT_DELETE.to_owned());
+        upgraded.sort();
+        if branch.capabilities == upgraded {
+            branch.capabilities.clone_from(&old_cert.capabilities);
+        }
+    }
 }
 
 fn normalize_checkpoint(before: &DeviceSet, after: &mut DeviceSet) -> Result<(), CryptoError> {
@@ -255,7 +321,7 @@ impl SelfSigningKey {
     {
         self.check_preservation_candidate(previous, candidate, &body, now)?;
         let signature =
-            self.sign_bytes(&ramflux_protocol::custody::signing_bytes(&body.schema, &body)?);
+            self.sign_bytes(&ramflux_protocol::custody::signing_bytes(&body.schema, &body)?)?;
         Ok(Envelope { body, signature })
     }
 
@@ -277,7 +343,7 @@ impl SelfSigningKey {
         body.validate().map_err(|_| reject("full cooperative preservation body"))?;
         self.check_preservation_candidate(previous, candidate, &body.candidate_context(), now)?;
         let signature =
-            self.sign_bytes(&ramflux_protocol::custody::signing_bytes(&body.schema, &body)?);
+            self.sign_bytes(&ramflux_protocol::custody::signing_bytes(&body.schema, &body)?)?;
         Ok(Envelope { body, signature })
     }
 

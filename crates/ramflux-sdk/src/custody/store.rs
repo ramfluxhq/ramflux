@@ -391,11 +391,7 @@ impl BornAccount {
             device_id: device.device_id.clone(),
             device_epoch: device.device_epoch,
         };
-        if branch.signing.signing_key.verifying_key()
-            != ramflux_crypto::verifying_key_from_base64url(
-                &certificate.body.branch_signing_public_key,
-            )?
-        {
+        if branch.signing.hybrid_public_key()? != certificate.body.branch_signing_public_key {
             return Err(invalid());
         }
         let previous_sequence = self
@@ -423,7 +419,7 @@ impl BornAccount {
             ramflux_protocol::domain::CUSTODY_MESSAGE_LAYER_DECLARATION,
             &signed.declaration,
         )?;
-        ramflux_crypto::verify_canonical_signature(
+        ramflux_crypto::custody::verify_hybrid_signature(
             &body_bytes,
             &signed.branch_signature,
             &certificate.body.branch_signing_public_key,
@@ -468,6 +464,39 @@ impl BornAccount {
         vault: &dyn PrimaryVault,
     ) -> Result<super::PrimarySigningLease, SdkError> {
         self.primary_lease(vault, false)
+    }
+    /// Own-layer declaration signer: human primary or the local host of a `HeadlessAi` agent.
+    pub(crate) fn layer_primary(
+        &self,
+        vault: &dyn PrimaryVault,
+    ) -> Result<super::PrimarySigningLease, SdkError> {
+        self.primary_lease(vault, self.hosts_agent_locally()?)
+    }
+    /// Whether this device signs and publishes its own `SignedLayerDeclaration` directly.
+    pub(crate) fn signs_own_layer_locally(&self) -> Result<bool, SdkError> {
+        self.signs_contact_consent_locally()
+    }
+    /// Publisher `DeviceRef` for own-layer `HeadKind::Layer`: human `primary_device_ref` or the
+    /// hosted agent's own active device entry.
+    pub(crate) fn local_layer_publisher_ref(
+        &self,
+    ) -> Result<ramflux_protocol::custody::DeviceRef, SdkError> {
+        let local = self.local_device_id()?;
+        if self.hosts_agent_locally()? {
+            let body = &self.record().body;
+            let device =
+                body.devices.iter().find(|entry| entry.device_id == local).ok_or_else(invalid)?;
+            return Ok(ramflux_protocol::custody::DeviceRef {
+                account_anchor: body.account_anchor.clone(),
+                device_id: device.device_id.clone(),
+                device_epoch: device.device_epoch,
+            });
+        }
+        let primary = &self.record().body.master_certificate.body.primary_device_ref;
+        if primary.device_id != local {
+            return Err(SdkError::PairingCode("PrimaryRequired"));
+        }
+        Ok(primary.clone())
     }
     fn verified_layer_custodian(
         &self,
@@ -570,9 +599,7 @@ impl BornAccount {
             &self.record().body.principal_id,
             reference,
         )?;
-        if ramflux_protocol::encode_base64url(
-            credentials.signing.signing_key.verifying_key().to_bytes(),
-        ) != certificate.body.branch_signing_public_key
+        if credentials.signing.hybrid_public_key()? != certificate.body.branch_signing_public_key
             || ramflux_protocol::encode_base64url(credentials.agreement.public)
                 != certificate.body.agreement_identity_public_key
         {
@@ -652,7 +679,7 @@ impl BornAccount {
         canonical_body: &[u8],
     ) -> Result<String, SdkError> {
         let lease = self.primary_lease(vault, self.hosts_agent_locally()?)?;
-        Ok(lease.sign_avatar_author(canonical_body))
+        Ok(lease.sign_avatar_author(canonical_body)?)
     }
 
     pub(crate) fn sign_contact_card(
@@ -759,6 +786,21 @@ impl BornAccount {
     #[must_use]
     pub(crate) fn custodian_account_id(&self) -> Option<&str> {
         self.stored.custodian_account_id.as_deref()
+    }
+    /// Fail-closed check when a co-hosted owner account exists on the same data root: requires
+    /// that co-hosted owner's active `AgentRecordStore` to still record this agent as active.
+    pub(crate) fn cohosted_owner_allows_self(&self, now: u64) -> bool {
+        let Some(owner_id) = self.custodian_account_id() else {
+            return true;
+        };
+        let Some(root) = self.networking_path.parent().and_then(Path::parent) else {
+            return false;
+        };
+        if !root.join("custody_accounts").join(owner_id).exists() {
+            return true;
+        }
+        load_account(root, owner_id, now)
+            .is_ok_and(|owner| owner.records_own_agent(&self.record().body.account_anchor))
     }
     /// The agent creation store of this human account, opened on its data root.
     /// # Errors
@@ -898,9 +940,12 @@ impl BornAccount {
         self.summary_at(super::capacity_hint::unix_now())
     }
     pub(crate) fn summary_at(&self, now: u64) -> serde_json::Value {
-        serde_json::json!({"local_account_id":self.local_account_id(),"principal_id":self.stored.record.body.principal_id,
+        let mut value = serde_json::json!({"local_account_id":self.local_account_id(),"principal_id":self.stored.record.body.principal_id,
             "account_anchor":self.stored.record.body.account_anchor,"kind":self.stored.record.body.principal_kind,"display_name":self.stored.record.body.profile.display_name,
-            "state":self.state(),"networking_reason":self.networking_view(now),"authority_blocked":self.authority_blocked,"custody_v3_observed":true,"vault_class":self.stored.vault_class,"custodian_account_id":self.stored.custodian_account_id})
+            "state":self.state(),"networking_reason":self.networking_view(now),"authority_blocked":self.authority_blocked,"custody_v3_observed":true,"vault_class":self.stored.vault_class,"custodian_account_id":self.stored.custodian_account_id});
+        super::AccountDeleteCapabilities::for_account(self, super::mobile_primary_build_allowed())
+            .write_into(&mut value);
+        value
     }
 }
 fn directory(root: &Path, id: &str) -> Result<PathBuf, SdkError> {
@@ -1086,6 +1131,10 @@ pub(crate) fn list_accounts(root: &Path, now: u64) -> Result<Vec<serde_json::Val
             };
             let summary = if let Ok(account) = load_data_account(root, &id, now) {
                 account.summary_at(now)
+            } else if pairing_setup_in_progress(root, &id)? {
+                serde_json::json!({"local_account_id":id,"state":CreationState::NetworkingPending,
+                    "custody_v3_observed":true,"setup_incomplete":true,"setup_failed":false,
+                    "reason":"pairing_in_progress"})
             } else {
                 let failed = failed_setup(root, &id)?;
                 serde_json::json!({"local_account_id":id,"state":CreationState::NetworkingPending,
@@ -1098,14 +1147,34 @@ pub(crate) fn list_accounts(root: &Path, now: u64) -> Result<Vec<serde_json::Val
     accounts.sort_by(|a, b| a["local_account_id"].as_str().cmp(&b["local_account_id"].as_str()));
     Ok(accounts)
 }
+/// True while `id` is an unpublished pairing or transfer recipient staging directory (`proposal_pending`,
+/// `sas_pending`, `vault_durable`, or `adopt_prepared`) rather than an abandoned genesis reservation.
+/// # Errors
+/// Rejects invalid identifiers and filesystem failures.
+pub(crate) fn pairing_setup_in_progress(root: &Path, id: &str) -> Result<bool, SdkError> {
+    let dir = directory(root, id)?;
+    if !dir.try_exists()? || dir.join("authority.json").try_exists()? {
+        return Ok(false);
+    }
+    Ok(super::pairing::work_signal(root, id).is_some()
+        || super::pairing::local_credential::reservation_held(root, id)
+        || super::pairing::install_store::read_installed(root, id)?.is_some()
+        || !super::pairing::install_store::list_pending(root, id)?.is_empty()
+        || dir.join("pairing-reservation.json").try_exists()?)
+}
 /// A reservation whose creation failed before its authority was written stays latched and can
 /// never be unlocked. Returns the reason code for such an entry.
 /// # Errors
 /// Rejects invalid identifiers and filesystem failures.
 pub(crate) fn failed_setup(root: &Path, id: &str) -> Result<Option<&'static str>, SdkError> {
     let dir = directory(root, id)?;
-    Ok((dir.try_exists()? && !dir.join("authority.json").try_exists()?)
-        .then_some("setup_failed_before_authority"))
+    if !dir.try_exists()?
+        || dir.join("authority.json").try_exists()?
+        || pairing_setup_in_progress(root, id)?
+    {
+        return Ok(None);
+    }
+    Ok(Some("setup_failed_before_authority"))
 }
 /// Typed refusal for unlocking a failed setup, instead of a misleading networking state.
 pub(crate) fn failed_setup_error(id: &str, reason: &str) -> SdkError {
@@ -1173,13 +1242,42 @@ pub(super) fn load_human_data_account(
     Ok((account.record().body.principal_kind == ramflux_protocol::PrincipalKind::Human)
         .then_some(account))
 }
-pub(crate) fn load_account_with_cache(
+pub(crate) fn load_account_with_cache_and_hash(
     root: &Path,
     id: &str,
     now: u64,
     cache: &mut PublicAuthorityCache,
-) -> Result<BornAccount, SdkError> {
-    read_account(root, id, now, true, Some(cache))
+) -> Result<(BornAccount, String), SdkError> {
+    read_account_cached(root, id, now, cache)
+}
+fn read_account_cached(
+    root: &Path,
+    id: &str,
+    now: u64,
+    cache: &mut PublicAuthorityCache,
+) -> Result<(BornAccount, String), SdkError> {
+    let path = directory(root, id)?.join("authority.json");
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_STORED_AUTHORITY_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STORED_AUTHORITY_BYTES {
+        return Err(invalid());
+    }
+    if let Some(hit) = cache.try_load_cached(root, id, &bytes, now)? {
+        return Ok(hit);
+    }
+    let (account, human) = decode_and_verify_account(root, id, &bytes, now, true, Some(cache))?;
+    let hash = ramflux_protocol::custody::object_hash(account.record())?;
+    cache.remember_disk(verification_cache::DiskCacheWrite {
+        root,
+        id,
+        authority_bytes: &bytes,
+        now,
+        human: human.as_ref(),
+        account: &account,
+        record_object_hash: &hash,
+    })?;
+    Ok((account, hash))
 }
 fn read_account(
     root: &Path,
@@ -1195,8 +1293,18 @@ fn read_account(
     if bytes.len() > MAX_STORED_AUTHORITY_BYTES {
         return Err(invalid());
     }
+    Ok(decode_and_verify_account(root, id, &bytes, now, require_current, cache)?.0)
+}
+fn decode_and_verify_account(
+    root: &Path,
+    id: &str,
+    bytes: &[u8],
+    now: u64,
+    require_current: bool,
+    cache: Option<&mut PublicAuthorityCache>,
+) -> Result<(BornAccount, Option<VerifiedRecord>), SdkError> {
     let stored: StoredAuthority =
-        ramflux_protocol::custody::decode(&bytes, MAX_STORED_AUTHORITY_BYTES)?;
+        ramflux_protocol::custody::decode(bytes, MAX_STORED_AUTHORITY_BYTES)?;
     let stored = recovery::selected_authority(root, id, stored)?;
     if stored.schema != "ramflux.local.custody_account.v1"
         || stored.local_account_id != id
@@ -1226,7 +1334,7 @@ fn read_account(
         pairing::require_installed_marker(root, &account)?;
     }
     let _ = account.networking_view(now);
-    Ok(account)
+    Ok((account, human))
 }
 /// Stage D4 (contract 7.5): replace the authority of a headless agent account after its rebind. The
 /// new record is verified against its custodian `human`, and the stored pins must observe it as the
@@ -1739,9 +1847,7 @@ impl BornAccount {
             &self.record().body.principal_id,
             &reference,
         )?;
-        if ramflux_protocol::encode_base64url(
-            credentials.signing.signing_key.verifying_key().to_bytes(),
-        ) != cert.branch_signing_public_key
+        if credentials.signing.hybrid_public_key()? != cert.branch_signing_public_key
             || ramflux_protocol::encode_base64url(credentials.agreement.public)
                 != cert.agreement_identity_public_key
         {
@@ -1770,6 +1876,16 @@ impl BornAccount {
         let mut current = load_account(root, self.local_account_id(), now)?;
         if current.record() != self.record() {
             return Err(invalid());
+        }
+        if current.stored.last_registration_hash == self.stored.last_registration_hash
+            && current.stored.state == CreationState::Live
+            && current.stored.networking_reason.is_none()
+            && current.stored.capacity_retry_at.is_none()
+        {
+            self.stored.state = CreationState::Live;
+            self.stored.networking_reason = None;
+            self.stored.capacity_retry_at = None;
+            return Ok(());
         }
         current.stored.last_registration_hash.clone_from(&self.stored.last_registration_hash);
         current.stored.state = CreationState::Live;

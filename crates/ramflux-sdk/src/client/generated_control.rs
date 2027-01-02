@@ -10,7 +10,7 @@ use ramflux_protocol::message as g;
 use ramflux_protocol::message::registry::CONTROLS;
 
 /// Largest canonical signed declaration an own-layer renewal may carry (SECONDARY-LAYER-01).
-const MAX_OWN_LAYER_RENEWAL_BYTES: usize = 4096;
+const MAX_OWN_LAYER_RENEWAL_BYTES: usize = 16 * 1024;
 use ramflux_protocol::message::validation::ValidationError;
 
 /// Operation number and payload tag for one Control oneof arm.

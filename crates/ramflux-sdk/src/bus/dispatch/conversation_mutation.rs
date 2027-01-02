@@ -62,7 +62,6 @@ pub(super) async fn dispatch(
     request: &LocalBusFrame,
     state: &mut LocalBusDaemonState,
 ) -> Result<LocalBusDispatchResult, SdkError> {
-    let erase = everyone_conversation(request);
     let account = local_bus_account_mut(state, request_account_id(request)?)?;
     if request.method == "conversation.delete"
         && let Some(id) = request.body["conversation_id"].as_str()
@@ -78,36 +77,9 @@ pub(super) async fn dispatch(
         prepare(&account.client, request)?;
         super::contact_requests::grant_change(account, &row.peer_root, None, id).await?;
     }
-    let result = Box::pin(execute(request, account))
+    Box::pin(execute(request, account))
         .await
-        .map_err(|error| SdkError::from(AdapterError::from_sdk(&error)))?;
-    if let Some(conversation_id) = erase {
-        // The local delete is already committed. A PRX miss does not undo it.
-        // This session id is the conversation id, not the host's server-assigned id.
-        crate::prx_owner::erase_if_configured(
-            state.config.prx_client().as_deref(),
-            &local_bus_account(state, request_account_id(request)?)?.client,
-            &state.config.data_root,
-            &conversation_id,
-        )
-        .await;
-    }
-    Ok(result)
-}
-
-fn everyone_conversation(request: &LocalBusFrame) -> Option<String> {
-    if request.method != "conversation.delete" {
-        return None;
-    }
-    if request.body.get("scope").and_then(serde_json::Value::as_str) == Some("local") {
-        return None;
-    }
-    request
-        .body
-        .get("conversation_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.is_empty() && id.len() <= 256)
-        .map(str::to_owned)
+        .map_err(|error| SdkError::from(AdapterError::from_sdk(&error)))
 }
 
 pub(crate) async fn execute(
@@ -141,17 +113,23 @@ pub(crate) async fn execute(
             return Ok(local_bus_ok(response));
         }
     }
+    if let Some(early) = try_cancel_preseal_delete(account, request, &journal_key, &fingerprint)? {
+        return Ok(early);
+    }
     let prepared = prepare(&account.client, request)?;
     let event = ramflux_protocol::encode_base64url(&prepared.identity.id);
     let (_, content) = RamfluxClient::decode_generated_inner(&prepared.exact)?;
     if let Some(g::content::Value::Delete(delete)) = content.value
         && delete.scope == g::DeleteScope::Local as i32
     {
-        let message_id = request.body["message_id"]
+        let raw_message_id = request.body["message_id"]
             .as_str()
             .filter(|message_id| !message_id.is_empty())
             .ok_or_else(|| refused(Code::InvalidArgument, "message_id required"))?;
-        let preview = super::object_erasure::preview(account.client.account_db()?, message_id)?;
+        let message_id = account
+            .client
+            .resolve_authored_message_id(&prepared.identity.conversation_id, raw_message_id)?;
+        let preview = super::object_erasure::preview(account.client.account_db()?, &message_id)?;
         let response = account.client.account_db()?.write_transaction(|| {
             account.client.apply_generated_delete_authorized(
                 &account.client.owned_device_identity()?,
@@ -176,6 +154,10 @@ pub(crate) async fn execute(
     let mut response = Box::pin(super::conversation_delivery::send(account, &prepared))
         .await
         .map_err(|error| SdkError::from(AdapterError::from_sdk(&error)))?;
+    if request.method == "conversation.reply" {
+        let _ =
+            account.client.account_db()?.unhide_conversation(&prepared.identity.conversation_id)?;
+    }
     response.response_body["event_id"] = serde_json::json!(event);
     response.response_body["target_message_id"] = request.body["message_id"].clone();
     if response.response_body["delivery_state"] == "submitted" {
@@ -261,14 +243,16 @@ pub(crate) fn prepare(
             expires_at: super::conversation_journal::expiry(client, now_unix_timestamp())?,
         };
         super::conversation_journal::save(client, &journal_key, &receipt)?;
+        let resolved_id =
+            client.resolve_authored_message_id(&intent.conversation_id, &intent.message_id)?;
         // Private replacement text follows its target's erasure ownership.
-        db.persist_message_actor_state(&intent.message_id, &key, &prepared)?;
+        db.persist_message_actor_state(&resolved_id, &key, &prepared)?;
         // Authorization has succeeded and the exact delete intent is durable with
         // retirement, even if routing fails or the process dies before submission.
         if request.method == "conversation.delete" && intent.scope.as_deref() == Some("everyone") {
             crate::attachment_send::request_delete(
                 db,
-                &intent.message_id,
+                &resolved_id,
                 crate::attachment_send::unix_now()?,
             )?;
         }
@@ -353,6 +337,64 @@ fn validate_intent(method: &str, intent: &Intent) -> Result<(), SdkError> {
     Ok(())
 }
 
+fn try_cancel_preseal_delete(
+    account: &LocalBusAccountState,
+    request: &LocalBusFrame,
+    journal_key: &str,
+    fingerprint: &str,
+) -> Result<Option<LocalBusDispatchResult>, SdkError> {
+    if request.method != "conversation.delete" {
+        return Ok(None);
+    }
+    let intent: Intent = serde_json::from_value(request.body.clone())
+        .map_err(|_| refused(Code::InvalidArgument, "invalid conversation mutation intent"))?;
+    validate_intent(&request.method, &intent)?;
+    let resolved =
+        account.client.resolve_authored_message_id(&intent.conversation_id, &intent.message_id)?;
+    if account.client.direct_message_by_id(&resolved)?.is_some() {
+        return Ok(None);
+    }
+    super::conversation_journal::capacity(&account.client, super::conversation_journal::PREFIX)?;
+    let Some((_op, _prepares)) = super::conversation_flight::cancel_preseal_by_client_message_id(
+        &account.client,
+        &intent.conversation_id,
+        &intent.message_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    let scope = intent.scope.as_deref().unwrap_or("everyone");
+    let raw_id = ramflux_crypto::random_32()?;
+    let event = ramflux_protocol::encode_base64url(raw_id);
+    let response = serde_json::json!({
+        "event_id": event,
+        "message_id": intent.message_id,
+        "conversation_id": intent.conversation_id,
+        "delivery_state": if scope == "local" { "local" } else { "submitted" },
+        "deliveries": [],
+    });
+    let now = now_unix_timestamp();
+    let expires_at = super::conversation_journal::expiry(&account.client, now)?;
+    let identity = g::EventIdentity {
+        id: raw_id.to_vec(),
+        conversation_id: intent.conversation_id.clone(),
+        ..Default::default()
+    };
+    super::conversation_journal::save(
+        &account.client,
+        journal_key,
+        &super::conversation_journal::Receipt {
+            fingerprint: fingerprint.to_owned(),
+            identity,
+            accepted: BTreeSet::new(),
+            terminal: Some(response.clone()),
+            expires_at,
+            completed_at: Some(now),
+        },
+    )?;
+    Ok(Some(local_bus_ok(response)))
+}
+
 struct Target {
     reference: g::MessageRef,
     stored: Zeroizing<Vec<u8>>,
@@ -360,18 +402,17 @@ struct Target {
 
 fn target(client: &RamfluxClient, intent: &Intent) -> Result<Target, SdkError> {
     let db = client.account_db()?;
-    if db.message_is_deleted(&intent.message_id)? {
+    let resolved_id =
+        client.resolve_authored_message_id(&intent.conversation_id, &intent.message_id)?;
+    if db.message_is_deleted(&resolved_id)? || db.message_is_deleted(&intent.message_id)? {
         return Err(refused(Code::TargetDeleted, "target was deleted"));
     }
     let row = client
-        .direct_message_by_id(&intent.message_id)?
+        .direct_message_by_id(&resolved_id)?
         .filter(|row| row.conversation_id == intent.conversation_id)
         .ok_or_else(|| refused(Code::TargetNotFound, "target is absent from conversation"))?;
     let original = db
-        .load_actor_state::<g::EventIdentity>(&format!(
-            "routed/generated-identity/{}",
-            intent.message_id
-        ))?
+        .load_actor_state::<g::EventIdentity>(&format!("routed/generated-identity/{resolved_id}"))?
         .ok_or_else(|| {
             refused(Code::TargetNotFound, "authenticated target identity is unavailable")
         })?;
@@ -382,13 +423,13 @@ fn target(client: &RamfluxClient, intent: &Intent) -> Result<Target, SdkError> {
         .as_ref()
         .ok_or_else(|| refused(Code::NotAuthorized, "target author unavailable"))?;
     if original.conversation_id != intent.conversation_id
-        || ramflux_protocol::encode_base64url(&original.id) != intent.message_id
+        || ramflux_protocol::encode_base64url(&original.id) != resolved_id
         || (row.is_own && author.account_anchor != client.own_account_anchor()?)
     {
         return Err(refused(Code::NotAuthorized, "target identity mismatch"));
     }
     let stored = db
-        .message_content(&intent.message_id)?
+        .message_content(&resolved_id)?
         .ok_or_else(|| refused(Code::TargetNotFound, "target content unavailable"))?;
     Ok(Target {
         reference: g::MessageRef {
@@ -409,11 +450,29 @@ fn content(
 ) -> Result<g::Content, SdkError> {
     let own = client.owned_device_identity()?;
     let revision = edit_revision(stored)?;
+    let is_notepad =
+        g::dm_scope::validate_notepad(&intent.conversation_id, own.root_commitment()) == Ok(true);
+    let peer_root = if is_notepad {
+        None
+    } else {
+        client.verified_direct_participant_roots(&intent.conversation_id)?.and_then(
+            |(own_root, peer_root)| {
+                if target.author_anchor == own_root {
+                    Some(peer_root)
+                } else if target.author_anchor == peer_root {
+                    Some(own_root)
+                } else {
+                    None
+                }
+            },
+        )
+    };
     let state = StoredTarget {
         author_root: target.author_anchor.clone(),
+        peer_root,
         revision,
         tombstoned: false,
-        conversation: ConversationKind::Direct,
+        conversation: if is_notepad { ConversationKind::OwnCopy } else { ConversationKind::Direct },
     };
     let text =
         || g::Message { text: intent.text.clone().unwrap_or_default(), ..Default::default() };
@@ -426,11 +485,24 @@ fn content(
                 .checked_add(1)
                 .ok_or_else(|| refused(Code::InvalidArgument, "edit revision exhausted"))?;
             let digest = crate::client::message_mutations::previous_content_digest(target, stored)?;
+            let mut replacement = text();
+            if is_notepad
+                && let Ok((_, existing_inner)) = RamfluxClient::decode_generated_inner(stored)
+            {
+                let prior_forward = match existing_inner.value {
+                    Some(g::content::Value::Message(m)) => m.forward,
+                    Some(g::content::Value::Edit(e)) => e.replacement.and_then(|m| m.forward),
+                    _ => None,
+                };
+                if prior_forward.is_some() {
+                    replacement.forward = prior_forward;
+                }
+            }
             g::content::Value::Edit(g::Edit {
                 target: Some(target.clone()),
                 revision,
                 previous_content_digest: digest.to_vec(),
-                replacement: Some(text()),
+                replacement: Some(replacement),
             })
         }
         "conversation.reply" => {
@@ -506,7 +578,9 @@ fn claim_edit_revision(
     let next = stored
         .checked_add(1)
         .ok_or_else(|| refused(Code::InvalidArgument, "edit revision exhausted"))?;
-    let key = format!("conversation-edit-reservation/{}", intent.message_id);
+    let target_id =
+        client.resolve_authored_message_id(&intent.conversation_id, &intent.message_id)?;
+    let key = format!("conversation-edit-reservation/{target_id}");
     let db = client.account_db()?;
     if let Some(held) = db.load_actor_state::<EditReservation>(&key)? {
         let live = held.expires_at > now_unix_timestamp();
@@ -519,7 +593,7 @@ fn claim_edit_revision(
         }
     }
     db.persist_message_actor_state(
-        &intent.message_id,
+        &target_id,
         &key,
         &EditReservation {
             base: stored,

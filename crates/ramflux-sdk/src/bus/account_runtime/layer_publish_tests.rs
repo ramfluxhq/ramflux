@@ -24,8 +24,10 @@ async fn within<T>(future: impl std::future::Future<Output = TestResult<T>>) -> 
 /// gateway: whatever the account seals and submits for real is inspectable.
 struct Rig {
     runtime: AccountRuntime,
+    commands: tokio::sync::mpsc::Sender<crate::bus::actor::AccountCommand>,
+    _stop: tokio::sync::watch::Sender<bool>,
     handle: crate::bus::connection_manager::ConnectionHandle,
-    _io: crate::bus::connection_manager::tests::SessionIo,
+    io: crate::bus::connection_manager::tests::SessionIo,
     sealed: Arc<std::sync::Mutex<Vec<crate::bus::test_gateway::Sealed>>>,
     peer: Fixture,
     sender: (String, String),
@@ -75,8 +77,19 @@ async fn harness(id: &str) -> TestResult<Rig> {
     let mut account = LocalBusAccountState::new(client, engine, anchor);
     let (handle, io) = fixture_connection().await?;
     account.connection = Some(handle.clone());
-    let (runtime, _commands, _stop, _observed) = super::tests::runtime(account, &root.0);
-    Ok(Rig { runtime, handle, _io: io, sealed, peer, sender, _root: root, _directory: directory })
+    let (runtime, commands, stop, _observed) = super::tests::runtime(account, &root.0);
+    Ok(Rig {
+        runtime,
+        commands,
+        _stop: stop,
+        handle,
+        io,
+        sealed,
+        peer,
+        sender,
+        _root: root,
+        _directory: directory,
+    })
 }
 
 /// A real `message.submit` body to the peer's primary device.
@@ -287,6 +300,258 @@ async fn lock_or_stop_cancels_the_real_courier_leaving_no_lock_and_a_resumable_r
         )?);
         let resumed = prepare(account)?.ok_or("test: resume plan")?;
         assert!(!resumed.expected().is_empty(), "the same candidate must resume");
+        Ok(())
+    }))
+    .await
+}
+
+fn make_read_command(
+    id: &str,
+) -> (
+    crate::bus::actor::AccountCommand,
+    tokio::sync::oneshot::Receiver<Result<crate::bus::actor::ActorResponse, crate::SdkError>>,
+    tokio::sync::mpsc::Receiver<crate::LocalBusFrame>,
+) {
+    let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(4);
+    let (cmd_tx, cmd_rx) = tokio::sync::oneshot::channel();
+    let cmd = crate::bus::actor::AccountCommand {
+        admission: None,
+        private: None,
+        request: crate::LocalBusFrame::request(
+            id,
+            Some("sender".into()),
+            "account",
+            "account.config.get",
+            serde_json::json!({}),
+        ),
+        connection_id: 1,
+        topics: std::collections::BTreeSet::new(),
+        attended: false,
+        nodes: None,
+        outbound: outbound_tx.into(),
+        reply: Some(cmd_tx),
+    };
+    (cmd, cmd_rx, outbound_rx)
+}
+
+#[tokio::test]
+async fn post_unlock_mls_maintenance_yields_to_waiting_actor_read_commands() -> TestResult {
+    use crate::mls::key_packages::{KeyPackagePublishOutcome, KeyPackageStatusResponse};
+    use crate::{GatewayClientFrame, GatewayServerFrame};
+
+    within(Box::pin(async {
+        let mut rig = Box::pin(harness("mls-unlock-yield")).await?;
+        let (read_cmd_1, mut cmd_rx_1, _out_1) = make_read_command("post-unlock-read-1");
+        rig.runtime.command_waiting.fetch_add(1, std::sync::atomic::Ordering::Release);
+        rig.commands.send(read_cmd_1).await?;
+
+        let (mid_cmd, mid_rx, _out_mid) = make_read_command("post-unlock-read-mid");
+        let commands = rig.commands.clone();
+        let waiting = Arc::clone(&rig.runtime.command_waiting);
+        let crate::bus::connection_manager::tests::SessionIo { input, mut output, raw: _ } = rig.io;
+        let responder = tokio::task::spawn_local(async move {
+            let mut chunks = Vec::new();
+            let mut mid_cmd = Some(mid_cmd);
+            while let Some(frame) = output.recv().await {
+                match frame {
+                    GatewayClientFrame::KeyPackageStatus {} => {
+                        let reply = GatewayServerFrame::KeyPackageStatus {
+                            response: KeyPackageStatusResponse {
+                                one_time: 0,
+                                last_resort: false,
+                                top_up: true,
+                            },
+                        };
+                        let _ = input.send(serde_json::to_vec(&reply).unwrap_or_default());
+                    }
+                    GatewayClientFrame::KeyPackagePublish { request } => {
+                        chunks.push((request.one_time.len(), request.last_resort.is_some()));
+                        if chunks.len() == 2
+                            && let Some(cmd) = mid_cmd.take()
+                        {
+                            waiting.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            let _ = commands.send(cmd).await;
+                        }
+                        let reply = GatewayServerFrame::KeyPackagePublished {
+                            response: KeyPackagePublishOutcome::Stored {
+                                status: KeyPackageStatusResponse {
+                                    one_time: 50,
+                                    last_resort: true,
+                                    top_up: false,
+                                },
+                            },
+                        };
+                        let _ = input.send(serde_json::to_vec(&reply).unwrap_or_default());
+                        if chunks.len() == 4 {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            drop(input);
+            chunks
+        });
+
+        let initial_generation = rig.handle.generation();
+        let (unlock_tx, unlock_rx) = tokio::sync::oneshot::channel();
+        let work = crate::bus::connection_manager::AccountWork::EnsureDm {
+            generation: initial_generation,
+            anchor: None,
+            manifest: None,
+            class: crate::bus::connection_manager::CallClass::Priority,
+            reply: unlock_tx,
+        };
+        let mut checkpoints = 0_u8;
+        let stopped = rig.runtime.drive_connection_work(work, &mut checkpoints).await?;
+        assert!(!stopped);
+
+        let chunks = responder.await?;
+        assert_eq!(chunks, vec![(16, true), (16, false), (16, false), (2, false)]);
+        assert!(cmd_rx_1.try_recv()??.body.is_object());
+        assert!(mid_rx.await??.body.is_object());
+        if rig.handle.generation() == initial_generation {
+            unlock_rx.await??;
+        } else {
+            assert!(
+                unlock_rx.await.is_err(),
+                "generation advance on disconnect must fence stale EnsureDm reply"
+            );
+        }
+        rig.handle.stop().await;
+        Ok(())
+    }))
+    .await
+}
+
+fn spawn_urgent_receive_responder(
+    io: crate::bus::connection_manager::tests::SessionIo,
+    sender: crate::bus::connection_manager::WorkSender,
+    initial_generation: u64,
+) -> tokio::task::JoinHandle<(usize, bool)> {
+    use crate::bus::connection_manager::{AccountWork, ReceiveTrigger};
+    use crate::mls::key_packages::{KeyPackagePublishOutcome, KeyPackageStatusResponse};
+    use crate::{GatewayClientFrame, GatewayServerFrame};
+
+    let crate::bus::connection_manager::tests::SessionIo { input, mut output, raw: _ } = io;
+    let (prep_tx, mut prep_rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_local(async move {
+        let mut chunks = 0_usize;
+        let mut prep_tx = Some(prep_tx);
+        let mut saw_prepare_before_chunk_3 = false;
+        while let Some(frame) = output.recv().await {
+            match frame {
+                GatewayClientFrame::KeyPackageStatus {} => {
+                    let reply = GatewayServerFrame::KeyPackageStatus {
+                        response: KeyPackageStatusResponse {
+                            one_time: 0,
+                            last_resort: false,
+                            top_up: true,
+                        },
+                    };
+                    let _ = input.send(serde_json::to_vec(&reply).unwrap_or_default());
+                }
+                GatewayClientFrame::KeyPackagePublish { .. } => {
+                    chunks += 1;
+                    if chunks == 1
+                        && let Some(reply) = prep_tx.take()
+                    {
+                        for _ in 0..2 {
+                            let (gp_tx, _gp_rx) = tokio::sync::oneshot::channel();
+                            let _ = sender
+                                .send(AccountWork::GroupPoll {
+                                    generation: initial_generation,
+                                    notices: Vec::new(),
+                                    foreground: false,
+                                    reply: gp_tx,
+                                })
+                                .await;
+                        }
+                        let urgent_sender = sender.clone();
+                        tokio::task::spawn_local(async move {
+                            let _ = urgent_sender
+                                .send(AccountWork::PrepareReceive {
+                                    generation: initial_generation,
+                                    trigger: ReceiveTrigger::Connected,
+                                    reply,
+                                })
+                                .await;
+                        });
+                        tokio::task::yield_now().await;
+                    }
+                    if chunks == 2 {
+                        saw_prepare_before_chunk_3 = prep_rx.try_recv().is_ok();
+                    }
+                    let reply = GatewayServerFrame::KeyPackagePublished {
+                        response: KeyPackagePublishOutcome::Stored {
+                            status: KeyPackageStatusResponse {
+                                one_time: 50,
+                                last_resort: true,
+                                top_up: false,
+                            },
+                        },
+                    };
+                    let _ = input.send(serde_json::to_vec(&reply).unwrap_or_default());
+                    if chunks == 4 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        drop(input);
+        (chunks, saw_prepare_before_chunk_3)
+    })
+}
+
+#[tokio::test]
+async fn post_unlock_mls_maintenance_preempts_for_urgent_receive_when_command_waiting_is_zero()
+-> TestResult {
+    use crate::bus::connection_manager::{AccountWork, CallClass};
+
+    within(Box::pin(async {
+        let mut rig = Box::pin(harness("mls-unlock-urgent-receive")).await?;
+        assert_eq!(rig.runtime.command_waiting.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        let initial_generation = rig.handle.generation();
+        for _ in 0..4 {
+            let (gp_tx, _gp_rx) = tokio::sync::oneshot::channel();
+            rig.runtime.deferred.push_back(AccountWork::GroupPoll {
+                generation: initial_generation,
+                notices: Vec::new(),
+                foreground: false,
+                reply: gp_tx,
+            });
+        }
+
+        let responder = spawn_urgent_receive_responder(
+            rig.io,
+            rig.runtime.connection_sender.clone(),
+            initial_generation,
+        );
+        let (unlock_tx, unlock_rx) = tokio::sync::oneshot::channel();
+        let work = AccountWork::EnsureDm {
+            generation: initial_generation,
+            anchor: None,
+            manifest: None,
+            class: CallClass::Priority,
+            reply: unlock_tx,
+        };
+        let mut checkpoints = 0_u8;
+        let stopped = rig.runtime.drive_connection_work(work, &mut checkpoints).await?;
+        assert!(!stopped);
+
+        let (chunks, saw_prepare_before_chunk_3) = responder.await?;
+        assert_eq!(chunks, 4);
+        assert!(
+            saw_prepare_before_chunk_3,
+            "urgent PrepareReceive must preempt EnsureDm between stages even when command_waiting == 0 and >3 background items are deferred"
+        );
+        assert_eq!(rig.runtime.connection_sender.urgent_waiting_count(), 0);
+        if rig.handle.generation() == initial_generation {
+            unlock_rx.await??;
+        }
+        rig.handle.stop().await;
         Ok(())
     }))
     .await

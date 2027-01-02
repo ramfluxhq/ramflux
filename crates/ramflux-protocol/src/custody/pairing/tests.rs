@@ -75,7 +75,7 @@ fn pairing_wire_domains_canonical_caps_and_old_controls() -> TestResult {
     Ok(())
 }
 fn scalar_cases(common: &Value, role: &Value) -> TestResult {
-    for name in ["invitation_id", "account_anchor", "master_public_key", "record_hash"] {
+    for name in ["invitation_id", "account_anchor", "record_hash"] {
         for bad in [
             json!(""),
             json!("A".repeat(42)),
@@ -90,11 +90,20 @@ fn scalar_cases(common: &Value, role: &Value) -> TestResult {
                 match name {
                     "invitation_id" => "invitation_id",
                     "account_anchor" => "account_anchor",
-                    "master_public_key" => "master_public_key",
                     _ => "record_hash",
                 },
             )?;
         }
+    }
+    for bad in [
+        json!(""),
+        json!("A".repeat(43)),
+        json!("A".repeat(2645)),
+        json!("A".repeat(2647)),
+        json!(format!("{}B", "A".repeat(2645))),
+        json!("+".repeat(2646)),
+    ] {
+        field::<Common>(common, "/master_public_key", bad, "master_public_key")?;
     }
     for (name, exact) in [
         ("issuer_seq", "issuer_seq"),
@@ -184,7 +193,7 @@ fn transfer_selection_cases(common: &Value, role: &Value, transcript: &Value) ->
     field::<Common>(
         &existing,
         "/destination_ref/account_anchor",
-        role["branch_key"].clone(),
+        role["agreement_key"].clone(),
         "destination_anchor",
     )?;
     for (name, bad, error) in [
@@ -283,7 +292,7 @@ fn bounds_role_cases(common: &Value, role: &Value, existing: &Value) -> TestResu
     field::<RoleContext>(
         role,
         "/device_ref/account_anchor",
-        role["branch_key"].clone(),
+        role["agreement_key"].clone(),
         "device_anchor",
     )?;
     for name in ["branch_key", "agreement_key", "sas_key"] {
@@ -472,18 +481,22 @@ fn maximal_objects(original: &Value) -> TestResult {
         for (offset, key) in
             ["branch_key", "agreement_key", "sas_key", "hpke_key"].into_iter().enumerate()
         {
-            value[name][key] =
-                json!(encode_base64url([20 + u8::try_from(index * 4 + offset)?; 32]));
+            let fill = 20 + u8::try_from(index * 4 + offset)?;
+            value[name][key] = if key == "branch_key" {
+                json!(encode_base64url([fill; crate::custody::HYBRID_PUBLIC_KEY_BYTES]))
+            } else {
+                json!(encode_base64url([fill; 32]))
+            };
         }
         closed::<RoleContext>(&value[name])?;
     }
     closed::<Transcript>(&value)?;
     assert_eq!(bytes(&common["data_selection"][0])?.len(), 290);
-    assert_eq!(bytes(&common)?.len(), 10513);
+    assert_eq!(bytes(&common)?.len(), 13116);
     // The required ML-KEM-768 shares add the 1184-byte key / 1088-byte ciphertext.
-    assert_eq!(bytes(&value["initiator"])?.len(), 13098);
-    assert_eq!(bytes(&value["responder"])?.len(), 12963);
-    assert_eq!(bytes(&value)?.len(), 26141);
+    assert_eq!(bytes(&value["initiator"])?.len(), 18304);
+    assert_eq!(bytes(&value["responder"])?.len(), 18169);
+    assert_eq!(bytes(&value)?.len(), 36553);
     field::<Transcript>(
         &value,
         "/responder/hpke_key",

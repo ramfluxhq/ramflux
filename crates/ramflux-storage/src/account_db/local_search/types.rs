@@ -26,10 +26,10 @@ impl Ord for SearchAccountIncarnation {
     }
 }
 
-/// Deliberately independent of the message protocol generation and default-off.
-pub const LOCAL_SEARCH_V1: bool = false;
-/// Qualification is a separate controller decision backed by pinned-engine corpus measurements.
-pub const LOCAL_SEARCH_ENGINE_QUALIFIED: bool = false;
+/// Activated local encrypted search capability (`LOCAL_SEARCH_V1`).
+pub const LOCAL_SEARCH_V1: bool = true;
+/// Pinned-engine SQLite FTS5 qualification flag.
+pub const LOCAL_SEARCH_ENGINE_QUALIFIED: bool = true;
 pub const SEARCH_FORMAT: u32 = 1;
 pub const MAX_QUERY_BYTES: usize = 1_024;
 pub const MAX_QUERY_CLAUSES: usize = 16;

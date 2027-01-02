@@ -3,7 +3,10 @@
 
 //! Framed born-v3 registration/session requests; these never carry a legacy branch proof.
 
-use super::agent_register::{AgentPublishReceipt, RegisterDecision, RegisterPlan};
+use super::account_delete::{AccountDeleteAuthorizationV1, NodeAccountDeleteReceiptV1};
+use super::agent_register::{
+    AgentPublishReceipt, CAPABILITY_MOBILE_ACCOUNT_DELETE, RegisterDecision, RegisterPlan,
+};
 use super::{
     BindingMode, BranchChallenge, BranchProofV3, DeviceRef, DeviceSet, Envelope,
     NodeIdentityRecord, RelayAcceptance,
@@ -108,6 +111,14 @@ pub enum CustodyProofAction {
     AgentRetire {
         agent_anchor: String,
     },
+    /// Irreversibly delete the human account on the home node and coordinate central cleanup.
+    /// Requires capability `mobile_account_delete` on the active mobile primary branch.
+    AccountDelete {
+        authorization: Box<AccountDeleteAuthorizationV1>,
+    },
+    /// Revoke only the caller's own secondary branch on the home node (`device.unlink_self`).
+    /// Refused if the caller is the account's primary device.
+    SelfRevokeBranch,
 }
 impl CustodyProofAction {
     #[must_use]
@@ -121,7 +132,9 @@ impl CustodyProofAction {
             | Self::PairingCreate { .. }
             | Self::PairingDataLease { .. }
             | Self::AgentPublish { .. }
-            | Self::AgentRetire { .. } => "register",
+            | Self::AgentRetire { .. }
+            | Self::SelfRevokeBranch => "register",
+            Self::AccountDelete { .. } => CAPABILITY_MOBILE_ACCOUNT_DELETE,
             Self::HomeMigration { purpose, .. } => purpose.capability(),
             Self::OpenSession => "message",
         }
@@ -232,6 +245,11 @@ pub enum CustodyClientFrame {
     GatewayHandoff {
         session_id: String,
     },
+    /// Execute mobile-only self-service account deletion bound to this connection's TLS exporter.
+    DeleteAccount {
+        authorization: Box<AccountDeleteAuthorizationV1>,
+        proof: Box<Envelope<BranchProofV3>>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -279,6 +297,9 @@ pub enum CustodyRefusal {
     ReachClosed,
     SendCostRequired,
     SendCostRejected,
+    AccountDeleted,
+    MobilePrimaryRequired,
+    StaleAuthorityEpoch,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -391,6 +412,14 @@ pub enum CustodyServerFrame {
     AgentRetired {
         agent_anchor: String,
     },
+    /// Signed home-node receipt of an admitted `AccountDelete` (or idempotent replay).
+    AccountDeleted {
+        receipt: Box<NodeAccountDeleteReceiptV1>,
+    },
+    /// Confirmation that a secondary device self-revoked its own branch state on the home node.
+    BranchSelfRevoked {
+        device_ref: DeviceRef,
+    },
 }
 /// Authenticated internal mesh request. Direct-exporter evidence is deliberately
 /// absent: only the listener holding the actual TLS connection may supply it.
@@ -426,6 +455,13 @@ pub enum CustodyMeshRequest {
     /// from the original proof; this is not a new proof and not a new session id.
     RenewNativeSession {
         session_id: String,
+        connection_id: String,
+    },
+    /// Internal mesh forwarding of [`CustodyClientFrame::DeleteAccount`].
+    DeleteAccount {
+        authorization: Box<AccountDeleteAuthorizationV1>,
+        proof: Box<Envelope<BranchProofV3>>,
+        receipt: Option<Box<Envelope<RelayAcceptance>>>,
         connection_id: String,
     },
 }
@@ -464,6 +500,9 @@ impl CustodyRefusal {
             Self::ReachClosed => "reach_closed",
             Self::SendCostRequired => "send_cost_required",
             Self::SendCostRejected => "send_cost_rejected",
+            Self::AccountDeleted => "account_deleted",
+            Self::MobilePrimaryRequired => "account_delete_mobile_primary_required",
+            Self::StaleAuthorityEpoch => "stale_authority_epoch",
         }
     }
 }

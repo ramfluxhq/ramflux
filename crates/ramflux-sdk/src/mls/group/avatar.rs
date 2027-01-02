@@ -42,7 +42,16 @@ impl GroupEngine<'_> {
         settings::ensure_sequence(&store, id, observed)?;
         let mut group = commit::load_group(&store, id)?;
         admin::require_admin(&group)?;
-        let body = settings::document(&store, &group, None, None, Some(avatar))?;
+        let body = settings::document(
+            &store,
+            &group,
+            settings::SettingsMutation {
+                name: None,
+                description: None,
+                approval: None,
+                avatar: Some(avatar),
+            },
+        )?;
         let parts =
             Parts { mls: self.runtime.mls(), store: &store, root: join::data_root(self.client)? };
         let seq = admin::admin_state(&parts, &mut group, &body, now_ms).await?;
@@ -61,8 +70,20 @@ impl GroupEngine<'_> {
         let Some(bytes) = settings::image_bytes(avatar)? else {
             return Ok(json!({"avatar":null,"path":null}));
         };
-        let path = settings::cache_file(&join::data_root(self.client)?, store.session_owner()?, id);
+        let avatar_id = avatar
+            .get("avatar_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("avatar_invalid_image", "invalid group avatar"))?;
+        let root = join::data_root(self.client)?;
+        let owner = store.session_owner()?;
+        let path = settings::cache_file_versioned(&root, owner, id, avatar_id)?;
         super::avatar_cache::write(&path, &bytes)?;
+        settings::prune_cache_except(
+            &root,
+            owner,
+            id,
+            path.file_name().and_then(|name| name.to_str()),
+        );
         Ok(
             json!({"avatar":settings::avatar_view(&store,id)?,"path":path.to_str().ok_or_else(|| fail("storage","avatar path"))?}),
         )

@@ -2,11 +2,121 @@
 // Copyright (c) 2026 Sylvode LLC
 
 //! Bounded task approval read-model scans over private packet keys.
-use super::{approval::Packet, invalid, key};
+use super::{TaskHistory, approval::Packet, approval::Payload, invalid, key, scoped};
+use crate::client::agent_activity::approval::Binding as BridgeBinding;
 use crate::{RamfluxClient, SdkError};
-use ramflux_protocol::NeedsMe;
+use ramflux_protocol::{NeedsMe, TaskDecision, TaskEventBody};
 use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BridgeNativePacketState {
+    LivePending,
+    Decided { approved: bool },
+    Expired,
+}
+
+fn packet_matches_bridge_binding(
+    packet: &Packet,
+    binding: &BridgeBinding,
+    local_principal: &str,
+) -> bool {
+    let req = packet.request();
+    req.binding.requester == local_principal
+        && req.approval.approval_id == binding.native_approval_id
+        && req.grant_body.grant_id == binding.grant_id
+        && req.grant_body.arguments_hash.as_deref() == Some(binding.arguments_hash.as_str())
+        && req.binding.conversation_id == binding.conversation_id
+        && req.binding.task_id == binding.task_id
+        && req.binding.step_id == binding.step_id
+}
+
 impl RamfluxClient {
+    fn local_approval_requester_principal(&self) -> Result<String, SdkError> {
+        let db = self.account_db()?;
+        self.device_branch
+            .as_ref()
+            .map(|branch| branch.principal_id.clone())
+            .or_else(|| {
+                self.born_v3_account.as_ref().map(|born| born.record().body.principal_id.clone())
+            })
+            .or(db
+                .client_record("self", "account")?
+                .and_then(|row| row["principal_id"].as_str().map(str::to_owned)))
+            .ok_or(SdkError::IdentityRootMissing)
+    }
+
+    pub(crate) fn inspect_bridge_task_resolve(
+        &self,
+        binding: &BridgeBinding,
+    ) -> Result<Option<bool>, SdkError> {
+        let history_key = scoped("history", &binding.conversation_id, &binding.task_id)?;
+        let Some(history) = self.account_db()?.load_actor_state::<TaskHistory>(&history_key)?
+        else {
+            return Ok(None);
+        };
+        let expected_target = NeedsMe::Approval { grant_id: binding.grant_id.clone() };
+        for accepted in &history.events {
+            if let Ok(event) = accepted.carrier.event()
+                && let TaskEventBody::Resolve(res) = event.event()
+                && res.step_id == binding.step_id
+                && res.target == expected_target
+            {
+                return Ok(Some(res.decision == TaskDecision::Resume));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn inspect_bridge_native_packet_state(
+        &self,
+        binding: &BridgeBinding,
+        now_unix: i64,
+    ) -> Result<Option<BridgeNativePacketState>, SdkError> {
+        let local = self.local_approval_requester_principal()?;
+        let db = self.account_db()?;
+        let mut after = String::new();
+        for _ in 0..11 {
+            let keys = db.actor_state_key_page_after("task/approval_decision_in/", &after, 101)?;
+            if keys.is_empty() {
+                break;
+            }
+            for k in keys {
+                after.clone_from(&k);
+                if let Some(pkt) = db.load_actor_state::<Packet>(&k)?
+                    && packet_matches_bridge_binding(&pkt, binding, &local)
+                    && let Payload::Decision { approved, .. } = pkt.payload
+                {
+                    return Ok(Some(BridgeNativePacketState::Decided { approved }));
+                }
+            }
+        }
+        let mut after_in = String::new();
+        for _ in 0..11 {
+            let keys = db.actor_state_key_page_after("task/approval_in/", &after_in, 101)?;
+            if keys.is_empty() {
+                break;
+            }
+            for k in keys {
+                after_in.clone_from(&k);
+                if let Some(pkt) = db.load_actor_state::<Packet>(&k)?
+                    && packet_matches_bridge_binding(&pkt, binding, &local)
+                {
+                    if let Ok(id) = pkt.id()
+                        && let Some(dec_pkt) =
+                            db.load_actor_state::<Packet>(&key("approval_decision_in", &id))?
+                        && let Payload::Decision { approved, .. } = dec_pkt.payload
+                    {
+                        return Ok(Some(BridgeNativePacketState::Decided { approved }));
+                    }
+                    if pkt.deadline() <= now_unix {
+                        return Ok(Some(BridgeNativePacketState::Expired));
+                    }
+                    return Ok(Some(BridgeNativePacketState::LivePending));
+                }
+            }
+        }
+        Ok(None)
+    }
     pub(crate) fn task_remote_approval_page(
         &self,
         after: &str,

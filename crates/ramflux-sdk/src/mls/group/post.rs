@@ -6,8 +6,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use ramflux_crypto::large_group::{
-    CARD_JSON_MAX, EnvKind, LgWriter, ROLL_U_MAX_MS, TokenBucket, privacy_delay_applies,
-    random_array, settle_at_ms,
+    CARD_JSON_MAX, EnvKind, LgWriter, TokenBucket, privacy_delay_applies, settle_at_ms,
 };
 use serde_json::{Value, json};
 
@@ -37,21 +36,25 @@ pub(crate) async fn submit_application(
     super::ownership::require_active(&group)?;
     super::ban_policy::require_ready(parts.store, group_id)?;
     let post_id = random_bytes()?;
+    let mut ignored = Vec::new();
     deliver(
         parts,
-        &group,
-        KIND_APP,
-        "application",
-        post_id,
-        bytes,
-        &[],
-        Vec::new(),
-        None,
-        now_ms,
-        false,
-        plain_tags(&post_id)?,
-        &[],
-        None,
+        DeliverInput {
+            group: &group,
+            kind_code: KIND_APP,
+            kind_name: "application",
+            post_id,
+            content: bytes,
+            refs: &[],
+            attachments: Vec::new(),
+            del_hash: None,
+            now_ms,
+            existing: false,
+            tags: plain_tags(&post_id)?,
+            mentions: &[],
+            reply_to: None,
+        },
+        &mut ignored,
     )
     .await
 }
@@ -239,19 +242,22 @@ async fn flush_rows(
         let reply = row.reply_to.clone();
         let state = deliver(
             parts,
-            group,
-            code,
-            &row.kind,
-            id,
-            &content,
-            &refs,
-            row.attachments.clone(),
-            None,
-            now_ms,
-            true,
-            plain_tags(&id)?,
-            &mentions,
-            reply.as_deref(),
+            DeliverInput {
+                group,
+                kind_code: code,
+                kind_name: &row.kind,
+                post_id: id,
+                content: &content,
+                refs: &refs,
+                attachments: row.attachments.clone(),
+                del_hash: None,
+                now_ms,
+                existing: true,
+                tags: plain_tags(&id)?,
+                mentions: &mentions,
+                reply_to: reply.as_deref(),
+            },
+            events,
         )
         .await;
         let state = match state {
@@ -261,8 +267,7 @@ async fn flush_rows(
                 continue;
             }
         };
-        let quota = super::tokens::quota_view(group, &parts.store.wallet(&group.group_id)?, now_ms);
-        let (name, params) = super::json_out::state_value(&state, &quota);
+        let (name, params) = super::json_out::state_value(&state);
         events.push(super::events::post_state_event(
             &group.group_id,
             &row.post_id,
@@ -316,143 +321,198 @@ pub(super) async fn submit_mutation(
     require_mutation_ready(parts, group, kind, content, now_ms)?;
     // Validate the entire encoded frame before spending a token or creating an outbox.
     commit::padded(framed(kind, content, &[], &[], None)?)?;
+    let mut ignored = Vec::new();
     deliver(
         parts,
-        group,
-        kind,
-        "mutation",
-        post_id,
-        content,
-        &[],
-        Vec::new(),
-        None,
-        now_ms,
-        false,
-        plain_tags(&post_id)?,
-        &[],
-        None,
+        DeliverInput {
+            group,
+            kind_code: kind,
+            kind_name: "mutation",
+            post_id,
+            content,
+            refs: &[],
+            attachments: Vec::new(),
+            del_hash: None,
+            now_ms,
+            existing: false,
+            tags: plain_tags(&post_id)?,
+            mentions: &[],
+            reply_to: None,
+        },
+        &mut ignored,
     )
     .await
 }
 
-async fn deliver(
-    parts: &Parts<'_>,
-    group: &GroupRow,
+struct DeliverInput<'a> {
+    group: &'a GroupRow,
     kind_code: u8,
-    kind_name: &str,
+    kind_name: &'a str,
     post_id: [u8; 16],
-    content: &[u8],
-    refs: &[[u8; 32]],
+    content: &'a [u8],
+    refs: &'a [[u8; 32]],
     attachments: Vec<GroupFileRef>,
     del_hash: Option<[u8; 32]>,
     now_ms: u64,
     existing: bool,
     tags: [[u8; 16]; 8],
-    mentions: &[String],
-    reply_to: Option<&str>,
+    mentions: &'a [String],
+    reply_to: Option<&'a str>,
+}
+
+async fn deliver(
+    parts: &Parts<'_>,
+    input: DeliverInput<'_>,
+    events: &mut Vec<super::GroupEvent>,
 ) -> Result<SendState, SdkError> {
-    let skip_history = kind_code >= 5 || kind_code == KIND_APP && is_profile(content);
-    let held = if kind_code >= 5 {
-        require_mutation_caught_up(parts, group)?;
-        super::mutation_privacy::authorize(parts, group, kind_code, content, now_ms, true)?;
-        None
-    } else {
-        held_state(parts, group, existing, now_ms)?
-    };
-    if let Some(held) = held {
-        if !existing && !skip_history {
+    let skip_history =
+        input.kind_code >= 5 || input.kind_code == KIND_APP && is_profile(input.content);
+    if let Some(held) = check_or_hold_post(
+        parts,
+        input.group,
+        input.kind_code,
+        input.content,
+        input.existing,
+        input.now_ms,
+    )? {
+        if !input.existing && !skip_history {
             store_pending(
                 parts,
-                group,
-                &post_id,
-                kind_name,
-                content,
-                attachments,
+                input.group,
+                &input.post_id,
+                input.kind_name,
+                input.content,
+                input.attachments,
                 &held,
-                mentions,
-                reply_to,
+                input.mentions,
+                input.reply_to,
             )?;
         }
         return Ok(held);
     }
-    if !existing && !skip_history {
+    if !input.existing && !skip_history {
+        let submitting = SendState::Queued { reason: "submitting".to_owned() };
         store_pending(
             parts,
-            group,
-            &post_id,
-            kind_name,
-            content,
-            attachments.clone(),
-            &SendState::Queued { reason: "submitting".to_owned() },
-            mentions,
-            reply_to,
+            input.group,
+            &input.post_id,
+            input.kind_name,
+            input.content,
+            input.attachments.clone(),
+            &submitting,
+            input.mentions,
+            input.reply_to,
         )?;
     }
     let envelope = match seal_post(
-        parts, group, kind_code, post_id, content, refs, del_hash, tags, mentions, reply_to, now_ms,
+        parts,
+        input.group,
+        input.kind_code,
+        input.post_id,
+        input.content,
+        input.refs,
+        input.del_hash,
+        input.tags,
+        input.mentions,
+        input.reply_to,
+        input.now_ms,
     )
     .await
     {
         Ok(bytes) => bytes,
+        Err(error) if skip_history => return as_send(error),
         Err(error) => {
-            if skip_history {
-                return as_send(error);
-            }
-            let failed = Failed { post_id: &post_id, kind_name, content, existing, now_ms };
+            let failed = Failed {
+                post_id: &input.post_id,
+                kind_name: input.kind_name,
+                content: input.content,
+                existing: input.existing,
+                now_ms: input.now_ms,
+            };
             return settle_failure(
                 parts,
-                group,
+                input.group,
                 &failed,
-                attachments,
-                mentions,
-                reply_to,
+                input.attachments,
+                input.mentions,
+                input.reply_to,
                 error,
                 false,
             );
         }
     };
-    commit::remember_outbox(parts.store, group, envelope.clone(), "post", now_ms)?;
-    match commit::submit(parts, group, &envelope, "post", now_ms).await {
+    commit::remember_outbox(parts.store, input.group, envelope.clone(), "post", input.now_ms)?;
+    submit_sealed_post(parts, input, &envelope, skip_history, events).await
+}
+
+async fn submit_sealed_post(
+    parts: &Parts<'_>,
+    input: DeliverInput<'_>,
+    envelope: &[u8],
+    skip_history: bool,
+    events: &mut Vec<super::GroupEvent>,
+) -> Result<SendState, SdkError> {
+    match commit::submit(parts, input.group, envelope, "post", input.now_ms).await {
         Ok(receipt) => {
-            parts.store.clear_outbox(&group.group_id)?;
+            parts.store.clear_outbox(&input.group.group_id)?;
             if !skip_history {
                 store_sent(
                     parts,
-                    group,
-                    &post_id,
-                    kind_name,
-                    content,
-                    attachments,
+                    input.group,
+                    &input.post_id,
+                    input.kind_name,
+                    input.content,
+                    input.attachments,
                     receipt.log_seq,
                     receipt.appended_at_ms,
-                    mentions,
-                    reply_to,
+                    input.mentions,
+                    input.reply_to,
                 )?;
             }
             Ok(SendState::Sent { log_seq: receipt.log_seq })
         }
         Err(error) => {
-            // A retryable outcome (the gateway's source gate, an unreachable host, a stale token
-            // epoch) keeps the sealed submission in the outbox and the row queued; maintenance
-            // resubmits the same bytes. Any other refusal is final: the outbox goes and the row
-            // is removed (new send) or failed (queued send), so it is never sent later.
-            if skip_history {
-                if settle_refusal(parts.store, group, &error, now_ms, &mut Vec::new())? {
-                    return if rate_limited(&error) { as_send(error) } else { Err(error) };
-                }
-                if rate_limited(&error) && !super::pacing::is_gateway_refusal(&error) {
-                    parts.store.clear_outbox(&group.group_id)?;
-                    return as_send(error);
-                }
-                // No definitive rejection: the host may have accepted these bytes. Tell the
-                // caller that ordered replay or a retry is still pending, rather than report
-                // an error for a mutation that can subsequently appear.
-                return Ok(retained_state(&error));
+            if matches!(error, SdkError::Mls { code: "stale", .. }) && !skip_history {
+                return recover_stale_post(parts, input, events).await;
             }
-            let failed = Failed { post_id: &post_id, kind_name, content, existing, now_ms };
-            settle_failure(parts, group, &failed, attachments, mentions, reply_to, error, true)
+            if skip_history {
+                return settle_skip_history_error(parts, input.group, error, input.now_ms);
+            }
+            let failed = Failed {
+                post_id: &input.post_id,
+                kind_name: input.kind_name,
+                content: input.content,
+                existing: input.existing,
+                now_ms: input.now_ms,
+            };
+            settle_failure(
+                parts,
+                input.group,
+                &failed,
+                input.attachments,
+                input.mentions,
+                input.reply_to,
+                error,
+                true,
+            )
         }
     }
+}
+
+fn settle_skip_history_error(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    error: SdkError,
+    now_ms: u64,
+) -> Result<SendState, SdkError> {
+    if settle_refusal(parts.store, group, &error, now_ms, &mut Vec::new())? {
+        return if rate_limited(&error) { as_send(error) } else { Err(error) };
+    }
+    if rate_limited(&error) && !super::pacing::is_gateway_refusal(&error) {
+        parts.store.clear_outbox(&group.group_id)?;
+        return as_send(error);
+    }
+    Ok(retained_state(&error))
 }
 
 struct Failed<'a> {
@@ -470,6 +530,174 @@ fn retained_state(error: &SdkError) -> SendState {
         super::queued_reason(error)
     };
     SendState::Queued { reason: reason.to_owned() }
+}
+
+fn check_or_hold_post(
+    parts: &Parts<'_>,
+    group: &GroupRow,
+    kind_code: u8,
+    content: &[u8],
+    existing: bool,
+    now_ms: u64,
+) -> Result<Option<SendState>, SdkError> {
+    if kind_code >= 5 {
+        require_mutation_caught_up(parts, group)?;
+        super::mutation_privacy::authorize(parts, group, kind_code, content, now_ms, true)?;
+        Ok(None)
+    } else {
+        held_state(parts, group, existing, now_ms)
+    }
+}
+
+async fn recover_stale_post(
+    parts: &Parts<'_>,
+    stale: DeliverInput<'_>,
+    events: &mut Vec<super::GroupEvent>,
+) -> Result<SendState, SdkError> {
+    parts.store.clear_outbox(&stale.group.group_id)?;
+    if let Ok(applied) =
+        Box::pin(super::apply::apply(parts, &stale.group.group_id, stale.now_ms)).await
+    {
+        events.extend(applied);
+    }
+    let fresh = commit::load_group(parts.store, &stale.group.group_id)?;
+    if let Err(err) = commit::require_member(&fresh)
+        .and_then(|()| super::ownership::require_active(&fresh))
+        .and_then(|()| super::ban_policy::require_ready(parts.store, &fresh.group_id))
+    {
+        let failed = Failed {
+            post_id: &stale.post_id,
+            kind_name: stale.kind_name,
+            content: stale.content,
+            existing: stale.existing,
+            now_ms: stale.now_ms,
+        };
+        return settle_failure(
+            parts,
+            &fresh,
+            &failed,
+            stale.attachments,
+            stale.mentions,
+            stale.reply_to,
+            err,
+            false,
+        );
+    }
+    if stale.kind_code != KIND_ATTACH && fresh.epoch > stale.group.epoch {
+        return reseal_after_stale_catch_up(parts, &fresh, stale).await;
+    }
+    if !stale.existing {
+        store_queued(
+            parts,
+            &fresh,
+            &stale.post_id,
+            stale.kind_name,
+            stale.content,
+            stale.attachments,
+            "catch_up",
+            stale.mentions,
+            stale.reply_to,
+        )?;
+    }
+    Ok(SendState::Queued { reason: "catch_up".to_owned() })
+}
+
+async fn reseal_after_stale_catch_up(
+    parts: &Parts<'_>,
+    fresh: &GroupRow,
+    stale: DeliverInput<'_>,
+) -> Result<SendState, SdkError> {
+    let resealed = match seal_post(
+        parts,
+        fresh,
+        stale.kind_code,
+        stale.post_id,
+        stale.content,
+        stale.refs,
+        stale.del_hash,
+        stale.tags,
+        stale.mentions,
+        stale.reply_to,
+        stale.now_ms,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let failed = Failed {
+                post_id: &stale.post_id,
+                kind_name: stale.kind_name,
+                content: stale.content,
+                existing: stale.existing,
+                now_ms: stale.now_ms,
+            };
+            return settle_failure(
+                parts,
+                fresh,
+                &failed,
+                stale.attachments,
+                stale.mentions,
+                stale.reply_to,
+                err,
+                false,
+            );
+        }
+    };
+    commit::remember_outbox(parts.store, fresh, resealed.clone(), "post", stale.now_ms)?;
+    match commit::submit(parts, fresh, &resealed, "post", stale.now_ms).await {
+        Ok(receipt) => {
+            parts.store.clear_outbox(&fresh.group_id)?;
+            store_sent(
+                parts,
+                fresh,
+                &stale.post_id,
+                stale.kind_name,
+                stale.content,
+                stale.attachments,
+                receipt.log_seq,
+                receipt.appended_at_ms,
+                stale.mentions,
+                stale.reply_to,
+            )?;
+            Ok(SendState::Sent { log_seq: receipt.log_seq })
+        }
+        Err(SdkError::Mls { code: "stale", .. }) => {
+            parts.store.clear_outbox(&fresh.group_id)?;
+            if !stale.existing {
+                store_queued(
+                    parts,
+                    fresh,
+                    &stale.post_id,
+                    stale.kind_name,
+                    stale.content,
+                    stale.attachments,
+                    "catch_up",
+                    stale.mentions,
+                    stale.reply_to,
+                )?;
+            }
+            Ok(SendState::Queued { reason: "catch_up".to_owned() })
+        }
+        Err(err2) => {
+            let failed = Failed {
+                post_id: &stale.post_id,
+                kind_name: stale.kind_name,
+                content: stale.content,
+                existing: stale.existing,
+                now_ms: stale.now_ms,
+            };
+            settle_failure(
+                parts,
+                fresh,
+                &failed,
+                stale.attachments,
+                stale.mentions,
+                stale.reply_to,
+                err2,
+                true,
+            )
+        }
+    }
 }
 
 fn is_retryable(error: &SdkError) -> bool {
@@ -660,9 +888,9 @@ pub(super) fn privacy_hold(
     Ok(None)
 }
 
+#[allow(clippy::unnecessary_wraps)]
 pub(crate) fn draw_u(row: &mut PrivacyU, roll_at: u64, te: u32) -> Result<(), SdkError> {
-    let raw = random_array::<8>().map_err(|error| fail("internal", error.to_string()))?;
-    row.u_ms = u64::from_be_bytes(raw) % (ROLL_U_MAX_MS + 1);
+    row.u_ms = 0;
     row.roll_appended_at_ms = roll_at.max(1);
     row.te = te;
     Ok(())
@@ -979,13 +1207,31 @@ pub(crate) async fn send_tracked(
     reply_to: Option<&str>,
     now_ms: u64,
 ) -> Result<TrackedSend, SdkError> {
+    send_tracked_with_id(parts, group_id, body, None, mention_keys, mentions, reply_to, now_ms)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_tracked_with_id(
+    parts: &Parts<'_>,
+    group_id: &[u8; 32],
+    body: Outbound,
+    explicit_post_id: Option<[u8; 16]>,
+    mention_keys: &[[u8; 32]],
+    mentions: &[String],
+    reply_to: Option<&str>,
+    now_ms: u64,
+) -> Result<TrackedSend, SdkError> {
     let group = commit::load_group(parts.store, group_id)?;
     require_member(&group)?;
     super::ownership::require_active(&group)?;
     super::ban_policy::require_ready(parts.store, group_id)?;
     let post_id = match &body {
         Outbound::Native(draft) => draft.post_id,
-        _ => random_bytes::<16>()?,
+        _ => match explicit_post_id {
+            Some(id) => id,
+            None => random_bytes::<16>()?,
+        },
     };
     let tags = super::routes::post_tags(&post_id, mention_keys, random_bytes)?;
     let mut events = Vec::new();
@@ -997,7 +1243,8 @@ pub(crate) async fn send_tracked(
             if card.len() > CARD_JSON_MAX {
                 return Err(fail("bad_request", "card_json exceeds 64 KiB"));
             }
-            (KIND_CARD, "card", card.into_bytes(), Vec::new(), Vec::new(), None)
+            let canonical = super::card_surface::validate_outbound_card_json(group_id, &card)?;
+            (KIND_CARD, "card", canonical.into_bytes(), Vec::new(), Vec::new(), None)
         }
         Outbound::Native(draft) => {
             if draft.epoch != group.epoch {
@@ -1010,8 +1257,23 @@ pub(crate) async fn send_tracked(
         }
     };
     let state = deliver(
-        parts, &group, code, name, post_id, &content, &refs, stored, del_hash, now_ms, false, tags,
-        mentions, reply_to,
+        parts,
+        DeliverInput {
+            group: &group,
+            kind_code: code,
+            kind_name: name,
+            post_id,
+            content: &content,
+            refs: &refs,
+            attachments: stored,
+            del_hash,
+            now_ms,
+            existing: false,
+            tags,
+            mentions,
+            reply_to,
+        },
+        &mut events,
     )
     .await?;
     if let SendState::Sent { log_seq } = &state {
@@ -1031,10 +1293,10 @@ mod tests {
     use super::privacy_skips;
 
     #[test]
-    fn privacy_delay_skips_under_50() {
+    fn privacy_delay_is_disabled_across_all_group_sizes() {
         assert!(privacy_skips(0), "test: an empty roster skips the privacy delay");
         assert!(privacy_skips(49), "test: 49 leaves skip the privacy delay");
-        assert!(!privacy_skips(50), "test: 50 leaves apply the privacy delay");
-        assert!(!privacy_skips(3_000), "test: a full roster applies the privacy delay");
+        assert!(privacy_skips(50), "test: 50 leaves skip the privacy delay");
+        assert!(privacy_skips(3_000), "test: a full roster skips the privacy delay");
     }
 }

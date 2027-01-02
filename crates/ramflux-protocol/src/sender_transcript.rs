@@ -163,7 +163,16 @@ pub fn verify_sender_signature<T: Serialize>(
         .get("signature")
         .and_then(Value::as_str)
         .ok_or(ProtocolError::MissingSignatureField("signature"))?;
-    crate::verify_canonical_signature(&transcript.bytes, signature, public_key)?;
+    let pk_bytes = decode_base64url(public_key)
+        .map_err(|source| ProtocolError::InvalidBase64Url { field: "public_key", source })?;
+    if encode_base64url(&pk_bytes) != public_key {
+        return Err(ProtocolError::SignatureVerificationFailed);
+    }
+    if pk_bytes.len() == crate::custody::HYBRID_PUBLIC_KEY_BYTES {
+        crate::verify_hybrid_signature(&transcript.bytes, signature, public_key)?;
+    } else {
+        crate::verify_canonical_signature(&transcript.bytes, signature, public_key)?;
+    }
     Ok(transcript)
 }
 

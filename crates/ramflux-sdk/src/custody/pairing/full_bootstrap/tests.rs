@@ -40,7 +40,8 @@ fn fixture() -> Result<Fixture> {
     for (role, secret, branch) in [(&mut context.initiator, 7, 70), (&mut context.responder, 8, 71)]
     {
         role.sas_key = encode_base64url(X25519KeyPair::from_seed([secret; 32]).public);
-        role.branch_key = ramflux_crypto::public_key_base64url_from_seed(&[branch; 32]);
+        role.branch_key =
+            ramflux_crypto::custody::HybridSigningKey::from_seed(&[branch; 32])?.public_key();
         role.common.invitation_id = invitation.clone();
         role.common.transfer_id = Some(transfer.clone());
         role.common.expires_at = now + 300;
@@ -97,13 +98,12 @@ fn fixture() -> Result<Fixture> {
 }
 fn sign(authorization: &FullGrantSigningRequest<'_>) -> std::result::Result<String, SdkError> {
     let seed = if authorization.role() == "initiator" { 70 } else { 71 };
-    Ok(ramflux_crypto::sign_canonical_bytes_with_seed(
+    Ok(ramflux_crypto::custody::HybridSigningKey::from_seed(&[seed; 32])?.try_sign_base64url(
         &authorization
             .request()
             .signing_bytes(authorization.role())
             .map_err(|error| wire(&error))?,
-        [seed; 32],
-    ))
+    )?)
 }
 struct Native {
     calls: Arc<AtomicUsize>,
@@ -134,7 +134,7 @@ impl PairingNative for Native {
                     &request.grant.branch_keys.destination,
                 ),
             ] {
-                verify_canonical_signature(
+                verify_hybrid_signature(
                     &request.signing_bytes(role).map_err(|error| wire(&error))?,
                     signature,
                     key,
@@ -243,8 +243,16 @@ fn reject_unfrozen_grants() -> Result {
         b.receive(&FullBootstrapFrame { counter, ciphertext }, f.now, refused)?;
         let mut grant = f.grant;
         match change {
-            0 => grant.branch_keys.source = encode_base64url([90; 32]),
-            1 => grant.branch_keys.destination = encode_base64url([91; 32]),
+            0 => {
+                grant.branch_keys.source =
+                    ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[90; 32])
+                        .public_key_base64url();
+            }
+            1 => {
+                grant.branch_keys.destination =
+                    ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[91; 32])
+                        .public_key_base64url();
+            }
             2 => grant.node_id = "hostile-node".into(),
             3 => grant.opaque_commitment = encode_base64url([92; 32]),
             4 => grant.destination_ref.device_id = "other-peer".into(),

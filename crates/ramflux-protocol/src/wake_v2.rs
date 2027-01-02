@@ -26,7 +26,7 @@ pub const CLOCK_UNCERTAINTY_SECONDS: u64 = 5;
 /// Maximum signed lifetime of a message wake, in seconds.
 pub const MESSAGE_MAX_LIFETIME_SECONDS: u64 = 86_400;
 /// Maximum signed lifetime of a call wake or call intent, in seconds.
-pub const CALL_MAX_LIFETIME_SECONDS: u64 = 30;
+pub const CALL_MAX_LIFETIME_SECONDS: u64 = 60;
 /// Lifetime cap of a clear wake (central class `x`, 3600 s).
 pub const CLEAR_MAX_LIFETIME_SECONDS: u64 = 3_600;
 /// Lifetime cap of a push test wake (central class `t`, 300 s).
@@ -38,12 +38,15 @@ const DIGEST_BYTES: usize = 32;
 const SIGNATURE_BYTES: usize = 64;
 const WAKE_ID_BYTES: usize = 16;
 
-/// Closed signature algorithm. The only wire value is `ed25519`.
+/// Closed signature algorithm for wakes (`ed25519`) and call intents (`ed25519` or `ed25519_mldsa65`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeSignatureAlg {
-    /// Strict Ed25519.
+    /// Strict Ed25519 (gateway service keys and legacy non-custody synthetic tests).
     Ed25519,
+    /// Born-v3 composite hybrid Ed25519 + ML-DSA-65 (3,373-byte signature).
+    #[serde(rename = "ed25519_mldsa65")]
+    Ed25519MlDsa65,
 }
 
 /// What the notify service should do with an admitted wake.
@@ -294,6 +297,9 @@ impl WakeV2 {
         if self.version != 2 {
             return Err(contract("version"));
         }
+        if self.signature_alg != WakeSignatureAlg::Ed25519 {
+            return Err(contract("signature_alg"));
+        }
         validate_id("signing_key_id", &self.signing_key_id)?;
         validate_id("audience", &self.audience)?;
         validate_fixed("wake_id", &self.wake_id, WAKE_ID_BYTES)?;
@@ -442,6 +448,7 @@ impl CallIntentV1 {
             && start.action == CallIntentAction::Start
             && self.start_digest.as_deref() == Some(start_digest)
             && self.signing_key_id == start.signing_key_id
+            && self.signature_alg == start.signature_alg
             && self.audience == start.audience
             && self.sender_device == start.sender_device
             && self.sender_epoch == start.sender_epoch
@@ -468,6 +475,13 @@ pub fn parse_signed_wake_v2(bytes: &[u8]) -> Result<SignedWakeV2, ProtocolError>
     Ok(signed)
 }
 
+const fn call_intent_signature_bytes(alg: WakeSignatureAlg) -> usize {
+    match alg {
+        WakeSignatureAlg::Ed25519 => SIGNATURE_BYTES,
+        WakeSignatureAlg::Ed25519MlDsa65 => crate::custody::HYBRID_SIGNATURE_BYTES,
+    }
+}
+
 /// Parse a signed call intent from original JSON bytes and check its shape.
 ///
 /// # Errors
@@ -476,7 +490,11 @@ pub fn parse_signed_wake_v2(bytes: &[u8]) -> Result<SignedWakeV2, ProtocolError>
 pub fn parse_signed_call_intent_v1(bytes: &[u8]) -> Result<SignedCallIntentV1, ProtocolError> {
     let signed: SignedCallIntentV1 = crate::parse_i_json(bytes)?;
     signed.body.validate_shape()?;
-    validate_fixed("signature", &signed.signature, SIGNATURE_BYTES)?;
+    validate_fixed(
+        "signature",
+        &signed.signature,
+        call_intent_signature_bytes(signed.body.signature_alg),
+    )?;
     Ok(signed)
 }
 
@@ -509,7 +527,11 @@ pub fn call_intent_digest(signed: &SignedCallIntentV1) -> Result<String, Protoco
     if signed.body.action != CallIntentAction::Start {
         return Err(contract("digest_requires_start"));
     }
-    validate_fixed("signature", &signed.signature, SIGNATURE_BYTES)?;
+    validate_fixed(
+        "signature",
+        &signed.signature,
+        call_intent_signature_bytes(signed.body.signature_alg),
+    )?;
     let jcs = crate::canonical_json_bytes(signed)?;
     let framed = frame(crate::domain::NOTIFICATION_CALL_INTENT_DIGEST_V1, &jcs);
     Ok(crate::encode_base64url(blake3::hash(&framed).as_bytes()))
@@ -604,7 +626,7 @@ mod tests {
             seq: 0,
             created_at: 1_000,
             issued_at: 1_000,
-            expires_at: 1_030,
+            expires_at: 1_060,
             start_digest: None,
         })
     }
@@ -687,7 +709,7 @@ mod tests {
         ));
         let mut call = message_body();
         call.class = WakeClass::CallWake;
-        call.expires_at = 1_030;
+        call.expires_at = 1_060;
         assert!(matches!(
             parse_signed_wake_v2(&wrap_wake(call)?),
             Err(ProtocolError::NotificationContract("call_intent_digest"))
@@ -700,7 +722,7 @@ mod tests {
         ));
         let mut long_call = message_body();
         long_call.class = WakeClass::CallWake;
-        long_call.expires_at = 1_031;
+        long_call.expires_at = 1_061;
         long_call.call_intent_digest = Some(crate::encode_base64url([1_u8; 32]));
         assert!(matches!(
             parse_signed_wake_v2(&wrap_wake(long_call)?),
@@ -763,8 +785,29 @@ mod tests {
         })?;
         conference["body"]["kind"] = serde_json::json!("conference");
         assert!(parse_signed_call_intent_v1(&serde_json::to_vec(&conference)?).is_err());
-        assert_eq!(effective_expiry(1_000, 900, WakeClass::CallWake), 930);
+        assert_eq!(effective_expiry(1_000, 900, WakeClass::CallWake), 960);
         assert_eq!(effective_expiry(1_000, 900, WakeClass::Message), 1_000);
+
+        let mut hybrid_start = intent_start()?;
+        hybrid_start.signature_alg = WakeSignatureAlg::Ed25519MlDsa65;
+        let hybrid_sig = crate::encode_base64url([6_u8; crate::custody::HYBRID_SIGNATURE_BYTES]);
+        let hybrid_signed =
+            SignedCallIntentV1 { body: hybrid_start.clone(), signature: hybrid_sig.clone() };
+        let parsed_hybrid = parse_signed_call_intent_v1(&serde_json::to_vec(&hybrid_signed)?)?;
+        assert_eq!(parsed_hybrid.body.signature_alg, WakeSignatureAlg::Ed25519MlDsa65);
+        let hybrid_digest = call_intent_digest(&parsed_hybrid)?;
+        assert_eq!(hybrid_digest.len(), 43);
+        let wrong_len = SignedCallIntentV1 { body: hybrid_start, signature: signature() };
+        assert!(matches!(
+            parse_signed_call_intent_v1(&serde_json::to_vec(&wrong_len)?),
+            Err(ProtocolError::NotificationContract("signature"))
+        ));
+        let mut bad_wake = message_body();
+        bad_wake.signature_alg = WakeSignatureAlg::Ed25519MlDsa65;
+        assert!(matches!(
+            parse_signed_wake_v2(&wrap_wake(bad_wake)?),
+            Err(ProtocolError::NotificationContract("signature_alg"))
+        ));
         Ok(())
     }
 }

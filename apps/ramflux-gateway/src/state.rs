@@ -230,6 +230,35 @@ impl GatewayPeerDirectory {
     pub(crate) fn forward_path() -> &'static str {
         DEFAULT_GATEWAY_FORWARD_PATH
     }
+
+    pub(crate) async fn broadcast_purge_sessions(
+        &self,
+        request: &ramflux_node_core::GatewayPurgeSessionsRequest,
+    ) {
+        for (gateway_id, peer) in &*self.peers {
+            let tls = self.tls.clone();
+            let peer_ca_pems = self.peer_ca_pems.clone();
+            let instance = gateway_id.clone();
+            let endpoint = peer.endpoint.clone();
+            let server_name = peer.server_name.clone();
+            let payload = request.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                ramflux_transport::mesh_quic_post_json_with_peer_ca_pems_and_instance::<
+                    _,
+                    ramflux_node_core::GatewayPurgeSessionsResponse,
+                >(
+                    &endpoint,
+                    ramflux_node_core::GATEWAY_PURGE_SESSIONS_PATH,
+                    &tls,
+                    &server_name,
+                    &peer_ca_pems,
+                    &instance,
+                    &payload,
+                )
+            })
+            .await;
+        }
+    }
 }
 
 pub(crate) type GatewaySendHandle =

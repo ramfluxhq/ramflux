@@ -32,6 +32,27 @@ fn frames(directory: &Directory) -> Result<Vec<GatewayInboxEntry>, SdkError> {
 async fn flush(state: &mut LocalBusDaemonState, who: &str) -> Result<usize, SdkError> {
     contact_requests::flush(state.accounts.get_mut(who).ok_or_else(|| invalid("account"))?).await
 }
+async fn reestablish_rotated_request(
+    state: &mut LocalBusDaemonState,
+    directory: &Directory,
+) -> Result<(), SdkError> {
+    let now = u64::try_from(now_unix_timestamp().max(0)).unwrap_or(0);
+    crate::client::native_test_support::mls::ensure_dm(
+        account(state, "alice")?,
+        account(state, "bob")?,
+        now,
+    )?;
+    directory.reinstall_session(state, "alice")?;
+    let db = account(state, "alice")?.account_db()?;
+    for key in db.actor_state_keys("contact-request/send/")? {
+        if let Some(mut row) = db.load_actor_state::<Value>(&key)? {
+            row["next_at"] = json!(0);
+            db.persist_actor_state(&key, &row)?;
+        }
+    }
+    flush(state, "alice").await?;
+    Ok(())
+}
 async fn deliver(
     state: &mut LocalBusDaemonState,
     who: &str,
@@ -423,6 +444,7 @@ async fn contact02_fresh_request_after_decline_cooldown_does_not_clear_a_block_b
         let _ = flush(&mut state, "bob").await?;
         let _ = frames(&directory)?;
         contact(&mut state, "alice", "contact.add", json!({"principal_id":"bob"})).await?;
+        reestablish_rotated_request(&mut state, &directory).await?;
         let entries = frames(&directory)?;
         assert_eq!(entries.len(), 1);
         let _ = deliver(&mut state, "bob", &original).await;
@@ -592,8 +614,8 @@ async fn contact02_note_character_limit_and_persistent_outbound_rate_refusal_bod
         assert!(matches!(error, SdkError::ContactInput(crate::ContactReason::InvalidRequestNote)));
     }
     let db = account(&state, "alice")?.account_db()?;
-    for _ in 0..64 {
-        assert!(db.charge_contact_request("outbound-account", 64, 3600, now_unix_timestamp())?);
+    for _ in 0..4096 {
+        assert!(db.charge_contact_request("outbound-account", 4096, 3600, now_unix_timestamp())?);
     }
     let error = contact(
         &mut state,
@@ -644,6 +666,7 @@ async fn contact02_expired_request_can_recover_a_lost_acceptance_without_reopeni
         now_unix_timestamp(),
     )?;
     contact(&mut state, "alice", "contact.add", json!({"principal_id":"bob"})).await?;
+    reestablish_rotated_request(&mut state, &directory).await?;
     for entry in frames(&directory)? {
         deliver(&mut state, "bob", &entry).await?;
     }
@@ -713,8 +736,18 @@ async fn contact02_accepting_a_received_lookup_request_keeps_stable_lookup_prove
     Ok(())
 }
 
+#[path = "eight_device_ack_and_seal_tests.rs"]
+mod eight_device_ack_and_seal;
+#[path = "eight_device_backfill_receive_yield_tests.rs"]
+mod eight_device_backfill_receive_yield;
 #[path = "contact_followup_tests.rs"]
 mod followups;
+#[path = "inline_grant_resolve_tests.rs"]
+mod inline_grant_resolve;
+#[path = "multidevice_lifecycle_tests.rs"]
+mod multidevice_lifecycle;
+#[path = "rfcore225_multidevice_closeout_tests.rs"]
+mod rfcore225_multidevice_closeout;
 #[path = "contact_request_safety_tests.rs"]
 mod safety;
 

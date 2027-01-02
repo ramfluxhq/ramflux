@@ -1370,6 +1370,119 @@ async fn networking_view_and_bus_error_report_server_retry_after() -> Result {
     Ok(())
 }
 
+fn seed_published_native_account(
+    root: &std::path::Path,
+    vault: &TestVault,
+    id: &str,
+    passphrase: &[u8],
+    now: u64,
+) -> Result {
+    let mut ceremony = CreationCeremony::begin(root, input(id), now)?;
+    let phrase = ceremony.show_once()?;
+    let positions = ceremony.hidden_challenge()?;
+    let mut born =
+        ceremony.confirm_with_passphrase(&words(&phrase, positions)?, vault, now, passphrase)?;
+    born.mark_live_for_test(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_list_overlays_live_actor_networking_snapshot_and_leaves_locked_accounts_static()
+-> Result {
+    let root = Root::new()?;
+    let vault = Arc::new(TestVault::default());
+    let now = crate::custody::network_now()?;
+    for (id, passphrase) in [("open-live", b"135792"), ("locked-live", b"246810")] {
+        seed_published_native_account(&root.0, vault.as_ref(), id, passphrase, now)?;
+    }
+
+    let socket = root.0.join("live-list.sock");
+    let mut config = LocalBusConfig::new(&socket, &root.0);
+    config.custody_vault = Some(vault);
+    let (stop, receiver) = watch::channel(false);
+    let flow = async {
+        let _stop = Stop(stop);
+        let mut bus = connect(&socket).await?;
+        bus.request(
+            Some("open-live".into()),
+            "account",
+            "account.unlock",
+            json!({"passphrase":"135792"}),
+        )
+        .await?;
+        bus.request(Some("locked-live".into()), "account", "account.lock", json!({})).await?;
+        let mut events = connect(&socket).await?;
+        events
+            .request(
+                Some("open-live".into()),
+                "stream",
+                "bus.subscribe",
+                json!({"topics":["account.networking.changed"],"since_seq":0}),
+            )
+            .await?;
+        assert_restarted_networking(&mut events).await?;
+
+        let status =
+            bus.request(Some("open-live".into()), "account", "account.status", json!({})).await?;
+        let listed = bus.request(None, "account", "account.list", json!({})).await?;
+        let details = listed["account_details"].as_array().ok_or("missing account_details")?;
+        let open_row = details.iter().find(|row| row["id"] == "open-live").ok_or("open-live")?;
+        let locked_row =
+            details.iter().find(|row| row["id"] == "locked-live").ok_or("locked-live")?;
+
+        // Positive proof: unlocked published account overlays live actor snapshot instead of stale "live".
+        assert_eq!(status["networking"], "networking_pending");
+        assert_eq!(status["networking_reason"]["kind"], "no_node_selected");
+        assert_eq!(open_row["state"], "unlocked");
+        assert_eq!(open_row["networking"], status["networking"]);
+        assert_eq!(open_row["networking_reason"], status["networking_reason"]);
+
+        // Negative control 1: locked published sibling keeps static on-disk custody networking ("live").
+        assert_eq!(locked_row["state"], "locked");
+        assert_eq!(locked_row["networking"], "live");
+
+        // Negative control 2: locking open-live retires its live actor overlay and restores static "live".
+        bus.request(Some("open-live".into()), "account", "account.lock", json!({})).await?;
+        let after_lock = bus.request(None, "account", "account.list", json!({})).await?;
+        let after_open_row = after_lock["account_details"]
+            .as_array()
+            .ok_or("missing account_details after lock")?
+            .iter()
+            .find(|row| row["id"] == "open-live")
+            .ok_or("open-live missing after lock")?;
+        assert_eq!(after_open_row["state"], "locked");
+        assert_eq!(after_open_row["networking"], "live");
+
+        // Positive proof 2: revoked host-branch marker overlays suspended/branch_revoked in account.list.
+        let anchor =
+            after_open_row["account_anchor"].as_str().ok_or("missing account_anchor")?.to_owned();
+        assert_eq!(json!(anchor.as_str()), status["principal_commitment"]);
+        crate::custody::agent_creation::note_host_branch_revoked(
+            &root.0,
+            "open-live",
+            "primary",
+            1,
+            &anchor,
+            now,
+        )?;
+        let revoked_list = bus.request(None, "account", "account.list", json!({})).await?;
+        let revoked_row = revoked_list["account_details"]
+            .as_array()
+            .ok_or("missing account_details after branch revoke")?
+            .iter()
+            .find(|row| row["id"] == "open-live")
+            .ok_or("open-live missing after branch revoke")?;
+        assert_eq!(revoked_row["networking"], "suspended");
+        assert_eq!(revoked_row["local_device_authorized"], false);
+        assert_eq!(revoked_row["networking_reason"]["kind"], "branch_revoked");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (server, flow) = tokio::join!(crate::serve_local_bus_until(config, receiver), flow);
+    server?;
+    flow?;
+    Ok(())
+}
+
 async fn assert_restarted_networking(events: &mut LocalBusClient) -> Result {
     let restarted = networking_batch(events, 2).await?;
     assert_eq!(restarted[0].body["session"]["phase"], "connecting");

@@ -16,8 +16,32 @@ use ramflux_crypto::large_group::{
 use serde_json::{Value, json};
 
 pub(super) const IMAGE_MAX: usize = 40 * 1024;
+pub(crate) const DESCRIPTION_MAX_CHARS: usize = 512;
+const DESCRIPTION_RAW_MAX_BYTES: usize = 8 * 1024;
 const STATE_MAX: usize = 64 * 1024;
 const PROOF_MAX: usize = 256 * 1024;
+
+pub(crate) fn clean_description(raw: &str) -> Result<String, SdkError> {
+    if raw.len() > DESCRIPTION_RAW_MAX_BYTES {
+        return Err(fail("bad_request", "group description exceeds 512 characters"));
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(fail("bad_request", "invalid group description"));
+    }
+    let trimmed = normalized.trim();
+    if trimmed.chars().count() > DESCRIPTION_MAX_CHARS {
+        return Err(fail("bad_request", "group description exceeds 512 characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(super) struct SettingsMutation<'a> {
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub approval: Option<bool>,
+    pub avatar: Option<Value>,
+}
 
 pub(super) fn document_id(bytes: &[u8]) -> Result<[u8; 16], SdkError> {
     blake3::hash(bytes)
@@ -68,22 +92,27 @@ pub(super) fn ensure_sequence(store: &Store, id: &[u8; 32], observed: u64) -> Re
 pub(super) fn document(
     store: &Store,
     group: &GroupRow,
-    name: Option<&str>,
-    approval: Option<bool>,
-    avatar: Option<Value>,
+    mutation: SettingsMutation<'_>,
 ) -> Result<Vec<u8>, SdkError> {
     let current: Option<Value> = store.read("rf/lg/settings", &group.group_id).map_err(storage)?;
-    if name.is_some_and(|n| n.trim().is_empty() || n.len() > 256 || n.chars().any(char::is_control))
+    if mutation
+        .name
+        .is_some_and(|n| n.trim().is_empty() || n.len() > 256 || n.chars().any(char::is_control))
     {
         return Err(fail("bad_request", "invalid group name"));
     }
-    let avatar = avatar.unwrap_or_else(|| {
+    let clean_desc = mutation.description.map(clean_description).transpose()?;
+    let avatar = mutation.avatar.unwrap_or_else(|| {
         current.as_ref().and_then(|row| row.get("avatar")).cloned().unwrap_or(Value::Null)
     });
-    let bytes = serde_json::to_vec(
-        &json!({"kind":"settings", "revision":b64(&host::random_bytes::<16>()?),
-        "name":name.unwrap_or(&group.name), "approval":approval.unwrap_or(group.approval), "avatar":avatar}),
-    )?;
+    let bytes = serde_json::to_vec(&json!({
+        "kind": "settings",
+        "revision": b64(&host::random_bytes::<16>()?),
+        "name": mutation.name.unwrap_or(&group.name),
+        "description": clean_desc.as_deref().unwrap_or(&group.description),
+        "approval": mutation.approval.unwrap_or(group.approval),
+        "avatar": avatar,
+    }))?;
     if bytes.len() > STATE_MAX {
         return Err(fail("too_large", "settings State exceeds 64 KiB"));
     }
@@ -179,7 +208,13 @@ fn receive_inner(
     let value = parse(bytes)?;
     let settings = if value.get("kind").and_then(Value::as_str) == Some("roster") && entry.seq == 1
     {
-        json!({"kind":"settings","name":value.get("name"),"approval":value.get("approval"),"avatar":null})
+        json!({
+            "kind": "settings",
+            "name": value.get("name"),
+            "description": value.get("description").cloned().unwrap_or_else(|| json!("")),
+            "approval": value.get("approval"),
+            "avatar": null,
+        })
     } else {
         value
     };
@@ -235,7 +270,7 @@ fn install(
     if entry.seq <= sequence(parts.store, &group.group_id)? {
         return restore(parts.store, group);
     }
-    let (name, approval, avatar) = content(value)?;
+    let (name, description, approval, avatar) = content(value)?;
     let current: Option<Value> =
         parts.store.read("rf/lg/settings", &group.group_id).map_err(storage)?;
     if current.as_ref().and_then(|v| v.get("avatar")).and_then(|v| v.get("avatar_id"))
@@ -245,6 +280,7 @@ fn install(
         clear_cache(&parts.root, owner, &group.group_id);
     }
     name.clone_into(&mut group.name);
+    group.description = description;
     group.approval = approval;
     parts.store.write("rf/lg/settings", &group.group_id, value).map_err(storage)?;
     parts.store.write("rf/lg/settings-seq", &group.group_id, &entry.seq).map_err(storage)?;
@@ -265,12 +301,13 @@ fn install(
         .map_or_else(|| json!({"pseudonym":b64(&signer)}), |row| presentation::member(row, group));
     let mut event = events::settings_event(&group.group_id, Some(name), Some(approval), Some(&by));
     if let Some(body) = event.body.as_mut().and_then(Value::as_object_mut) {
+        body.insert("description".into(), json!(group.description));
         body.insert("avatar".into(), avatar_view(parts.store, &group.group_id)?);
     }
     super::apply::service_event(parts, group, entry, event).map_err(storage)
 }
 
-fn content(value: &Value) -> Result<(&str, bool, &Value), SdkError> {
+fn content(value: &Value) -> Result<(&str, String, bool, &Value), SdkError> {
     if value.get("kind").and_then(Value::as_str) != Some("settings") {
         return Err(fail("bad_request", "settings kind"));
     }
@@ -281,19 +318,30 @@ fn content(value: &Value) -> Result<(&str, bool, &Value), SdkError> {
     if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
         return Err(fail("bad_request", "settings name"));
     }
+    let raw_desc = match value.get("description") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err(fail("bad_request", "settings description")),
+    };
+    let description = clean_description(raw_desc)?;
     let approval = value
         .get("approval")
         .and_then(Value::as_bool)
         .ok_or_else(|| fail("bad_request", "settings approval"))?;
     let avatar = value.get("avatar").ok_or_else(|| fail("bad_request", "settings avatar"))?;
     let _ = image_bytes(avatar)?;
-    Ok((name, approval, avatar))
+    Ok((name, description, approval, avatar))
 }
 
 pub(super) fn restore(store: &Store, group: &mut GroupRow) -> Result<(), SdkError> {
     if let Some(value) = store.read::<Value>("rf/lg/settings", &group.group_id).map_err(storage)? {
         if let Some(name) = value.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
             name.clone_into(&mut group.name);
+        }
+        if let Some(desc) = value.get("description").and_then(Value::as_str)
+            && let Ok(clean) = clean_description(desc)
+        {
+            group.description = clean;
         }
         if let Some(approval) = value.get("approval").and_then(Value::as_bool) {
             group.approval = approval;
@@ -306,6 +354,9 @@ pub(super) fn seed_document(group: &GroupRow, roster: &[u8]) -> Result<Vec<u8>, 
     let mut value = parse(roster)?;
     let object = value.as_object_mut().ok_or_else(|| fail("internal", "seed roster shape"))?;
     object.insert("name".into(), json!(group.name));
+    // Keep seq=1 `kind == "roster"` strictly 4-key (`kind`, `entries`, `name`, `approval`) so
+    // pre-description 0.2.9 clients pass `admission::decode`; non-empty initial `description`
+    // is published immediately after as a standard `kind == "settings"` State.
     object.insert("approval".into(), json!(group.approval));
     let bytes = serde_json::to_vec(&value)?;
     if bytes.len() > STATE_MAX {
@@ -315,10 +366,38 @@ pub(super) fn seed_document(group: &GroupRow, roster: &[u8]) -> Result<Vec<u8>, 
 }
 
 pub(super) fn clear_cache(root: &std::path::Path, owner: &str, id: &[u8; 32]) {
-    if let Err(error) = std::fs::remove_file(cache_file(root, owner, id))
+    prune_cache_except(root, owner, id, None);
+}
+
+pub(super) fn prune_cache_except(
+    root: &std::path::Path,
+    owner: &str,
+    id: &[u8; 32],
+    keep_file_name: Option<&str>,
+) {
+    let legacy = legacy_cache_file(root, owner, id);
+    if keep_file_name != legacy.file_name().and_then(|n| n.to_str())
+        && let Err(error) = std::fs::remove_file(&legacy)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(%error,"group avatar cache removal failed");
+        tracing::warn!(%error, "group avatar cache removal failed");
+    }
+    let dir = owner_cache_dir(root, owner);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let prefix = format!("{}-", b64(id));
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let is_png = std::path::Path::new(name_str)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+        if name_str.starts_with(&prefix) && is_png && Some(name_str) != keep_file_name {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -374,8 +453,25 @@ fn snapshot_inner(parts: &Parts<'_>, group: &mut GroupRow, value: &Value) -> Res
     receive_inner(parts, group, &bytes, entry)
 }
 
-pub(super) fn cache_file(root: &std::path::Path, owner: &str, id: &[u8; 32]) -> std::path::PathBuf {
-    root.join("group-avatar-cache")
-        .join(blake3::hash(owner.as_bytes()).to_hex().as_str())
-        .join(format!("{}.png", b64(id)))
+fn owner_cache_dir(root: &std::path::Path, owner: &str) -> std::path::PathBuf {
+    root.join("group-avatar-cache").join(blake3::hash(owner.as_bytes()).to_hex().as_str())
+}
+
+fn legacy_cache_file(root: &std::path::Path, owner: &str, id: &[u8; 32]) -> std::path::PathBuf {
+    owner_cache_dir(root, owner).join(format!("{}.png", b64(id)))
+}
+
+pub(super) fn cache_file_versioned(
+    root: &std::path::Path,
+    owner: &str,
+    id: &[u8; 32],
+    avatar_id: &str,
+) -> Result<std::path::PathBuf, SdkError> {
+    if avatar_id.is_empty()
+        || avatar_id.len() > 64
+        || !avatar_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(fail("avatar_invalid_image", "invalid avatar_id"));
+    }
+    Ok(owner_cache_dir(root, owner).join(format!("{}-{avatar_id}.png", b64(id))))
 }

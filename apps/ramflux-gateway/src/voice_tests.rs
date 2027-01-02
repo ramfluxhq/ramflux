@@ -103,9 +103,7 @@ fn runtime(
         )?,
         principal_id: endpoint.principal_id.clone(),
         device_id: endpoint.device_id.clone(),
-        branch_public_key: ramflux_protocol::encode_base64url(
-            key.signing_key.verifying_key().to_bytes(),
-        ),
+        branch_public_key: key.public_key_base64url(),
         device_epoch: 1,
         session_id: "session".into(),
         resume_token: "resume".into(),
@@ -138,7 +136,7 @@ fn native_identity_with(
     let phrase = RecoveryPhrase::from_entropy(&[seed; 32])?;
     let master = MasterKey::from_phrase(&phrase)?;
     let self_signing = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
-    let branch = ramflux_crypto::create_device_branch(name, "primary", 1, [seed + 2; 32]);
+    let branch = ramflux_crypto::create_custody_device_branch(name, "primary", 1, [seed + 2; 32]);
     let agreement = ramflux_crypto::X25519KeyPair::from_seed([seed + 3; 32]);
     let external_human_primary =
         custodian.and_then(|manifest| manifest.custody.as_ref()).map(|custody| {
@@ -222,9 +220,7 @@ fn native_runtime(
         )?,
         principal_id: endpoint.principal_id.clone(),
         device_id: endpoint.device_id.clone(),
-        branch_public_key: ramflux_protocol::encode_base64url(
-            key.signing_key.verifying_key().to_bytes(),
-        ),
+        branch_public_key: key.public_key_base64url(),
         device_epoch: 1,
         session_id: "session".into(),
         resume_token: "resume".into(),

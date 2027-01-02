@@ -230,6 +230,15 @@ impl AccountDb {
         self.remove_actor_state(&legacy_deletion_marker_key(message))
     }
 
+    /// Persist the keyed MAC deletion marker for an unsealed pending client message identifier
+    /// so no background seal, drain, or flight can resurrect or transmit a deleted pending send.
+    ///
+    /// # Errors
+    /// Returns storage or MAC-key errors.
+    pub fn mark_pending_message_deleted(&self, message: &str) -> Result<(), StorageError> {
+        self.write_transaction(|| self.persist_deletion_marker(message))
+    }
+
     /// Persist the MAC tombstone that [`Self::message_is_deleted`] observes.
     ///
     /// Shared by raw-inner and backup-footprint tests (OV-P12-H).

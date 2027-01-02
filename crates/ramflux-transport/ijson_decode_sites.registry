@@ -39,6 +39,7 @@ crates/ramflux-transport/src/quic_gateway.rs | decode_quic_gateway_response | 1 
 crates/ramflux-transport/src/quic_gateway.rs | read_gateway_session_json | 1 | B | strict=parse_i_json; admission=B ingress boundary
 crates/ramflux-transport/src/quic_gateway.rs | read_json_frame | 1 | B | strict=parse_i_json; admission=B ingress boundary
 crates/ramflux-transport/src/quic_gateway.rs | read_quic_json_frame | 1 | B | strict=parse_i_json; admission=B ingress boundary
+crates/ramflux-transport/src/quic_gateway.rs | read_quic_json_frame_limited | 1 | B | strict=parse_i_json; admission=B ingress boundary
 crates/ramflux-transport/src/mesh_quic/admitted.rs | push | 1 | E | excluded=bounded routing-header string only; no envelope body read
 crates/ramflux-transport/src/mesh_quic/admitted.rs | push | 2 | E | excluded=bounded routing metadata only; body replaced by null before route admission
 crates/ramflux-transport/src/mesh_quic/admitted.rs | decode | 1 | B | strict=parse_i_json; admission=shared federation QUIC ingress after pre-body route policy

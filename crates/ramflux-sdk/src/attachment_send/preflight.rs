@@ -50,7 +50,7 @@ pub(crate) fn measure(
     let mut media = Vec::with_capacity(files.len());
     for file in files {
         super::thumbnail::validate(file.thumbnail)?;
-        file.metadata.validate()?;
+        file.metadata.validate_for(file.mime, file.thumbnail.is_some())?;
         let reference = one_ref(file, &slots)?;
         media.push(to_prost(&reference));
     }
@@ -156,6 +156,8 @@ fn one_ref(file: &FileBound<'_>, slots: &[MediaKeySlot]) -> Result<MediaRef, Ref
         height: file.metadata.height,
         duration_ms: file.metadata.duration_ms,
         animated: file.metadata.animated,
+        voice_note: file.metadata.voice_note,
+        waveform: file.metadata.waveform.clone(),
         object_id: ramflux_protocol::encode_base64url([0_u8; 32]),
         manifest_digest: digest,
         size: file.plaintext_length,
@@ -182,6 +184,8 @@ pub(crate) fn to_prost(reference: &MediaRef) -> ramflux_protocol::message::Media
         height: reference.height,
         duration_ms: reference.duration_ms,
         animated: reference.animated,
+        voice_note: reference.voice_note,
+        waveform: reference.waveform.clone(),
         inline_thumbnail: reference.inline_thumbnail.as_ref().map(super::thumbnail::to_prost),
         large_manifest: Some(prost_manifest(&reference.large_manifest)),
     }

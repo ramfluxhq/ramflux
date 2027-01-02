@@ -300,8 +300,7 @@ impl RouterCore {
                         signature: String::new(),
                     },
                     ack_id: format!("session-ack-{seq}"),
-                    envelope_id: row
-                        .map_or_else(String::new, |row| row.envelope.envelope_id.clone()),
+                    envelope_id: row.map_or_else(String::new, |row| row.envelope_id.clone()),
                     receiver_device_id: String::new(),
                     received_at: 0,
                     cursor_after: None,
@@ -324,7 +323,7 @@ impl RouterCore {
                 .pending
                 .get(target)
                 .and_then(|rows| rows.get(&seq))
-                .map(|entry| shard.inbox.retain_until(entry)),
+                .map(|row| shard.inbox.retain_until_row(row)),
         )
     }
 }

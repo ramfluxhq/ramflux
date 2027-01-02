@@ -10,7 +10,6 @@ use crate::RamfluxClient;
 use crate::SdkError;
 
 const OWN: &str = "avatar/own";
-const BUDGET: &str = "avatar/budget";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct OwnAvatar {
@@ -94,12 +93,6 @@ pub(super) fn hide_peer(client: &RamfluxClient, peer: &str) -> Result<(), SdkErr
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub(super) struct Budget {
-    pub window_start_ms: u64,
-    pub used_in_window: u32,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct PeerAvatar {
     pub signed_record: String,
     pub availability: String,
@@ -122,15 +115,6 @@ pub(super) fn load_own(client: &RamfluxClient) -> Result<OwnAvatar, SdkError> {
 
 pub(super) fn save_own(client: &RamfluxClient, row: &OwnAvatar) -> Result<(), SdkError> {
     client.account_db()?.persist_actor_state(OWN, row)?;
-    Ok(())
-}
-
-pub(super) fn load_budget(client: &RamfluxClient) -> Result<Budget, SdkError> {
-    Ok(client.account_db()?.load_actor_state(BUDGET)?.unwrap_or_default())
-}
-
-pub(super) fn save_budget(client: &RamfluxClient, row: &Budget) -> Result<(), SdkError> {
-    client.account_db()?.persist_actor_state(BUDGET, row)?;
     Ok(())
 }
 

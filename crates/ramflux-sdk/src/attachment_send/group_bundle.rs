@@ -120,7 +120,7 @@ impl GroupMediaBundle {
 impl FileDescriptor {
     /// Checks the signed native manifest and independently pinned registration receipt.
     pub(crate) fn bind(&self, seed: &[u8; 32], pin: &SourcePin<'_>) -> Result<BoundFile, Refusal> {
-        self.metadata.validate()?;
+        self.metadata.validate_for(&self.mime, self.thumbnail.is_some())?;
         super::thumbnail::validate(self.thumbnail.as_ref())?;
         if self.name.is_empty()
             || self.name.len() > 256
@@ -188,6 +188,77 @@ impl FileDescriptor {
             height: self.metadata.height,
             duration_ms: self.metadata.duration_ms,
             animated: self.metadata.animated,
+            voice_note: self.metadata.voice_note,
+            waveform: self.metadata.waveform.clone(),
+            inline_thumbnail: self.thumbnail.as_ref().map(super::thumbnail::to_canonical),
+            key_slots: Vec::new(),
+            large_manifest: manifest,
+        };
+        media.canonical_bytes_for(MediaAudience::Group).map_err(|_| layout())?;
+        media.validate_binding_for(&verified, MediaAudience::Group).map_err(|_| layout())?;
+        Ok(BoundFile { media, capability, read_key: key })
+    }
+
+    /// Verifies the signed `ContentManifest` and structural `SignedGrant` binding of an already
+    /// hydrated MLS group file descriptor for reading locally cached ciphertext segments offline
+    /// (without failing on expired relay download `expires_at` or requiring a live `SourcePin`).
+    pub(crate) fn bind_for_local_cache(&self, seed: &[u8; 32]) -> Result<BoundFile, Refusal> {
+        self.metadata.validate_for(&self.mime, self.thumbnail.is_some())?;
+        super::thumbnail::validate(self.thumbnail.as_ref())?;
+        if self.name.is_empty()
+            || self.name.len() > 256
+            || self.mime.len() > 256
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(layout());
+        }
+        let bytes = decode(&self.signed_manifest, 1 << 20)?;
+        let verified = ContentManifest::decode_signed(&bytes).map_err(|_| layout())?;
+        let native = verified.manifest();
+        let manifest_hash = native.hash().map_err(|_| layout())?;
+        let capability = decode(&self.read_capability, 8192)?;
+        let signed =
+            AttachmentRegistrationReceipt::signed_grant(&capability).map_err(|_| layout())?;
+        let key = ed25519_dalek::SigningKey::from_bytes(seed);
+        let grant = signed.grant();
+        if grant.audience != AttachmentAudience::OpaqueKey(key.verifying_key().to_bytes())
+            || grant.owner != native.owner
+            || grant.object_id != native.object_id
+            || grant.manifest_hash != manifest_hash
+            || grant.rights != 15
+            || grant.reference_id
+                != super::grant_register::reference(native.object_id, grant.grant_id)?
+            || self.expires_at > grant.expires_at
+        {
+            return Err(Refusal::new(CODE_NOT_GRANTEE));
+        }
+        let (_, ciphertext_length) = native.layout.dimensions().map_err(|_| layout())?;
+        let manifest = MediaManifest {
+            manifest_id: manifest_hash,
+            plaintext_digest: array(&self.plaintext_digest)?,
+            plaintext_length: native.layout.plaintext_length,
+            ciphertext_length,
+            encrypted_segment_bytes: SEGMENT_BYTES,
+            network_chunk_bytes: native.layout.network_chunk_bytes,
+            segment_digests: native.segment_digests.clone(),
+            key_slots: Vec::new(),
+            relay_origin: self.relay_origin.clone(),
+            read_capability: array::<32>(&self.key)?.to_vec(),
+            expires_at: self.expires_at,
+            retention_class: "relay_retained.v1".into(),
+        };
+        let media = MediaRef {
+            object_id: ramflux_protocol::encode_base64url(native.object_id),
+            manifest_digest: manifest.hash_for(MediaAudience::Group).map_err(|_| layout())?,
+            mime_type: self.mime.clone(),
+            size: native.layout.plaintext_length,
+            file_name: Some(self.name.clone()),
+            width: self.metadata.width,
+            height: self.metadata.height,
+            duration_ms: self.metadata.duration_ms,
+            animated: self.metadata.animated,
+            voice_note: self.metadata.voice_note,
+            waveform: self.metadata.waveform.clone(),
             inline_thumbnail: self.thumbnail.as_ref().map(super::thumbnail::to_canonical),
             key_slots: Vec::new(),
             large_manifest: manifest,

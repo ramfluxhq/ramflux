@@ -34,6 +34,7 @@ pub struct GatewaySessionEngine {
     #[allow(dead_code)]
     pub(crate) mode: super::session_push::SessionMode,
     pub(crate) pending_calls: super::call_resolution::PendingCalls,
+    pub(crate) established_manifest: Option<Box<crate::prekey::SdkDeviceManifestResponse>>,
 }
 
 /// One buffered delivery. `push` is set only for a negotiated-session deliver.
@@ -297,22 +298,25 @@ impl GatewaySessionEngine {
         opener: std::sync::Arc<dyn super::transport_opener::TransportOpener>,
     ) -> Result<Self, SdkError> {
         config.refresh_auth_window();
-        let (transport, mut stream, active_transport_kind) =
+        let (transport, mut stream, active_transport_kind, established_manifest) =
             if let Some(custody) = Box::pin(super::custody::prepare(&config)).await? {
                 let endpoint = config.clone();
-                let ((transport, kind), stream) = Box::pin(super::custody::authenticate(
-                    custody,
-                    || async {
-                        let (transport, stream, kind) =
-                            opener.open(endpoint.clone(), limits.transport_open).await?;
-                        Ok(((transport, kind), stream))
-                    },
-                    &mut config,
-                ))
-                .await?;
-                (transport, stream, kind)
+                let ((transport, kind), stream, established_manifest) =
+                    Box::pin(super::custody::authenticate(
+                        custody,
+                        || async {
+                            let (transport, stream, kind) =
+                                opener.open(endpoint.clone(), limits.transport_open).await?;
+                            Ok(((transport, kind), stream))
+                        },
+                        &mut config,
+                    ))
+                    .await?;
+                (transport, stream, kind, established_manifest)
             } else {
-                opener.open(config.clone(), limits.transport_open).await?
+                let (transport, stream, kind) =
+                    opener.open(config.clone(), limits.transport_open).await?;
+                (transport, stream, kind, None)
             };
         let requested_transport_kind = config.transport_kind;
         config.transport_kind = active_transport_kind;
@@ -382,6 +386,7 @@ impl GatewaySessionEngine {
             pending_push_routes: Vec::new(),
             mode,
             pending_calls: super::call_resolution::PendingCalls::default(),
+            established_manifest,
         };
         engine.remember_session_for_resume();
         Ok(engine)
@@ -427,6 +432,7 @@ impl GatewaySessionEngine {
             pending_push_routes: Vec::new(),
             mode: super::session_push::SessionMode::Direct,
             pending_calls: super::call_resolution::PendingCalls::default(),
+            established_manifest: None,
         }
     }
 

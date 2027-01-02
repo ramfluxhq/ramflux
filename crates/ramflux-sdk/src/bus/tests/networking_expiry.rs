@@ -64,11 +64,10 @@ impl Harness {
         let (stop, shutdown) = watch::channel(false);
         let (events, mut batches) = mpsc::channel::<EventBatch>(8);
         let observed = Rc::new(RefCell::new(Vec::new()));
-        let reject = Rc::new(Cell::new(0_usize));
-        let failures = Rc::new(Cell::new(0_usize));
+        let (reject, failures) = (Rc::new(Cell::new(0_usize)), Rc::new(Cell::new(0_usize)));
         let delay = Rc::new(Cell::new(Duration::ZERO));
-        let publish_delay = delay.clone();
-        let (frames, remaining, failed) = (observed.clone(), reject.clone(), failures.clone());
+        let (publish_delay, frames) = (delay.clone(), observed.clone());
+        let (remaining, failed) = (reject.clone(), failures.clone());
         tokio::task::spawn_local(async move {
             while let Some(batch) = batches.recv().await {
                 // Drop the real router acknowledgement, leaving its channel open for retries.
@@ -84,7 +83,7 @@ impl Harness {
             }
         });
         let (connection_sender, connection_work) =
-            crate::bus::connection_manager::WorkSender::channel(2);
+            crate::bus::connection_manager::WorkSender::channel_with_urgent(2);
         let (head_completion_sender, head_rx) =
             crate::bus::connection_manager::WorkSender::channel(1);
         let (lifecycle_sender, lifecycle) = mpsc::channel(4);
@@ -100,6 +99,7 @@ impl Harness {
             timeouts: super::super::runtime_limits::RuntimeTimeouts::default(),
             lifecycle,
             preempt,
+            journal_wake: watch::channel(0_u64).0,
             command_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             connection_sender,
             connection_work,

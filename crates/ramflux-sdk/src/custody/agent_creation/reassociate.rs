@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 const SCHEMA: &str = "ramflux.agent_reassociation.v1";
 const MAX_AGENTS: usize = 256;
 const MAX_FILES: usize = 2_048;
-const MAX_FILE_BYTES: u64 = 64 * 1024;
-const MAX_JOURNAL_BYTES: u64 = 256 * 1024;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_JOURNAL_BYTES: u64 = 512 * 1024;
 const MAX_ACCOUNTS: usize = 1_024;
 const DIR_NAME: &str = "agent_reassociation";
 

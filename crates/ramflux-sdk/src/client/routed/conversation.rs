@@ -123,7 +123,16 @@ impl RamfluxClient {
                 wire,
             })?;
             if matches!(content.value, Some(g::content::Value::Reaction(_))) {
-                self.stage_authored_conversation_reaction(&message, exact, recipients)?;
+                let peer = self.own_sent_peer(&message)?;
+                self.stage_authored_conversation_reaction(AuthoredReactionCopy {
+                    conversation_id: &message.conversation_id,
+                    message_id: &message.message_id,
+                    sender_id: &message.sender_id,
+                    peer: Some(&peer),
+                    created_at: message.created_at,
+                    exact,
+                    recipients,
+                })?;
             }
             reconcile.map_or(Ok(()), |commit| commit())?;
             Ok::<_, SdkError>(())
@@ -180,24 +189,85 @@ impl RamfluxClient {
         .await
     }
 
+    pub(crate) fn project_authored_reaction_locally(
+        &self,
+        input: LocalReactionProjection<'_>,
+    ) -> Result<(), SdkError> {
+        let LocalReactionProjection {
+            conversation_id,
+            event_id,
+            peer_root,
+            created_at,
+            exact,
+            recipients,
+        } = input;
+        let (identity, content) = Self::decode_generated_inner(exact)?;
+        let Some(g::content::Value::Reaction(reaction)) = content.value.as_ref() else {
+            return Ok(());
+        };
+        let local = self.owned_device_identity()?;
+        if identity.conversation_id != conversation_id
+            || identity.author.as_ref().is_none_or(|author| {
+                author.account_anchor != local.root_commitment()
+                    || author.device_id != local.device_id()
+            })
+        {
+            return Err(invalid("reaction event differs from authenticated author"));
+        }
+        let sender_id =
+            self.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.device_id.clone();
+        let peer = match crate::client::recipient_home::principal_for_commitment(self, peer_root)? {
+            Some(principal) => Some(principal),
+            None => match recipients.first() {
+                Some(reference) => self
+                    .account_db()?
+                    .client_record("device", reference)?
+                    .and_then(|v| v["principal_id"].as_str().map(str::to_owned)),
+                None => None,
+            },
+        };
+        self.account_db()?.write_transaction(|| {
+            self.apply_generated_reaction_authorized(&local, &identity, conversation_id, reaction)?;
+            self.stage_authored_conversation_reaction(AuthoredReactionCopy {
+                conversation_id,
+                message_id: event_id,
+                sender_id: &sender_id,
+                peer: peer.as_deref(),
+                created_at,
+                exact,
+                recipients,
+            })?;
+            Ok::<_, SdkError>(())
+        })
+    }
+
     fn stage_authored_conversation_reaction(
         &self,
-        message: &GatewayDirectMessage,
-        exact: &[u8],
-        recipients: &[String],
+        copy: AuthoredReactionCopy<'_>,
     ) -> Result<(), SdkError> {
-        let peer = Some(self.own_sent_peer(message)?);
-        self.stage_authored_mutation_copy(crate::client::own_sent_message::OwnSentInput {
-            envelope: &format!("conversation-mutation-copy-{}", message.message_id),
-            conversation: &message.conversation_id,
-            message: &message.message_id,
-            sender: &message.sender_id,
-            original_recipients: recipients,
-            peer: peer.as_deref(),
-            body: exact,
-            ciphertext: &[],
-            at: message.created_at,
-        })?;
+        if let Err(error) =
+            self.stage_authored_mutation_copy(crate::client::own_sent_message::OwnSentInput {
+                envelope: &format!("conversation-mutation-copy-{}", copy.message_id),
+                conversation: copy.conversation_id,
+                message: copy.message_id,
+                sender: copy.sender_id,
+                original_recipients: copy.recipients,
+                peer: copy.peer,
+                body: copy.exact,
+                ciphertext: &[],
+                at: copy.created_at,
+            })
+        {
+            if crate::bus::own_device_copy::is_capacity_exceeded(&error) {
+                tracing::warn!(
+                    conversation_id = %copy.conversation_id,
+                    message_id = %copy.message_id,
+                    "authored reaction own-device copy deferred on queue capacity"
+                );
+                return Ok(());
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -288,4 +358,25 @@ impl RamfluxClient {
         )?;
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LocalReactionProjection<'a> {
+    pub conversation_id: &'a str,
+    pub event_id: &'a str,
+    pub peer_root: &'a str,
+    pub created_at: i64,
+    pub exact: &'a [u8],
+    pub recipients: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+struct AuthoredReactionCopy<'a> {
+    conversation_id: &'a str,
+    message_id: &'a str,
+    sender_id: &'a str,
+    peer: Option<&'a str>,
+    created_at: i64,
+    exact: &'a [u8],
+    recipients: &'a [String],
 }

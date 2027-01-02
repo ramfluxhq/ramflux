@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub(super) const INACTIVE_PREFIX: &str = "username/inactive/";
 const INACTIVE_UPPER: &str = "username/inactive0";
 const MAX_CANDIDATES: usize = 8;
-const MAX_BYTES: usize = 131_072;
+const MAX_BYTES: usize = 524_288;
 type Result<T> = std::result::Result<T, UsernameStorageError>;
 
 /// Public signed intent bytes, including those whose delivery outcome was never observed.
@@ -47,7 +47,7 @@ impl UsernameRecoveryCandidate {
         {
             return Err(refused(Code::InvalidProfile));
         }
-        if serde_json::to_vec(self).map_err(StorageError::from)?.len() > 16_384 {
+        if serde_json::to_vec(self).map_err(StorageError::from)?.len() > 65_536 {
             return Err(refused(Code::Capacity));
         }
         Ok(())
@@ -65,7 +65,7 @@ fn book(db: &Connection) -> Result<Vec<UsernameRecoveryCandidate>> {
     let (keys, bytes): (u64,u64) = db.query_row(
         "SELECT count(*),coalesce(sum(length(state_json)),0) FROM main.runtime_actor_state WHERE state_kind>=?1 AND state_kind<?2",
         params![INACTIVE_PREFIX,INACTIVE_UPPER], |row| Ok((row.get(0)?,row.get(1)?))).map_err(StorageError::from)?;
-    if keys > 8 || bytes > 131_072 {
+    if keys > 8 || bytes > 524_288 {
         return Err(refused(Code::Capacity));
     }
     let mut statement = db.prepare("SELECT CASE WHEN length(state_kind)<=128 THEN state_kind END,state_json FROM main.runtime_actor_state WHERE state_kind>=?1 AND state_kind<?2 ORDER BY state_kind LIMIT 9").map_err(StorageError::from)?;

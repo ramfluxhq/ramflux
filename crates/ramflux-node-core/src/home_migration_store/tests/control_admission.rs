@@ -67,7 +67,8 @@ fn owner_request() -> TestResult<Request> {
 }
 fn prepare_request(base: &RecordEvidence, owner: &Request) -> TestResult<Request> {
     let authority = verify_record(&publication()?.record, NOW, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     let mut body: Prepare =
         serde_json::from_value(fixture()?["messages"][0]["signed"]["body"].clone())?;
     body.migration_id = owner.control.body.migration_id.clone();
@@ -115,7 +116,8 @@ fn preflight_imports_nothing_and_prepare_atomically_admits_the_exact_cached_view
     control.issued_at = NOW + 61;
     control.expires_at = NOW + 121;
     let authority = verify_record(&publication()?.record, NOW + 61, None, None)?;
-    let branch = ramflux_crypto::create_device_branch("vector.example", "primary", 1, [3; 32]);
+    let branch =
+        ramflux_crypto::create_custody_device_branch("vector.example", "primary", 1, [3; 32]);
     retry.control = crypto::sign_actor(control, &branch, &authority, NOW + 61)?;
     let retried = service
         .execute(&b.core, b.store()?, retry, caller()?, NOW + 61)

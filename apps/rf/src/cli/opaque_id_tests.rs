@@ -164,6 +164,7 @@ fn contact_selectors_accept_hyphen_values_for_links_and_federation() -> Result<(
     }
     parse_both("contact add --account -abc --target -abc --link -abc --requester -abc")?;
     parse_both("contact add --account -abc --card card --replace-provisional-root -abc")?;
+    parse_both("contact add --account -abc --card-file card.txt --replace-provisional-root -abc")?;
     Ok(())
 }
 
@@ -226,6 +227,12 @@ selector_group_test!(
 selector_group_test!(
     admin_node_ids_accept_hyphens,
     "admin federation peer --node-a-id -abc --node-b-id -abc --node-a-admin-url https://a.example --node-b-admin-url https://b.example --node-a-token token --node-b-token token --node-a-well-known-url https://a.example --node-b-well-known-url https://b.example"
+);
+selector_group_test!(
+    account_delete_ids_accept_hyphens,
+    "account delete --account -abc --operation-id -op",
+    "account delete-with-recovery --home-node -node --operation-id -op",
+    "device unlink-self --account -abc --operation-id -op"
 );
 
 #[test]

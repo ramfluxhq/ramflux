@@ -34,13 +34,6 @@ pub enum TokenBucket {
     Open,
 }
 
-/// Daily token quota of one bucket per device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BucketQuota {
-    pub per_day: u32,
-    pub first_day: u32,
-}
-
 impl TokenBucket {
     /// Wire code (also the `info` byte).
     #[must_use]
@@ -60,20 +53,6 @@ impl TokenBucket {
             2 => Ok(Self::Commit),
             3 => Ok(Self::Open),
             _ => Err(LgError::Format("token bucket")),
-        }
-    }
-
-    /// Quota per `P` per 24 h. `post` 500 (20 on the first day) and `commit` 96 (16) are decided;
-    /// the `open` quota is a configuration value from TBD-MEAS-8 (`2 × p95` phone reconnects),
-    /// first day a third of it, rounded up.
-    #[must_use]
-    pub const fn quota(self, open_per_day: u32) -> BucketQuota {
-        match self {
-            Self::Post => BucketQuota { per_day: 500, first_day: 20 },
-            Self::Commit => BucketQuota { per_day: 96, first_day: 16 },
-            Self::Open => {
-                BucketQuota { per_day: open_per_day, first_day: open_per_day.div_ceil(3) }
-            }
         }
     }
 

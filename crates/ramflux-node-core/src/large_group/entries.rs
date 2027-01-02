@@ -9,13 +9,12 @@
 //! four) and writes no row; the Welcome row is written in the commit's own transaction.
 
 use ramflux_crypto::large_group::{
-    ADMIN_COMMIT_GAP_MS, AuthorityChange, EnvAuth, EnvKind, Envelope, Genesis, LEAF_CAP, Lifecycle,
-    MEMBER_COMMIT_GAP_MS, RemoveGround, TokenBucket, parse_void_payload, verify_envelope_sig,
+    AuthorityChange, EnvAuth, EnvKind, Envelope, Genesis, LEAF_CAP, Lifecycle, RemoveGround,
+    TokenBucket, parse_void_payload, verify_envelope_sig,
 };
 
 use super::check::{
-    check_commit_aad, check_outer_header, check_pacing, epoch_rule, join_row_live, join_tie,
-    prune_ring,
+    check_commit_aad, check_outer_header, epoch_rule, join_row_live, join_tie, prune_ring,
 };
 use super::host::{Cx, LargeGroupHost};
 use super::refusal::{LgRefusal, LgResult};
@@ -296,10 +295,6 @@ impl Cx<'_> {
         };
         // 5a: authenticated data equals the envelope header.
         check_commit_aad(header, mls)?;
-        // 5b: pacing and the commit cap C (admin included).
-        let gap = if by_admin { ADMIN_COMMIT_GAP_MS } else { MEMBER_COMMIT_GAP_MS };
-        let cap = self.host.config.commit_cap_24h.min(u32::try_from(RING_MAX).unwrap_or(u32::MAX));
-        check_pacing(self.now, head.last_commit_at_ms, gap, &head.commits_24h, cap)?;
         // 5c: the join tie.
         let found = self.check_pending_adds(gid, head, header, by_admin)?;
         // Removals: leaves of the set only, never the owner; the admin ground needs an admin

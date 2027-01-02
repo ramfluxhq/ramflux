@@ -19,6 +19,9 @@ impl Target {
     pub(super) fn device(&self) -> &str {
         &self.device
     }
+    pub(super) fn attempts(&self) -> u32 {
+        self.attempts
+    }
     pub(super) fn due(&self, now: i64) -> bool {
         !self.finished() && self.next_at <= now
     }

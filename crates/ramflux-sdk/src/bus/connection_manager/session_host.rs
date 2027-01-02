@@ -70,6 +70,9 @@ pub(super) async fn run(
                 }
                 return HostExit::Retired(reason);
             }
+            if matches!(engine.mode, crate::gateway::session_push::SessionMode::Push { .. }) {
+                let _ = engine.take_pending_deliveries();
+            }
             if handle.resync_needed() {
                 handle.shared.receive_wake.notify_one();
             }
@@ -91,6 +94,9 @@ pub(super) async fn run(
                 if let Err(error)=result {
                     tracing::debug!(%error,"resident gateway read ended");
                     return HostExit::Retired(engine.terminal_reason.unwrap_or(DisconnectReason::Transport));
+                }
+                if matches!(engine.mode, crate::gateway::session_push::SessionMode::Push { .. }) {
+                    let _ = engine.take_pending_deliveries();
                 }
                 super::worker::publish_metadata(handle,engine);
                 if handle.resync_needed() {handle.shared.receive_wake.notify_one();}
@@ -162,16 +168,32 @@ async fn exchange(
                 }
                 ()=handle.shared.retirement_changed.notified()=>{if let Some(reason)=handle.take_retirement() {interrupted=Some(reason);result=Err(handle.pending());break;}}
                 _=cancelled.changed(), if waiting=>{
-                    if best_effort { reply=None; } else { interrupted=Some(DisconnectReason::CallerCancelled);break; }
+                    if best_effort {
+                        reply=None;
+                        #[cfg(test)]
+                        handle.shared.best_effort_draining.notify_one();
+                    } else {
+                        interrupted=Some(DisconnectReason::CallerCancelled);
+                        break;
+                    }
                 }
                 ()=caller_closed(&mut reply), if waiting=>{
-                    if best_effort { reply=None; } else { interrupted=Some(DisconnectReason::CallerCancelled);break; }
+                    if best_effort {
+                        reply=None;
+                        #[cfg(test)]
+                        handle.shared.best_effort_draining.notify_one();
+                    } else {
+                        interrupted=Some(DisconnectReason::CallerCancelled);
+                        break;
+                    }
                 }
                 ()=sleep_until_optional(caller_budget)=>{
                     tracing::debug!("best-effort exchange outlived its caller budget; draining its reply");
                     if let Some(waiting) = reply.take() {
                         let _ = waiting.send(Err(expired()));
                     }
+                    #[cfg(test)]
+                    handle.shared.best_effort_draining.notify_one();
                 }
                 ()=sleep_until_optional(queued_deadline)=>{},
                 ()=handle.shared.call_changed.notified()=>{},

@@ -195,6 +195,9 @@ pub(crate) fn refreshed(account: &mut LocalBusAccountState, root: &str) -> Resul
         account.head_refresh.inbound.ready.remove(&key);
     }
     if !ready.is_empty() {
+        for key in &ready {
+            crate::bus::push_receiver::expiry_hold::clear(key);
+        }
         account.head_refresh.inbound.ready.extend(ready);
         if let Some(connection) = &account.connection {
             connection.redrive_receive();

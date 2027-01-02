@@ -134,3 +134,105 @@ fn gateway_writer_busy_reconnect_retry_keeps_its_bounded_floor() {
     assert_eq!(retry.not_before(), Some(now + Duration::from_secs(1)));
     assert_eq!(retry.reason, Some(RetryReason::Busy { hint: None }));
 }
+
+#[tokio::test(start_paused = true)]
+async fn admission_retry_timeout_backoff_doubles_from_one_to_thirty_seconds() -> Result<(), SdkError>
+{
+    let mut retry = AdmissionRetry::default();
+    let expected_ranges = [
+        (Duration::from_secs(1), Duration::from_secs(1)),
+        (Duration::from_millis(1_500), Duration::from_secs(2)),
+        (Duration::from_secs(3), Duration::from_secs(4)),
+        (Duration::from_secs(6), Duration::from_secs(8)),
+        (Duration::from_secs(12), Duration::from_secs(16)),
+        (Duration::from_millis(22_500), Duration::from_secs(30)),
+        (Duration::from_millis(22_500), Duration::from_secs(30)),
+    ];
+    for (attempt, (min_delay, max_delay)) in expected_ranges.into_iter().enumerate() {
+        let now = Instant::now();
+        let error = if attempt % 2 == 0 {
+            timeout()
+        } else {
+            SdkError::NodeUnreachable {
+                retry_after_ms: crate::node::NODE_RETRY_AFTER_MS,
+                source: Box::new(timeout()),
+            }
+        };
+        retry.record(&error, now);
+        let until = retry.not_before().ok_or(SdkError::CustodySetupInvalid)?;
+        let delay = until - now;
+        assert!(
+            (min_delay..=max_delay).contains(&delay),
+            "test: attempt {attempt} delay {delay:?} outside [{min_delay:?}, {max_delay:?}]"
+        );
+        tokio::time::advance(delay).await;
+    }
+    retry.reset_attempts();
+    assert_eq!(retry.not_before(), None, "test: expired transient deadline clears on reset");
+    let now = Instant::now();
+    retry.record(&timeout(), now);
+    let reset_delay = retry.not_before().ok_or(SdkError::CustodySetupInvalid)? - now;
+    assert_eq!(reset_delay, Duration::from_secs(1), "test: reset returns backoff to 1s");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_retry_network_change_resets_transient_backoff_but_keeps_server_hints()
+-> Result<(), SdkError> {
+    use ramflux_protocol::custody::{CapacityHint, CapacityScope, RetryHint, RetryScope};
+    let mut retry = AdmissionRetry::default();
+    for step in 0..3 {
+        let now = Instant::now();
+        retry.record(&timeout(), now);
+        if step < 2 {
+            let delay = retry.not_before().ok_or(SdkError::CustodySetupInvalid)? - now;
+            tokio::time::advance(delay).await;
+        }
+    }
+    assert!(retry.not_before().is_some(), "test: transient backoff scheduled");
+    retry.reset_on_network_change();
+    assert_eq!(retry.not_before(), None, "test: network change clears transient timeout");
+    assert_eq!(retry.reason, None);
+    let now = Instant::now();
+    retry.record(&timeout(), now);
+    assert_eq!(
+        retry.not_before().ok_or(SdkError::CustodySetupInvalid)? - now,
+        Duration::from_secs(1),
+        "test: network change resets attempt counter to 1s"
+    );
+
+    retry.record(&SdkError::GatewayWriterBusy, Instant::now());
+    retry.reset_on_network_change();
+    assert_eq!(retry.not_before(), None, "test: unhinted writer busy clears on network change");
+
+    let hint = RetryHint::new(RetryScope::NodeCapacity, 60_000);
+    retry.record(
+        &SdkError::CustodyAdmission { code: CustodyRefusal::Busy, retry: hint },
+        Instant::now(),
+    );
+    let hinted_deadline = retry.not_before();
+    retry.reset_on_network_change();
+    assert_eq!(
+        retry.not_before(),
+        hinted_deadline,
+        "test: server RetryHint deadline must survive network change"
+    );
+
+    let mut capacity_retry = AdmissionRetry::default();
+    let resets_at = crate::custody::capacity_hint::unix_now().saturating_add(120);
+    capacity_retry.record(
+        &SdkError::CustodyCapacity {
+            capacity: CapacityHint { scope: CapacityScope::PrefixDaily, resets_at_unix: resets_at },
+        },
+        Instant::now(),
+    );
+    let capacity_deadline = capacity_retry.not_before();
+    assert!(capacity_deadline.is_some(), "test: capacity hint sets deadline");
+    capacity_retry.reset_on_network_change();
+    assert_eq!(
+        capacity_retry.not_before(),
+        capacity_deadline,
+        "test: server CapacityHint deadline must survive network change"
+    );
+    Ok(())
+}

@@ -100,8 +100,12 @@ pub(crate) fn local_bus_error_unlogged(request: &LocalBusFrame, error: &SdkError
             let mut body = local_bus_error_body(error);
             // Storage/provider errors can include paths or key-bearing SQL in their prose.
             // Backup callers use body.failure and the stable outer code instead.
-            "backup operation refused".clone_into(&mut body.message);
-            body.details = None;
+            let is_mobile_gate = body.code == "PermissionDenied"
+                && body.reason_code.as_deref() == Some("mobile_client_required");
+            if !is_mobile_gate {
+                "backup operation refused".clone_into(&mut body.message);
+                body.details = None;
+            }
             body
         } else {
             local_bus_error_body(error)
@@ -187,11 +191,15 @@ pub(crate) fn local_bus_error_body(error: &SdkError) -> LocalBusErrorBody {
 }
 
 fn refused_retry_after_ms(body: &serde_json::Value) -> Option<u64> {
-    body.get("retry_after_ms").and_then(serde_json::Value::as_u64).or_else(|| {
-        body.get("retry_after_secs")
-            .and_then(serde_json::Value::as_i64)
-            .map(|secs| u64::try_from(secs).map_or(0, |wait| wait.saturating_mul(1_000)))
-    })
+    body.get("retry_after_ms")
+        .or_else(|| body.pointer("/details/retry_after_ms"))
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            body.get("retry_after_secs")
+                .or_else(|| body.pointer("/details/retry_after_secs"))
+                .and_then(serde_json::Value::as_i64)
+                .map(|secs| u64::try_from(secs).map_or(0, |wait| wait.saturating_mul(1_000)))
+        })
 }
 
 fn bus_reason_code(error: &SdkError) -> Option<String> {
@@ -250,9 +258,10 @@ fn bus_error_details(error: &SdkError) -> Option<Box<serde_json::Value>> {
     }
 }
 
-/// Static pairing transport/input tokens. Other pairing codes keep empty details.
+/// Static pairing refusal/transport/input tokens. Other pairing codes keep empty details.
 fn pairing_https_token(code: &str) -> Option<&'static str> {
     Some(match code {
+        "DeviceLimitReached" => "DeviceLimitReached",
         "UntrustedPeer" => "UntrustedPeer",
         "ResumeRequired" => "ResumeRequired",
         "credential_input_refused" => "credential_input_refused",

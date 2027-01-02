@@ -29,8 +29,16 @@ impl AccountRuntime {
         }
         let Some(account) = self.state.accounts.get(&self.id) else { return };
         let Ok(now) = super::super::custody_setup::now() else { return };
-        if let Err(error) = account.client.broadcast_own_agent_records(dir, now) {
-            tracing::debug!(%error, "agent record broadcast deferred");
+        match account.client.broadcast_own_agent_records(dir, now) {
+            Ok(staged) if staged > 0 => {
+                if let Some(connection) = &account.connection {
+                    connection.wake_courier("own-device-copy");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::debug!(%error, "agent record broadcast deferred");
+            }
         }
     }
 
@@ -170,6 +178,13 @@ impl AccountRuntime {
             value: Some(g::agent_config_result::Value::Custody(status)),
         };
         let now = super::super::custody_setup::now()?;
+        let should_wake_copy = matches!(
+            &call,
+            AgentCall::Delete(_)
+                | AgentCall::Retire(_)
+                | AgentCall::PersonaEdit(_)
+                | AgentCall::AccessSet(_)
+        );
         let result = match call {
             AgentCall::Create(body) => {
                 custody(account.client.agent_create(vault.as_ref(), &body, now)?)
@@ -198,7 +213,9 @@ impl AccountRuntime {
             AgentCall::Delete(mutation) => {
                 deleted_record(&account.client, vault.as_ref(), &mutation, now)?
             }
-            AgentCall::Retire(mutation) => retired_record(&account.client, &mutation, now)?,
+            AgentCall::Retire(mutation) => {
+                retired_record(&account.client, vault.as_ref(), &mutation, now)?
+            }
             AgentCall::Watch(watch) => {
                 let changes = account.client.agent_record_changes(&watch.journal_cursor)?;
                 let cursor = changes.cursor.to_string();
@@ -215,42 +232,12 @@ impl AccountRuntime {
                     &account.client.agent_record_get(&agent)?,
                 ))),
             },
-            AgentCall::PersonaEdit(edit) => {
-                let persona =
-                    edit.persona.ok_or(SdkError::AgentCreationRefused("persona_invalid"))?;
-                // The contract's persona edit carries no base: the stored identity is the base.
-                let current = account.client.agent_record_get(&edit.agent_anchor)?;
-                let record = account.client.agent_persona_edit(
-                    &edit.agent_anchor,
-                    &current.identity,
-                    persona,
-                    edit.confirmed,
-                    now,
-                )?;
-                g::AgentConfigResult {
-                    value: Some(g::agent_config_result::Value::Record(
-                        crate::agent_record::to_wire(&record),
-                    )),
-                }
-            }
-            AgentCall::AccessSet(set) => {
-                let access =
-                    set.access.ok_or(SdkError::AgentCreationRefused("access_policy_invalid"))?;
-                let base = set.base.ok_or(SdkError::AgentCreationRefused("stale_base"))?;
-                let record = account.client.agent_access_set(
-                    &set.agent_anchor,
-                    &base,
-                    access,
-                    set.confirmed,
-                    now,
-                )?;
-                g::AgentConfigResult {
-                    value: Some(g::agent_config_result::Value::Record(
-                        crate::agent_record::to_wire(&record),
-                    )),
-                }
-            }
+            AgentCall::PersonaEdit(edit) => persona_edit_record(&account.client, *edit, now)?,
+            AgentCall::AccessSet(set) => access_set_record(&account.client, *set, now)?,
         };
+        if should_wake_copy && let Some(connection) = &account.connection {
+            connection.wake_courier("own-device-copy");
+        }
         Ok(result)
     }
 
@@ -332,10 +319,45 @@ fn deleted_record(
     Ok(record_result(&record))
 }
 
+fn persona_edit_record(
+    client: &crate::RamfluxClient,
+    edit: ramflux_protocol::message::AgentPersonaEdit,
+    now: u64,
+) -> Result<ramflux_protocol::message::AgentConfigResult, SdkError> {
+    use ramflux_protocol::message as g;
+    let persona = edit.persona.ok_or(SdkError::AgentCreationRefused("persona_invalid"))?;
+    let current = client.agent_record_get(&edit.agent_anchor)?;
+    let record = client.agent_persona_edit(
+        &edit.agent_anchor,
+        &current.identity,
+        persona,
+        edit.confirmed,
+        now,
+    )?;
+    Ok(g::AgentConfigResult {
+        value: Some(g::agent_config_result::Value::Record(crate::agent_record::to_wire(&record))),
+    })
+}
+
+fn access_set_record(
+    client: &crate::RamfluxClient,
+    set: ramflux_protocol::message::AgentAccessSet,
+    now: u64,
+) -> Result<ramflux_protocol::message::AgentConfigResult, SdkError> {
+    use ramflux_protocol::message as g;
+    let access = set.access.ok_or(SdkError::AgentCreationRefused("access_policy_invalid"))?;
+    let base = set.base.ok_or(SdkError::AgentCreationRefused("stale_base"))?;
+    let record = client.agent_access_set(&set.agent_anchor, &base, access, set.confirmed, now)?;
+    Ok(g::AgentConfigResult {
+        value: Some(g::agent_config_result::Value::Record(crate::agent_record::to_wire(&record))),
+    })
+}
+
 /// Local half of `agent.retire`: lifecycle `X` and the broadcast. The phone keeps the agent's
 /// vault items; the desktop that receives the metadata destroys them.
 fn retired_record(
     client: &crate::RamfluxClient,
+    vault: &dyn crate::custody::PrimaryVault,
     mutation: &ramflux_protocol::message::AgentMutation,
     now: u64,
 ) -> Result<ramflux_protocol::message::AgentConfigResult, SdkError> {
@@ -347,6 +369,7 @@ fn retired_record(
                 mutation.confirmed,
                 now,
             )?;
+            let _ = client.resign_and_stage_agent_profile(vault, &record, now);
             Ok(record_result(&record))
         }
         Err(SdkError::AgentCreationRefused("agent_not_found")) => {
@@ -380,6 +403,7 @@ fn node_only_retired(
         base: None,
         parent: None,
         children: Vec::new(),
+        voice_call_capable: Some(false),
     };
     Ok(g::AgentConfigResult { value: Some(g::agent_config_result::Value::Record(record)) })
 }

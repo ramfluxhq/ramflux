@@ -192,7 +192,9 @@ impl State {
                     outcome: FullStatusEvent::FullStatus { value: value.clone() },
                 }),
             ),
-            Outcome::Error { .. } => (None, None),
+            Outcome::Rendezvous { .. }
+            | Outcome::RendezvousStatus { .. }
+            | Outcome::Error { .. } => (None, None),
         };
         if let Some(identity) = identity {
             let mut last = self.last.lock().map_err(|_| internal())?;

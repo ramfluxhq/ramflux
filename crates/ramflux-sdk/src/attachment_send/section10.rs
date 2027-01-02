@@ -62,12 +62,12 @@ pub(super) fn owner_pair() -> (SigningKey, QualifiedOwner) {
 pub(super) fn device(anchor: &str, id: &str, epoch: u64, layer: u32, mark: u8) -> MediaDevice {
     let mut seed = [4_u8; 32];
     seed[0] = mark;
-    let signing = SigningKey::from_bytes(&seed);
+    let signing = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&seed);
     MediaDevice {
         account_anchor: anchor.into(),
         device_id: id.into(),
         device_epoch: epoch,
-        signing_public: signing.verifying_key().to_bytes(),
+        signing_public: signing.public_key_bytes().as_slice().into(),
         home_node_id: "node-a".into(),
         hpke_public: [7; 32],
         layer,
@@ -78,12 +78,12 @@ pub(super) fn device(anchor: &str, id: &str, epoch: u64, layer: u32, mark: u8) -
 pub(super) fn peer() -> (MediaDevice, [u8; 32], QualifiedOwner) {
     let seed = [9_u8; 32];
     let hpke = X25519KeyPair::from_seed(seed);
-    let signing = SigningKey::from_bytes(&[4; 32]);
+    let signing = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[4; 32]);
     let device = MediaDevice {
         account_anchor: "peer-anchor".into(),
         device_id: "peer-device".into(),
         device_epoch: 1,
-        signing_public: signing.verifying_key().to_bytes(),
+        signing_public: signing.public_key_bytes().as_slice().into(),
         home_node_id: "node-a".into(),
         hpke_public: hpke.public,
         layer: 4,
@@ -93,7 +93,7 @@ pub(super) fn peer() -> (MediaDevice, [u8; 32], QualifiedOwner) {
         account_anchor: device.account_anchor.clone(),
         device_id: device.device_id.clone(),
         device_epoch: device.device_epoch,
-        signing_public_key: device.signing_public,
+        signing_public_key: signing.ed25519_signing_key().verifying_key().to_bytes(),
         home_node_id: device.home_node_id.clone(),
     };
     (device, seed, reader)
@@ -486,12 +486,12 @@ pub(super) fn wide(index: u64) -> MediaDevice {
     let hpke = X25519KeyPair::from_seed(seed);
     let mut sign = [5_u8; 32];
     sign[0] = seed[0];
-    let signing = SigningKey::from_bytes(&sign);
+    let signing = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&sign);
     MediaDevice {
         account_anchor: format!("peer-{index}"),
         device_id: format!("device-{index}"),
         device_epoch: 1,
-        signing_public: signing.verifying_key().to_bytes(),
+        signing_public: signing.public_key_bytes().as_slice().into(),
         home_node_id: "node-a".into(),
         hpke_public: hpke.public,
         layer: 4,
@@ -566,7 +566,11 @@ fn doubled_max_capabilities_are_manifest_too_large() {
                 account_anchor: anchor,
                 device_id: format!("d{index:02}"),
                 device_epoch: 1,
-                signing_public: [u8::try_from(index).unwrap_or(1); 32],
+                signing_public: vec![
+                    u8::try_from(index).unwrap_or(1);
+                    ramflux_protocol::custody::HYBRID_PUBLIC_KEY_BYTES
+                ]
+                .into_boxed_slice(),
                 home_node_id: home.clone(),
                 hpke_public: [9; 32],
                 layer: 4,
@@ -610,18 +614,19 @@ fn three_devices_import_only_their_entry_and_a_retry_does_not_reserve_again() {
         let hpke = X25519KeyPair::from_seed(seed);
         let mut sign = [4_u8; 32];
         sign[0] = seed[0];
-        let signing = SigningKey::from_bytes(&sign);
+        let signing = ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&sign);
+        let reader_key = signing.ed25519_signing_key().verifying_key().to_bytes();
         let device = MediaDevice {
             account_anchor: format!("anchor-{index}"),
             device_id: format!("device-{index}"),
             device_epoch: 1,
-            signing_public: signing.verifying_key().to_bytes(),
+            signing_public: signing.public_key_bytes().as_slice().into(),
             home_node_id: "node-a".into(),
             hpke_public: hpke.public,
             layer: 4,
             own: index == 1,
         };
-        secrets.push((device.account_anchor.clone(), device.device_id.clone(), seed));
+        secrets.push((device.account_anchor.clone(), device.device_id.clone(), seed, reader_key));
         targets.push(device);
     }
     let chosen = targets::choose_targets(MediaScope::Dm, &targets).unwrap();
@@ -635,16 +640,12 @@ fn three_devices_import_only_their_entry_and_a_retry_does_not_reserve_again() {
     assert_eq!(listener.reserves(), 1);
     let authority = SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes();
     let pin = SourcePin { source: "node-a", generation: 4, public_key: &authority, now: NOW };
-    for (anchor, id, seed) in &secrets {
+    for (anchor, id, seed, reader_key) in &secrets {
         listener.set_reader(QualifiedOwner {
             account_anchor: anchor.clone(),
             device_id: id.clone(),
             device_epoch: 1,
-            signing_public_key: targets
-                .iter()
-                .find(|device| device.device_id == *id)
-                .unwrap()
-                .signing_public,
+            signing_public_key: *reader_key,
             home_node_id: "node-a".into(),
         });
         let opened = import_all(
@@ -681,7 +682,7 @@ fn three_devices_import_only_their_entry_and_a_retry_does_not_reserve_again() {
         account_anchor: secrets[0].0.clone(),
         device_id: secrets[0].1.clone(),
         device_epoch: 1,
-        signing_public_key: targets[0].signing_public,
+        signing_public_key: secrets[0].3,
         home_node_id: "node-a".into(),
     });
     let still = import_all(

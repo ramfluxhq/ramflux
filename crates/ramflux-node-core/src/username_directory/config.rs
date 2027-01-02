@@ -27,12 +27,16 @@ const INPUTS: &[&str] = &[
     "WITNESS_UID",
     "REGISTERED_NODES_FILE",
     "AUTH_NODE_RATE_PER_MIN",
+    "DELETE_HOLD_SECONDS",
     "STATUS_FILE",
 ];
 
 /// Per-node-key admissions per 60 s at the witness: 10x the per-prefix lookup limit (120).
 pub const DEFAULT_AUTH_NODE_RATE_PER_MIN: u64 = 1200;
 const MAX_AUTH_NODE_RATE_PER_MIN: u64 = 1_000_000;
+/// Relinquished username cooldown on account deletion (default 30 days).
+pub const DEFAULT_DELETE_HOLD_SECONDS: u64 = 2_592_000;
+pub const MAX_DELETE_HOLD_SECONDS: u64 = 315_360_000;
 
 /// Independently provisioned centre identity; TLS identity and signing identity are separate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +143,8 @@ pub struct DirectoryConfig {
     pub role: DirectoryRole,
     /// Optional aggregate status file of a centre or witness.
     pub status_file: Option<PathBuf>,
+    /// Cooldown applied to a vacated username on account deletion.
+    pub delete_hold_seconds: u64,
 }
 
 impl DirectoryConfig {
@@ -167,6 +173,7 @@ impl DirectoryConfig {
     /// Pure adapter for explicit operator inputs; does not initialize storage or advertise routes.
     /// # Errors
     /// Refuses partial provisioning, cross-role fields, weak pins and unsafe path/UID shapes.
+    #[allow(clippy::too_many_lines, reason = "centralized environment configuration validation")]
     pub fn from_values(mut lookup: impl FnMut(&str) -> Option<String>) -> Result<Option<Self>> {
         let mut values = std::collections::BTreeMap::new();
         for suffix in INPUTS {
@@ -186,6 +193,7 @@ impl DirectoryConfig {
         }
         let registered_nodes = values.remove("REGISTERED_NODES_FILE").map(PathBuf::from);
         let node_rate = values.remove("AUTH_NODE_RATE_PER_MIN");
+        let delete_hold = values.remove("DELETE_HOLD_SECONDS");
         let status_file = values.remove("STATUS_FILE").map(PathBuf::from);
         let mut take =
             |key| values.remove(key).ok_or_else(|| named(key, None, "config_incomplete"));
@@ -251,6 +259,25 @@ impl DirectoryConfig {
                 || matches!(role, DirectoryRole::Witness { .. }),
             "config_foreign_role",
         )?;
+        require(
+            delete_hold.is_none()
+                || matches!(role, DirectoryRole::Witness { .. } | DirectoryRole::Center { .. }),
+            "config_foreign_role",
+        )?;
+        let delete_hold_seconds = match delete_hold {
+            Some(value) => {
+                let seconds = decimal("DELETE_HOLD_SECONDS", &value)?;
+                if !(1..=MAX_DELETE_HOLD_SECONDS).contains(&seconds) {
+                    return Err(named(
+                        "DELETE_HOLD_SECONDS",
+                        Some(seconds.to_string()),
+                        "delete_hold_range_1_to_315360000",
+                    ));
+                }
+                seconds
+            }
+            None => DEFAULT_DELETE_HOLD_SECONDS,
+        };
         let database = match &role {
             DirectoryRole::Home { database, .. } | DirectoryRole::Witness { database, .. } => {
                 database
@@ -267,7 +294,7 @@ impl DirectoryConfig {
         if let Some(file) = &status_file {
             validate_status_file(file, &center, &role)?;
         }
-        Ok(Some(Self { center, role, status_file }))
+        Ok(Some(Self { center, role, status_file, delete_hold_seconds }))
     }
 }
 

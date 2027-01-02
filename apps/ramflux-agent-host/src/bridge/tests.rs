@@ -1374,3 +1374,1260 @@ async fn transient_lifecycle_refusal_reconnects_and_replays_before_acceptance() 
     }).await??;
     Ok(())
 }
+
+fn setup_group_approval_journal(
+    store: Arc<CheckpointStore>,
+    group_id: &str,
+    decision_id: &str,
+) -> crate::Result<Journal> {
+    let args_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut initial = State::new("agent");
+    initial.turns.insert(
+        State::key(group_id, "m.post1"),
+        Turn {
+            id: "m.post1".into(),
+            ordinal: 1,
+            conversation: group_id.into(),
+            message: "post1".into(),
+            group_post: Some("post1".into()),
+            request: json!({
+                "conversation_id": group_id,
+                "message_id": "post1",
+                "turn_id": "m.post1",
+                "sender": {
+                    "principal_id": "group-member-anchor",
+                    "device_id": "group-member-anchor",
+                    "kind": "human"
+                },
+                "chat": {
+                    "conversation_id": group_id,
+                    "kind": "group",
+                    "member_count": 3,
+                    "mentioned": true
+                }
+            }),
+            accepted: true,
+            forwarded: true,
+            text: String::new(),
+            outputs: VecDeque::new(),
+            next_output: 0,
+            phase: TurnPhase::Running,
+            saw_final: false,
+            mentions: Vec::new(),
+        },
+    );
+    let journal = Journal::new(initial, store)?;
+    journal.update(|state| {
+        state.approvals.receive(
+            "agent",
+            "post1",
+            0,
+            super::approval::Request::parse(&json!({
+                "conversation_id": group_id,
+                "turn_id": "m.post1",
+                "approval_id": decision_id,
+                "tool_name": "shell.exec",
+                "arguments_redacted": {"cmd": "date"},
+                "args_hash": args_hash,
+                "risk": "high",
+                "expires_at_ms": 200_000,
+                "rationale": null
+            }))?,
+        )
+    })?;
+    Ok(journal)
+}
+
+fn denied_group_task(conv: &str, task_id: &str, arg_hash: &str, decider_principal: &str) -> Value {
+    json!({
+        "conversation_id": conv,
+        "task_id": task_id,
+        "assignee": "agent_principal",
+        "actors": {
+            "requester": {
+                "principal_id": decider_principal,
+                "actor_kind": "human",
+                "actor_kind_verified": true
+            }
+        },
+        "approval_decisions": [{
+            "status": "denied",
+            "delivery_state": "applied",
+            "reason_code": null,
+            "arguments_hash": arg_hash,
+            "expires_at": 200,
+            "grant_id": "grant_1",
+            "decider": {
+                "principal_id": decider_principal,
+                "device_id": "owner_device_1"
+            },
+            "task_binding": {
+                "conversation_id": conv,
+                "task_id": task_id,
+                "step_id": "approval",
+                "requester": decider_principal,
+                "assignee": "agent_principal"
+            }
+        }]
+    })
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn group_turn_approval_accepts_custodian_dm_decision_and_rejects_non_custodian_or_group_bound_task()
+-> TestResult {
+    let (_dir, store) = store()?;
+    let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let dm_id = "dm:agent-anchor:owner-anchor";
+    let decision_id = "dec_group_1";
+    let journal = setup_group_approval_journal(store, group_id, decision_id)?;
+
+    // Negative control 1: without custodian configured, group ApprovalRequired is withheld.
+    assert!(
+        journal.snapshot()?.events_with_custodian(None).is_empty(),
+        "group approval must not emit unroutable group-scoped ApprovalRequired without custodian"
+    );
+
+    let custodian = crate::CustodianApprovalScope {
+        owner_principal_id: "owner_principal_1".into(),
+        owner_anchor: "owner_anchor_1".into(),
+        dm_conversation_id: dm_id.into(),
+    };
+    journal.set_custodian(custodian.clone())?;
+    {
+        let mut stripped = journal.snapshot()?;
+        stripped.turns.clear();
+        assert!(
+            stripped.events_with_custodian(Some(&custodian)).is_empty(),
+            "busy turn stripped from snapshot must not emit group-scoped ApprovalRequired"
+        );
+    }
+    let emitted = journal.snapshot()?.events_with_custodian(Some(&custodian));
+    let Some(EngineEvent::ApprovalRequired { conversation_id, approval, .. }) = emitted.first()
+    else {
+        return Err("expected ApprovalRequired event".into());
+    };
+    assert_eq!(conversation_id, group_id);
+    assert_eq!(approval.arguments_summary["conversation_id"], json!(dm_id));
+
+    let expected_task_id = format!(
+        "prx-{}",
+        ramflux_protocol::hash_base64url(
+            "ramflux.agent.prx.task.v1",
+            &ramflux_protocol::canonical_json_bytes(&(dm_id, decision_id))?,
+        )
+    );
+    let arguments = crate::runner_approval::grant_arguments(decision_id, approval);
+    let expected_arg_hash = ramflux_protocol::hash_base64url(
+        ramflux_protocol::domain::MCP_GRANT,
+        &ramflux_protocol::canonical_json_bytes(&arguments)?,
+    );
+
+    // Negative control 1b: empty approval_decisions (packet still in flight) returns ApprovalAuthorityPending,
+    // while conflicting `"approved"` row when `approved=false` (or missing grant in grants list when `approved=true`)
+    // separates transient pending from permanent Unauthorized.
+    let pending_packet_task = json!({
+        "conversation_id": dm_id,
+        "task_id": expected_task_id,
+        "assignee": "agent_principal",
+        "approval_decisions": []
+    });
+    assert!(matches!(
+        journal.choose_task(
+            (group_id, "post1", decision_id),
+            true,
+            &pending_packet_task,
+            &json!({"grants": []}),
+            100_000
+        ),
+        Err(Error::ApprovalAuthorityPending)
+    ));
+    assert!(matches!(
+        journal.choose_task(
+            (group_id, "post1", decision_id),
+            true,
+            &denied_group_task(dm_id, &expected_task_id, &expected_arg_hash, "owner_principal_1"),
+            &json!({"grants": []}),
+            100_000
+        ),
+        Err(Error::Unauthorized)
+    ));
+
+    // Negative control 2: non-custodian principal is rejected.
+    let intruder_task =
+        denied_group_task(dm_id, &expected_task_id, &expected_arg_hash, "group_member_intruder");
+    let intruder_res = journal.choose_task(
+        (group_id, "post1", decision_id),
+        false,
+        &intruder_task,
+        &Value::Null,
+        100_000,
+    );
+    assert!(matches!(intruder_res, Err(Error::Unauthorized)));
+
+    // Negative control 3: task bound to group_id instead of custodian dm_id is rejected.
+    let wrong_conv_task =
+        denied_group_task(group_id, &expected_task_id, &expected_arg_hash, "owner_principal_1");
+    let wrong_conv_res = journal.choose_task(
+        (group_id, "post1", decision_id),
+        false,
+        &wrong_conv_task,
+        &Value::Null,
+        100_000,
+    );
+    assert!(matches!(wrong_conv_res, Err(Error::Unauthorized)));
+
+    // Positive control: verified human custodian denial receipt on custodian DM queues Ready decision.
+    let valid_task =
+        denied_group_task(dm_id, &expected_task_id, &expected_arg_hash, "owner_principal_1");
+    let chosen_res = journal.choose_task(
+        (group_id, "post1", decision_id),
+        false,
+        &valid_task,
+        &Value::Null,
+        100_000,
+    );
+    assert!(
+        matches!(chosen_res, Err(Error::EngineUnavailable)),
+        "Ready phase returns EngineUnavailable until socket receipt confirms Matched, got {chosen_res:?}"
+    );
+    Ok(())
+}
+
+struct StaleCardTestBus {
+    publish_mode: crate::Result<Value>,
+    publish_calls: Vec<Value>,
+    submitted_replies: Vec<Value>,
+}
+
+impl crate::AgentBus for StaleCardTestBus {
+    fn request(
+        &mut self,
+        method: &str,
+        body: Value,
+        _operation: Option<&str>,
+    ) -> impl std::future::Future<Output = crate::Result<Value>> {
+        let out = match method {
+            "agent.approval.publish" => {
+                self.publish_calls.push(body);
+                match &self.publish_mode {
+                    Ok(v) => Ok(v.clone()),
+                    Err(Error::Bus) => Err(Error::Bus),
+                    Err(Error::SurfaceRefused(code)) => Err(Error::SurfaceRefused(*code)),
+                    Err(_) => Err(Error::State),
+                }
+            }
+            "message.receive" => Ok(json!({})),
+            "account.status" => Ok(json!({
+                "principal_id": "agent-principal",
+                "client_mode": "headless_ai",
+                "local_device_authorized": true
+            })),
+            "device.list" => Ok(json!({
+                "principal_id": "agent-principal",
+                "local_device_id": "agent-device",
+                "devices": [{"device_id": "agent-device"}]
+            })),
+            "identity.directory" => Ok(json!({
+                "identities": [
+                    {
+                        "principal_id": "agent-principal",
+                        "contact_identity_commitment": "agent-anchor",
+                        "is_self": true,
+                        "kind": "headless_ai"
+                    },
+                    {
+                        "principal_id": "human-principal",
+                        "contact_identity_commitment": "human-anchor",
+                        "kind": "human",
+                        "safety_state": "verified",
+                        "devices": [{"device_id": "human-device", "target_delivery_id": "human-target"}]
+                    }
+                ],
+                "next_cursor": null
+            })),
+            "conversation.directory" => Ok(json!({
+                "conversations": [{
+                    "id": "dm:agent-anchor:human-anchor",
+                    "kind": "direct",
+                    "group_id": null,
+                    "participants": ["agent-principal", "human-principal"]
+                }],
+                "next_cursor": null
+            })),
+            "message.read" => Ok(json!({
+                "schema": ramflux_sdk::typed_read_model::READ_MODEL_SCHEMA,
+                "snapshot_sequence": 42,
+                "message": {
+                    "id": body["message_id"],
+                    "conversation_id": body["conversation_id"],
+                    "hlc_ms": 1_500_u64,
+                    "revision": 1_u64,
+                    "is_own": false,
+                    "state": "content",
+                    "kind": "message",
+                    "text": "hello after self-heal",
+                    "author": {
+                        "account_anchor": "human-anchor",
+                        "device_id": "human-device",
+                        "device_epoch": 1
+                    },
+                    "content": {"message": {"text": "hello after self-heal"}}
+                }
+            })),
+            "attachment.limits" => Ok(json!({
+                "max_file_bytes": 1_048_576_u64,
+                "max_files": 4_u64
+            })),
+            "message.submit" => {
+                self.submitted_replies.push(body);
+                Ok(json!({"accepted": true}))
+            }
+            _ => Err(Error::Unauthorized),
+        };
+        std::future::ready(out)
+    }
+
+    async fn next_event(&mut self) -> crate::Result<ramflux_sdk::LocalBusFrame> {
+        std::future::pending().await
+    }
+}
+
+fn seed_dirty_cancelled_bridge_state(
+    state_path: &std::path::Path,
+    group_id: &str,
+    stale_id: &str,
+) -> TestResult {
+    let engine_json = json!({
+        "schema": "ramflux.agent.bridge.v1",
+        "account": "agent",
+        "turns": {},
+        "files": {},
+        "next_input": 1,
+        "approvals": {
+            "pending": {},
+            "next": 1,
+            "cancellations": {},
+            "cards": {
+                stale_id: {
+                    "conversation": group_id,
+                    "turn": "m.old_post",
+                    "message": "old_post",
+                    "tool": "shell.exec",
+                    "ordinal": 1,
+                    "chosen": null,
+                    "resolution": {
+                        "outcome": "cancelled",
+                        "reason": "cancelled",
+                        "error_code": "cancelled",
+                        "decided_at": 1_700_000_000_000_u64,
+                        "ready": true
+                    },
+                    "announced": false
+                }
+            }
+        },
+        "lifecycle": [],
+        "next_lifecycle": 0,
+        "receipts": [],
+        "terminal_requests": [],
+        "progress": [],
+        "outbound": [],
+        "next_progress": 0,
+        "task_version": {},
+        "open_tools": {},
+        "stop_notices": [],
+        "retired": {}
+    });
+    let seed_store = CheckpointStore::new(state_path.to_path_buf())?;
+    seed_store.save_combined(
+        &Checkpoint {
+            account_id: "agent".into(),
+            principal_id: "agent-principal".into(),
+            device_id: "agent-device".into(),
+            cursor: Some(10),
+            ..Checkpoint::default()
+        },
+        engine_json,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn cancelling_unannounced_approval_suppresses_spurious_resolved_event() -> TestResult {
+    let (_dir, initial_store) = store()?;
+    let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let journal = setup_group_approval_journal(initial_store, group_id, "dec_prevent_1")?;
+    journal.cancel_approval((group_id, "post1", "dec_prevent_1"), 1_000)?;
+    journal.update(|state| {
+        state.approvals.terminal(group_id, "m.post1", "cancelled")?;
+        state.approvals.release_outcomes();
+        Ok(())
+    })?;
+    assert!(
+        journal.snapshot()?.events().is_empty(),
+        "unannounced approval cancelled before pending publish must not emit ApprovalResolved"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_unadmitted_cancelled_card_self_heals_on_startup_without_starving_turns()
+-> TestResult {
+    let (dir, initial_store) = store()?;
+    drop(initial_store);
+    let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let stale_id = "21fd4c88-c161-4636-96b3-dc9aaafa14b2";
+
+    // Persisted dirty bridge-state.json reproduction (announced: false + outcome: cancelled, ready: true).
+    let state_path = dir.path().join("dirty-bridge-state.json");
+    std::fs::create_dir(dir.path().join("prx-ws-2"))?;
+    seed_dirty_cancelled_bridge_state(&state_path, group_id, stale_id)?;
+
+    let bridge_sock = dir.path().join("bridge-heal.sock");
+    let listener = UnixListener::bind(&bridge_sock)?;
+    std::fs::set_permissions(&bridge_sock, std::fs::Permissions::from_mode(0o600))?;
+    let bridge_cfg = BridgeConfig {
+        sync: None,
+        socket: bridge_sock.clone(),
+        workspace_dir: dir.path().join("prx-ws-2"),
+        authorization: BridgeAuthorization::Supervised,
+    };
+    let host_cfg = crate::Config {
+        socket: dir.path().join("rfd.sock"),
+        state_file: state_path.clone(),
+        account_id: "agent".into(),
+        rules: Vec::new(),
+        engine: Some(crate::EngineConfig::Bridge { bridge: bridge_cfg.clone() }),
+        poll_interval_ms: 250,
+        max_pending_turns: 8,
+    };
+    let engine = BridgeEngine::new(&bridge_cfg, "agent")?;
+    let mut host = crate::AgentHost::new(host_cfg, engine)?;
+    host.engine.configure_authorization(&ramflux_protocol::message::AgentRecord {
+        lifecycle: "U".into(),
+        config: Some(ramflux_protocol::message::AgentConfigData {
+            autonomy: "supervised".into(),
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+
+    // Negative control: transient transport failure (Error::Bus) MUST propagate so real outcomes
+    // are not silently dropped during a temporary local-bus socket disconnect.
+    let mut transient_bus = StaleCardTestBus {
+        publish_mode: Err(Error::Bus),
+        publish_calls: Vec::new(),
+        submitted_replies: Vec::new(),
+    };
+    let transient_err = host
+        .poll(&mut transient_bus, 1_000)
+        .await
+        .err()
+        .ok_or("transient bus error must not be swallowed")?;
+    assert!(matches!(transient_err, Error::Bus));
+    assert_eq!(transient_bus.publish_calls.len(), 1);
+
+    // Positive control: rfd ValidationFailed ("bridge outcome has no admitted binding") surfaces
+    // as Error::SurfaceRefused(NotPermitted); poll retires the stale card in one pass.
+    let mut refusal_bus = StaleCardTestBus {
+        publish_mode: Err(Error::SurfaceRefused(ramflux_sdk::SurfaceRefusalCode::NotPermitted)),
+        publish_calls: Vec::new(),
+        submitted_replies: Vec::new(),
+    };
+    host.poll(&mut refusal_bus, 1_001).await?;
+    assert_eq!(refusal_bus.publish_calls.len(), 1);
+    assert_eq!(
+        host.checkpoint().last_refusal.as_ref().map(|r| r.reason),
+        Some(ramflux_sdk::SurfaceRefusalCode::NotPermitted)
+    );
+
+    // Second poll makes zero publish retries: the stale card is permanently retired.
+    host.poll(&mut refusal_bus, 1_002).await?;
+    assert_eq!(
+        refusal_bus.publish_calls.len(),
+        1,
+        "retired unadmitted card must never retry agent.approval.publish"
+    );
+
+    // Subsequent @Agent message enters a PRX turn normally and is pruned from persisted cards.
+    let mut event = ramflux_sdk::LocalBusFrame::request(
+        "evt-11",
+        Some("agent".into()),
+        "stream",
+        "message.received",
+        json!({
+            "message": {
+                "conversation_id": "dm:agent-anchor:human-anchor",
+                "message_id": "msg-after-heal",
+                "sender_id": "human-principal"
+            }
+        }),
+    );
+    event.kind = ramflux_sdk::LocalBusFrameKind::Event;
+    event.seq = Some(11);
+    host.apply(&mut refusal_bus, event, 2_000).await?;
+    let persisted = host.checkpoint().engine.as_ref().ok_or("missing persisted engine state")?;
+    assert_eq!(
+        persisted["approvals"]["cards"],
+        json!({}),
+        "stale retired card must be pruned from persisted bridge-state.json once a new turn updates journal"
+    );
+    assert_eq!(
+        persisted["turns"].as_object().map(serde_json::Map::len),
+        Some(1),
+        "new turn must stage normally after stale card self-heal"
+    );
+
+    host.engine.shutdown().await;
+    drop(listener);
+    Ok(())
+}
+
+#[test]
+fn silent_pre_recovery_orphan_turns_retire_without_killing_active_approval_turns() -> TestResult {
+    let (_dir, store) = store()?;
+    let mut state = State::new("agent");
+    state.next_input = 3;
+    let stale_ts = crate::bus::now_ms().saturating_sub(600_000);
+    for (ordinal, message, accepted, phase, ts) in [
+        (1, "silent-orphan", true, TurnPhase::Running, stale_ts),
+        (2, "awaiting-approval", true, TurnPhase::Running, stale_ts),
+        (3, "stale-unaccepted", false, TurnPhase::Queued, stale_ts),
+    ] {
+        let id = format!("m.{message}");
+        state.turns.insert(
+            State::key("dm", &id),
+            Turn {
+                id: id.clone(),
+                ordinal,
+                message: message.into(),
+                accepted,
+                phase,
+                request: json!({
+                    "conversation_id": "dm",
+                    "message_id": message,
+                    "turn_id": id,
+                    "timestamp_ms": ts,
+                }),
+                ..turn()
+            },
+        );
+    }
+    state.approvals.receive(
+        "agent",
+        "awaiting-approval",
+        0,
+        super::approval::Request::parse(&json!({
+            "approval_id": "dec-live-1",
+            "conversation_id": "dm",
+            "turn_id": "m.awaiting-approval",
+            "tool_name": "shell",
+            "arguments_redacted": {"cmd": "echo ok"},
+            "args_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "risk": "high",
+            "expires_at_ms": crate::bus::now_ms().saturating_add(300_000)
+        }))?,
+    )?;
+
+    let journal = Journal::new(state, store)?;
+    journal.begin_recovery()?;
+    assert!(
+        !journal.snapshot()?.turns.contains_key(&State::key("dm", "m.stale-unaccepted")),
+        "unaccepted turn older than 180s must be retired immediately on begin_recovery"
+    );
+    let retired = journal.retire_silent_recovery_orphans()?;
+    assert_eq!(retired, 1, "exactly the silent orphan turn without an open approval must retire");
+    let snap = journal.snapshot()?;
+    assert!(
+        snap.turns.get(&State::key("dm", "m.silent-orphan")).ok_or("orphan")?.is_terminal(),
+        "silent pre-recovery orphan turn must transition to terminal PrxRestarted without waiting 240s"
+    );
+    assert!(
+        !snap
+            .turns
+            .get(&State::key("dm", "m.awaiting-approval"))
+            .ok_or("approval turn")?
+            .is_terminal(),
+        "negative control: turn holding an active human approval must not be killed as a silent orphan"
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_pre_reconnect_backlog_predicate_skips_old_messages_and_admits_recent_or_live() -> TestResult
+{
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let config = crate::Config {
+        socket: dir.path().join("rfd.sock"),
+        account_id: "agent".into(),
+        state_file: dir.path().join("state.json"),
+        rules: vec![crate::Rule { pattern: "ping".into(), reply: "pong".into(), surface: None }],
+        engine: None,
+        poll_interval_ms: 250,
+        max_pending_turns: 8,
+    };
+    let engine = crate::RuleEngine::new(&config)?;
+    let mut host = crate::AgentHost::new(config, engine)?;
+    let t0 = 1_798_166_300_000_u64;
+    host.catchup_head_seq = Some(185);
+    host.session_started_ms = Some(t0);
+
+    assert!(
+        host.is_stale_catchup_message(184, Some(t0 - 600_000), t0),
+        "10-minute-old pre-subscribe backlog message must be skipped"
+    );
+    assert!(
+        host.is_stale_catchup_message(188, Some(t0 - 600_000), t0 + 1_500),
+        "10-minute-old offline Gateway inbox message drained after subscribe (seq > head_seq) must also be skipped"
+    );
+    assert!(
+        !host.is_stale_catchup_message(184, Some(t0 - 30_000), t0),
+        "negative control: recent 30s-old offline message must NOT be skipped"
+    );
+    assert!(
+        !host.is_stale_catchup_message(191, Some(t0 + 500), t0 + 200_000),
+        "negative control: live message authored after session_started_ms must NEVER be skipped"
+    );
+    assert!(
+        !host.is_stale_catchup_message(5, Some(90), 500_000),
+        "negative control: synthetic non-epoch test timestamps must never be treated as stale"
+    );
+    Ok(())
+}
+
+async fn run_transient_rfd_test_peer(
+    listener: UnixListener,
+    asked_tx: tokio::sync::oneshot::Sender<()>,
+    drop_peer_rx: tokio::sync::oneshot::Receiver<()>,
+    closed_tx: tokio::sync::oneshot::Sender<()>,
+) -> Result<(), Error> {
+    let (socket, _) = listener.accept().await.map_err(|_| Error::State)?;
+    let (reader, mut writer) = socket.into_split();
+    let mut reader = BufReader::new(reader);
+    hello(&mut reader, &mut writer).await?;
+    let input = read(&mut reader).await?;
+    send(&mut writer, json!({"jsonrpc":"2.0","id":input.id,"result":{"ok":true}})).await?;
+    send(
+        &mut writer,
+        wire::request(
+            &Id::String("ask-1".into()),
+            "approval.request",
+            json!({
+                "conversation_id": "dm",
+                "turn_id": "m.input",
+                "approval_id": "ask-1",
+                "tool_name": "shell.exec",
+                "arguments_redacted": {"cmd": "ls"},
+                "args_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "risk": "high",
+                "expires_at_ms": null
+            }),
+        ),
+    )
+    .await?;
+    assert!(read(&mut reader).await?.result.is_some());
+    send(
+        &mut writer,
+        wire::request(
+            &Id::String("unsol-1".into()),
+            "reply.text",
+            json!({
+                "conversation_id": "dm",
+                "turn_id": "cron-unsolicited-1",
+                "idempotency_key": "unsol:1",
+                "text": "tick",
+                "final": true
+            }),
+        ),
+    )
+    .await?;
+    let unsol_reply = read(&mut reader).await?;
+    assert_eq!(
+        unsol_reply.error.as_ref().map(|err| err.code),
+        Some(-32603),
+        "transient rfd bus error during unsolicited admission must return -32603 without dropping openprx socket"
+    );
+    asked_tx.send(()).map_err(|()| Error::State)?;
+    drop_peer_rx.await.map_err(|_| Error::State)?;
+    drop(reader);
+    drop(writer);
+    let _ = closed_tx.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_rfd_bus_errors_preserve_pending_bridge_approval_while_peer_disconnect_retires_it()
+-> TestResult {
+    let (dir, store) = store()?;
+    let path = dir.path().join("bridge.sock");
+    let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let config = BridgeConfig {
+        sync: None,
+        socket: path,
+        workspace_dir: dir.path().join("prx-workspace"),
+        authorization: BridgeAuthorization::Supervised,
+    };
+    let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
+    let (drop_peer_tx, drop_peer_rx) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let peer =
+        tokio::spawn(run_transient_rfd_test_peer(listener, asked_tx, drop_peer_rx, closed_tx));
+
+    let mut engine = BridgeEngine::new(&config, "agent")?;
+    engine.attach_checkpoint(Arc::clone(&store), std::path::Path::new("/unused-rfd.sock"))?;
+    engine.configure_authorization(&policy())?;
+    engine.set_sender(json!({
+        "principal_id": "human-root",
+        "device_id": "human-device",
+        "kind": "human",
+        "trust": "unverified",
+        "is_self": false,
+        "timestamp_ms": 1
+    }))?;
+    engine
+        .submit(
+            EngineInput {
+                conversation: ConversationInput {
+                    conversation_id: "dm",
+                    message_id: "input",
+                    text: "run ls",
+                },
+                sender_display_name: "Human",
+                chat_kind: "direct",
+                mentioned: false,
+            },
+            1,
+        )
+        .await?;
+    asked_rx.await?;
+    assert_eq!(
+        engine.approval_result(("dm", "input", "ask-1"))?,
+        None,
+        "transient rfd Error::Bus must preserve unexpired Phase::Pending approval (None, not Some(false))"
+    );
+
+    // Trigger actual peer bridge socket disconnect -> `approval_result` must become `Some(false)` (`Unavailable`).
+    drop_peer_tx.send(()).map_err(|()| "drop peer")?;
+    closed_rx.await?;
+    let mut retired = false;
+    for _ in 0..50_000 {
+        if engine.approval_result(("dm", "input", "ask-1"))? == Some(false) {
+            retired = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(retired, "expected openprx peer socket disconnect to retire orphaned Pending approval");
+    engine.shutdown().await;
+    peer.await??;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn bridge_hello_advertises_reaction_v1_and_routes_dm_and_group_reactions_with_negatives()
+-> TestResult {
+    let (dir, store) = store()?;
+    let bridge_sock = dir.path().join("bridge.sock");
+    let rfd_sock = dir.path().join("rfd.sock");
+    let listener = UnixListener::bind(&bridge_sock)?;
+    std::fs::set_permissions(&bridge_sock, std::fs::Permissions::from_mode(0o600))?;
+    let rfd_listener = UnixListener::bind(&rfd_sock)?;
+    std::fs::set_permissions(&rfd_sock, std::fs::Permissions::from_mode(0o600))?;
+
+    let group_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let recorded_reacts: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_for_rfd = Arc::clone(&recorded_reacts);
+
+    let bus_ok = |req: &ramflux_sdk::LocalBusFrame, body: Value| -> ramflux_sdk::LocalBusFrame {
+        let mut out = req.clone();
+        out.kind = ramflux_sdk::LocalBusFrameKind::Response;
+        out.ok = Some(true);
+        out.body = body;
+        out.error = None;
+        out
+    };
+    let bus_err = |req: &ramflux_sdk::LocalBusFrame,
+                   code: &str,
+                   message: &str|
+     -> ramflux_sdk::LocalBusFrame {
+        let mut out = req.clone();
+        out.kind = ramflux_sdk::LocalBusFrameKind::Error;
+        out.ok = Some(false);
+        out.body = Value::Null;
+        out.error = Some(ramflux_sdk::LocalBusErrorBody {
+            details: None,
+            reason_code: None,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms: None,
+            cause: None,
+        });
+        out
+    };
+
+    let rfd_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = rfd_listener.accept().await {
+            let recorded = Arc::clone(&recorded_for_rfd);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                let (mut read_half, mut write_half) = stream.into_split();
+                let mut len_bytes = [0_u8; 4];
+                while read_half.read_exact(&mut len_bytes).await.is_ok() {
+                    let len = u32::from_be_bytes(len_bytes) as usize;
+                    let mut buf = vec![0_u8; len];
+                    if read_half.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let Ok(req) = serde_json::from_slice::<ramflux_sdk::LocalBusFrame>(&buf) else {
+                        break;
+                    };
+                    let resp = match req.method.as_str() {
+                        "account.status" => bus_ok(
+                            &req,
+                            json!({
+                                "state": "unlocked",
+                                "principal_id": "agent-principal",
+                                "client_mode": "headless_ai",
+                                "local_device_authorized": true
+                            }),
+                        ),
+                        "device.list" => bus_ok(
+                            &req,
+                            json!({
+                                "principal_id": "agent-principal",
+                                "local_device_id": "agent-device",
+                                "devices": [{"device_id": "agent-device"}]
+                            }),
+                        ),
+                        "identity.directory" => bus_ok(
+                            &req,
+                            json!({
+                                "identities": [{
+                                    "principal_id": "agent-principal",
+                                    "contact_identity_commitment": "agent-anchor",
+                                    "is_self": true,
+                                    "kind": "headless_ai"
+                                }],
+                                "next_cursor": null
+                            }),
+                        ),
+                        "conversation.directory" => bus_ok(
+                            &req,
+                            json!({
+                                "conversations": [{
+                                    "id": "dm:agent-human",
+                                    "kind": "direct",
+                                    "group_id": null,
+                                    "participants": ["agent-principal", "human-principal"]
+                                }],
+                                "next_cursor": null
+                            }),
+                        ),
+                        "group.list" => bus_ok(
+                            &req,
+                            json!({
+                                "groups": [{
+                                    "group_id": group_id,
+                                    "name": "Dev Group",
+                                    "state": "active",
+                                    "members": 3
+                                }],
+                                "cursor": null
+                            }),
+                        ),
+                        "conversation.react" => {
+                            if req.body["message_id"] == "tombstoned-msg" {
+                                bus_err(&req, "target_deleted", "target was deleted")
+                            } else {
+                                if let Ok(mut guard) = recorded.lock() {
+                                    guard.push((req.method.clone(), req.body.clone()));
+                                }
+                                bus_ok(&req, json!({"delivery_state": "submitted"}))
+                            }
+                        }
+                        "group.message.react" => {
+                            if let Ok(mut guard) = recorded.lock() {
+                                guard.push((req.method.clone(), req.body.clone()));
+                            }
+                            bus_ok(&req, json!({"state": "sent", "log_seq": 55}))
+                        }
+                        _ => bus_ok(&req, json!({})),
+                    };
+                    if let Ok(encoded) = ramflux_protocol::canonical_json_bytes(&resp)
+                        && let Ok(out_len) = u32::try_from(encoded.len())
+                    {
+                        let _ = write_half.write_all(&out_len.to_be_bytes()).await;
+                        let _ = write_half.write_all(&encoded).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let config = BridgeConfig {
+        sync: None,
+        socket: bridge_sock,
+        workspace_dir: dir.path().join("prx-workspace"),
+        authorization: BridgeAuthorization::Full,
+    };
+
+    let peer_task = tokio::spawn(async move {
+        let (stream, _) = tokio::time::timeout(TEST_DEADLINE, listener.accept()).await??;
+        let (read_half, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        // 1. Verify `bridge.hello` advertises `"bridge_reaction_v1"`!
+        let hello_frame = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(hello_frame.method.as_deref(), Some("bridge.hello"));
+        let caps = hello_frame
+            .params
+            .as_ref()
+            .and_then(|p| p.get("capabilities"))
+            .and_then(Value::as_array)
+            .ok_or(Error::State)?;
+        assert!(
+            caps.iter().any(|c| c.as_str() == Some("bridge_reaction_v1")),
+            "bridge.hello MUST advertise bridge_reaction_v1, got {caps:?}"
+        );
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": hello_frame.id,
+                "result": {
+                    "ok": true,
+                    "prx_version": "fixture",
+                    "effective_autonomy": "full",
+                    "capabilities": super::conn::REQUIRED_PEER_CAPABILITIES
+                        .into_iter()
+                        .chain(super::conn::OPTIONAL_PEER_CAPABILITIES)
+                        .collect::<Vec<_>>()
+                }
+            }),
+        )
+        .await?;
+        let ping = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(ping.method.as_deref(), Some("bridge.ping"));
+        send(&mut writer, json!({"jsonrpc": "2.0", "id": ping.id, "result": {"ok": true}})).await?;
+
+        // 2. Receive DM `inbound.message` and complete a standalone reaction turn (no reply.text)!
+        let dm_in = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(dm_in.method.as_deref(), Some("inbound.message"));
+        assert_eq!(
+            dm_in.params.as_ref().and_then(|p| p.get("message_id")),
+            Some(&json!("dm-msg-42"))
+        );
+        let dm_turn_id = dm_in
+            .params
+            .as_ref()
+            .and_then(|p| p.get("turn_id"))
+            .and_then(Value::as_str)
+            .ok_or(Error::State)?
+            .to_owned();
+        send(&mut writer, json!({"jsonrpc": "2.0", "id": dm_in.id, "result": {"ok": true}}))
+            .await?;
+
+        // Omit `message_id` and `token` -> defaults to triggering `dm-msg-42` and `"👍"`.
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-react-1",
+                "method": "reply.react",
+                "params": {
+                    "conversation_id": "dm:agent-human",
+                    "turn_id": dm_turn_id,
+                    "idempotency_key": "idem-dm-1"
+                }
+            }),
+        )
+        .await?;
+        let r1 = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(
+            r1.result,
+            Some(json!({
+                "ok": true,
+                "message_id": "dm-msg-42",
+                "token": "👍",
+                "removed": false
+            }))
+        );
+
+        // Idempotent replay with same `idem-dm-1` returns exact cached result without 2nd rfd call.
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-react-1b",
+                "method": "reply.react",
+                "params": {
+                    "conversation_id": "dm:agent-human",
+                    "turn_id": dm_turn_id,
+                    "idempotency_key": "idem-dm-1"
+                }
+            }),
+        )
+        .await?;
+        let r1b = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(r1b.result, r1.result);
+
+        // Negative control: reusing `idem-dm-1` with different token MUST fail `-32602`!
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-react-conflict",
+                "method": "reply.react",
+                "params": {
+                    "conversation_id": "dm:agent-human",
+                    "turn_id": dm_turn_id,
+                    "token": "🔥",
+                    "idempotency_key": "idem-dm-1"
+                }
+            }),
+        )
+        .await?;
+        let r_conflict = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(r_conflict.error.map(|e| e.code), Some(-32602));
+
+        // Finish standalone reaction turn cleanly (`turn.status` `done` with zero `reply.text`).
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-done-1",
+                "method": "turn.status",
+                "params": {
+                    "conversation_id": "dm:agent-human",
+                    "turn_id": dm_turn_id,
+                    "state": "done"
+                }
+            }),
+        )
+        .await?;
+        let done_ack = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(done_ack.result, Some(json!({})));
+
+        // 3. MLS Group reaction + unreact via `reply.reaction` alias + `mls:<group_id>` + synthetic edit turn!
+        let grp_in = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(grp_in.method.as_deref(), Some("inbound.message"));
+        let grp_turn_id = grp_in
+            .params
+            .as_ref()
+            .and_then(|p| p.get("turn_id"))
+            .and_then(Value::as_str)
+            .ok_or(Error::State)?
+            .to_owned();
+        send(&mut writer, json!({"jsonrpc": "2.0", "id": grp_in.id, "result": {"ok": true}}))
+            .await?;
+
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-grp-react",
+                "method": "reply.reaction",
+                "params": {
+                    "conversation_id": format!("mls:{group_id}"),
+                    "turn_id": grp_turn_id,
+                    "token": "👍",
+                    "idempotency_key": "idem-grp-add"
+                }
+            }),
+        )
+        .await?;
+        let r_grp_add = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(
+            r_grp_add.result,
+            Some(json!({
+                "ok": true,
+                "message_id": "canon_post_22_chars___",
+                "token": "👍",
+                "removed": false
+            }))
+        );
+
+        // Unreact (`remove: true`)
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prx-grp-unreact",
+                "method": "reply.react",
+                "params": {
+                    "conversation_id": format!("mls:{group_id}"),
+                    "turn_id": grp_turn_id,
+                    "token": "👍",
+                    "remove": true,
+                    "idempotency_key": "idem-grp-rm"
+                }
+            }),
+        )
+        .await?;
+        let r_grp_rm = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+        assert_eq!(
+            r_grp_rm.result,
+            Some(json!({
+                "ok": true,
+                "message_id": "canon_post_22_chars___",
+                "token": "👍",
+                "removed": true
+            }))
+        );
+
+        // 4. Negative controls: invalid multi-char token, non-member conversation, tombstoned target!
+        for (req_id, bad_params) in [
+            (
+                "prx-bad-token",
+                json!({
+                    "conversation_id": "dm:agent-human",
+                    "message_id": "dm-msg-42",
+                    "token": "not-an-emoji-12345"
+                }),
+            ),
+            (
+                "prx-bad-conv",
+                json!({
+                    "conversation_id": "dm:foreign-nonmember",
+                    "message_id": "dm-msg-42",
+                    "token": "👍"
+                }),
+            ),
+            (
+                "prx-tombstoned",
+                json!({
+                    "conversation_id": "dm:agent-human",
+                    "message_id": "tombstoned-msg",
+                    "token": "👍"
+                }),
+            ),
+        ] {
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "reply.react",
+                    "params": bad_params
+                }),
+            )
+            .await?;
+            let bad_resp = tokio::time::timeout(TEST_DEADLINE, read(&mut reader)).await??;
+            assert_eq!(
+                bad_resp.error.map(|e| e.code),
+                Some(-32602),
+                "{req_id} must fail-closed with -32602"
+            );
+        }
+
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let mut engine = BridgeEngine::new(&config, "agent")?;
+    engine.attach_checkpoint(Arc::clone(&store), &rfd_sock)?;
+    engine.configure_authorization(&policy())?;
+
+    // Submit DM turn
+    engine.set_sender(json!({
+        "principal_id": "human-root",
+        "device_id": "human-device",
+        "kind": "human",
+        "trust": "verified",
+        "is_self": false,
+        "timestamp_ms": 1000
+    }))?;
+    engine
+        .submit(
+            EngineInput {
+                conversation: ConversationInput {
+                    conversation_id: "dm:agent-human",
+                    message_id: "dm-msg-42",
+                    text: "like my message please",
+                },
+                sender_display_name: "Human",
+                chat_kind: "direct",
+                mentioned: true,
+            },
+            1000,
+        )
+        .await?;
+
+    // Submit Group edited-post turn (`message_id` is synthetic edit id, `group_post` is canonical `post_id`)
+    engine.set_sender(json!({
+        "principal_id": "human-root",
+        "device_id": "human-device",
+        "kind": "human",
+        "trust": "verified",
+        "is_self": false,
+        "timestamp_ms": 2000
+    }))?;
+    engine.set_inbound_facts(
+        json!({
+            "conversation_id": group_id,
+            "kind": "group",
+            "title": "Dev Group",
+            "member_count": 3,
+            "mentioned": true
+        }),
+        None,
+        Some(54),
+        Some("canon_post_22_chars___".into()),
+    )?;
+    engine
+        .submit(
+            EngineInput {
+                conversation: ConversationInput {
+                    conversation_id: group_id,
+                    message_id: "edit-synth-rev2",
+                    text: "@agent react to edited group post",
+                },
+                sender_display_name: "Human",
+                chat_kind: "group",
+                mentioned: true,
+            },
+            2000,
+        )
+        .await?;
+
+    peer_task.await?.map_err(|e| -> Box<dyn std::error::Error> { e })?;
+
+    // Standalone DM reaction turn must emit empty Intents on `done` and retire cleanly!
+    let drained = engine.poll(3000).await?;
+    assert!(
+        drained.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::Intents { conversation_id, message_id, intents }
+                if conversation_id == "dm:agent-human" && message_id == "dm-msg-42" && intents.is_empty()
+        )),
+        "standalone reaction turn must emit zero-text terminal completion, len={}",
+        drained.len()
+    );
+
+    let calls = recorded_reacts.lock().map_err(|_| "lock")?.clone();
+    assert_eq!(
+        calls.len(),
+        3,
+        "expected exactly 1 DM react (idempotent replay deduplicated!) + 2 group reacts, got {calls:?}"
+    );
+    assert_eq!(calls[0].0, "conversation.react");
+    assert_eq!(calls[0].1["message_id"], "dm-msg-42");
+    assert_eq!(calls[0].1["token"], "👍");
+    assert_eq!(calls[0].1["remove"], false);
+    assert_eq!(calls[1].0, "group.message.react");
+    assert_eq!(calls[1].1["group_id"], group_id);
+    assert_eq!(calls[1].1["post_id"], "canon_post_22_chars___");
+    assert_eq!(calls[1].1["remove"], false);
+    assert_eq!(calls[2].0, "group.message.react");
+    assert_eq!(calls[2].1["remove"], true);
+
+    engine.shutdown().await;
+    rfd_task.abort();
+    Ok(())
+}

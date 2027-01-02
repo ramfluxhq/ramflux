@@ -54,10 +54,49 @@ pub(super) fn is_forgotten(client: &RamfluxClient, scope: &order::Scope) -> Resu
     Ok(load_forgotten(client, scope)?.is_some())
 }
 
+/// Whether our outbound contact request to `peer` is unaccepted (and no reciprocal inbound
+/// request from `peer` was accepted). `contact.add` pre-creates a local `friend_link` row on
+/// the sender before the target decides, so `friend_link_peer_is_accepted` alone does not
+/// imply the target still holds our DM MLS group.
+fn outbound_request_unaccepted(client: &RamfluxClient, peer: &str) -> Result<bool, SdkError> {
+    let db = client.account_db()?;
+    if db.contact_request(peer, "inbound")?.is_some_and(|row| row.state == "accepted") {
+        return Ok(false);
+    }
+    if let Some(row) = db.contact_request(peer, "outbound")? {
+        return Ok(row.state != "accepted");
+    }
+    Ok(db
+        .client_record("contact_request_status", peer)?
+        .and_then(|row| row["state"].as_str().map(str::to_owned))
+        .is_some_and(|state| state != "accepted"))
+}
+
+/// Whether our outbound contact request to `peer` closed without acceptance (declined or
+/// expired) and has not been restarted yet. While true, background sends must not
+/// auto-replace a forgotten stranger DM group until the user explicitly re-adds `peer`.
+fn outbound_request_unaccepted_closed(
+    client: &RamfluxClient,
+    peer: &str,
+) -> Result<bool, SdkError> {
+    let db = client.account_db()?;
+    if db.contact_request(peer, "inbound")?.is_some_and(|row| row.state == "accepted") {
+        return Ok(false);
+    }
+    if let Some(row) = db.contact_request(peer, "outbound")? {
+        return Ok(matches!(row.state.as_str(), "declined" | "expired")
+            || (row.state == "pending" && row.expires_at <= now_unix_timestamp()));
+    }
+    Ok(db
+        .client_record("contact_request_status", peer)?
+        .and_then(|row| row["state"].as_str().map(str::to_owned))
+        .is_some_and(|state| matches!(state.as_str(), "declined" | "expired")))
+}
+
 /// Whether the orderer's `group_id` is a group this device deleted silently (its Welcome can never
 /// arrive here) and the account has consent to talk to `peer` again: an accepted link, or its own
 /// live outbound request. Only then may a send replace the group with an ordered re-establish.
-pub(super) fn replaceable(
+pub(crate) fn replaceable(
     client: &RamfluxClient,
     scope: &order::Scope,
     peer: &str,
@@ -65,6 +104,9 @@ pub(super) fn replaceable(
 ) -> Result<bool, SdkError> {
     let Some(row) = load_forgotten(client, scope)? else { return Ok(false) };
     if !row.groups.contains(&ramflux_protocol::encode_base64url(group_id)) {
+        return Ok(false);
+    }
+    if outbound_request_unaccepted_closed(client, peer)? {
         return Ok(false);
     }
     if client.friend_link_peer_is_accepted(peer)? {
@@ -92,17 +134,47 @@ pub(super) struct Unconsented {
     pub(super) joined_at: u64,
     /// Base64url ids of the groups joined by Welcome, deleted with the scope.
     pub(super) groups: Vec<String>,
+    /// Inbound request id that was already `"declined"` or `"expired"` before this scope was
+    /// joined, so `sweep` does not delete a fresh re-add Welcome because of a prior closed row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) prior_closed_request_id: Option<String>,
 }
 
 impl Unconsented {
-    /// The marker after joining `group_id`, keeping the first join time.
-    pub(super) fn joined(previous: Option<Self>, now: u64, group_id: &[u8]) -> Self {
-        let mut marker = previous.unwrap_or(Self { joined_at: now, groups: Vec::new() });
+    /// The marker after joining `group_id`, keeping the first join time and recording any already
+    /// closed inbound request row so it cannot prematurely close the newly joined Welcome.
+    pub(super) fn joined_for_scope(
+        client: &RamfluxClient,
+        scope: &order::Scope,
+        previous: Option<Self>,
+        now: u64,
+        group_id: &[u8],
+    ) -> Result<Self, SdkError> {
+        let prior_closed_request_id = if previous.is_none() {
+            let db = client.account_db()?;
+            scope
+                .anchors
+                .get(1)
+                .map(String::as_str)
+                .filter(|peer| !peer.is_empty())
+                .map(|peer| db.contact_request(peer, "inbound"))
+                .transpose()?
+                .flatten()
+                .filter(|row| matches!(row.state.as_str(), "declined" | "expired"))
+                .map(|row| row.request_id)
+        } else {
+            None
+        };
+        let mut marker = previous.unwrap_or(Self {
+            joined_at: now,
+            groups: Vec::new(),
+            prior_closed_request_id,
+        });
         let id = ramflux_protocol::encode_base64url(group_id);
         if !marker.groups.contains(&id) && marker.groups.len() < MAX_GROUPS {
             marker.groups.push(id);
         }
-        marker
+        Ok(marker)
     }
 }
 
@@ -157,7 +229,16 @@ fn close_reason(
     };
     match request.filter(|_| !retired) {
         Some(request) => Ok(match request.state.as_str() {
-            "declined" | "blocked" | "expired" => Some("request_closed"),
+            "blocked" => Some("request_closed"),
+            "declined" | "expired" => {
+                if marker.prior_closed_request_id.as_deref() != Some(request.request_id.as_str()) {
+                    Some("request_closed")
+                } else if now >= marker.joined_at.saturating_add(NO_REQUEST_GRACE_SECS) {
+                    Some("no_request")
+                } else {
+                    None
+                }
+            }
             "pending" if request.expires_at <= at => Some("request_expired"),
             _ => None,
         }),
@@ -262,4 +343,75 @@ pub(super) fn sweep(client: &RamfluxClient, now: u64) -> Result<(), SdkError> {
 pub(crate) fn on_contact_closed(client: &RamfluxClient, peer: &str) -> Result<(), SdkError> {
     forget_parked(client, peer)?;
     sweep(client, now_u64())
+}
+
+/// An unaccepted outbound contact request to `peer` closed (declined or restarted after
+/// expiry/decline): drop our unaccepted DM MLS group and record its group IDs in
+/// `mls-forgotten-scope/` so a subsequent `contact.add` replaces the orderer's group with a fresh
+/// Welcome instead of sealing into a group the peer already deleted.
+pub(crate) fn on_outbound_contact_closed(
+    client: &RamfluxClient,
+    peer: &str,
+) -> Result<(), SdkError> {
+    if client.friend_link_peer_is_accepted(peer)? && !outbound_request_unaccepted(client, peer)? {
+        return Ok(());
+    }
+    let own = client.own_account_anchor()?;
+    if peer.is_empty() || peer == own {
+        return Ok(());
+    }
+    let scope = super::Scope::dm(&own, peer)?;
+    let key = format!("{SCOPE_PREFIX}{}", hex(&scope.conversation_id));
+    let wait_key = format!("mls-welcome-wait/{}", hex(&scope.conversation_id));
+    let existing = load_forgotten(client, &scope)?.map_or_default(|row| row.groups);
+    let db = client.account_db()?;
+    db.write_transaction(|| {
+        let runtime = crate::mls::MlsRuntime::open_for(client, &[])?;
+        let store = ConvStore::new(runtime.mls().kv());
+        let mut groups = store.remove_scope(runtime.mls(), &scope.conversation_id)?;
+        let db = client.account_db()?;
+        if let Some(row) = db.load_actor_state::<ScopeRow>(&key)?
+            && let Some(marker) = row.unconsented
+        {
+            for id in marker.groups {
+                if let Ok(group) = ramflux_protocol::decode_base64url(&id)
+                    && !groups.contains(&group)
+                {
+                    order::forget_group(runtime.mls(), &store, &group)?;
+                    groups.push(group);
+                }
+            }
+        }
+        if !groups.is_empty() {
+            evict_forgotten(client, &groups)?;
+        }
+        forget_parked(client, peer)?;
+        db.remove_actor_state(&key)?;
+        db.remove_actor_state(&wait_key)?;
+        let mut remembered: Vec<String> =
+            groups.iter().map(ramflux_protocol::encode_base64url).collect();
+        for id in existing {
+            if !remembered.contains(&id) {
+                remembered.push(id);
+            }
+        }
+        remembered.truncate(MAX_FORGOTTEN_GROUPS);
+        if !remembered.is_empty() {
+            db.persist_actor_state(
+                &forgotten_key(&scope.conversation_id),
+                &Forgotten { groups: remembered, expires_at: later(now_u64(), STRANGER_TTL) },
+            )?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn mark_unconsented_for_test(
+    client: &RamfluxClient,
+    scope: &super::Scope,
+    now: u64,
+    group_id: &[u8],
+) -> Result<(), SdkError> {
+    super::remember_scope_joined(client, scope, now, Some(group_id))
 }

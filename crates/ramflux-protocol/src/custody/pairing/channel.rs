@@ -32,20 +32,21 @@ pub(super) fn error_code(v: &str) -> Result<()> {
                 | "UpdateRequired"
                 | "VaultUnavailable"
                 | "NotFound"
+                | "NodeMismatch"
+                | "DeviceLimitReached"
         ),
         "code",
     )
 }
 fn sig<T: Serialize>(v: &Envelope<T>) -> Result<()> {
-    let b = decode_base64url(&v.signature).map_err(|_| WireError::Field("signature"))?;
-    require(b.len() == 64 && encode_base64url(&b) == v.signature, "signature")
+    super::hybrid_sig(&v.signature, "signature")
 }
 fn legacy(schema: &str, version: u32, name: &str) -> Result<()> {
     require(schema == name, "schema")?;
     require(version == 1, "version")
 }
 /// Shape of an enrollment's declaration: exact device identity, positive sequence, safe times and a
-/// 64-byte branch signature. Layer bounds and signatures are checked by the crypto validator.
+/// composite hybrid branch signature. Layer bounds and signatures are checked by the crypto validator.
 fn layer_declaration(value: &SignedLayerDeclaration, device: &DeviceRef) -> Result<()> {
     let declaration = &value.declaration;
     require(declaration.device == *device, "message_layer.device")?;
@@ -55,12 +56,7 @@ fn layer_declaration(value: &SignedLayerDeclaration, device: &DeviceRef) -> Resu
     integer(declaration.issued_at, "message_layer.issued_at")?;
     integer(declaration.expires_at, "message_layer.expires_at")?;
     require(declaration.issued_at < declaration.expires_at, "message_layer.expires_at")?;
-    let signature = decode_base64url(&value.branch_signature)
-        .map_err(|_| WireError::Field("message_layer.branch_signature"))?;
-    require(
-        signature.len() == 64 && encode_base64url(&signature) == value.branch_signature,
-        "message_layer.branch_signature",
-    )
+    super::hybrid_sig(&value.branch_signature, "message_layer.branch_signature")
 }
 fn caps(v: &[String]) -> Result<()> {
     require(
@@ -92,18 +88,18 @@ pub struct EnrollmentBody {
     pub message_layer: SignedLayerDeclaration,
 }
 impl PairingWire for EnrollmentBody {
-    const LIMIT: usize = 11_700;
+    const LIMIT: usize = 16_384;
     fn validate(&self) -> Result<()> {
         legacy(&self.schema, self.version, "ramflux.identity.pairing.enrollment.v1")?;
         for (v, f) in [
             (&self.invitation_id, "invitation_id"),
             (&self.transcript_hash, "transcript_hash"),
             (&self.base_record_hash, "base_record_hash"),
-            (&self.branch_signing_key, "branch_signing_key"),
             (&self.agreement_key, "agreement_key"),
         ] {
             b32(v, f)?;
         }
+        super::hybrid_pk(&self.branch_signing_key, "branch_signing_key")?;
         integer(self.base_epoch, "base_epoch")?;
         integer(self.lease_expires_at, "lease_expires_at")?;
         reference(&self.recipient_ref)?;
@@ -133,7 +129,7 @@ pub struct PreservationBody {
     pub expires_at: u64,
 }
 impl PairingWire for PreservationBody {
-    const LIMIT: usize = 11_700;
+    const LIMIT: usize = 16_384;
     fn validate(&self) -> Result<()> {
         legacy(&self.schema, self.version, "ramflux.identity.transfer.preserve.v1")?;
         for (v, f) in [
@@ -220,8 +216,7 @@ impl Payload {
                 b32(object_id, "object_id")?;
                 let max = match object_kind.as_str() {
                     "hpke" => 819_200,
-                    "candidate" => 524_288,
-                    "retained_floors" => 1_048_576,
+                    "candidate" | "retained_floors" => 1_048_576,
                     _ => return Err(WireError::Field("object_kind")),
                 };
                 require(*total_bytes > 0 && *total_bytes <= max, "total_bytes")?;
@@ -286,7 +281,7 @@ pub struct Channel {
     pub payload: Payload,
 }
 impl PairingWire for Channel {
-    const LIMIT: usize = 11_700;
+    const LIMIT: usize = 16_384;
     fn validate(&self) -> Result<()> {
         header(&self.schema, self.version, "Channel")?;
         b32(&self.invitation_id, "invitation_id")?;

@@ -83,6 +83,18 @@ const DURABLE_INGRESS: &[(&str, Class)] = &[
     ("custody_authority/forwarded.rs:authenticated_native_forwarded_source_from_peer", Class::Sink),
     ("custody_delivery.rs:submit", Class::Ingress),
     (
+        "custody_service/account_delete.rs:finish_self_revoke_branch",
+        Class::NonIngress(
+            "custody BranchProofV3 self-revocation; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
+        "custody_service/admission.rs:proof_channel",
+        Class::NonIngress(
+            "custody RelayAcceptance channel-binding helper; not a messaging envelope with delivery-mode markers",
+        ),
+    ),
+    (
         "device_source.rs:verify_envelope_source",
         Class::NonIngress("pure source-signature verification"),
     ),
@@ -144,6 +156,10 @@ const DURABLE_INGRESS: &[(&str, Class)] = &[
     (
         "home_node_migration.rs:federated_forward_request",
         Class::NonIngress("pure request construction from an admitted plan"),
+    ),
+    (
+        "inbox/pending_row.rs:envelope_mut",
+        Class::NonIngress("test-only mutable accessor on an already stored pending inbox row"),
     ),
     (
         "pairing_relay/full_resume.rs:proof_grant",
@@ -279,7 +295,7 @@ fn durable_ingress_registry_refuses_marked_envelopes() -> Result<(), Box<dyn std
         DURABLE_INGRESS.iter().filter(|(_, class)| matches!(class, Class::NonIngress(_))).count();
     assert_eq!(
         (ingress_count, sink_count, non_ingress_count),
-        (20, 7, 53),
+        (20, 7, 56),
         "registry counts match the classified live functions"
     );
     for (entry, class) in DURABLE_INGRESS {
@@ -470,7 +486,7 @@ fn exercise_custody_ingress(
         None,
         None,
     )?;
-    let branch = ramflux_crypto::create_device_branch(
+    let branch = ramflux_crypto::create_custody_device_branch(
         "durable_ingress_registry",
         "primary",
         1,

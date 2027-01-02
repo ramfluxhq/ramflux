@@ -629,6 +629,9 @@ fn hold_receive_error(
         return Ok(None);
     }
     let error = contact_capacity_refusal(error);
+    if matches!(error, SdkError::PairingCode("Busy")) {
+        return Err(error);
+    }
     if matches!(error, SdkError::PairingCode("HeadChanged")) {
         return park_head_changed(account, engine, entry, key, &error, context.now);
     }
@@ -851,6 +854,12 @@ fn append_pending_entries(
         }
     }
     for (key, bytes) in account.client.account_db()?.due_inbox_retry_rows(now)? {
+        if !head_inbound::eligible(account, &key)
+            && (head_inbound::head_waiting(account, &key)
+                || super::push_receiver::expiry_hold::resting(&key, now))
+        {
+            continue;
+        }
         let entry: GatewayInboxEntry = serde_json::from_slice(&bytes)?;
         retry_keys.insert(pending_entry_id(&entry), key.clone());
         if seen.insert(key) {
@@ -889,7 +898,7 @@ pub(crate) fn maintain_local(account: &mut LocalBusAccountState) -> Result<usize
 }
 
 /// Retained ciphertext has its own retry deadline, independent of the push safety sweep.
-fn wake_due_inbox_retries(account: &LocalBusAccountState) -> Result<(), SdkError> {
+pub(crate) fn wake_due_inbox_retries(account: &LocalBusAccountState) -> Result<(), SdkError> {
     let Some(connection) = &account.connection else { return Ok(()) };
     if connection.snapshot().state != super::connection_manager::NetworkingState::Live
         || connection.resync_needed()
@@ -931,7 +940,15 @@ pub(crate) fn inbound_failure_kind(error: &SdkError) -> &'static str {
         SdkError::InboundPending(_)
         | SdkError::ReceiveSnapshotChanged
         | SdkError::SenderManifestRequired { .. }
-        | SdkError::FreshHeadRequired { .. } => "InboundPending",
+        | SdkError::FreshHeadRequired { .. }
+        | SdkError::PairingCode("PublicationPending")
+        | SdkError::AgentCreationRefused("reassociation_pending" | "rebind_pending")
+        | SdkError::UsernameDirectoryRefused(
+            ramflux_protocol::username_directory::DirectoryCode::DirectoryUnavailable
+            | ramflux_protocol::username_directory::DirectoryCode::RateLimited
+            | ramflux_protocol::username_directory::DirectoryCode::OperationPending
+            | ramflux_protocol::username_directory::DirectoryCode::ClockUnsafe,
+        ) => "InboundPending",
         SdkError::InboundRejected(_) => "InboundRejected",
         source => local_bus_error_code(source),
     }

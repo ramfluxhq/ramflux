@@ -262,13 +262,12 @@ async fn native_expired_primary_signature_cannot_trigger_a_history_lookup() -> T
     )?;
     // Deliberately sign an invalid-lifetime intent to prove primary possession cannot
     // make an expired request spend lookup capacity or initiate network I/O.
-    expired.signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &ramflux_protocol::custody::signing_bytes(
-            ramflux_protocol::domain::CONTACT_REQUEST_V2,
-            &expired.body,
-        )?,
-        *primary.vault_seed(),
-    );
+    expired.signature =
+        ramflux_crypto::custody::HybridSigningKey::from_seed(&primary.vault_seed())?
+            .try_sign_base64url(&ramflux_protocol::custody::signing_bytes(
+                ramflux_protocol::domain::CONTACT_REQUEST_V2,
+                &expired.body,
+            )?)?;
     let (entry, route) = transport(&sender, &target, &bytes)?;
     assert!(matches!(
         target

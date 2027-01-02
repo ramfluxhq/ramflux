@@ -140,10 +140,17 @@ pub(crate) fn serve_one(
     }
     let mut reply = match ramflux_protocol::parse_i_json::<AttachmentMeshRequest>(&request.body) {
         Ok(parsed) => {
-            if identity.service_id == "ramflux-router"
+            let is_router_retire_owners = identity.service_id == "ramflux-router"
+                && identity.node_id == node
+                && parsed.requester.is_none()
+                && matches!(parsed.call, AttachmentCall::RetireOwners { .. });
+            if (!is_router_retire_owners
+                && identity.service_id == "ramflux-router"
                 && (parsed.requester.is_some()
                     || ramflux_node_core::attachment_reader_source(&parsed.call).as_deref()
-                        != Ok(node))
+                        != Ok(node)))
+                || (matches!(parsed.call, AttachmentCall::RetireOwners { .. })
+                    && !is_router_retire_owners)
             {
                 return ramflux_transport::write_mesh_json_response(
                     &mut stream,
@@ -228,6 +235,7 @@ impl AttachmentService {
     }
 
     /// Serves one call for an authenticated requester.
+    #[allow(clippy::too_many_lines, reason = "central attachment RPC dispatch table")]
     pub(crate) fn handle(
         &self,
         requester: Option<&QualifiedOwner>,
@@ -282,6 +290,20 @@ impl AttachmentService {
                 now,
             );
         }
+        if let AttachmentCall::RetireOwners { account_anchors } = call {
+            if requester.is_some() {
+                return refuse(CODE_NOT_GRANTEE).into();
+            }
+            return match registry.retire_owners(&account_anchors, Some(&self.backend), now) {
+                Ok(retired) => {
+                    match serde_json::to_vec(&serde_json::json!({ "retired": retired })) {
+                        Ok(bytes) => ok(bytes).into(),
+                        Err(_) => refuse(CODE_UNAVAILABLE).into(),
+                    }
+                }
+                Err(error) => ledger_code(&error).into(),
+            };
+        }
         let Some(requester) = requester else {
             return refuse(CODE_NOT_GRANTEE).into();
         };
@@ -313,9 +335,9 @@ impl AttachmentService {
             AttachmentCall::Register { upload_id, manifest, grant } => {
                 self.register(&registry, requester, [&upload_id.0, &manifest.0, &grant.0], now)
             }
-            AttachmentCall::ReaderAuthority { .. } | AttachmentCall::Read { .. } => {
-                refuse(CODE_LAYOUT)
-            }
+            AttachmentCall::ReaderAuthority { .. }
+            | AttachmentCall::Read { .. }
+            | AttachmentCall::RetireOwners { .. } => refuse(CODE_LAYOUT),
             AttachmentCall::Retire { retirement, signature } => {
                 self.retire(&registry, requester, &retirement.0, &signature.0, now)
             }

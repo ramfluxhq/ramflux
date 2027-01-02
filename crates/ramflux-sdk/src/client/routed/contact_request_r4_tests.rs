@@ -349,3 +349,145 @@ async fn contact02_r4_root_overflow_under_global_pressure_stays_unacknowledged_b
     assert_eq!(pressure["floor"], 5000, "overflow lost its replay floor");
     Ok(())
 }
+
+#[tokio::test]
+async fn contact02_r4_immediate_readd_after_decline_rotates_stranger_mls_scope_and_preserves_block()
+-> Result<(), SdkError> {
+    crate::client::native_test_support::watchdog::within(
+        contact02_r4_immediate_readd_after_decline_rotates_stranger_mls_scope_body(),
+    )
+    .await
+    .map_err(|_| invalid("test: native contact admission exceeded its watchdog"))?
+}
+
+async fn contact02_r4_immediate_readd_after_decline_rotates_stranger_mls_scope_body()
+-> Result<(), SdkError> {
+    use crate::bus::dispatch::conversation_security::{
+        forgotten_scope_replaceable, mark_unconsented_for_test, on_contact_closed,
+    };
+    use crate::mls::order::Scope;
+
+    let mut a = Box::pin(Fixture::native_named("alice", 65)).await?;
+    let mut b = Box::pin(Fixture::native_named("bob", 75)).await?;
+    let directory = Directory::new(&a, &b).await?;
+    let mut state = state(&mut a, &mut b, &directory)?;
+    let alice_root = r2::root(&state, "alice")?;
+    let bob_root = r2::root(&state, "bob")?;
+    let alice_scope = Scope::dm(&alice_root, &bob_root)?;
+    let bob_scope = Scope::dm(&bob_root, &alice_root)?;
+
+    let g1 = scope_group(account(&state, "bob")?, &alice_root, &bob_scope.conversation_id)?
+        .ok_or_else(|| invalid("initial g1 missing"))?;
+    let now_u = u64::try_from(now_unix_timestamp().max(0)).unwrap_or(0);
+    mark_unconsented_for_test(account(&state, "bob")?, &bob_scope, now_u, &g1)?;
+
+    pending(&mut state, &directory).await?;
+    contact(&mut state, "bob", "contact.decline", json!({"root_commitment":alice_root})).await?;
+    flush(&mut state, "bob").await?;
+    assert!(
+        scope_group(account(&state, "bob")?, &alice_root, &bob_scope.conversation_id)?.is_none(),
+        "declining receiver must silently delete unconsented g1 after flushing decline"
+    );
+    for entry in frames(&directory)? {
+        deliver(&mut state, "alice", &entry).await?;
+    }
+    assert_eq!(
+        account(&state, "alice")?
+            .account_db()?
+            .contact_request(&bob_root, "outbound")?
+            .map(|row| row.state),
+        Some("declined".into()),
+        "sender must record peer decline"
+    );
+    assert!(
+        !forgotten_scope_replaceable(account(&state, "alice")?, &alice_scope, &bob_root, &g1)?,
+        "declined scope must not auto-reestablish before sender explicitly re-adds peer"
+    );
+    assert!(
+        account(&state, "bob")?.stranger_welcome_admissible(&alice_root)?,
+        "declined peer's fresh Welcome must be immediately admissible without a 1h/24h lockout"
+    );
+    assert!(
+        !account(&state, "bob")?.stranger_sender_permanently_closed(&alice_root)?,
+        "declined peer's out-of-order no_group frame must remain parkable for fresh Welcome"
+    );
+
+    contact(&mut state, "alice", "contact.add", json!({"principal_id":"bob"})).await?;
+    assert!(
+        scope_group(account(&state, "alice")?, &bob_root, &alice_scope.conversation_id)?.is_none(),
+        "re-adding a declined peer must drop unaccepted g1 so re-add rotates to fresh g2"
+    );
+    assert!(
+        forgotten_scope_replaceable(account(&state, "alice")?, &alice_scope, &bob_root, &g1)?,
+        "forgotten g1 must be marked replaceable on orderer ReEstablish once re-add is pending"
+    );
+
+    let now_u2 = u64::try_from(now_unix_timestamp().max(0)).unwrap_or(0);
+    let g2 = crate::client::native_test_support::mls::ensure_dm(
+        account(&state, "alice")?,
+        account(&state, "bob")?,
+        now_u2,
+    )?;
+    assert_ne!(g2.as_slice(), g1.as_slice(), "re-add must rotate to a fresh MLS group g2");
+    mark_unconsented_for_test(account(&state, "bob")?, &bob_scope, now_u2, &g2)?;
+    on_contact_closed(account(&state, "bob")?, &alice_root)?;
+    assert_eq!(
+        scope_group(account(&state, "bob")?, &alice_root, &bob_scope.conversation_id)?,
+        Some(g2.to_vec()),
+        "prior declined request R1 must not cause quiet::sweep to delete freshly joined g2"
+    );
+
+    directory.reinstall_session(&mut state, "alice")?;
+    reset_contact_send_next_at(account(&state, "alice")?)?;
+    flush(&mut state, "alice").await?;
+    for entry in frames(&directory)? {
+        deliver(&mut state, "bob", &entry).await?;
+    }
+    assert!(
+        account(&state, "bob")?.pending_contact_root(&alice_root)?,
+        "fresh re-add R2 must become pending immediately on receiver"
+    );
+    contact(&mut state, "bob", "contact.accept", json!({"root_commitment":alice_root})).await?;
+    flush(&mut state, "bob").await?;
+    for entry in frames(&directory)? {
+        deliver(&mut state, "alice", &entry).await?;
+    }
+    assert!(account(&state, "alice")?.friend_link_peer_is_accepted(&bob_root)?);
+    assert!(account(&state, "bob")?.friend_link_peer_is_accepted(&alice_root)?);
+
+    Box::pin(assert_block_permanently_closes_stranger_welcome()).await
+}
+
+fn scope_group(
+    client: &RamfluxClient,
+    peer: &str,
+    scope_id: &[u8],
+) -> Result<Option<Vec<u8>>, SdkError> {
+    let runtime = crate::mls::MlsRuntime::open_for(client, &[peer])?;
+    Ok(crate::mls::order::ConvStore::new(runtime.mls().kv()).get(scope_id)?.map(|row| row.group_id))
+}
+
+fn reset_contact_send_next_at(client: &RamfluxClient) -> Result<(), SdkError> {
+    let db = client.account_db()?;
+    for key in db.actor_state_keys("contact-request/send/")? {
+        if let Some(mut row) = db.load_actor_state::<Value>(&key)? {
+            row["next_at"] = json!(0);
+            db.persist_actor_state(&key, &row)?;
+        }
+    }
+    Ok(())
+}
+
+async fn assert_block_permanently_closes_stranger_welcome() -> Result<(), SdkError> {
+    // Negative control: an explicit block permanently blocks stranger Welcomes and settles no_group.
+    let mut c = Box::pin(Fixture::native_named("alice", 85)).await?;
+    let mut d = Box::pin(Fixture::native_named("bob", 95)).await?;
+    let dir2 = Directory::new(&c, &d).await?;
+    let mut state2 = super::super::state(&mut c, &mut d, &dir2)?;
+    let alice_root = r2::root(&state2, "alice")?;
+    pending(&mut state2, &dir2).await?;
+    contact(&mut state2, "bob", "contact.block", json!({"root_commitment":alice_root})).await?;
+    assert!(!account(&state2, "bob")?.stranger_welcome_admissible(&alice_root)?);
+    assert!(account(&state2, "bob")?.stranger_sender_permanently_closed(&alice_root)?);
+    Ok(())
+}

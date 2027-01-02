@@ -17,7 +17,8 @@ impl Account {
     fn new(principal: &str, seed: u8) -> Result<Self> {
         let master = MasterKey::from_phrase(&RecoveryPhrase::from_entropy(&[seed; 32])?)?;
         let primary = SelfSigningKey::from_vault_seed(&Zeroizing::new([seed + 1; 32]));
-        let branch = ramflux_crypto::create_device_branch(principal, "primary", 1, [seed + 2; 32]);
+        let branch =
+            ramflux_crypto::create_custody_device_branch(principal, "primary", 1, [seed + 2; 32]);
         let agreement = ramflux_crypto::X25519KeyPair::from_seed([seed + 3; 32]);
         let record = create_genesis(
             &master,
@@ -43,7 +44,7 @@ impl Account {
         }
     }
     fn actions(&self) -> Result<[CustodyProofAction; 3]> {
-        let bundle = ramflux_crypto::create_prekey_bundle(
+        let bundle = ramflux_crypto::create_custody_prekey_bundle(
             &self.branch,
             &self.agreement,
             "signed",

@@ -78,8 +78,14 @@ impl Binding {
 
     /// Resolves only SDK-admitted requests or receipts. A card identifier is not authority.
     pub(crate) fn requester_id(&self, client: &RamfluxClient) -> Result<String, SdkError> {
-        let principal =
-            &client.device_branch.as_ref().ok_or(SdkError::IdentityRootMissing)?.principal_id;
+        let principal = client
+            .device_branch
+            .as_ref()
+            .map(|b| b.principal_id.as_str())
+            .or_else(|| {
+                client.born_v3_account.as_ref().map(|born| born.record().body.principal_id.as_str())
+            })
+            .ok_or(SdkError::IdentityRootMissing)?;
         if client.born_v3_account.as_ref().map(|born| born.record().body.principal_kind)
             != Some(ramflux_protocol::PrincipalKind::Human)
         {
@@ -87,9 +93,14 @@ impl Binding {
         }
         if let Some(receipt) = self.receipt(client)? {
             if receipt.expires_at <= crate::time::now_unix_timestamp() {
-                return Err(invalid("bridge native approval expired"));
+                return Err(crate::bus::dispatch::agent_activity::refused(
+                    "approval_expired",
+                    &self.approval_id,
+                    None,
+                    Some("expired"),
+                ));
             }
-            if receipt.binding.requester != *principal {
+            if receipt.binding.requester != principal {
                 return Err(invalid("only task requester may decide a bridge card"));
             }
             return Ok(format!("task_approval_{}", receipt.request_id));

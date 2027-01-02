@@ -74,10 +74,7 @@ fn pairing_full_source_manifest_preflight_cannot_hide_unknown_owners_with_peer_z
     manifest.manifest.total_bytes = U64(0);
     manifest.manifest.chunk_count = U64(0);
     manifest.manifest.chunks_root = encode_base64url(RootHasher::new(0)?.finish()?);
-    manifest.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &manifest.manifest.signing_bytes()?,
-        [7; 32],
-    );
+    manifest.source_signature = hybrid_sign(&manifest.manifest.signing_bytes()?, 7)?;
     assert!(
         matches!(
             stage.retain_source_manifest(&manifest, rules),
@@ -124,13 +121,10 @@ fn pairing_full_source_receipt_requires_exact_local_chain_and_original_destinati
         census_hash: manifest.manifest.census_hash.clone(),
         destination_ref: manifest.manifest.destination_ref.clone(),
         manifest_chain_hash: encode_base64url(chain.finish()?),
-        signature: encode_base64url([0; 64]),
+        signature: encode_base64url([0; ramflux_protocol::custody::HYBRID_SIGNATURE_BYTES]),
     };
     let sign = |mut packet: DataPacket, seed| -> TestResult<DataPacket> {
-        let signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-            &packet.data_verified_signing_bytes()?,
-            [seed; 32],
-        );
+        let signature = hybrid_sign(&packet.data_verified_signing_bytes()?, seed)?;
         let DataPacket::DataVerified { signature: slot, .. } = &mut packet else {
             return Err("receipt".into());
         };
@@ -209,8 +203,7 @@ fn pairing_full_stage_replacement_keeps_verified_chain_and_discards_only_unverif
     child.manifest.snapshot_cut = U64(1);
     child.manifest.previous_cut = Some(U64(0));
     child.manifest.parent_manifest_hash = Some(base_hash.clone());
-    child.source_signature =
-        ramflux_crypto::sign_canonical_bytes_with_seed(&child.manifest.signing_bytes()?, [7; 32]);
+    child.source_signature = hybrid_sign(&child.manifest.signing_bytes()?, 7)?;
     assert!(
         stage.retain_forward_manifest(&child, catalog).is_err(),
         "root alone admitted a successor"
@@ -235,10 +228,7 @@ fn pairing_full_stage_replacement_keeps_verified_chain_and_discards_only_unverif
     let mut replacement = child.clone();
     replacement.manifest.snapshot_id = h(99);
     replacement.manifest.parent_manifest_hash = Some(h(98));
-    replacement.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &replacement.manifest.signing_bytes()?,
-        [7; 32],
-    );
+    replacement.source_signature = hybrid_sign(&replacement.manifest.signing_bytes()?, 7)?;
     assert!(stage.retain_forward_manifest(&replacement, catalog).is_err());
     assert_eq!(
         std::fs::read(&old_file)?.as_slice(),
@@ -246,10 +236,7 @@ fn pairing_full_stage_replacement_keeps_verified_chain_and_discards_only_unverif
         "foreign parent destroyed valid prefix"
     );
     replacement.manifest.parent_manifest_hash = Some(base_hash.clone());
-    replacement.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &replacement.manifest.signing_bytes()?,
-        [7; 32],
-    );
+    replacement.source_signature = hybrid_sign(&replacement.manifest.signing_bytes()?, 7)?;
     stage.retain_forward_manifest(&replacement, catalog)?;
     assert!(!old_file.exists(), "replacement retained obsolete encrypted slots");
     assert!(
@@ -325,10 +312,7 @@ fn pairing_full_stage_scalar_input_checks_order_counts_and_bytes_without_data_ve
             root.push(index as u64, chunk)?;
         }
         body.chunks_root = encode_base64url(root.finish()?);
-        manifest.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-            &manifest.manifest.signing_bytes()?,
-            [7; 32],
-        );
+        manifest.source_signature = hybrid_sign(&manifest.manifest.signing_bytes()?, 7)?;
         record.base_manifest_hash = encode_base64url(manifest_hash(&manifest)?);
         let hash = record.base_manifest_hash.clone();
         let (_root, db) = crate::tests::test_db(&format!("stage-input-{case}"))?;
@@ -414,14 +398,25 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn h(value: u8) -> String {
     encode_base64url([value; 32])
 }
+pub(in crate::account_db::full_transfer) fn hybrid_pk(seed: u8) -> String {
+    ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[seed; 32])
+        .public_key_base64url()
+}
+pub(in crate::account_db::full_transfer) fn hybrid_sign(
+    bytes: &[u8],
+    seed: u8,
+) -> Result<String, ramflux_crypto::CryptoError> {
+    ramflux_crypto::custody::HybridSigningKey::from_seed_infallible(&[seed; 32])
+        .try_sign_base64url(bytes)
+}
 pub(super) fn fixture() -> TestResult<(FullResumeRecord, SourceManifest, Zeroizing<Vec<u8>>)> {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../ramflux-protocol/fixtures/pairing_v3/vectors.json"
     ))?;
     let mut transcript =
         TranscriptV3::from_wire_bytes(&canonical_json_bytes(&vectors["transcript"])?)?;
-    transcript.initiator.branch_key = ramflux_crypto::public_key_base64url_from_seed(&[7; 32]);
-    transcript.responder.branch_key = ramflux_crypto::public_key_base64url_from_seed(&[8; 32]);
+    transcript.initiator.branch_key = hybrid_pk(7);
+    transcript.responder.branch_key = hybrid_pk(8);
     let common = &transcript.initiator.common;
     let plaintext =
         Zeroizing::new((0_u8..251).cycle().take(CHUNK_BYTES as usize * 2 + 17).collect::<Vec<_>>());
@@ -464,10 +459,7 @@ pub(super) fn fixture() -> TestResult<(FullResumeRecord, SourceManifest, Zeroizi
         },
         source_signature: String::new(),
     };
-    manifest.source_signature = ramflux_crypto::sign_canonical_bytes_with_seed(
-        &manifest.manifest.signing_bytes()?,
-        [7; 32],
-    );
+    manifest.source_signature = hybrid_sign(&manifest.manifest.signing_bytes()?, 7)?;
     let record = FullResumeRecord {
         role: PairingRole::Responder,
         transcript: Zeroizing::new(transcript.to_wire_bytes()?),

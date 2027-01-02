@@ -16,6 +16,8 @@ pub struct Checkpoint {
     pub account_id: String,
     pub principal_id: String,
     pub device_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_anchor: String,
     pub cursor: Option<u64>,
     #[serde(default)]
     pub last_refusal: Option<OutputRefusal>,
@@ -38,6 +40,8 @@ pub(crate) enum ApprovalPhase {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApprovalBridge {
     pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_conversation_id: Option<String>,
     pub message_id: String,
     pub decision_id: String,
     pub task_id: String,
@@ -47,6 +51,11 @@ pub(crate) struct ApprovalBridge {
     pub approval_id: String,
     pub deadline_ms: Option<u64>,
     pub phase: ApprovalPhase,
+}
+impl ApprovalBridge {
+    pub(crate) fn task_conversation(&self) -> &str {
+        self.task_conversation_id.as_deref().unwrap_or(&self.conversation_id)
+    }
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

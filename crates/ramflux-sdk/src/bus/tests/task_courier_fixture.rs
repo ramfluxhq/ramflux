@@ -82,7 +82,10 @@ pub(super) async fn seal_content_with_identity(
             "test: Message producer must retain its signed origin commitment"
         );
     }
-    Ok((crate::bus::task_delivery::Delivery { envelope, federation: None }, message.message_id))
+    Ok((
+        crate::bus::task_delivery::Delivery { envelope, federation: None, own: target.own },
+        message.message_id,
+    ))
 }
 pub(super) async fn seal_message(
     account: &LocalBusAccountState,
@@ -197,9 +200,26 @@ impl Gateway {
 
     /// Envelopes the task courier submitted, without the own-device copies the same account
     /// sends through this gateway.
-    #[cfg(feature = "durability-test-hooks")]
     pub fn task_attempts(&self) -> usize {
         self.attempts.iter().filter(|e| !self.own_copies.contains(&e.envelope_id)).count()
+    }
+
+    /// Records a submitted envelope and decides whether the scripted fault (`stall_submit` or
+    /// `nack_submit` after `nack_after`) applies. Own-device copies recognised by
+    /// `own_copy_probe` are accounted separately and neither consume `nack_after` nor trip
+    /// task-courier faults.
+    fn record_submit_attempt(
+        &mut self,
+        envelope: ramflux_protocol::Envelope,
+    ) -> (bool, Option<String>) {
+        let id = envelope.envelope_id.clone();
+        self.attempts.push(envelope);
+        if self.own_copy_probe.as_ref().is_some_and(|probe| probe(&id)) {
+            self.own_copies.insert(id);
+            return (false, None);
+        }
+        let later = self.task_attempts() > self.nack_after;
+        (self.stall_submit, self.nack_submit.clone().filter(|_| later))
     }
 
     fn manifest_response(&mut self, path: &str) -> Value {
@@ -222,7 +242,7 @@ pub(super) struct Fixture {
     pub source: LocalBusAccountState,
     pub peer: LocalBusAccountState,
     pub sibling: LocalBusAccountState,
-    _stalled: LocalBusAccountState,
+    _stalled: Option<LocalBusAccountState>,
     /// A second device of the peer principal, present only for `with_second_peer`.
     /// Read only by the durability-gated refusal tests; other builds never read it.
     #[cfg_attr(not(feature = "durability-test-hooks"), allow(dead_code))]
@@ -277,14 +297,28 @@ pub(super) fn seed_pair(a: &RamfluxClient, b: &RamfluxClient) -> Result<(), SdkE
 
 impl Fixture {
     pub async fn new(label: &str) -> Case<Self> {
-        Box::pin(Self::build(label, false, None)).await
+        Box::pin(Self::build_inner(label, false, false, None)).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn with_stalled(label: &str) -> Case<Self> {
+        Box::pin(Self::build_inner(label, false, true, None)).await
     }
 
     /// `second_peer` adds a second peer device so a control plan has three targets.
-    #[allow(clippy::too_many_lines)]
     pub async fn build(
         label: &str,
         second_peer: bool,
+        frame_timeout: Option<Duration>,
+    ) -> Case<Self> {
+        Box::pin(Self::build_inner(label, second_peer, false, frame_timeout)).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn build_inner(
+        label: &str,
+        second_peer: bool,
+        include_stalled: bool,
         frame_timeout: Option<Duration>,
     ) -> Case<Self> {
         use crate::client::native_test_support::{
@@ -369,25 +403,41 @@ impl Fixture {
         if let Some(second) = &peer2 {
             seed_pair(&source.client, &second.client)?;
         }
-        let mut stalled =
-            Box::pin(Native::with_principal("stalled-peer", "device-stalled-peer", "stalled-peer"))
-                .await?;
-        Box::pin(publish_layer_four(&mut stalled)).await?;
-        let stalled = stalled.into_bus();
-        let stalled_manifest =
-            stalled.client.native_bus_fixture.as_ref().ok_or("stalled fixture")?.manifest.clone();
-        source.client.persist_observed_identity_directory_now(&stalled_manifest)?;
-        let scope = ramflux_protocol::message::dm_scope::derive(
-            &own.principal_commitment,
-            &stalled_manifest.principal_commitment,
-        )?;
-        source.client.account_db()?.persist_actor_state("fixture/stalled-conversation", &scope)?;
-        source.client.account_db()?.persist_client_record("conversation", &scope, &json!({"kind":"direct","group_id":null,"participants":["sender","stalled-peer"],"participant_roots":[own.principal_commitment,stalled_manifest.principal_commitment]}))?;
-        source.client.establish_friend_link(
-            "stalled-task-link",
-            &own.principal_commitment,
-            &stalled_manifest.principal_commitment,
-        )?;
+        let stalled = if include_stalled {
+            let mut stalled = Box::pin(Native::with_principal(
+                "stalled-peer",
+                "device-stalled-peer",
+                "stalled-peer",
+            ))
+            .await?;
+            Box::pin(publish_layer_four(&mut stalled)).await?;
+            let stalled = stalled.into_bus();
+            let stalled_manifest = stalled
+                .client
+                .native_bus_fixture
+                .as_ref()
+                .ok_or("stalled fixture")?
+                .manifest
+                .clone();
+            source.client.persist_observed_identity_directory_now(&stalled_manifest)?;
+            let scope = ramflux_protocol::message::dm_scope::derive(
+                &own.principal_commitment,
+                &stalled_manifest.principal_commitment,
+            )?;
+            source
+                .client
+                .account_db()?
+                .persist_actor_state("fixture/stalled-conversation", &scope)?;
+            source.client.account_db()?.persist_client_record("conversation", &scope, &json!({"kind":"direct","group_id":null,"participants":["sender","stalled-peer"],"participant_roots":[own.principal_commitment,stalled_manifest.principal_commitment]}))?;
+            source.client.establish_friend_link(
+                "stalled-task-link",
+                &own.principal_commitment,
+                &stalled_manifest.principal_commitment,
+            )?;
+            Some(stalled)
+        } else {
+            None
+        };
         let gateway = Arc::new(Mutex::new(Gateway {
             manifests: BTreeMap::from([
                 (own.principal_commitment.clone(), serde_json::to_value(own)?),
@@ -762,16 +812,10 @@ async fn serve(
                     if let Some(hold) = hold {
                         hold.wait().await;
                     }
-                    let (stall, refused) = {
-                        let mut gateway = shared.lock().map_err(|_| "gateway")?;
-                        gateway.attempts.push(submit.envelope.clone());
-                        let id = submit.envelope.envelope_id.as_str();
-                        if gateway.own_copy_probe.as_ref().is_some_and(|probe| probe(id)) {
-                            gateway.own_copies.insert(id.to_owned());
-                        }
-                        let later = gateway.attempts.len() > gateway.nack_after;
-                        (gateway.stall_submit, gateway.nack_submit.clone().filter(|_| later))
-                    };
+                    let (stall, refused) = shared
+                        .lock()
+                        .map_err(|_| "gateway")?
+                        .record_submit_attempt(submit.envelope.clone());
                     if stall {
                         return std::future::pending().await;
                     }
@@ -1261,4 +1305,68 @@ impl ramflux_transport::GatewaySessionFrameSource for NativeNoNetwork {
             ))
         })
     }
+}
+
+#[test]
+fn own_copy_submits_do_not_consume_nack_after_or_stall() {
+    fn stub_envelope(id: &str) -> ramflux_protocol::Envelope {
+        ramflux_protocol::Envelope {
+            schema: "ramflux.envelope.v1".into(),
+            version: 1,
+            domain: "dm".into(),
+            ext: ramflux_protocol::Ext::default(),
+            signed: ramflux_protocol::SignedFields {
+                signing_key_id: String::new(),
+                signature_alg: ramflux_protocol::SignatureAlg::Ed25519,
+                signature: String::new(),
+            },
+            envelope_id: id.into(),
+            source_principal_id: "src".into(),
+            source_device_id: "dev".into(),
+            target_delivery_id: "dst".into(),
+            routing_set_id: None,
+            delivery_class: ramflux_protocol::DeliveryClass::Message,
+            priority: ramflux_protocol::Priority::Normal,
+            ttl: 60,
+            created_at: 1,
+            encrypted_payload: String::new(),
+            payload_hash: String::new(),
+            delivery_mode: None,
+            collapse_tag: None,
+            report_commitment: None,
+        }
+    }
+
+    // Positive control: own-device copies are neither stalled nor nacked and do not advance
+    // `nack_after` ahead of task-courier envelopes.
+    let mut gateway = Gateway {
+        own_copy_probe: Some(Box::new(|id| id.starts_with("own-copy-"))),
+        nack_submit: Some("idempotency_conflict".into()),
+        nack_after: 1,
+        stall_submit: true,
+        ..Gateway::default()
+    };
+    assert_eq!(gateway.record_submit_attempt(stub_envelope("own-copy-1")), (false, None));
+    assert_eq!(gateway.task_attempts(), 0);
+    assert_eq!(gateway.record_submit_attempt(stub_envelope("task-1")), (true, None));
+    assert_eq!(gateway.task_attempts(), 1);
+    assert_eq!(
+        gateway.record_submit_attempt(stub_envelope("task-2")),
+        (true, Some("idempotency_conflict".into()))
+    );
+    assert_eq!(gateway.task_attempts(), 2);
+
+    // Negative control: without a matching probe, the first two envelopes count directly toward
+    // `nack_after` and trip the conflict on the second envelope.
+    let mut unprobed = Gateway {
+        nack_submit: Some("idempotency_conflict".into()),
+        nack_after: 1,
+        ..Gateway::default()
+    };
+    assert_eq!(unprobed.record_submit_attempt(stub_envelope("own-copy-1")), (false, None));
+    assert_eq!(
+        unprobed.record_submit_attempt(stub_envelope("task-1")),
+        (false, Some("idempotency_conflict".into()))
+    );
+    assert_eq!(unprobed.task_attempts(), 2);
 }

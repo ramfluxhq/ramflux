@@ -32,7 +32,6 @@ pub(crate) use delivery::flush;
 pub(crate) use delivery::status as delivery_status;
 pub(crate) use wire::{Control, Decision, conversation};
 use wire::{TTL, invalid};
-pub(super) const DECLINE_COOLDOWN_SECONDS: i64 = 24 * 3600;
 
 enum ContactApplyError {
     Unchanged,
@@ -85,19 +84,14 @@ impl RamfluxClient {
             .and_then(|row| row["contact_identity_commitment"].as_str().map(str::to_owned))
             .unwrap_or_else(|| selector.into());
         let db = self.account_db()?;
-        let (state, at) = if let Some(row) = db.contact_request(&root, "outbound")? {
-            (row.state, row.updated_at)
+        let state = if let Some(row) = db.contact_request(&root, "outbound")? {
+            row.state
         } else if let Some(status) = db.client_record("contact_request_status", &root)? {
-            (
-                status["state"].as_str().unwrap_or_default().to_owned(),
-                status["updated_at"].as_i64().unwrap_or(0),
-            )
+            status["state"].as_str().unwrap_or_default().to_owned()
         } else {
             return Ok(false);
         };
-        Ok(matches!(state.as_str(), "pending" | "expired")
-            || (state == "declined"
-                && now_unix_timestamp() >= at.saturating_add(DECLINE_COOLDOWN_SECONDS)))
+        Ok(matches!(state.as_str(), "pending" | "expired" | "declined"))
     }
     pub(crate) fn accepted_contact_source(
         &self,
@@ -143,7 +137,7 @@ impl RamfluxClient {
         };
         let db = self.account_db()?;
         // An accepted contact link is never fenced; block and decline fences gate strangers only.
-        if self.friend_link_peer_is_accepted(&root)? {
+        if self.peer_has_effective_consent(&root)? {
             return Ok(());
         }
         // Own-device controls must be able to deliver the snapshot that clears this gate.
@@ -188,15 +182,17 @@ impl RamfluxClient {
         let body = &control.body;
         let db = self.account_db()?;
         let now = now_unix_timestamp();
-        if db.friend_link_decided_at(&body.requester_root)?.is_some_and(|at| body.issued_at < at) {
+        if !self.has_unconsented_secondary_outbound(&body.requester_root)?
+            && db
+                .friend_link_decided_at(&body.requester_root)?
+                .is_some_and(|at| body.issued_at < at)
+        {
             return Ok(false);
         }
         db.expire_contact_requests(now)?;
         let root = &body.requester_root;
         if let Some((state, until)) = db.retained_contact_request_fence(root)?
-            && (state == "blocked"
-                || now < until
-                || body.issued_at <= until.saturating_sub(DECLINE_COOLDOWN_SECONDS))
+            && (state == "blocked" || now < until || body.issued_at <= until)
         {
             return Err(invalid("contact request is fenced or predates the last decline"));
         }
@@ -205,9 +201,7 @@ impl RamfluxClient {
         }
         if let Some(old) = db.contact_request(root, "inbound")? {
             if old.state == "blocked"
-                || (old.state == "declined"
-                    && (now < old.updated_at.saturating_add(DECLINE_COOLDOWN_SECONDS)
-                        || body.issued_at <= old.updated_at))
+                || (old.state == "declined" && body.issued_at <= old.updated_at)
             {
                 return Ok(false);
             }
@@ -232,8 +226,8 @@ impl RamfluxClient {
                 return Err(invalid("another contact request is already pending"));
             }
         }
-        if !db.charge_contact_request(&format!("inbound:{root}"), 4, 3600, now)? {
-            if db.contact_request_budget_available(&format!("inbound:{root}"), 4, now)? {
+        if !db.charge_contact_request(&format!("inbound:{root}"), 64, 3600, now)? {
+            if db.contact_request_budget_available(&format!("inbound:{root}"), 64, now)? {
                 return Err(SdkError::ContactRequestCapacity(
                     "contact rate bucket capacity exhausted".into(),
                 ));
@@ -266,18 +260,21 @@ impl RamfluxClient {
             return Ok(false);
         }
         self.record_pending_friend_link(&request.link_id, root, &body.target_root)?;
+        let signs_locally = self.signs_contact_consent_locally()?;
         if reciprocal
-            || self.requester_is_named_custodian(root)
-            || self.contact_request_policy()? == "auto_accept"
+            || (signs_locally
+                && (self.requester_is_named_custodian(root)
+                    || self.contact_request_policy()? == "auto_accept"))
         {
             self.decide_inbound_contact(&request, "accepted")?;
-        } else {
+        } else if signs_locally {
             self.accept_pending_own_agent(&request)?;
         }
         Ok(true)
     }
     fn prepare_inbound_contact_link(&self, body: &wire::Body) -> Result<(String, bool), SdkError> {
-        let reciprocal = self.friend_link_peer_is_accepted(&body.requester_root)?;
+        let reciprocal = self.signs_contact_consent_locally()?
+            && self.peer_has_effective_consent(&body.requester_root)?;
         let prior = self.account_db()?.friend_link_for_peer(&body.requester_root)?.filter(|link| {
             !link.blocked && link.capability_revoked_at.is_none() && link.state != "removed"
         });
@@ -340,7 +337,11 @@ impl RamfluxClient {
                 )?;
             }
             Ok(())
-        })
+        })?;
+        if body.kind == Decision::Accept {
+            let _ = crate::bus::dispatch::conversation_security::replay_admitted_strangers(self);
+        }
+        Ok(())
     }
     pub(crate) fn decide_inbound_contact(
         &self,
@@ -388,15 +389,8 @@ impl RamfluxClient {
                 db.fence_contact_request(
                     &request.contact_identity_commitment,
                     state,
-                    if state == "blocked" {
-                        0
-                    } else {
-                        now_unix_timestamp().saturating_add(DECLINE_COOLDOWN_SECONDS)
-                    },
+                    if state == "blocked" { 0 } else { now_unix_timestamp() },
                 )?;
-                if state == "blocked" {
-                    self.stage_block_decisions(now_unix_timestamp())?;
-                }
             }
             let own = self.owned_device_identity()?;
             if state == "accepted" {
@@ -444,6 +438,12 @@ impl RamfluxClient {
             }
             Ok(())
         })?;
+        if state == "blocked" {
+            self.stage_block_decisions_best_effort_on_full(now_unix_timestamp())?;
+        }
+        if state == "accepted" {
+            let _ = crate::bus::dispatch::conversation_security::replay_admitted_strangers(self);
+        }
         if state == "declined" || state == "blocked" {
             // Outside the decision transaction: a failed cleanup never undoes the decision.
             if let Err(error) = crate::bus::dispatch::conversation_security::on_contact_closed(
@@ -468,7 +468,7 @@ impl RamfluxClient {
                 request.contact_identity_commitment
             ))?
             .ok_or_else(|| invalid("verified accepted contact manifest is unavailable"))?;
-        self.stage_own_contact(&manifest, &request.link_id)
+        self.stage_own_contact_or_defer(&manifest, &request.link_id)
     }
     pub(crate) fn contact_requests_list(&self) -> Result<Value, SdkError> {
         self.with_profile_read_scope(|| self.contact_requests_list_inner())

@@ -196,8 +196,7 @@ impl GroupEngine<'_> {
         }
         let sent = sent?;
         let SendState::Sent { log_seq } = sent else {
-            let quota = super::tokens::quota_view(group, &store.wallet(group_id)?, now_ms);
-            let (state, params) = super::json_out::state_value(&sent, &quota);
+            let (state, params) = super::json_out::state_value(&sent);
             return Ok(json!({"post_id":target,"state":state,"params":params}));
         };
         self.push_events(self.apply(group_id, now_ms).await?);
